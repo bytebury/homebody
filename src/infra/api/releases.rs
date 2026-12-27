@@ -15,66 +15,62 @@ use axum::routing::{delete, get, patch, post, put};
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
-        .route("/blogs", get(blogs))
-        .route("/blogs", put(create_blog).layer(upload_limit()))
-        .route("/blogs/new", get(new_blog_modal))
+        .route("/releases", get(releases))
+        .route("/releases", put(create_release).layer(upload_limit()))
+        .route("/releases/new", get(new_release_modal))
         .route(
-            "/blogs/images",
-            post(upload_blog_image).layer(upload_limit()),
+            "/releases/images",
+            post(upload_release_image).layer(upload_limit()),
         )
-        .route("/blogs/images/{id}", get(blog_image))
+        .route("/releases/images/{id}", get(release_image))
         .route(
-            "/blogs/videos",
-            post(upload_blog_video).layer(video_upload_limit()),
+            "/releases/videos",
+            post(upload_release_video).layer(video_upload_limit()),
         )
-        .route("/blogs/videos/{id}", get(blog_video))
-        .route("/blogs/{id}", get(view_blog_redirect))
-        .route("/blogs/{id}/{slug}", get(view_blog))
-        .route("/blogs/{id}", delete(destroy_blog))
-        .route("/blogs/{id}", patch(edit_blog).layer(upload_limit()))
-        .route("/blogs/{id}/edit", get(edit_blog_modal))
+        .route("/releases/videos/{id}", get(release_video))
+        .route("/releases/{id}", get(view_release_redirect))
+        .route("/releases/{id}/{slug}", get(view_release))
+        .route("/releases/{id}", delete(destroy_release))
+        .route("/releases/{id}", patch(edit_release).layer(upload_limit()))
+        .route("/releases/{id}/edit", get(edit_release_modal))
 }
 
-/// Room for the largest image plus the post's text.
 fn upload_limit() -> DefaultBodyLimit {
     DefaultBodyLimit::max(MAX_IMAGE_BYTES + 1024 * 1024)
 }
 
-/// Room for the largest video upload.
 fn video_upload_limit() -> DefaultBodyLimit {
     DefaultBodyLimit::max(MAX_VIDEO_BYTES + 1024 * 1024)
 }
 
 #[derive(Template, WebTemplate)]
-#[template(path = "blogs/blogs.html")]
-struct BlogsTemplate {
+#[template(path = "releases/releases.html")]
+struct ReleasesTemplate {
     shared: SharedContext,
-    blogs: Paginated<Blog>,
+    releases: Paginated<Blog>,
 }
 
 #[derive(Template, WebTemplate)]
-#[template(path = "blogs/blog.html")]
-struct BlogTemplate {
+#[template(path = "releases/release.html")]
+struct ReleaseTemplate {
     shared: SharedContext,
-    blog: Blog,
+    release: Blog,
     is_admin: bool,
 }
 
 #[derive(Template, WebTemplate)]
-#[template(path = "blogs/_new_blog.html")]
-struct NewBlogModal {
+#[template(path = "releases/_new_release.html")]
+struct NewReleaseModal {
     uploads_enabled: bool,
 }
 
 #[derive(Template, WebTemplate)]
-#[template(path = "blogs/_edit_blog.html")]
-struct EditBlogModal {
-    blog: Blog,
+#[template(path = "releases/_edit_release.html")]
+struct EditReleaseModal {
+    release: Blog,
     uploads_enabled: bool,
 }
 
-/// The blog form, sent as `multipart/form-data` so it can carry the cover
-/// image. An empty file input means no new image.
 impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
     type Rejection = AppError;
 
@@ -108,22 +104,22 @@ impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
     }
 }
 
-async fn blogs(
+async fn releases(
     State(state): State<SharedState>,
     MaybeCurrentUser(user): MaybeCurrentUser,
     Query(params): Query<PagingInfo>,
-) -> Result<BlogsTemplate> {
-    Ok(BlogsTemplate {
+) -> Result<ReleasesTemplate> {
+    Ok(ReleasesTemplate {
         shared: SharedContext::new(&state)
             .await
             .with_user(user)
-            .with_canonical_path("/blogs")
+            .with_canonical_path("/releases")
             .with_meta(
                 PageMeta::new()
-                    .title("Blog")
-                    .description("News, notes, and writing from the team."),
+                    .title("Releases")
+                    .description("Changelog, release notes, and platform updates for Homebody."),
             ),
-        blogs: Blog::paginate_where(
+        releases: Blog::paginate_where(
             &state.db,
             "ORDER BY created_at DESC, id DESC",
             vec![],
@@ -133,50 +129,46 @@ async fn blogs(
     })
 }
 
-/// `/blogs/{id}` is the bare-id form. 301 to the slugged URL so crawlers see
-/// a single canonical link per post and shared URLs carry the title.
-async fn view_blog_redirect(
+async fn view_release_redirect(
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
 ) -> Result<impl IntoResponse> {
-    let blog = Blog::find_by_id(state.db.as_ref(), id).await?;
+    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
     Ok(Redirect::permanent(&format!(
-        "/blogs/{}/{}",
-        blog.id,
-        blog.slug()
+        "/releases/{}/{}",
+        release.id,
+        release.slug()
     )))
 }
 
-async fn view_blog(
+async fn view_release(
     State(state): State<SharedState>,
     Path((id, slug)): Path<(PrimaryKey, String)>,
     MaybeCurrentUser(user): MaybeCurrentUser,
 ) -> Result<axum::response::Response> {
-    let blog = Blog::find_by_id(state.db.as_ref(), id).await?;
-    let canonical_slug = blog.slug();
+    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    let canonical_slug = release.slug();
     if slug != canonical_slug {
         return Ok(
-            Redirect::permanent(&format!("/blogs/{}/{}", blog.id, canonical_slug)).into_response(),
+            Redirect::permanent(&format!("/releases/{}/{}", release.id, canonical_slug))
+                .into_response(),
         );
     }
-    let canonical_path = format!("/blogs/{}/{}", blog.id, canonical_slug);
+    let canonical_path = format!("/releases/{}/{}", release.id, canonical_slug);
     let is_admin = user.as_ref().map(|u| u.is_admin()).unwrap_or(false);
-    Ok(BlogTemplate {
+    Ok(ReleaseTemplate {
         shared: SharedContext::new(&state)
             .await
             .with_user(user)
             .with_canonical_path(canonical_path)
-            .with_meta(PageMeta::article(&blog)),
-        blog,
+            .with_meta(PageMeta::article(&release)),
+        release,
         is_admin,
     }
     .into_response())
 }
 
-/// Uploads an image for a post's body (the editor's "Insert image") and
-/// answers with the path to link it from. Admin-only: only admins write
-/// posts (`Access<Blog>`), and the image has no post yet to check against.
-async fn upload_blog_image(
+async fn upload_release_image(
     State(state): State<SharedState>,
     Admin(admin): Admin,
     ImageUpload(bytes): ImageUpload,
@@ -188,11 +180,7 @@ async fn upload_blog_image(
         .await
 }
 
-/// Serves an uploaded image from Bytebury, which stays private behind the app,
-/// resized by `?w=` / `?h=` (see `images::SIZES`). An id's image never
-/// changes, so browsers keep each size for a year and ask again only after
-/// that.
-async fn blog_image(
+async fn release_image(
     State(state): State<SharedState>,
     Path(id): Path<String>,
     Query(size): Query<ImageSize>,
@@ -201,9 +189,7 @@ async fn blog_image(
     Ok(super::image_response(image))
 }
 
-/// Uploads a video for a post's body (the editor's "Insert video") and
-/// answers with the path to embed it from.
-async fn upload_blog_video(
+async fn upload_release_video(
     State(state): State<SharedState>,
     Admin(admin): Admin,
     VideoUpload(bytes): VideoUpload,
@@ -215,9 +201,7 @@ async fn upload_blog_video(
         .await
 }
 
-/// Redirects to a short-lived signed Bytebury Uploader URL so `<video>` tags
-/// stream and seek directly with HTTP Range support while the file stays private.
-async fn blog_video(
+async fn release_video(
     State(state): State<SharedState>,
     Path(id): Path<String>,
     headers: HeaderMap,
@@ -226,70 +210,70 @@ async fn blog_video(
     Ok(crate::redirect!(&url, &headers))
 }
 
-async fn new_blog_modal(Admin(_): Admin) -> NewBlogModal {
-    NewBlogModal {
+async fn new_release_modal(Admin(_): Admin) -> NewReleaseModal {
+    NewReleaseModal {
         uploads_enabled: true,
     }
 }
 
-async fn create_blog(
+async fn create_release(
     State(state): State<SharedState>,
     Admin(user): Admin,
     headers: HeaderMap,
     submission: BlogSubmission,
 ) -> Result<impl IntoResponse> {
-    let blog = state
+    let release = state
         .blog_use_cases
         .save
         .execute(&user, None, submission)
         .await?;
     Ok(crate::redirect!(
-        format!("/blogs/{}/{}", blog.id, blog.slug()).as_str(),
+        format!("/releases/{}/{}", release.id, release.slug()).as_str(),
         &headers
     ))
 }
 
-async fn edit_blog_modal(
+async fn edit_release_modal(
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
     Admin(_): Admin,
 ) -> Result<impl IntoResponse> {
-    let blog = Blog::find_by_id(state.db.as_ref(), id).await?;
-    Ok(EditBlogModal {
-        blog,
+    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    Ok(EditReleaseModal {
+        release,
         uploads_enabled: true,
     }
     .into_response())
 }
 
-async fn edit_blog(
+async fn edit_release(
     State(state): State<SharedState>,
     Admin(user): Admin,
     Path(id): Path<PrimaryKey>,
     headers: HeaderMap,
     submission: BlogSubmission,
 ) -> Result<impl IntoResponse> {
-    let blog = Blog::find_by_id(state.db.as_ref(), id).await?;
-    user.ensure_can_write(&blog)?;
-    let blog = state
+    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    user.ensure_can_write(&release)?;
+    let release = state
         .blog_use_cases
         .save
-        .execute(&user, Some(&blog), submission)
+        .execute(&user, Some(&release), submission)
         .await?;
     Ok(crate::redirect!(
-        format!("/blogs/{}/{}", blog.id, blog.slug()).as_str(),
+        format!("/releases/{}/{}", release.id, release.slug()).as_str(),
         &headers
     ))
 }
 
-async fn destroy_blog(
+async fn destroy_release(
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
     Admin(admin): Admin,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let blog = Blog::find_by_id(state.db.as_ref(), id).await?;
-    admin.ensure_can_write(&blog)?;
-    state.blog_use_cases.delete.execute(&blog).await?;
-    Ok(crate::redirect!("/blogs", &headers))
+    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    admin.ensure_can_write(&release)?;
+    state.blog_use_cases.delete.execute(&release).await?;
+    Ok(crate::redirect!("/releases", &headers))
 }

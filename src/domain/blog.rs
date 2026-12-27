@@ -7,12 +7,12 @@ use crate::prelude::*;
 
 /// Where an uploaded image (by its id) is served from.
 pub fn image_path(id: &str) -> String {
-    format!("/blogs/images/{id}")
+    format!("/releases/images/{id}")
 }
 
 /// Where an uploaded video (by its id) is served from.
 pub fn video_path(id: &str) -> String {
-    format!("/blogs/videos/{id}")
+    format!("/releases/videos/{id}")
 }
 
 /// The widths an uploaded image is offered at in a `srcset` (each one of
@@ -20,7 +20,7 @@ pub fn video_path(id: &str) -> String {
 /// sharp on its screen.
 const SRCSET_WIDTHS: [u32; 4] = [512, 800, 1200, 1600];
 
-/// A `srcset` for an uploaded image: `/blogs/images/{id}?w=512 512w, …`.
+/// A `srcset` for an uploaded image: `/releases/images/{id}?w=512 512w, …`.
 /// Only for an image whose width CSS sets (the browser sizes the image from
 /// `sizes`, not from its pixels). The widest is the bare path, which serves
 /// the same 1600px file, so a body image and a cover share one cached copy.
@@ -34,11 +34,11 @@ pub fn image_srcset(id: &str) -> String {
         .join(", ")
 }
 
-/// An uploaded image a post links to: `/blogs/images/{id}`, or with a
+/// An uploaded image a post links to: `/releases/images/{id}`, or with a
 /// width picked in the editor's "Size" dropdown (one of `images::SIZES`) as
 /// `?w=`. Returns the image id and that width.
 pub fn uploaded_image(url: &str) -> Option<(&str, Option<u32>)> {
-    let rest = url.strip_prefix("/blogs/images/")?;
+    let rest = url.strip_prefix("/releases/images/")?;
     let (id, width) = match rest.split_once("?w=") {
         Some((id, width)) => {
             let width = width.parse().ok()?;
@@ -52,18 +52,18 @@ pub fn uploaded_image(url: &str) -> Option<(&str, Option<u32>)> {
     crate::infra::images::is_image_id(id).then_some((id, width))
 }
 
-/// An uploaded video a post links to: `/blogs/videos/{id}`.
+/// An uploaded video a post links to: `/releases/videos/{id}`.
 pub fn uploaded_video(url: &str) -> Option<&str> {
-    let id = url.strip_prefix("/blogs/videos/")?;
+    let id = url.strip_prefix("/releases/videos/")?;
     crate::infra::images::is_image_id(id).then_some(id)
 }
 
 /// The uploaded images and videos `content` links to, each once, in order.
-/// Anything after `/blogs/images/` or `/blogs/videos/` that isn't a file id is
+/// Anything after `/releases/images/` or `/releases/videos/` that isn't a file id is
 /// skipped.
 pub fn referenced_image_ids(content: &str) -> Vec<String> {
     let mut found: Vec<(usize, String)> = Vec::new();
-    for prefix in ["/blogs/images/", "/blogs/videos/"] {
+    for prefix in ["/releases/images/", "/releases/videos/"] {
         for (start, marker) in content.match_indices(prefix) {
             let rest = &content[start + marker.len()..];
             let end = rest
@@ -469,7 +469,7 @@ mod tests {
             image_url: "https://ignored".into(),
             ..Blog::default()
         };
-        assert_eq!(blog.cover_url(), Some(format!("/blogs/images/{A}")));
+        assert_eq!(blog.cover_url(), Some(format!("/releases/images/{A}")));
 
         let linked = Blog {
             image_url: "https://x/y.png".into(),
@@ -488,8 +488,8 @@ mod tests {
         assert_eq!(
             uploaded.cover_srcset().unwrap(),
             format!(
-                "/blogs/images/{A}?w=512 512w, /blogs/images/{A}?w=800 800w, \
-                 /blogs/images/{A}?w=1200 1200w, /blogs/images/{A} 1600w"
+                "/releases/images/{A}?w=512 512w, /releases/images/{A}?w=800 800w, \
+                 /releases/images/{A}?w=1200 1200w, /releases/images/{A} 1600w"
             )
         );
         let linked = Blog {
@@ -512,23 +512,23 @@ mod tests {
         assert_eq!(uploaded_image(&image_path(A)), Some((A, None)));
         for width in [16, 400, 1600] {
             assert_eq!(
-                uploaded_image(&format!("/blogs/images/{A}?w={width}")),
+                uploaded_image(&format!("/releases/images/{A}?w={width}")),
                 Some((A, Some(width)))
             );
         }
         for url in [
-            format!("/blogs/images/{A}?w=401"),
-            format!("/blogs/images/{A}?w=2400"),
-            format!("/blogs/images/{A}?w=400&h=10"),
-            format!("/blogs/images/{A}?h=400"),
-            "/blogs/images/not-an-id".to_string(),
-            format!("https://example.com/blogs/images/{A}"),
+            format!("/releases/images/{A}?w=401"),
+            format!("/releases/images/{A}?w=2400"),
+            format!("/releases/images/{A}?w=400&h=10"),
+            format!("/releases/images/{A}?h=400"),
+            "/releases/images/not-an-id".to_string(),
+            format!("https://example.com/releases/images/{A}"),
         ] {
             assert_eq!(uploaded_image(&url), None, "{url}");
         }
         // A sized link still claims its image.
         assert_eq!(
-            referenced_image_ids(&format!("![a](/blogs/images/{A}?w=400)")),
+            referenced_image_ids(&format!("![a](/releases/images/{A}?w=400)")),
             vec![A]
         );
     }
@@ -537,9 +537,9 @@ mod tests {
     fn finds_the_uploaded_images_a_post_links_to() {
         let content = format!(
             "![One]({a_path})\n\nSee {b_path}.\n\n![Again]({a_path} \"title\")\n\n\
-             ![Elsewhere](https://example.com/x.png) and /blogs/images/../../secret.png \
-             and /blogs/images/blogs/0b9f8c3e-6f1e-4b8a-9a63-2b1f0c1d2e3f.png \
-             and /blogs/images/{A}X",
+             ![Elsewhere](https://example.com/x.png) and /releases/images/../../secret.png \
+             and /releases/images/blogs/0b9f8c3e-6f1e-4b8a-9a63-2b1f0c1d2e3f.png \
+             and /releases/images/{A}X",
             a_path = image_path(A),
             b_path = image_path(B),
         );

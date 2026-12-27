@@ -78,18 +78,18 @@ async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoRespon
     let mut urls = vec![
         sitemap_url(&site_url, "/", None),
         sitemap_url(&site_url, "/plugins", None),
-        sitemap_url(&site_url, "/blogs", None),
+        sitemap_url(&site_url, "/releases", None),
         sitemap_url(&site_url, "/sign-in", None),
         sitemap_url(&site_url, "/sign-up", None),
         sitemap_url(&site_url, "/privacy", None),
         sitemap_url(&site_url, "/terms", None),
     ];
 
-    for blog in Blog::find_all_for_sitemap(state.db.as_ref()).await? {
+    for release in Blog::find_all_for_sitemap(state.db.as_ref()).await? {
         urls.push(sitemap_url(
             &site_url,
-            &format!("/blogs/{}/{}", blog.id, blog.slug()),
-            Some(blog.updated_at),
+            &format!("/releases/{}/{}", release.id, release.slug()),
+            Some(release.updated_at),
         ));
     }
 

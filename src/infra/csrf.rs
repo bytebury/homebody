@@ -71,8 +71,8 @@ pub async fn protect(request: Request, next: Next) -> Response {
     }
 
     let cacheable_media_path = path.starts_with("/assets/")
-        || path.starts_with("/blogs/images/")
-        || path.starts_with("/blogs/videos/")
+        || path.starts_with("/releases/images/")
+        || path.starts_with("/releases/videos/")
         || path.starts_with("/avatars/");
     let (token, needs_cookie) = match cookie_token {
         Some(existing) => (existing, false),

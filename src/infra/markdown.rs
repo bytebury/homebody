@@ -35,7 +35,7 @@ static SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
 /// Author input (announcements, etc.) goes through `ammonia` so any raw HTML
 /// or `javascript:` URLs in the source can't escape into the rendered output.
 ///
-/// Uploaded images (`/blogs/images/{id}`) download no more than they need:
+/// Uploaded images (`/releases/images/{id}`) download no more than they need:
 /// - One given a size in the editor (`?w=400`, any of `images::SIZES`) is
 ///   shown that wide, from that file, or the double-width one on sharp
 ///   screens (`images::double_size`).
@@ -197,11 +197,11 @@ mod tests {
     #[test]
     fn uploaded_images_get_a_smaller_file_on_narrow_screens() {
         assert_eq!(
-            render(&format!("![A pig](/blogs/images/{ID})")),
+            render(&format!("![A pig](/releases/images/{ID})")),
             format!(
                 "<p><picture><source media=\"(max-width: 640px)\" \
-                 srcset=\"/blogs/images/{ID}?w=800\">\
-                 <img src=\"/blogs/images/{ID}\" alt=\"A pig\"></picture></p>\n"
+                 srcset=\"/releases/images/{ID}?w=800\">\
+                 <img src=\"/releases/images/{ID}\" alt=\"A pig\"></picture></p>\n"
             )
         );
     }
@@ -210,11 +210,11 @@ mod tests {
     fn a_sized_image_downloads_that_size_or_twice_it() {
         assert_eq!(
             render(&format!(
-                "![A \"big\" <pig>](/blogs/images/{ID}?w=400 \"Oink\")"
+                "![A \"big\" <pig>](/releases/images/{ID}?w=400 \"Oink\")"
             )),
             format!(
-                "<p><img src=\"/blogs/images/{ID}?w=400\" \
-                 srcset=\"/blogs/images/{ID}?w=800 2x\" width=\"400\" \
+                "<p><img src=\"/releases/images/{ID}?w=400\" \
+                 srcset=\"/releases/images/{ID}?w=800 2x\" width=\"400\" \
                  alt=\"A “big” &lt;pig&gt;\" title=\"Oink\"></p>\n"
             )
         );
@@ -222,8 +222,8 @@ mod tests {
 
     #[test]
     fn uploaded_videos_render_as_video_players() {
-        let html = render(&format!("![Product demo](/blogs/videos/{ID})"));
-        assert!(html.contains(&format!(r#"<video src="/blogs/videos/{ID}""#)));
+        let html = render(&format!("![Product demo](/releases/videos/{ID})"));
+        assert!(html.contains(&format!(r#"<video src="/releases/videos/{ID}""#)));
         assert!(html.contains("controls"));
         assert!(html.contains(r#"aria-label="Product demo""#));
     }
@@ -231,14 +231,20 @@ mod tests {
     #[test]
     fn a_sized_image_uses_the_nearest_double_or_none() {
         let srcset = |width: u32| {
-            let html = render(&format!("![x](/blogs/images/{ID}?w={width})"));
+            let html = render(&format!("![x](/releases/images/{ID}?w={width})"));
             html.split("srcset=\"")
                 .nth(1)
                 .map(|rest| rest.split('"').next().unwrap().to_string())
         };
-        assert_eq!(srcset(96), Some(format!("/blogs/images/{ID}?w=256 2x")));
-        assert_eq!(srcset(512), Some(format!("/blogs/images/{ID}?w=1200 2x")));
-        assert_eq!(srcset(800), Some(format!("/blogs/images/{ID}?w=1600 2x")));
+        assert_eq!(srcset(96), Some(format!("/releases/images/{ID}?w=256 2x")));
+        assert_eq!(
+            srcset(512),
+            Some(format!("/releases/images/{ID}?w=1200 2x"))
+        );
+        assert_eq!(
+            srcset(800),
+            Some(format!("/releases/images/{ID}?w=1600 2x"))
+        );
         assert_eq!(srcset(1200), None);
         assert_eq!(srcset(1600), None);
     }
@@ -247,8 +253,8 @@ mod tests {
     fn other_images_are_left_alone() {
         for source in [
             "![x](https://example.com/a.png)".to_string(),
-            format!("![x](/blogs/images/{ID}?w=401)"),
-            "![x](/blogs/images/not-an-id)".to_string(),
+            format!("![x](/releases/images/{ID}?w=401)"),
+            "![x](/releases/images/not-an-id)".to_string(),
         ] {
             assert!(!render(&source).contains("<picture>"), "{source}");
         }

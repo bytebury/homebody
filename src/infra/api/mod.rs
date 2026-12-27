@@ -94,7 +94,6 @@ pub mod announcements;
 pub mod auth;
 pub mod auth_test;
 pub mod avatars;
-pub mod blogs;
 pub mod core;
 pub mod countries;
 pub mod extract;
@@ -103,6 +102,7 @@ pub mod payments;
 pub mod plugins;
 pub mod projects;
 pub mod providers;
+pub mod releases;
 pub mod settings;
 pub mod users;
 
@@ -117,7 +117,7 @@ pub fn routes() -> Router<SharedState> {
         .merge(settings::routes())
         .merge(countries::routes())
         .merge(announcements::routes())
-        .merge(blogs::routes())
+        .merge(releases::routes())
         .merge(avatars::routes())
         .merge(payments::routes())
         .merge(projects::routes())

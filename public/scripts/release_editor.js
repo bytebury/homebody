@@ -1,9 +1,6 @@
-// "Insert image" and "Insert video" in the blog editor: uploads the chosen file
-// to POST /blogs/images or POST /blogs/videos and puts `![Describe …](path)`
-// where the cursor is in the form's content textarea, with the placeholder
-// caption selected so the author can type over it. A size picked in the "Size"
-// dropdown goes on an image path as `?w=` (any of `SIZES` in src/infra/images.rs).
-// Delegated from `document`, so it works in the editor modal after HTMX swaps it in.
+// "Insert image" and "Insert video" in the release notes editor: uploads the
+// chosen file to POST /releases/images or POST /releases/videos and inserts
+// `![Describe …](path)` at the cursor in the content textarea.
 
 const IMAGE_ALT_PLACEHOLDER = "Describe the image";
 const VIDEO_ALT_PLACEHOLDER = "Describe the video";
@@ -28,7 +25,7 @@ document.addEventListener("change", async function (event) {
             picker: imagePicker,
             button,
             fieldName: "image",
-            endpoint: "/blogs/images",
+            endpoint: "/releases/images",
             placeholder: IMAGE_ALT_PLACEHOLDER,
             formatPath: (path) => {
                 const width = imagePicker.form.querySelector("[data-image-size]").value;
@@ -45,7 +42,7 @@ document.addEventListener("change", async function (event) {
             picker: videoPicker,
             button,
             fieldName: "video",
-            endpoint: "/blogs/videos",
+            endpoint: "/releases/videos",
             placeholder: VIDEO_ALT_PLACEHOLDER,
             formatPath: (path) => path,
         });
@@ -85,7 +82,6 @@ function insertMedia(textarea, path, placeholder) {
     const at = outsideMedia(text, textarea.selectionStart);
     const before = text.slice(0, at);
     const after = text.slice(Math.max(at, textarea.selectionEnd));
-    // Its own paragraph, so it renders as a block image/video.
     const lead = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
     const trail = after.startsWith("\n") ? "\n" : "\n\n";
     const snippet = `![${placeholder}](${path})`;
@@ -95,8 +91,6 @@ function insertMedia(textarea, path, placeholder) {
     textarea.setSelectionRange(altStart, altStart + placeholder.length);
 }
 
-// After typing a caption the cursor is still inside its `![…](…)`;
-// inserting there would nest one media tag in another. Move past it instead.
 function outsideMedia(text, at) {
     const start = text.lastIndexOf("![", at - 1);
     if (start === -1) return at;

@@ -151,7 +151,10 @@ mod db_tests {
             .await
             .unwrap();
         let first_id = first.image_id.clone().unwrap();
-        assert_eq!(first.cover_url(), Some(format!("/blogs/images/{first_id}")));
+        assert_eq!(
+            first.cover_url(),
+            Some(format!("/releases/images/{first_id}"))
+        );
 
         // Saving without a new file keeps the upload; nothing is touched.
         let kept = blogs
