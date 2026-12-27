@@ -60,8 +60,32 @@ impl From<shima::Error> for AppError {
 
 impl From<bibby::Error> for AppError {
     fn from(err: bibby::Error) -> Self {
-        Self::Internal(err.to_string())
+        Self::Internal(scrub_url_queries(&err.to_string()))
     }
+}
+
+/// Strips query strings from any embedded `http://` or `https://` URLs so
+/// signed download tokens or query params never leak into logs.
+fn scrub_url_queries(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | ',' | ';'))
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        if let Some(q) = url.find('?') {
+            out.push_str(&url[..q]);
+            out.push_str("?<redacted>");
+        } else {
+            out.push_str(url);
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl IntoResponse for AppError {
@@ -99,3 +123,21 @@ impl Display for AppError {
 }
 
 pub type Result<T> = std::result::Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_url_queries;
+
+    #[test]
+    fn scrubs_query_strings_from_embedded_urls() {
+        assert_eq!(
+            scrub_url_queries("GET https://cdn.example.com/file?sig=secret&exp=123 failed"),
+            "GET https://cdn.example.com/file?<redacted> failed"
+        );
+        assert_eq!(scrub_url_queries("no urls here"), "no urls here");
+        assert_eq!(
+            scrub_url_queries("plain https://example.com/path ok"),
+            "plain https://example.com/path ok"
+        );
+    }
+}

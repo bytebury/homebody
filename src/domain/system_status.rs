@@ -167,9 +167,8 @@ impl Issue {
     }
 }
 
-/// The environment variables worth knowing about (secrets & bootstrap only;
-/// everything else is configured in Admin → App settings). Only whether each
-/// one is set is ever read back — never the value.
+/// The environment variables worth knowing about. Only whether each one is
+/// set is ever read back — never the value.
 const CONFIG: &[(&str, &str, bool)] = &[
     ("DATABASE_URL", "Postgres connection", true),
     (
@@ -179,8 +178,18 @@ const CONFIG: &[(&str, &str, bool)] = &[
     ),
     ("ADMIN_EMAILS", "Who becomes an admin", true),
     (
+        "ENCRYPTION_KEY",
+        "Encrypts sensitive user data at rest",
+        true,
+    ),
+    (
         "JWT_SECRET",
         "Signs session cookies (auto-generated if unset)",
+        false,
+    ),
+    (
+        "APP_ORIGIN",
+        "Public site origin override (inferred if unset)",
         false,
     ),
     ("GOOGLE_CLIENT_ID", "Google sign-in (optional)", false),
@@ -188,6 +197,12 @@ const CONFIG: &[(&str, &str, bool)] = &[
     ("GOOGLE_CALLBACK_URL", "Google sign-in (optional)", false),
     ("STRIPE_SECRET_KEY", "Billing (optional)", false),
     ("STRIPE_WEBHOOK_SECRET", "Stripe webhooks (optional)", false),
+    (
+        "STRIPE_MONTHLY_PRO",
+        "Monthly Pro price ID (optional)",
+        false,
+    ),
+    ("STRIPE_ANNUAL_PRO", "Annual Pro price ID (optional)", false),
 ];
 
 impl SystemStatus {
@@ -583,7 +598,12 @@ mod tests {
             .collect();
         assert_eq!(
             required,
-            ["DATABASE_URL", "BYTEBURY_API_TOKEN", "ADMIN_EMAILS"]
+            [
+                "DATABASE_URL",
+                "BYTEBURY_API_TOKEN",
+                "ADMIN_EMAILS",
+                "ENCRYPTION_KEY"
+            ]
         );
     }
     use super::*;

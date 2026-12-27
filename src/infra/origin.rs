@@ -1,10 +1,12 @@
 //! Infers the app's public origin (`scheme://host[:port]`) from whatever
 //! signal is available:
-//! 1. Admin-configured `site_url` (from `/admin/settings`), when set.
+//! 1. Explicitly configured `PUBLIC_SITE_URL` or `APP_ORIGIN` env var (takes
+//!    precedence over request headers so untrusted `Host` headers cannot
+//!    poison links, redirects, or sitemaps).
 //! 2. The incoming HTTP request (`X-Forwarded-Proto` + `X-Forwarded-Host` / `Host`),
 //!    captured once per request by [`capture_request_origin`].
-//! 3. Environment fallbacks: `PUBLIC_SITE_URL`, `APP_ORIGIN`,
-//!    `RAILWAY_PUBLIC_DOMAIN` (with `https://`), or `http://localhost:{PORT}`.
+//! 3. Environment fallbacks: `RAILWAY_PUBLIC_DOMAIN` (with `https://`), or
+//!    `http://localhost:{PORT}`.
 
 use crate::prelude::*;
 use axum::extract::Request;
@@ -27,6 +29,19 @@ pub async fn capture_request_origin(request: Request, next: Next) -> Response {
 /// The origin inferred from the current HTTP request, if running inside one.
 pub fn current_request_origin() -> Option<String> {
     REQUEST_ORIGIN.try_with(Clone::clone).ok().flatten()
+}
+
+/// Explicit site origin from `PUBLIC_SITE_URL` or `APP_ORIGIN`, if configured.
+pub fn configured() -> Option<String> {
+    for key in ["PUBLIC_SITE_URL", "APP_ORIGIN"] {
+        if let Ok(value) = env::var(key) {
+            let trimmed = value.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Infers `scheme://host` from reverse-proxy / HTTP headers.
@@ -60,6 +75,23 @@ pub fn from_headers(headers: &HeaderMap) -> Option<String> {
     Some(format!("{proto}://{host}"))
 }
 
+/// Whether the incoming request targets a local loopback hostname
+/// (`localhost`, `127.0.0.1`, or `[::1]`).
+pub fn is_local_request(headers: &HeaderMap) -> bool {
+    let last = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next_back())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let Some(host) = last("x-forwarded-host").or_else(|| last("host")) else {
+        return false;
+    };
+    is_valid_host(host) && is_local_host(host)
+}
+
 fn is_valid_host(host: &str) -> bool {
     !host.is_empty()
         && host
@@ -67,7 +99,7 @@ fn is_valid_host(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
 }
 
-fn is_local_host(host: &str) -> bool {
+pub(crate) fn is_local_host(host: &str) -> bool {
     if host == "[::1]" || host.starts_with("[::1]:") {
         return true;
     }
@@ -75,16 +107,11 @@ fn is_local_host(host: &str) -> bool {
     bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1"
 }
 
-/// Fallback origin when there is no admin-configured URL and no HTTP request
+/// Fallback origin when there is no configured URL and no HTTP request
 /// (e.g., background jobs sending emails).
 pub fn from_env_or_local() -> String {
-    for key in ["PUBLIC_SITE_URL", "APP_ORIGIN"] {
-        if let Ok(value) = env::var(key) {
-            let trimmed = value.trim().trim_end_matches('/');
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
+    if let Some(url) = configured() {
+        return url;
     }
     if let Ok(domain) = env::var("RAILWAY_PUBLIC_DOMAIN") {
         let trimmed = domain.trim().trim_end_matches('/');
@@ -99,12 +126,12 @@ pub fn from_env_or_local() -> String {
     format!("http://localhost:{port}")
 }
 
-/// Resolves the best origin available: admin-configured `site_url`, else the
-/// explicit or task-local request headers, else env / localhost.
-pub fn resolve(configured_site_url: &str, headers: Option<&HeaderMap>) -> String {
-    let configured = configured_site_url.trim().trim_end_matches('/');
-    if !configured.is_empty() {
-        return configured.to_string();
+/// Resolves the best origin available: configured `PUBLIC_SITE_URL` /
+/// `APP_ORIGIN`, else the explicit or task-local request headers, else
+/// `RAILWAY_PUBLIC_DOMAIN` / localhost.
+pub fn resolve(headers: Option<&HeaderMap>) -> String {
+    if let Some(url) = configured() {
+        return url;
     }
     if let Some(inferred) = headers.and_then(from_headers) {
         return inferred;
@@ -116,10 +143,9 @@ pub fn resolve(configured_site_url: &str, headers: Option<&HeaderMap>) -> String
 }
 
 /// Whether the current request (or configured site) is served over HTTPS.
-pub fn is_https(configured_site_url: &str, headers: Option<&HeaderMap>) -> bool {
-    let configured = configured_site_url.trim();
-    if configured.starts_with("https://") {
-        return true;
+pub fn is_https(headers: Option<&HeaderMap>) -> bool {
+    if let Some(url) = configured() {
+        return url.starts_with("https://");
     }
     if let Some(inferred) = headers.and_then(from_headers) {
         return inferred.starts_with("https://");
@@ -127,7 +153,7 @@ pub fn is_https(configured_site_url: &str, headers: Option<&HeaderMap>) -> bool 
     if let Some(inferred) = current_request_origin() {
         return inferred.starts_with("https://");
     }
-    resolve(configured_site_url, None).starts_with("https://")
+    from_env_or_local().starts_with("https://")
 }
 
 #[cfg(test)]
@@ -162,22 +188,15 @@ mod tests {
     }
 
     #[test]
-    fn prefers_configured_site_url_over_request_headers() {
-        let h = headers(&[("host", "internal:8080"), ("x-forwarded-proto", "http")]);
-        assert_eq!(
-            resolve("https://custom.example.com/", Some(&h)),
-            "https://custom.example.com"
-        );
-        assert_eq!(resolve("", Some(&h)), "http://internal:8080");
-    }
-
-    #[test]
     fn recognizes_ipv6_loopback_as_local_host() {
         assert!(is_local_host("[::1]"));
         assert!(is_local_host("[::1]:8080"));
         assert!(is_local_host("localhost:8080"));
         assert!(is_local_host("127.0.0.1:8080"));
         assert!(!is_local_host("example.com:8080"));
+        assert!(is_local_request(&headers(&[("host", "localhost:8080")])));
+        assert!(is_local_request(&headers(&[("host", "127.0.0.1:8090")])));
+        assert!(!is_local_request(&headers(&[("host", "app.example.com")])));
     }
 
     #[test]

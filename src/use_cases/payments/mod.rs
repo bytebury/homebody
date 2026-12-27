@@ -23,10 +23,10 @@ pub struct PaymentsUseCases {
 impl PaymentsUseCases {
     pub fn new(stripe: &Stripe, db: SharedDatabase) -> Self {
         Self {
-            checkout: CheckoutUseCase::new(stripe, db.clone()),
+            checkout: CheckoutUseCase::new(stripe),
             create_customer: CreateCustomerUseCase::new(stripe, db.clone()),
             delete_customer: DeleteCustomerUseCase::new(stripe),
-            manage_subscription: ManageSubscriptionUseCase::new(stripe, db.clone()),
+            manage_subscription: ManageSubscriptionUseCase::new(stripe),
             handle_stripe_event: HandleStripeEventUseCase::new(stripe, db),
         }
     }

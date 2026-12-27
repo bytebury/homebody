@@ -54,7 +54,9 @@ impl LocationDetails {
             Ok(location) => location,
             Err(error) if error.is_not_found() => return Ok(Self::default()),
             Err(error) => {
-                warn!("Issue getting location: {error}");
+                // Log only status/kind, never raw error text that might carry
+                // the looked-up IP address in a request URL.
+                warn!(status = ?error.status(), "Bytebury Geo lookup failed");
                 return Err(error.into());
             }
         };

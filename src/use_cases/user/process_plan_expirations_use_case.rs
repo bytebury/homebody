@@ -80,7 +80,7 @@ impl ProcessPlanExpirationsUseCase {
                     continue;
                 }
             };
-            email::send_plan_expired_notice(self.db.as_ref(), user.id, &email, &first_name).await;
+            email::send_plan_expired_notice(user.id, &email, &first_name).await;
         }
         info!(downgraded = expired.len(), "expired admin-granted plans");
         Ok(())
@@ -161,7 +161,6 @@ impl ProcessPlanExpirationsUseCase {
             }
 
             email::send_plan_expiry_reminder(
-                self.db.as_ref(),
                 user.id,
                 &email,
                 &first_name,

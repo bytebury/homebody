@@ -89,7 +89,6 @@ pub fn image_response(
 }
 
 pub mod admin;
-pub mod admin_settings;
 pub mod announcements;
 pub mod auth;
 pub mod auth_test;
@@ -110,7 +109,6 @@ pub fn routes() -> Router<SharedState> {
     let router = Router::new()
         .merge(core::routes())
         .merge(admin::routes())
-        .merge(admin_settings::routes())
         .merge(feature_toggles::routes())
         .merge(auth::routes())
         .merge(users::routes())
@@ -157,9 +155,9 @@ impl SharedContext {
         if site.toggles.value(Feature::GoogleAnalytics).is_some() {
             security::allow_google_analytics();
         }
-        let fallback_origin = origin::resolve("", None);
-        let seo = site.settings.seo_config(&fallback_origin);
-        let web_app = site.settings.web_app_config();
+        let site_url = origin::resolve(None);
+        let seo = state.seo.with_site_url(site_url);
+        let web_app = state.web_app.clone();
         Self {
             state: state.clone(),
             user: None,
@@ -178,7 +176,7 @@ impl SharedContext {
     }
 
     pub fn app_name(&self) -> &str {
-        &self.site.settings.app_name
+        &self.state.app_name
     }
 
     /// Whether Stripe is configured, so billing links can be hidden.

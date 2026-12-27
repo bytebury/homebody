@@ -54,7 +54,7 @@ test("admins find the admin links in the avatar menu", async ({
   ).toHaveCount(0);
 
   const menu = await openAccountMenu(page);
-  for (const name of ["Users", "Monitoring", "Countries", "Announcements", "Feature toggles", "App settings", "Settings"]) {
+  for (const name of ["Users", "Monitoring", "Countries", "Announcements", "Feature toggles", "Settings"]) {
     await expect(menu.getByRole("link", { name, exact: true })).toBeVisible();
   }
   await menu.getByRole("link", { name: "Monitoring", exact: true }).click();

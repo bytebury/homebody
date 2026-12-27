@@ -73,7 +73,10 @@ impl RateLimiter {
                 return false;
             }
         }
-        let (started, count) = state.windows.entry(key.to_string()).or_insert((now, 0));
+        let (started, count) = match state.windows.get_mut(key) {
+            Some(entry) => entry,
+            None => state.windows.entry(key.to_string()).or_insert((now, 0)),
+        };
         if now.duration_since(*started) >= self.window {
             *started = now;
             *count = 0;

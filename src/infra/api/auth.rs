@@ -1,4 +1,3 @@
-use crate::domain::app_settings::AppSettings;
 use crate::domain::one_time_passcode;
 use crate::domain::user::{CreateUser, SignUp, SignUpForm, User};
 use crate::domain::value_objects::email::Email;
@@ -14,15 +13,17 @@ use crate::infra::rate_limit;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum_extra::extract::cookie::{self, Cookie};
 use axum_extra::extract::{CookieJar, Form};
+use std::net::{IpAddr, SocketAddr};
 
 const OAUTH_NONCE_COOKIE: &str = "oauth_nonce";
 const OAUTH_PKCE_COOKIE: &str = "oauth_pkce";
+const OAUTH_COOKIE_MINUTES: i64 = 15;
 
 #[derive(Template, WebTemplate)]
 #[template(path = "finish_sign_in.html")]
@@ -44,10 +45,12 @@ struct SignInTemplate {
     error_message: Option<String>,
     resent: bool,
     ttl_minutes: i64,
+    /// Shows the quick local dev sign-in panel on localhost in debug builds.
+    show_dev_sign_in: bool,
 }
 
 impl SignInTemplate {
-    async fn new(state: &SharedState) -> Self {
+    async fn new(state: &SharedState, show_dev_sign_in: bool) -> Self {
         Self {
             shared: SharedContext::new(state)
                 .await
@@ -59,6 +62,7 @@ impl SignInTemplate {
             error_message: None,
             resent: false,
             ttl_minutes: one_time_passcode::TTL_MINUTES,
+            show_dev_sign_in,
         }
     }
 }
@@ -124,6 +128,14 @@ struct SignOutQuery {
     redirect: Option<String>,
 }
 
+#[cfg(debug_assertions)]
+#[derive(Debug, Deserialize)]
+struct DevSignInForm {
+    email: String,
+    #[serde(default)]
+    role: String,
+}
+
 pub fn routes() -> Router<SharedState> {
     // Each of these sends an email or checks a code, so they're limited per
     // IP. Not while the test-auth shim is on: the Playwright suite sends
@@ -135,24 +147,49 @@ pub fn routes() -> Router<SharedState> {
     if !auth_test::is_enabled() {
         limited = limited.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
     }
-    Router::new()
+    let router = Router::new()
         .merge(limited)
         .route("/sign-in", get(sign_in_page))
         .route("/sign-up", get(sign_up_page))
         .route("/auth/google", get(sign_in_with_google))
         .route("/auth/google/callback", get(sign_in_with_google_callback))
-        .route("/auth", delete(sign_out))
+        .route("/auth", delete(sign_out));
+
+    #[cfg(debug_assertions)]
+    let router = router.route("/auth/dev", post(dev_sign_in));
+
+    router
+}
+
+/// Whether the request is eligible for the localhost development sign-in
+/// experience: requires a debug build, a loopback TCP peer, a localhost `Host`
+/// header, and no non-loopback `X-Real-IP`.
+fn is_local_dev_sign_in_allowed(headers: &HeaderMap, peer: SocketAddr) -> bool {
+    if !cfg!(debug_assertions) || !peer.ip().is_loopback() || !origin::is_local_request(headers) {
+        return false;
+    }
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && !real_ip
+            .trim()
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        return false;
+    }
+    true
 }
 
 async fn sign_in_page(
     State(state): State<SharedState>,
     MaybeCurrentUser(user): MaybeCurrentUser,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if user.is_some() {
         return redirect!("/", &headers);
     }
-    SignInTemplate::new(&state).await.into_response()
+    let show_dev = is_local_dev_sign_in_allowed(&headers, peer);
+    SignInTemplate::new(&state, show_dev).await.into_response()
 }
 
 async fn sign_up_page(
@@ -164,6 +201,80 @@ async fn sign_up_page(
         return redirect!("/", &headers);
     }
     SignUpTemplate::new(&state).await.into_response()
+}
+
+/// Instant local-development sign-in: debug builds on loopback only. Never
+/// compiled into release builds.
+#[cfg(debug_assertions)]
+async fn dev_sign_in(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Form(form): Form<DevSignInForm>,
+) -> Result<impl IntoResponse> {
+    use crate::domain::avatar;
+    use crate::domain::sign_in::SignIn;
+    use crate::domain::user::{AuthProvider, Role};
+
+    if !is_local_dev_sign_in_allowed(&headers, peer) {
+        return Err(AppError::Forbidden(
+            "Local dev sign-in is only available on localhost in debug builds.".to_string(),
+        ));
+    }
+
+    let db = state.db.as_ref();
+    let email = Email::parse(&form.email)?;
+    let role = Role::from(form.role);
+    let ip = peer.ip().to_string();
+    let local_part = email.as_str().split('@').next().unwrap_or("dev");
+    let first_name = {
+        let mut chars = local_part.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => "Local".to_string(),
+        }
+    };
+    let full_name = format!("{first_name} Dev");
+
+    let user = match User::find_by_email(db, email.as_str()).await {
+        Ok(user) => {
+            if !user.verified {
+                User::mark_verified(db, user.id).await?;
+            }
+            user
+        }
+        Err(AppError::NotFound(_)) => {
+            User::create(
+                db,
+                &CreateUser {
+                    country_id: None,
+                    region_id: None,
+                    city_id: None,
+                    email: email.to_string(),
+                    first_name,
+                    last_name: Some("Dev".to_string()),
+                    full_name,
+                    image_url: avatar::random(),
+                    role: role.clone(),
+                    verified: true,
+                    auth_provider: AuthProvider::Email,
+                    locked: false,
+                    last_known_ip: ip.clone(),
+                },
+            )
+            .await?
+        }
+        Err(error) => return Err(error),
+    };
+
+    User::set_role(db, user.id, &role).await?;
+    let sign_in = CreateUser::from_existing(&user, ip);
+    let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
+    SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
+    info!(user_id = user.id, role = %role, "local dev sign-in");
+
+    Ok((cookies.add(auth_cookie(&user)?), redirect!("/", &headers)))
 }
 
 /// Creates an unverified account and emails it a code. Entering the code on
@@ -227,14 +338,16 @@ async fn sign_up_with_email(
 async fn send_sign_in_code(
     State(state): State<SharedState>,
     RealIp(ip_addr): RealIp,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     cookies: CookieJar,
     Form(form): Form<SendCodeForm>,
 ) -> Result<impl IntoResponse> {
+    let show_dev = is_local_dev_sign_in_allowed(&headers, peer);
     let page = SignInTemplate {
         email: form.email.trim().to_string(),
         sign_up: form.sign_up,
-        ..SignInTemplate::new(&state).await
+        ..SignInTemplate::new(&state, show_dev).await
     };
 
     let email = match Email::parse(&form.email) {
@@ -279,6 +392,7 @@ async fn send_sign_in_code(
 async fn verify_sign_in_code(
     State(state): State<SharedState>,
     RealIp(ip_addr): RealIp,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     cookies: CookieJar,
     Form(form): Form<VerifyCodeForm>,
@@ -296,12 +410,13 @@ async fn verify_sign_in_code(
     let user = match verified {
         Ok(user) => user,
         Err(AppError::BadRequest(message)) => {
+            let show_dev = is_local_dev_sign_in_allowed(&headers, peer);
             return Ok(SignInTemplate {
                 code_sent: true,
                 sign_up: form.sign_up,
                 email: form.email.trim().to_string(),
                 error_message: Some(message),
-                ..SignInTemplate::new(&state).await
+                ..SignInTemplate::new(&state, show_dev).await
             }
             .into_response());
         }
@@ -324,16 +439,9 @@ async fn verify_sign_in_code(
     Ok((cookies.add(auth_cookie(&user)?), redirect!("/", &headers)).into_response())
 }
 
-async fn sign_in_with_google(
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-    cookies: CookieJar,
-) -> Result<impl IntoResponse> {
+async fn sign_in_with_google(headers: HeaderMap, cookies: CookieJar) -> Result<impl IntoResponse> {
     google::ensure_configured()?;
-    let settings = AppSettings::load(state.db.as_ref())
-        .await
-        .unwrap_or_default();
-    let origin = origin::resolve(&settings.site_url, Some(&headers));
+    let origin = origin::resolve(Some(&headers));
     let nonce = OAuthState::new_nonce();
     let (url, pkce_verifier) = google::auth_url(&origin, &nonce)?;
 
@@ -342,14 +450,17 @@ async fn sign_in_with_google(
     // the cookies won't match and we route through an interstitial; PKCE also
     // prevents a stolen/relayed authorization code from being redeemed by a
     // different browser session.
-    let secure = origin::is_https(&settings.site_url, Some(&headers));
+    let secure = origin::is_https(Some(&headers));
+    let max_age = ::cookie::time::Duration::minutes(OAUTH_COOKIE_MINUTES);
     let nonce_cookie = Cookie::build((OAUTH_NONCE_COOKIE, nonce))
         .path("/")
+        .max_age(max_age)
         .http_only(true)
         .same_site(cookie::SameSite::Lax)
         .secure(secure);
     let pkce_cookie = Cookie::build((OAUTH_PKCE_COOKIE, pkce_verifier))
         .path("/")
+        .max_age(max_age)
         .http_only(true)
         .same_site(cookie::SameSite::Lax)
         .secure(secure);
@@ -369,10 +480,7 @@ async fn sign_in_with_google_callback(
     let oauth_state = OAuthState::verify(&params.state)
         .map_err(|_| AppError::BadRequest("Invalid or expired OAuth state.".to_string()))?;
 
-    let settings = AppSettings::load(state.db.as_ref())
-        .await
-        .unwrap_or_default();
-    let our_origin = origin::resolve(&settings.site_url, Some(&headers));
+    let our_origin = origin::resolve(Some(&headers));
 
     // If state points elsewhere, we're the registered proxy — forward the
     // code+state onward without consuming them. Google's token endpoint only
@@ -380,7 +488,7 @@ async fn sign_in_with_google_callback(
     // string comparison, not a live callback), so the destination env can
     // complete the exchange using the same prod URL we used here.
     if oauth_state.target != our_origin {
-        if !is_allowed_target(&oauth_state.target, &settings.oauth_allowed_targets) {
+        if !is_allowed_target(&oauth_state.target) {
             return Err(AppError::Forbidden("OAuth target not allowed.".to_string()));
         }
         let mut relay = url::Url::parse(&oauth_state.target)
@@ -415,9 +523,22 @@ async fn sign_in_with_google_callback(
         .into_response());
     };
 
+    let secure = origin::is_https(Some(&headers));
     let clear_oauth_cookies = |jar: CookieJar| {
-        jar.remove(Cookie::build(OAUTH_NONCE_COOKIE).path("/"))
-            .remove(Cookie::build(OAUTH_PKCE_COOKIE).path("/"))
+        jar.remove(
+            Cookie::build(OAUTH_NONCE_COOKIE)
+                .path("/")
+                .http_only(true)
+                .same_site(cookie::SameSite::Lax)
+                .secure(secure),
+        )
+        .remove(
+            Cookie::build(OAUTH_PKCE_COOKIE)
+                .path("/")
+                .http_only(true)
+                .same_site(cookie::SameSite::Lax)
+                .secure(secure),
+        )
     };
 
     let mut create_user = google::exchange_code(&params.code, &pkce_verifier).await?;
@@ -476,7 +597,7 @@ fn is_local_path(target: &str) -> bool {
 
 /// Whether the current request is served over HTTPS, so cookies get `Secure`.
 fn is_https() -> bool {
-    origin::is_https("", None)
+    origin::is_https(None)
 }
 
 /// Mint the session cookie for `user`.
@@ -493,12 +614,22 @@ pub fn auth_cookie(user: &User) -> Result<Cookie<'static>> {
         .build())
 }
 
+/// Cookie removal matching `auth_cookie`'s attributes.
+pub fn clear_auth_cookie() -> Cookie<'static> {
+    Cookie::build("auth_token")
+        .path("/")
+        .http_only(true)
+        .same_site(cookie::SameSite::Lax)
+        .secure(is_https())
+        .build()
+}
+
 async fn sign_out(
     Query(params): Query<SignOutQuery>,
     headers: HeaderMap,
     cookies: CookieJar,
 ) -> impl IntoResponse {
-    let cookies = cookies.remove(Cookie::build("auth_token").path("/"));
+    let cookies = cookies.remove(clear_auth_cookie());
     let target = params
         .redirect
         .filter(|r| is_local_path(r))
@@ -508,7 +639,17 @@ async fn sign_out(
 
 #[cfg(test)]
 mod tests {
-    use super::is_local_path;
+    use super::{is_local_dev_sign_in_allowed, is_local_path};
+    use axum::http::HeaderMap;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, value.parse().unwrap());
+        }
+        map
+    }
 
     #[test]
     fn is_local_path_rejects_open_redirects_and_invalid_header_chars() {
@@ -520,5 +661,24 @@ mod tests {
         assert!(!is_local_path("/\r\nSet-Cookie: a=b"));
         assert!(!is_local_path("/café"));
         assert!(!is_local_path("https://evil.com"));
+    }
+
+    #[test]
+    fn local_dev_sign_in_requires_loopback_peer_and_local_host() {
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321);
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 54321);
+
+        let local_headers = headers(&[("host", "localhost:8080")]);
+        assert_eq!(
+            is_local_dev_sign_in_allowed(&local_headers, loopback),
+            cfg!(debug_assertions)
+        );
+        assert!(!is_local_dev_sign_in_allowed(&local_headers, remote));
+
+        let public_host = headers(&[("host", "app.example.com")]);
+        assert!(!is_local_dev_sign_in_allowed(&public_host, loopback));
+
+        let proxied_remote = headers(&[("host", "localhost:8080"), ("x-real-ip", "203.0.113.10")]);
+        assert!(!is_local_dev_sign_in_allowed(&proxied_remote, loopback));
     }
 }

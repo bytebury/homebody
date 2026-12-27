@@ -28,13 +28,9 @@ impl OAuthState {
 }
 
 /// Whether `target` is an origin this env is willing to relay auth codes to.
-/// Configured in `/admin/settings` (or `OAUTH_ALLOWED_TARGETS` env fallback) —
-/// comma-separated list of origins or hosts. A rule may contain a single `*`
-/// anywhere (e.g. `*.up.railway.app`).
-pub fn is_allowed_target(target: &str, configured: &str) -> bool {
-    if !configured.trim().is_empty() && target_matches(target, configured) {
-        return true;
-    }
+/// Configured via `OAUTH_ALLOWED_TARGETS` — comma-separated list of origins or
+/// hosts. A rule may contain a single `*` anywhere (e.g. `*.up.railway.app`).
+pub fn is_allowed_target(target: &str) -> bool {
     let Ok(allowed) = env::var("OAUTH_ALLOWED_TARGETS") else {
         return false;
     };

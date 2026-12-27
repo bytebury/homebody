@@ -11,6 +11,7 @@ use crate::infra::encryption::Encryption;
 use crate::infra::images::Images;
 use crate::infra::payments::Stripe;
 use crate::infra::plugins;
+use crate::infra::seo::{self, SeoConfig, WebAppConfig};
 use crate::infra::site::SiteSnapshotCache;
 use crate::prelude::*;
 use crate::use_cases::blog::BlogUseCases;
@@ -32,6 +33,9 @@ pub use error::AppError;
 pub struct AppState {
     pub db: SharedDatabase,
     pub bytebury: Bibby,
+    pub app_name: String,
+    pub seo: SeoConfig,
+    pub web_app: WebAppConfig,
     pub assets: AssetManifest,
     pub site_cache: SiteSnapshotCache,
     pub user_use_cases: UserUseCases,
@@ -66,6 +70,9 @@ impl AppState {
             .await
             .expect("Failed to seed built-in Homebody plugins");
         let bytebury = bytebury::init();
+        let app_name = seo::app_name_from_env();
+        let seo = SeoConfig::from_env(&app_name);
+        let web_app = WebAppConfig::from_env(&app_name);
         let images = Images::new(db.clone(), bytebury.clone());
         Self {
             blog_use_cases: BlogUseCases::new(db.clone(), images.clone()),
@@ -77,6 +84,9 @@ impl AppState {
             ),
             images,
             bytebury,
+            app_name,
+            seo,
+            web_app,
             payments_use_cases: Stripe::from_env()
                 .map(|stripe| PaymentsUseCases::new(&stripe, db.clone())),
             assets: AssetManifest::load("public"),

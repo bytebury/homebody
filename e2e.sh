@@ -43,15 +43,15 @@ echo "🦀 building (debug)..."
 # GIT_HASH is read at compile time (`option_env!`), so it goes on the build.
 GIT_HASH="$(git rev-parse HEAD 2>/dev/null || echo unknown)" cargo build --bin homebody --quiet
 
-# Build the Tailwind stylesheet so the e2e binary serves the same CSS users do.
-echo "🎨 building tailwind..."
-npx tailwindcss -i ./public/styles/tailwind.css -o ./public/styles.css --minify
-
 # Node deps & browsers (only the first run pays for these)
 if [[ ! -d node_modules ]]; then
   echo "📦 installing npm deps..."
   npm install
 fi
+
+# Build the Tailwind stylesheet so the e2e binary serves the same CSS users do.
+echo "🎨 building tailwind..."
+npx tailwindcss -i ./public/styles/tailwind.css -o ./public/styles.css --minify
 
 # Idempotent: `playwright install` no-ops when the matching browser is
 # already cached, but downloads the right build when the cli was upgraded.

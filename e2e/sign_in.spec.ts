@@ -156,3 +156,23 @@ test("addresses on the reviewer sign-in toggle skip the code while it is on", as
   await enterEmail(reviewer);
   await expect(codeField).toBeVisible();
 });
+
+test("localhost debug builds offer a quick local development sign-in panel", async ({
+  page,
+}, testInfo) => {
+  const email = testEmail(testInfo, "local-dev");
+
+  await page.goto("/sign-in");
+  const devPanel = page.getByRole("region", { name: "Local development sign-in" });
+  await expect(devPanel).toBeVisible();
+
+  await devPanel.getByLabel("Account address").fill(email);
+  await devPanel.getByLabel("Account role").selectOption("admin");
+  await devPanel.getByRole("button", { name: "Continue locally" }).click();
+
+  await page.waitForURL((url) => url.pathname === "/");
+  await expect(page.getByLabel("Account menu")).toBeVisible();
+  // Confirm admin role was granted by visiting an admin route.
+  await page.goto("/admin/monitoring");
+  await expect(page.getByRole("heading", { name: "Monitoring", level: 1 })).toBeVisible();
+});

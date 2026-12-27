@@ -1,5 +1,4 @@
 pub mod announcement;
-pub mod app_settings;
 pub mod avatar;
 pub mod blog;
 pub mod blog_image;

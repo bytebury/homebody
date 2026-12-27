@@ -1,5 +1,6 @@
 use crate::domain::user::{NameForm, NameUpdate, User};
 use crate::infra::api::SharedContext;
+use crate::infra::api::auth::clear_auth_cookie;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::image_upload::AvatarUpload;
 use crate::infra::images::MAX_IMAGE_BYTES;
@@ -13,7 +14,6 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum_extra::extract::CookieJar;
-use axum_extra::extract::cookie::Cookie;
 
 // Settings only ever touch the caller's own row: the user comes from the
 // session, never from an id in the request, so there is no entity to check
@@ -69,7 +69,7 @@ async fn sign_out_everywhere(
     cookies: CookieJar,
 ) -> Result<impl IntoResponse> {
     User::end_all_sessions(state.db.as_ref(), user.id).await?;
-    let cookies = cookies.remove(Cookie::build("auth_token").path("/"));
+    let cookies = cookies.remove(clear_auth_cookie());
     Ok((cookies, redirect!("/", &headers)))
 }
 

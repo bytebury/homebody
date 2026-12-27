@@ -236,9 +236,10 @@ async fn create_release(
 async fn edit_release_modal(
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
-    Admin(_): Admin,
+    Admin(admin): Admin,
 ) -> Result<impl IntoResponse> {
     let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    admin.ensure_can_write(&release)?;
     Ok(EditReleaseModal {
         release,
         uploads_enabled: true,

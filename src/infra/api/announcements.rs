@@ -86,9 +86,10 @@ async fn create_announcement(
 async fn edit_announcement_modal(
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
-    Admin(_): Admin,
+    Admin(admin): Admin,
 ) -> Result<impl IntoResponse> {
     let announcement = Announcement::find_by_id(state.db.as_ref(), id).await?;
+    admin.ensure_can_write(&announcement)?;
     Ok(EditAnnouncementModal { announcement }.into_response())
 }
 

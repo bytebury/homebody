@@ -27,8 +27,6 @@ pub const TOO_LARGE: &str = "That image is too large. The limit is 5 MB.";
 /// The largest profile photo accepted, in bytes.
 pub const MAX_AVATAR_BYTES: usize = 1024 * 1024;
 
-pub const AVATAR_TOO_LARGE: &str = "That image is too large. The limit is 1 MB.";
-
 pub const NOT_AN_IMAGE: &str = "Upload a PNG, JPEG, GIF or WebP image.";
 
 /// The largest video accepted, in bytes.

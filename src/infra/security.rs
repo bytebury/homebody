@@ -95,14 +95,26 @@ pub fn allow_google_analytics() {
 }
 
 pub async fn headers(request: Request, next: Next) -> Response {
-    let is_https = origin::is_https("", Some(request.headers()));
+    let is_https = origin::is_https(Some(request.headers()));
+    let has_session_cookie = request
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| raw.contains("auth_token="));
     GA_ENABLED
         .scope(AtomicBool::new(false), async move {
             let mut response = next.run(request).await;
             let ga = GA_ENABLED
                 .try_with(|flag| flag.load(Ordering::Relaxed))
                 .unwrap_or(false);
-            apply_headers(response.headers_mut(), is_https, ga);
+            let sets_cookie = response.headers().contains_key(header::SET_COOKIE);
+            apply_headers(
+                response.headers_mut(),
+                is_https,
+                ga,
+                has_session_cookie || sets_cookie,
+            );
             response
         })
         .await
@@ -117,7 +129,12 @@ fn csp_policy(is_https: bool, google_analytics: bool) -> &'static str {
     }
 }
 
-fn apply_headers(headers: &mut axum::http::HeaderMap, is_https: bool, google_analytics: bool) {
+fn apply_headers(
+    headers: &mut axum::http::HeaderMap,
+    is_https: bool,
+    google_analytics: bool,
+    private_no_store: bool,
+) {
     headers.insert(
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(csp_policy(is_https, google_analytics)),
@@ -139,6 +156,14 @@ fn apply_headers(headers: &mut axum::http::HeaderMap, is_https: bool, google_ana
         CROSS_ORIGIN_OPENER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        let cache_value = if private_no_store {
+            "private, no-store"
+        } else {
+            "private, no-cache"
+        };
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_value));
+    }
     if is_https {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,
@@ -156,7 +181,7 @@ mod tests {
     #[test]
     fn default_csp_is_strict_and_disallows_unsafe_inline_and_eval() {
         let mut h = HeaderMap::new();
-        apply_headers(&mut h, false, false);
+        apply_headers(&mut h, false, false, false);
         let csp = h.get(CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap();
         assert!(!csp.contains("unsafe-inline"));
         assert!(!csp.contains("unsafe-eval"));
@@ -171,24 +196,26 @@ mod tests {
         assert!(h.get(header::STRICT_TRANSPORT_SECURITY).is_none());
         assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
         assert_eq!(h.get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "private, no-cache");
     }
 
     #[test]
     fn https_adds_hsts_and_upgrade_insecure_requests() {
         let mut h = HeaderMap::new();
-        apply_headers(&mut h, true, false);
+        apply_headers(&mut h, true, false, true);
         let csp = h.get(CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap();
         assert!(csp.contains("upgrade-insecure-requests"));
         assert_eq!(
             h.get(header::STRICT_TRANSPORT_SECURITY).unwrap(),
             "max-age=31536000; includeSubDomains"
         );
+        assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "private, no-store");
     }
 
     #[test]
     fn google_analytics_only_widens_csp_when_enabled() {
         let mut h = HeaderMap::new();
-        apply_headers(&mut h, true, true);
+        apply_headers(&mut h, true, true, false);
         let csp = h.get(CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap();
         assert!(!csp.contains("unsafe-inline"));
         assert!(!csp.contains("unsafe-eval"));

@@ -12,20 +12,58 @@ pub use user_claims::{SESSION_DAYS, UserClaims};
 
 pub struct Jwt {}
 
-/// Process-wide signing secret. Initialized at startup by [`Jwt::init`] from
-/// `JWT_SECRET` (if set) or an auto-generated secret persisted in `app_secrets`.
-static SECRET: OnceLock<String> = OnceLock::new();
+struct JwtKeys {
+    secret: String,
+    encoding: EncodingKey,
+    decoding: DecodingKey,
+    validation: Validation,
+}
 
-fn secret() -> &'static str {
-    SECRET
-        .get_or_init(|| env::var("JWT_SECRET").unwrap_or_default())
-        .as_str()
+impl JwtKeys {
+    fn new(secret: String) -> Self {
+        let encoding = EncodingKey::from_secret(secret.as_bytes());
+        let decoding = DecodingKey::from_secret(secret.as_bytes());
+        let validation = Validation::new(Algorithm::HS256);
+        Self {
+            secret,
+            encoding,
+            decoding,
+            validation,
+        }
+    }
+}
+
+/// Process-wide signing keys. Initialized at startup by [`Jwt::init`] from
+/// `JWT_SECRET` (if set) or an auto-generated secret persisted in `app_secrets`.
+static KEYS: OnceLock<JwtKeys> = OnceLock::new();
+
+fn keys() -> &'static JwtKeys {
+    KEYS.get_or_init(|| {
+        if let Ok(env_secret) = env::var("JWT_SECRET")
+            && !env_secret.is_empty()
+        {
+            if let Err(problem) = check_secret(&env_secret) {
+                panic!("JWT_SECRET {problem}. Generate one with `openssl rand -hex 32`.");
+            }
+            return JwtKeys::new(env_secret);
+        }
+
+        #[cfg(test)]
+        {
+            JwtKeys::new("test-only-jwt-signing-secret-at-least-32-bytes".to_string())
+        }
+
+        #[cfg(not(test))]
+        {
+            panic!("Jwt::init must be called at startup before signing or verifying tokens");
+        }
+    })
 }
 
 /// Raw signing key bytes, shared with one-time passcodes so both use the same
 /// secret whether it came from `JWT_SECRET` or `app_secrets`.
 pub fn secret_bytes() -> &'static [u8] {
-    secret().as_bytes()
+    keys().secret.as_bytes()
 }
 
 impl Jwt {
@@ -44,18 +82,17 @@ impl Jwt {
             }
             _ => load_or_create_db_secret(db).await,
         };
-        let _ = SECRET.set(resolved);
+        let _ = KEYS.set(JwtKeys::new(resolved));
     }
 
     pub fn generate<T: Serialize>(claims: &T) -> Result<String> {
-        let key = EncodingKey::from_secret(secret_bytes());
-        encode(&Header::new(Algorithm::HS256), claims, &key)
+        encode(&Header::new(Algorithm::HS256), claims, &keys().encoding)
             .map_err(|e| AppError::Internal(format!("Unable to generate JWT: {}", e)))
     }
 
     pub fn verify<T: DeserializeOwned>(token: &str) -> Result<TokenData<T>> {
-        let key = DecodingKey::from_secret(secret_bytes());
-        decode::<T>(token, &key, &Validation::new(Algorithm::HS256))
+        let k = keys();
+        decode::<T>(token, &k.decoding, &k.validation)
             .map_err(|e| AppError::Internal(format!("Unable to authenticate user: {}", e)))
     }
 
@@ -112,10 +149,10 @@ impl Jwt {
 }
 
 async fn load_or_create_db_secret(db: &DbPool) -> String {
-    if let Ok(Some(existing)) =
-        sqlx::query_scalar!("SELECT jwt_secret FROM app_secrets WHERE id = 1")
-            .fetch_optional(db)
-            .await
+    if let Some(existing) = sqlx::query_scalar!("SELECT jwt_secret FROM app_secrets WHERE id = 1")
+        .fetch_optional(db)
+        .await
+        .expect("Failed to read app_secrets.jwt_secret")
     {
         return encryption::decrypt(&existing).expect("Failed to decrypt app_secrets.jwt_secret");
     }
@@ -126,24 +163,20 @@ async fn load_or_create_db_secret(db: &DbPool) -> String {
     let encrypted =
         encryption::encrypt(&generated).expect("Failed to encrypt app_secrets.jwt_secret");
 
-    let _ = sqlx::query!(
+    sqlx::query!(
         "INSERT INTO app_secrets (id, jwt_secret) VALUES (1, $1) ON CONFLICT (id) DO NOTHING",
         encrypted
     )
     .execute(db)
-    .await;
+    .await
+    .expect("Failed to persist app_secrets.jwt_secret");
 
-    match sqlx::query_scalar!("SELECT jwt_secret FROM app_secrets WHERE id = 1")
-        .fetch_optional(db)
+    let stored = sqlx::query_scalar!("SELECT jwt_secret FROM app_secrets WHERE id = 1")
+        .fetch_one(db)
         .await
-        .ok()
-        .flatten()
-    {
-        Some(stored) => {
-            encryption::decrypt(&stored).expect("Failed to decrypt app_secrets.jwt_secret")
-        }
-        None => generated,
-    }
+        .expect("Failed to load persisted app_secrets.jwt_secret");
+
+    encryption::decrypt(&stored).expect("Failed to decrypt app_secrets.jwt_secret")
 }
 
 /// The shortest `JWT_SECRET` accepted when supplied via environment variable.

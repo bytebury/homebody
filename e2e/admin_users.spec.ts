@@ -76,6 +76,7 @@ test("admins filter the user list by plan and flag", async ({
   await page.goto("/users");
   const search = page.getByPlaceholder("Search by ID, email, name, or IP");
   await search.fill(user);
+  await expect(page.locator("#list tbody tr")).toHaveCount(1);
   await expect(page.locator("#list table")).toContainText(user);
 
   // Admins can also search by user ID (plain number or `user_id=<id>` from logs/events).
@@ -219,11 +220,12 @@ test("pages fit a phone: no sideways scroll, no button on two lines", async ({
   await page.goto(`/users?q=${encodeURIComponent(long)}`);
   await page.locator('#list a[href^="/users/"]:visible').first().click();
   await expect(page.locator(".user-email")).toHaveText(long);
+  await page.waitForLoadState("load");
   await expectFitsThePhone(page);
 });
 
 async function expectFitsThePhone(page: Page) {
-  const { overflow, wrapped } = await page.evaluate(() => {
+  const { overflow, offenders, wrapped } = await page.evaluate(() => {
     // A label on two lines has text boxes at two different heights.
     const lines = (element: Element) => {
       const range = document.createRange();
@@ -236,13 +238,22 @@ async function expectFitsThePhone(page: Page) {
     const buttons = document.querySelectorAll(
       ".btn, .btn-primary, .btn-secondary, .btn-ghost, .btn-danger",
     );
+    const vw = document.documentElement.clientWidth;
+    const offenders = [...document.querySelectorAll("*")]
+      .filter((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && Math.round(rect.right) > vw + 1;
+      })
+      .slice(0, 5)
+      .map((el) => `${el.tagName.toLowerCase()}.${el.className}: right=${Math.round(el.getBoundingClientRect().right)}, scrollW=${el.scrollWidth}`);
     return {
-      overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      overflow: document.documentElement.scrollWidth - vw,
+      offenders,
       wrapped: [...buttons]
         .filter((button) => (button as HTMLElement).offsetParent && lines(button) > 1)
         .map((button) => button.textContent?.trim()),
     };
   });
-  expect(overflow, "sideways scroll").toBeLessThanOrEqual(0);
+  expect(overflow, `sideways scroll (${offenders.join("; ")})`).toBeLessThanOrEqual(0);
   expect(wrapped, "buttons on two lines").toEqual([]);
 }

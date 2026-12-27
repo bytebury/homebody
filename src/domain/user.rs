@@ -345,7 +345,9 @@ impl User {
         }
 
         tx.commit().await?;
-        info!(updated, "encrypted legacy plaintext rows in users table");
+        if updated > 0 {
+            info!(updated, "encrypted/rotated rows in users table");
+        }
         Ok(updated)
     }
 

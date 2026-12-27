@@ -25,10 +25,12 @@ use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{Layer, filter::LevelFilter};
+use tracing_subscriber::{EnvFilter, Layer, filter::LevelFilter};
 
 /// How many log lines the page can show.
 pub const LOG_CAPACITY: usize = 1000;
+/// Maximum byte length of a single buffered log message.
+const MAX_LOG_MESSAGE_BYTES: usize = 2048;
 /// How many recent server errors / slow requests are remembered.
 const RECENT_CAPACITY: usize = 25;
 /// A request slower than this is listed as slow.
@@ -47,12 +49,15 @@ pub fn started_at() -> DateTime<Utc> {
     *STARTED_AT
 }
 
-/// Install the global tracing subscriber: stdout (as before) plus the
-/// in-memory log buffer. Call once, first thing in `main`.
+/// Install the global tracing subscriber: stdout (honoring `RUST_LOG`,
+/// defaulting to `info`) plus the in-memory log buffer at `INFO` and above.
+/// Call once, first thing in `main`.
 pub fn init_tracing() {
     LazyLock::force(&STARTED_AT);
+    let stdout_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(LevelFilter::INFO))
+        .with(tracing_subscriber::fmt::layer().with_filter(stdout_filter))
         .with(LogBuffer.with_filter(LevelFilter::INFO))
         .init();
 }
@@ -146,7 +151,7 @@ impl<S: Subscriber> Layer<S> for LogBuffer {
             at: Utc::now(),
             level: *event.metadata().level(),
             target: event.metadata().target().to_string(),
-            message: visitor.finish(),
+            message: sanitize_log_message(&visitor.finish()),
         };
         let mut logs = LOGS.lock().unwrap_or_else(|e| e.into_inner());
         if logs.len() == LOG_CAPACITY {
@@ -360,6 +365,20 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
+/// Flattens control characters (preventing log forging via embedded newlines)
+/// and caps buffered log messages so a single huge error cannot bloat memory.
+fn sanitize_log_message(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    truncate(&cleaned, MAX_LOG_MESSAGE_BYTES)
+}
+
 // ---------------------------------------------------------------------------
 // Process
 // ---------------------------------------------------------------------------
@@ -440,8 +459,20 @@ mod tests {
 
     #[test]
     fn truncates_on_a_char_boundary() {
-        assert_eq!(truncate("héllo".into(), 2), "h…");
-        assert_eq!(truncate("short".into(), 10), "short");
+        assert_eq!(truncate("héllo", 2), "h…");
+        assert_eq!(truncate("short", 10), "short");
+    }
+
+    #[test]
+    fn sanitizes_control_chars_and_caps_log_messages() {
+        assert_eq!(
+            sanitize_log_message("line1\r\nforged\tline2"),
+            "line1  forged line2"
+        );
+        let huge = "a".repeat(MAX_LOG_MESSAGE_BYTES + 100);
+        let sanitized = sanitize_log_message(&huge);
+        assert!(sanitized.len() <= MAX_LOG_MESSAGE_BYTES + '…'.len_utf8());
+        assert!(sanitized.ends_with('…'));
     }
 
     #[test]

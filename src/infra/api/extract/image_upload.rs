@@ -90,14 +90,6 @@ pub fn field_error(error: MultipartError) -> AppError {
     }
 }
 
-fn avatar_field_error(error: MultipartError) -> AppError {
-    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        AppError::BadRequest(images::AVATAR_TOO_LARGE.into())
-    } else {
-        unreadable()
-    }
-}
-
 fn video_field_error(error: MultipartError) -> AppError {
     if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
         AppError::BadRequest(images::VIDEO_TOO_LARGE.into())

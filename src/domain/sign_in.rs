@@ -210,56 +210,64 @@ impl SignIn {
         user_id: PrimaryKey,
         limit: i64,
     ) -> Result<(Vec<SharedIpAccount>, i64)> {
-        let raw_sign_in_ips =
-            sqlx::query_scalar!("SELECT ip FROM user_sign_ins WHERE user_id = $1", user_id)
-                .fetch_all(db)
-                .await?;
-        let mut my_ips: BTreeSet<String> = BTreeSet::new();
-        for raw in raw_sign_in_ips {
-            my_ips.insert(encryption::decrypt(&raw)?);
-        }
+        let (sign_in_hashes, last_known_hash) = tokio::try_join!(
+            sqlx::query_scalar!(
+                r#"
+                SELECT DISTINCT ip_hash AS "ip_hash!"
+                  FROM user_sign_ins
+                 WHERE user_id = $1
+                   AND ip_hash IS NOT NULL
+                "#,
+                user_id,
+            )
+            .fetch_all(db),
+            sqlx::query_scalar!(
+                "SELECT last_known_ip_hash FROM users WHERE id = $1",
+                user_id,
+            )
+            .fetch_optional(db),
+        )?;
 
-        if let Some(encrypted_ip) =
-            sqlx::query_scalar!("SELECT last_known_ip FROM users WHERE id = $1", user_id)
-                .fetch_optional(db)
-                .await?
-        {
-            my_ips.insert(encryption::decrypt(&encrypted_ip)?);
+        let empty_hash = encryption::ip_hash("");
+        let unknown_hash = encryption::ip_hash("unknown");
+        let mut my_hashes: BTreeSet<String> = sign_in_hashes.into_iter().collect();
+        if let Some(Some(hash)) = last_known_hash {
+            my_hashes.insert(hash);
         }
+        my_hashes.remove(&empty_hash);
+        my_hashes.remove(&unknown_hash);
 
-        my_ips.remove("");
-        my_ips.remove("unknown");
-        if my_ips.is_empty() {
+        if my_hashes.is_empty() {
             return Ok((vec![], 0));
         }
 
-        let ip_hashes: Vec<String> = my_ips.iter().map(|ip| encryption::ip_hash(ip)).collect();
+        let ip_hashes: Vec<String> = my_hashes.into_iter().collect();
 
-        let sign_in_matches = sqlx::query!(
-            r#"
-            SELECT user_id, ip
-              FROM user_sign_ins
-             WHERE user_id <> $1
-               AND ip_hash = ANY($2)
-            "#,
-            user_id,
-            &ip_hashes,
-        )
-        .fetch_all(db)
-        .await?;
-
-        let user_matches = sqlx::query!(
-            r#"
-            SELECT id, last_known_ip
-              FROM users
-             WHERE id <> $1
-               AND last_known_ip_hash = ANY($2)
-            "#,
-            user_id,
-            &ip_hashes,
-        )
-        .fetch_all(db)
-        .await?;
+        let (sign_in_matches, user_matches) = tokio::try_join!(
+            sqlx::query!(
+                r#"
+                SELECT user_id, MIN(ip) AS "ip!"
+                  FROM user_sign_ins
+                 WHERE user_id <> $1
+                   AND ip_hash = ANY($2)
+                 GROUP BY user_id, ip_hash
+                "#,
+                user_id,
+                &ip_hashes,
+            )
+            .fetch_all(db),
+            sqlx::query!(
+                r#"
+                SELECT id, last_known_ip
+                  FROM users
+                 WHERE id <> $1
+                   AND last_known_ip_hash = ANY($2)
+                "#,
+                user_id,
+                &ip_hashes,
+            )
+            .fetch_all(db),
+        )?;
 
         let mut shared_by_user: BTreeMap<PrimaryKey, BTreeSet<String>> = BTreeMap::new();
         for row in sign_in_matches {

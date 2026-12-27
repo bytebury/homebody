@@ -5,7 +5,6 @@
 //! `homebody.user.created`) and published asynchronously in the
 //! background so webhook delivery never slows down or fails a user request.
 
-use crate::domain::app_settings::AppSettings;
 use crate::domain::blog::Blog;
 use crate::domain::user::{AuthProvider, Role, User};
 use crate::infra::bytebury;
@@ -114,39 +113,6 @@ pub fn blog_deleted(blog: &Blog) {
     );
 }
 
-fn settings_updated_event(
-    settings: &AppSettings,
-    updated_by_id: PrimaryKey,
-) -> PublishEventRequest {
-    build_event(
-        "settings.updated",
-        json!({
-            "app_name": settings.app_name,
-            "site_url": settings.site_url,
-            "seo_default_title": settings.seo_default_title,
-            "seo_default_description": settings.seo_default_description,
-            "seo_default_image": settings.seo_default_image,
-            "seo_twitter_handle": settings.seo_twitter_handle,
-            "seo_robots": settings.seo_robots,
-            "web_app_name": settings.web_app_name,
-            "web_app_short_name": settings.web_app_short_name,
-            "web_app_theme_color": settings.web_app_theme_color,
-            "web_app_background_color": settings.web_app_background_color,
-            "web_app_display": settings.web_app_display,
-            "web_app_service_worker": settings.web_app_service_worker,
-            "stripe_monthly_pro": settings.stripe_monthly_pro,
-            "stripe_annual_pro": settings.stripe_annual_pro,
-            "oauth_allowed_targets": settings.oauth_allowed_targets,
-            "updated_by_id": updated_by_id,
-        }),
-    )
-}
-
-pub fn settings_updated(settings: &AppSettings, updated_by: &User) {
-    let request = settings_updated_event(settings, updated_by.id);
-    emit("settings.updated", request.payload);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,20 +162,5 @@ mod tests {
         assert_eq!(deleted.event_type, "homebody.user.deleted");
         assert_eq!(deleted.payload["user_id"], 42);
         assert_no_pii_keys(&deleted.payload);
-    }
-
-    #[test]
-    fn builds_settings_updated_event_without_pii() {
-        let settings = AppSettings {
-            app_name: "Acme".to_string(),
-            site_url: "https://acme.example.com".to_string(),
-            ..AppSettings::default()
-        };
-        let req = settings_updated_event(&settings, 7);
-        assert_eq!(req.event_type, "homebody.settings.updated");
-        assert_eq!(req.payload["app_name"], "Acme");
-        assert_eq!(req.payload["site_url"], "https://acme.example.com");
-        assert_eq!(req.payload["updated_by_id"], 7);
-        assert_no_pii_keys(&req.payload);
     }
 }

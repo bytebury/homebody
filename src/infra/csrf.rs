@@ -57,7 +57,7 @@ pub fn current_token() -> String {
 pub async fn protect(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let method = request.method().clone();
-    let is_https = origin::is_https("", Some(request.headers()));
+    let is_https = origin::is_https(Some(request.headers()));
     let cookie_token = extract_cookie_token(request.headers());
 
     let safe = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
@@ -190,8 +190,9 @@ fn is_same_origin(headers: &HeaderMap) -> bool {
         return matches_allowed_origin(&parsed_referer, headers);
     }
 
-    // Fail closed when neither Fetch Metadata nor Origin/Referer is present.
-    matches!(fetch_site, Some("same-origin" | "none"))
+    // Fail closed when neither Origin nor Referer is present; `none` is only
+    // sent on top-level GET navigations, never on same-origin mutations.
+    matches!(fetch_site, Some("same-origin"))
 }
 
 fn normalize_origin(raw: &str) -> Option<String> {
@@ -355,6 +356,12 @@ mod tests {
 
         // Fail closed when no Fetch Metadata, Origin, or Referer is present
         assert!(!is_same_origin(&headers(&[("host", "app.test")])));
+
+        // Fail closed on Sec-Fetch-Site: none without Origin/Referer
+        assert!(!is_same_origin(&headers(&[
+            ("host", "app.test"),
+            ("sec-fetch-site", "none"),
+        ])));
     }
 
     #[test]

@@ -1,6 +1,4 @@
-use crate::domain::app_settings::AppSettings;
 use crate::domain::user::Role;
-use crate::infra::db::SharedDatabase;
 use crate::infra::origin;
 use crate::infra::payments::Stripe;
 use crate::prelude::*;
@@ -22,14 +20,7 @@ impl Plan {
         }
     }
 
-    fn price_from(&self, settings: &AppSettings) -> Option<String> {
-        let configured = match self {
-            Plan::MonthlyPro => settings.stripe_monthly_pro.trim(),
-            Plan::AnnualPro => settings.stripe_annual_pro.trim(),
-        };
-        if !configured.is_empty() {
-            return Some(configured.to_string());
-        }
+    fn price_from_env(&self) -> Option<String> {
         env::var(self.env_var())
             .ok()
             .map(|v| v.trim().to_string())
@@ -64,28 +55,20 @@ impl std::str::FromStr for Plan {
 
 pub struct CheckoutUseCase {
     stripe: Stripe,
-    db: SharedDatabase,
 }
 
 impl CheckoutUseCase {
-    pub fn new(stripe: &Stripe, db: SharedDatabase) -> Self {
+    pub fn new(stripe: &Stripe) -> Self {
         Self {
             stripe: stripe.clone(),
-            db,
         }
     }
 
     pub async fn execute(&self, customer_id: CustomerId, plan: Plan) -> Result<CheckoutSession> {
-        let settings = AppSettings::load(self.db.as_ref())
-            .await
-            .unwrap_or_default();
-        let website_url = origin::resolve(&settings.site_url, None);
+        let website_url = origin::resolve(None);
         let success_url = format!("{}/checkout/success", website_url);
-        let price = plan.price_from(&settings).ok_or_else(|| {
-            AppError::BadRequest(format!(
-                "Plan {} is not configured. Set its Stripe price ID in Admin → App settings.",
-                plan.as_str()
-            ))
+        let price = plan.price_from_env().ok_or_else(|| {
+            AppError::BadRequest(format!("Plan {} is not configured.", plan.env_var()))
         })?;
         let price_id = PriceId::try_from(price)
             .map_err(|e| AppError::Internal(format!("Invalid Stripe price id: {e}")))?;

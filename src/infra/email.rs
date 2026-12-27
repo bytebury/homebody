@@ -1,14 +1,13 @@
 //! Outbound email through Bytebury Mailer, which sends from the email account
 //! connected on bytebury.com.
 
-use crate::domain::app_settings::AppSettings;
 use crate::domain::one_time_passcode;
 use crate::domain::value_objects::email::Email;
 use crate::domain::value_objects::one_time_code::OneTimeCode;
 use crate::infra::bytebury;
-use crate::infra::db::DbPool;
 use crate::infra::markdown::escape_html;
 use crate::infra::origin;
+use crate::infra::seo;
 use crate::prelude::*;
 use bibby::email;
 use bibby::mailer::SendEmailRequest;
@@ -20,19 +19,14 @@ use chrono::NaiveDate;
 /// The first code an email sign-up receives doubles as proof they own the
 /// address, so `verifying` swaps the copy to say so.
 pub async fn send_sign_in_code(
-    db: &DbPool,
     recipient: &Email,
     first_name: &str,
     code: &OneTimeCode,
     verifying: bool,
 ) -> Result<()> {
-    let settings = AppSettings::load(db).await.unwrap_or_default();
+    let app_name = seo::app_name_from_env();
     send(&sign_in_code_request(
-        recipient,
-        first_name,
-        code,
-        verifying,
-        &settings.app_name,
+        recipient, first_name, code, verifying, &app_name,
     ))
     .await
 }
@@ -87,21 +81,20 @@ fn sign_in_code_request(
 /// from recording that the reminder was attempted, or every later tick would
 /// retry it forever.
 pub async fn send_plan_expiry_reminder(
-    db: &DbPool,
     user_id: PrimaryKey,
     recipient: &str,
     first_name: &str,
     days_remaining: i64,
     expires_on: NaiveDate,
 ) {
-    let settings = AppSettings::load(db).await.unwrap_or_default();
-    let app_origin = origin::resolve(&settings.site_url, None);
+    let app_name = seo::app_name_from_env();
+    let app_origin = origin::resolve(None);
     let request = plan_expiry_reminder_request(
         recipient,
         first_name,
         days_remaining,
         expires_on,
-        &settings.app_name,
+        &app_name,
         &app_origin,
     );
     if let Err(error) = send(&request).await {
@@ -147,16 +140,10 @@ fn plan_expiry_reminder_request(
 
 /// Confirms that an admin-granted plan has lapsed and the account is back on
 /// the Free plan. Sent by the same tick that performs the downgrade.
-pub async fn send_plan_expired_notice(
-    db: &DbPool,
-    user_id: PrimaryKey,
-    recipient: &str,
-    first_name: &str,
-) {
-    let settings = AppSettings::load(db).await.unwrap_or_default();
-    let app_origin = origin::resolve(&settings.site_url, None);
-    let request =
-        plan_expired_notice_request(recipient, first_name, &settings.app_name, &app_origin);
+pub async fn send_plan_expired_notice(user_id: PrimaryKey, recipient: &str, first_name: &str) {
+    let app_name = seo::app_name_from_env();
+    let app_origin = origin::resolve(None);
+    let request = plan_expired_notice_request(recipient, first_name, &app_name, &app_origin);
     if let Err(error) = send(&request).await {
         error!(%error, user_id, "could not send plan expired notice");
     }

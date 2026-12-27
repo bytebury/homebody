@@ -1,4 +1,3 @@
-use crate::domain::app_settings::AppSettings;
 use crate::domain::blog::Blog;
 use crate::domain::plugin::Plugin;
 use crate::infra::api::SharedContext;
@@ -9,7 +8,7 @@ use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
 use axum::extract::State;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::IntoResponse;
 use axum::routing::get;
 
@@ -61,20 +60,20 @@ static_page!(
     PageMeta::new().title("Terms of Service")
 );
 
-async fn robots_txt(State(state): State<SharedState>) -> impl IntoResponse {
-    let settings = AppSettings::load(state.db.as_ref())
-        .await
-        .unwrap_or_default();
-    let site_url = origin::resolve(&settings.site_url, None);
+async fn robots_txt() -> impl IntoResponse {
+    let site_url = origin::resolve(None);
     let body = format!("User-agent: *\nAllow: /\nSitemap: {site_url}/sitemap.xml\n");
-    ([(CONTENT_TYPE, "text/plain; charset=utf-8")], body)
+    (
+        [
+            (CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        body,
+    )
 }
 
 async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoResponse> {
-    let settings = AppSettings::load(state.db.as_ref())
-        .await
-        .unwrap_or_default();
-    let site_url = origin::resolve(&settings.site_url, None);
+    let site_url = origin::resolve(None);
     let mut urls = vec![
         sitemap_url(&site_url, "/", None),
         sitemap_url(&site_url, "/plugins", None),
@@ -101,14 +100,17 @@ async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoRespon
 "#,
         urls.join("")
     );
-    Ok(([(CONTENT_TYPE, "application/xml; charset=utf-8")], body))
+    Ok((
+        [
+            (CONTENT_TYPE, "application/xml; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        body,
+    ))
 }
 
 async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse {
-    let settings = AppSettings::load(state.db.as_ref())
-        .await
-        .unwrap_or_default();
-    let web_app = settings.web_app_config();
+    let web_app = &state.web_app;
     let manifest = serde_json::json!({
         "name": web_app.name,
         "short_name": web_app.short_name,
@@ -127,7 +129,10 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
         ]
     });
     (
-        [(CONTENT_TYPE, "application/manifest+json; charset=utf-8")],
+        [
+            (CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=3600"),
+        ],
         manifest.to_string(),
     )
 }
@@ -136,7 +141,13 @@ async fn service_worker_js() -> impl IntoResponse {
     let body = r#"self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 "#;
-    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], body)
+    (
+        [
+            (CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
 }
 
 fn sitemap_url(site_url: &str, path: &str, updated_at: Option<DateTime<Utc>>) -> String {

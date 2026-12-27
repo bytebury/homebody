@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT DISTINCT ip_hash AS \"ip_hash!\"\n                  FROM user_sign_ins\n                 WHERE user_id = $1\n                   AND ip_hash IS NOT NULL\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ip_hash!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "user_sign_ins",
+            "name": "ip_hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "702236a41c3de7dec031454a8586ea9d2fb020ab2baa4e3d3a842242879b34a6"
+}

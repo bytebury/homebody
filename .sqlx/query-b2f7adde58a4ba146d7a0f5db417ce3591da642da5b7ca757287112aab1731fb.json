@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, last_known_ip\n              FROM users\n             WHERE id <> $1\n               AND last_known_ip_hash = ANY($2)\n            ",
+  "query": "\n                SELECT id, last_known_ip\n                  FROM users\n                 WHERE id <> $1\n                   AND last_known_ip_hash = ANY($2)\n                ",
   "describe": {
     "columns": [
       {
@@ -37,5 +37,5 @@
       false
     ]
   },
-  "hash": "a4e619851d5b696b494d01cbb4bef19752d6d80f7d5530369dc42f5a7fa74ce2"
+  "hash": "b2f7adde58a4ba146d7a0f5db417ce3591da642da5b7ca757287112aab1731fb"
 }

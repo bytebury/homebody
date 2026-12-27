@@ -219,7 +219,7 @@ mod db_tests {
     #[sqlx::test]
     async fn searches_encrypted_users_by_id_email_name_and_ip(db: PgPool) {
         let alice = insert_user(&db, "alice@example.com", Role::Free, "198.51.100.10").await;
-        let bob = insert_user(&db, "bob@example.com", Role::Professional, "203.0.223.20").await;
+        let bob = insert_user(&db, "bob@example.com", Role::Professional, "203.0.224.20").await;
 
         let search = SearchUseCase::new(std::sync::Arc::new(db));
         let paging = PagingInfo::default();
@@ -258,7 +258,7 @@ mod db_tests {
         assert_eq!(by_email.data[0].email, "alice@example.com");
 
         let by_ip = search
-            .execute("203.0.223", RoleFilter::Professional, false, &paging)
+            .execute("203.0.224", RoleFilter::Professional, false, &paging)
             .await
             .unwrap();
         assert_eq!(by_ip.total, 1);

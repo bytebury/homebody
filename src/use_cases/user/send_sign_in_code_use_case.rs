@@ -50,14 +50,8 @@ impl SendSignInCodeUseCase {
         let db = self.db.clone();
         let email = email.clone();
         tokio::spawn(async move {
-            if let Err(error) = email::send_sign_in_code(
-                db.as_ref(),
-                &email,
-                &user.first_name,
-                &code,
-                !user.verified,
-            )
-            .await
+            if let Err(error) =
+                email::send_sign_in_code(&email, &user.first_name, &code, !user.verified).await
             {
                 // They never received it, so it shouldn't hold up a retry.
                 error!(%error, user_id = user.id, "could not send sign-in code");
