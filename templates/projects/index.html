@@ -5,7 +5,7 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">Projects</h1>
-      <p class="page-subtitle">Each project gives you isolated environments, a pixel architecture canvas, and 1-click plugin services.</p>
+      <p class="page-subtitle">Each project gives you isolated environments, a service canvas, and 1-click plugin cartridges.</p>
     </div>
     <div class="flex flex-wrap items-center gap-2">
       <a href="/providers" class="btn-secondary">Providers ({{ providers.len() }})</a>
@@ -24,9 +24,9 @@
         height="88"
         class="pixel-art h-22 w-22"
       />
-      <h2 class="mt-4 text-base font-semibold text-slate-100">No projects yet</h2>
-      <p class="mt-2 max-w-md text-xs leading-relaxed text-indigo-200/80">
-        Spin up your first Homebody project to deploy containers, wire up Postgres or Redis plugins, and pick between In-House Docker, AWS, or GCP.
+      <h2 class="font-pixel mt-4 text-base text-stone-900">No projects yet</h2>
+      <p class="mt-2 max-w-md text-sm leading-relaxed text-stone-600">
+        Spin up your first Homebody project to deploy containers, snap in Postgres or Redis plugins, and pick between In-House Docker, AWS, or GCP.
       </p>
       <button type="button" hx-get="/projects/new" hx-target="#modal" class="btn-primary mt-5">
         + Create Your First Project
@@ -39,21 +39,21 @@
           <div>
             <div class="flex items-start justify-between gap-2">
               <div>
-                <h2 class="text-base font-semibold text-slate-100">{{ card.project.name }}</h2>
-                <div class="mt-0.5 font-mono-dev text-xs text-slate-400">{{ card.project.slug }}</div>
+                <h2 class="text-base font-bold text-stone-900">{{ card.project.name }}</h2>
+                <div class="mt-0.5 font-mono text-xs text-stone-500">{{ card.project.slug }}</div>
               </div>
               <span class="badge-indigo">{{ card.service_count }} SVC</span>
             </div>
             {% if !card.project.description.is_empty() %}
-              <p class="mt-3 text-xs leading-relaxed text-indigo-200/80">{{ card.project.description }}</p>
+              <p class="mt-3 text-xs leading-relaxed text-stone-600">{{ card.project.description }}</p>
             {% else %}
-              <p class="mt-3 text-xs italic text-indigo-300/60">No description yet.</p>
+              <p class="mt-3 text-xs italic text-stone-400">No description yet.</p>
             {% endif %}
           </div>
 
-          <div class="mt-5 flex items-center justify-between border-t border-indigo-900/70 pt-3 text-[11px] text-indigo-300/80">
+          <div class="mt-5 flex items-center justify-between border-t border-stone-200 pt-3 font-mono text-[11px] text-stone-500">
             <span>{{ card.provider_label }}</span>
-            <span>Updated <time data-utc="{{ card.project.updated_at }}"></time></span>
+            <span><time data-utc="{{ card.project.updated_at }}"></time></span>
           </div>
         </a>
       {% endfor %}

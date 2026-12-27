@@ -6,7 +6,7 @@
     <div>
       <h1 class="page-title">Plugin Hub</h1>
       <p class="page-subtitle">
-        First-class declarative <code class="text-amber-300">homebody-plugin.toml</code> services + hybrid WASM &amp; webhook lifecycle hooks.
+        First-class declarative <code class="rounded bg-stone-200/80 px-1.5 py-0.5 text-xs text-stone-900">homebody-plugin.toml</code> cartridges + hybrid WASM &amp; webhook lifecycle hooks.
       </p>
     </div>
     {% match shared.user %}
@@ -19,7 +19,6 @@
     {% endmatch %}
   </div>
 
-  {# Category Filter Chips #}
   <div class="flex flex-wrap items-center gap-2">
     <a href="/plugins" class="{% if active_category.is_empty() %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}">
       All
@@ -36,38 +35,41 @@
 
   {% if plugins.is_empty() %}
     <div class="card card-body py-12 text-center">
-      <p class="text-sm font-semibold text-slate-200">No plugins in this category yet.</p>
-      <p class="mt-2 text-xs text-indigo-300/80">Publish a community plugin manifest to share it across your projects.</p>
+      <p class="text-sm font-bold text-stone-900">No plugins in this category yet.</p>
+      <p class="mt-2 text-xs text-stone-600">Publish a community plugin manifest to share it across your projects.</p>
     </div>
   {% else %}
     <div class="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
       {% for plugin in plugins %}
-        <a href="/plugins/{{ plugin.slug }}" class="card card-hover flex flex-col justify-between p-5">
-          <div class="space-y-3">
-            <div class="flex items-start justify-between gap-2">
-              <div class="min-w-0">
-                <h2 class="truncate text-sm font-semibold text-slate-100">{{ plugin.name }}</h2>
-                <div class="mt-0.5 text-[11px] text-indigo-300/75">by {{ plugin.author }} &middot; v{{ plugin.version }}</div>
+        <a href="/plugins/{{ plugin.slug }}" class="cartridge">
+          <div class="cartridge-stripe stripe-{{ plugin.category.as_str() }}"></div>
+          <div class="flex flex-1 flex-col justify-between p-5">
+            <div class="space-y-3">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <h2 class="truncate text-sm font-bold text-stone-900">{{ plugin.name }}</h2>
+                  <div class="mt-0.5 font-mono text-[11px] text-stone-500">by {{ plugin.author }} &middot; v{{ plugin.version }}</div>
+                </div>
+                {% if !plugin.enabled %}
+                  <span class="badge-danger">DISABLED</span>
+                {% else if plugin.is_official %}
+                  <span class="badge-indigo">OFFICIAL</span>
+                {% else %}
+                  <span class="badge-info">COMMUNITY</span>
+                {% endif %}
               </div>
-              {% if !plugin.enabled %}
-                <span class="badge-danger">DISABLED</span>
-              {% else if plugin.is_official %}
-                <span class="badge-indigo">OFFICIAL</span>
-              {% else %}
-                <span class="badge-info">COMMUNITY</span>
-              {% endif %}
+
+              <p class="text-xs leading-relaxed text-stone-600">{{ plugin.description }}</p>
+
+              <div class="terminal-box truncate px-2.5 py-1.5 text-[11px] text-emerald-300">
+                {{ plugin.runtime_image() }}
+              </div>
             </div>
 
-            <p class="text-xs leading-relaxed text-indigo-200/85">{{ plugin.description }}</p>
-
-            <div class="terminal-box truncate px-2.5 py-1.5 text-[11px] text-emerald-300/90">
-              {{ plugin.runtime_image() }}
+            <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-stone-200 pt-3 font-mono text-[11px] text-stone-500">
+              <span class="badge-neutral">{{ plugin.category.label() }}</span>
+              <span>{{ plugin.export_count() }} env &middot; {{ plugin.hook_count() }} hooks &middot; {{ plugin.install_count }} installs</span>
             </div>
-          </div>
-
-          <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-indigo-900/70 pt-3 text-[11px] text-indigo-300/80">
-            <span class="badge-neutral">{{ plugin.category.label() }}</span>
-            <span>{{ plugin.export_count() }} exports &middot; {{ plugin.hook_count() }} hooks &middot; {{ plugin.install_count }} installs</span>
           </div>
         </a>
       {% endfor %}

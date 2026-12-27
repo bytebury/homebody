@@ -1,242 +1,206 @@
 {% extends "_layouts/base.html" %}
 
 {% block content %}
-<div class="space-y-20 py-4 sm:py-8">
-  {# Hero: Punchy pitch + Cottage-Bot canvas preview #}
+<div class="space-y-16 py-4 sm:py-8">
+  {# Cozy Playdate Hero + Retro Window Rack #}
   <section class="grid items-center gap-10 lg:grid-cols-12">
-    <div class="space-y-6 lg:col-span-6">
-      <div class="inline-flex items-center gap-2 rounded-sm border border-slate-800 bg-slate-900/80 px-2.5 py-1 font-mono text-xs text-slate-300">
-        <span class="led led-running" aria-hidden="true"></span>
-        <span>self-hosted &middot; aws &middot; gcp</span>
+    <div class="space-y-5 lg:col-span-6">
+      <div class="inline-flex items-center gap-2 rounded border border-rose-300 bg-rose-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-rose-700">
+        <span>SELF-HOSTED &middot; AWS &middot; GCP</span>
       </div>
 
-      <h1 class="font-pixel text-3xl leading-[1.15] tracking-tight text-slate-100 sm:text-4xl">
-        Deploy like Railway.<br />
-        <span class="text-rose-300">Own the box.</span>
+      <h1 class="font-pixel text-3xl leading-[1.18] tracking-tight text-stone-900 sm:text-4xl">
+        Cozy cloud hosting, run by you.
       </h1>
 
-      <p class="max-w-lg text-base leading-relaxed text-slate-400">
-        Homebody is a run-it-yourself cloud orchestrator. Spin up apps, databases, and edge proxies on your own Docker host—or wire up AWS and GCP behind the exact same canvas.
+      <p class="max-w-lg text-base leading-relaxed text-stone-600">
+        Deploy apps and snap-in plugins on your own Docker hardware—or wire up AWS and GCP—without the enterprise clutter.
       </p>
 
-      <div class="flex flex-wrap items-center gap-3">
+      <div class="flex flex-wrap items-center gap-3 pt-1">
         {% match shared.user %}
           {% when Some with (_user) %}
             <a href="/projects" class="btn-primary px-5 py-2">Open Projects</a>
-            <a href="/plugins" class="btn-secondary px-4 py-2">Browse Plugins</a>
+            <a href="/plugins" class="btn-secondary px-4 py-2">Plugin Hub</a>
           {% when None %}
-            <a href="/sign-up" class="btn-primary px-5 py-2">Get started</a>
-            <a href="/plugins" class="btn-secondary px-4 py-2">Explore Plugins</a>
+            <a href="/sign-up" class="btn-primary px-5 py-2">Create Project</a>
+            <a href="/plugins" class="btn-secondary px-4 py-2">Plugin Hub</a>
         {% endmatch %}
-      </div>
-
-      <div class="terminal-box flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
-        <div class="truncate">
-          <span class="select-none text-emerald-400">$</span>
-          <span class="ml-2 text-slate-200">homebody up --provider self-hosted --plugins postgres,redis,caddy</span>
-        </div>
-        <span class="shrink-0 font-mono text-[10px] text-slate-500">CLI</span>
       </div>
     </div>
 
-    {# Right: Tasteful Railway-style Pixel Canvas Preview with Cottage-Bot #}
+    {# Retro Playdate / Mac Window showcasing live stack #}
     <div class="lg:col-span-6">
-      <div class="pixel-canvas overflow-hidden">
-        {# Window title bar #}
-        <div class="flex items-center justify-between border-b border-slate-800/90 bg-slate-950/75 px-4 py-2.5">
-          <div class="flex items-center gap-2.5">
-            <img
-              src="{{ shared.asset("/assets/images/homebody-mascot.png") }}"
-              alt="Homebody mascot"
-              width="36"
-              height="36"
-              class="pixel-art mascot-glow h-9 w-9 shrink-0"
-            />
-            <div>
-              <div class="font-pixel text-xs text-slate-100">cozy-stack</div>
-              <div class="font-mono text-[11px] text-slate-400">production &middot; in-house-docker</div>
-            </div>
+      <div class="retro-win">
+        <div class="retro-win-bar">
+          <div class="retro-dots" aria-hidden="true">
+            <span class="retro-dot retro-dot-coral"></span>
+            <span class="retro-dot retro-dot-amber"></span>
+            <span class="retro-dot retro-dot-mint"></span>
           </div>
-          <span class="badge-success">
-            <span class="led led-running" aria-hidden="true"></span>
-            4 live
-          </span>
+          <span>production // in-house docker</span>
         </div>
 
-        {# Connected service graph #}
-        <div class="space-y-3 p-5">
-          {# Edge + App row #}
-          <div class="grid gap-3 sm:grid-cols-2">
-            <div class="service-node">
-              <div class="flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2 text-xs font-semibold text-slate-100">
-                  <span class="led led-running" aria-hidden="true"></span>
-                  <span>caddy-proxy</span>
-                </div>
-                <span class="badge-info">plugin</span>
-              </div>
-              <div class="mt-2 font-mono text-[11px] text-slate-400">caddy:2-alpine</div>
-              <div class="mt-2 flex items-center justify-between font-mono text-[10px] text-slate-500">
-                <span>auto TLS</span>
-                <span class="text-emerald-300">:443 &rarr; web</span>
-              </div>
-            </div>
-
-            <div class="service-node border-amber-200/35">
-              <div class="flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2 text-xs font-semibold text-slate-100">
-                  <span class="led led-running" aria-hidden="true"></span>
-                  <span>web-api</span>
-                </div>
-                <span class="badge-warning">app</span>
-              </div>
-              <div class="mt-2 font-mono text-[11px] text-slate-400">ghcr.io/you/api:main</div>
-              <div class="mt-2 flex items-center justify-between font-mono text-[10px] text-slate-500">
-                <span>api.homebody.internal</span>
-                <span class="text-amber-200">:8080</span>
-              </div>
-            </div>
+        <div class="space-y-2.5 p-4">
+          <div class="flex items-center justify-between rounded border border-stone-300 bg-[#f5f0e6] px-3 py-2 font-mono text-xs">
+            <span class="flex items-center gap-2 font-semibold text-stone-900">
+              <span class="led led-running" aria-hidden="true"></span>
+              <span>caddy-proxy</span>
+            </span>
+            <span class="text-stone-600">:443 TLS</span>
           </div>
 
-          {# Crisp pixel trace connector #}
-          <svg viewBox="0 0 400 24" class="h-6 w-full" aria-hidden="true">
-            <path d="M290 0 V12 H100 V24 M290 12 V24" class="canvas-wire" />
-            <rect x="97" y="20" width="6" height="4" fill="#4fd1a5" />
-            <rect x="287" y="20" width="6" height="4" fill="#7cc4fa" />
-          </svg>
-
-          {# Backing plugins row #}
-          <div class="grid gap-3 sm:grid-cols-2">
-            <div class="service-node">
-              <div class="flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2 text-xs font-semibold text-slate-100">
-                  <span class="led led-running" aria-hidden="true"></span>
-                  <span>postgres-17</span>
-                </div>
-                <span class="badge-indigo">database</span>
-              </div>
-              <div class="mt-2 font-mono text-[11px] text-emerald-300/90">DATABASE_URL &rarr; web-api</div>
-            </div>
-
-            <div class="service-node">
-              <div class="flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2 text-xs font-semibold text-slate-100">
-                  <span class="led led-running" aria-hidden="true"></span>
-                  <span>redis-7</span>
-                </div>
-                <span class="badge-indigo">cache</span>
-              </div>
-              <div class="mt-2 font-mono text-[11px] text-sky-300/90">REDIS_URL &rarr; web-api</div>
-            </div>
+          <div class="flex items-center justify-between rounded border border-stone-900 bg-rose-50/70 px-3 py-2 font-mono text-xs">
+            <span class="flex items-center gap-2 font-semibold text-stone-900">
+              <span class="led led-running" aria-hidden="true"></span>
+              <span>web-api</span>
+            </span>
+            <span class="font-semibold text-rose-700">api.homebody.internal:8080</span>
           </div>
+
+          <div class="flex items-center justify-between rounded border border-stone-300 bg-[#f5f0e6] px-3 py-2 font-mono text-xs">
+            <span class="flex items-center gap-2 font-semibold text-stone-900">
+              <span class="led led-running" aria-hidden="true"></span>
+              <span>postgres-17</span>
+            </span>
+            <span class="text-emerald-700">DATABASE_URL &rarr;</span>
+          </div>
+
+          <div class="flex items-center justify-between rounded border border-stone-300 bg-[#f5f0e6] px-3 py-2 font-mono text-xs">
+            <span class="flex items-center gap-2 font-semibold text-stone-900">
+              <span class="led led-running" aria-hidden="true"></span>
+              <span>redis-7</span>
+            </span>
+            <span class="text-amber-700">REDIS_URL &rarr;</span>
+          </div>
+        </div>
+
+        <div class="bg-[#19181f] px-4 py-2.5 font-mono text-xs text-emerald-300">
+          $ homebody up &rarr; 4 services healthy
         </div>
       </div>
     </div>
   </section>
 
-  {# Compute Backends: Same canvas, three runtimes #}
-  <section class="space-y-6">
-    <div class="flex flex-wrap items-end justify-between gap-3">
-      <div>
-        <h2 class="font-pixel text-lg text-slate-100 sm:text-xl">One canvas, any compute</h2>
-        <p class="mt-1 text-sm text-slate-400">Start on a single box at home and expand to AWS or GCP when you outgrow it.</p>
+  {# Snap-in Plugin Cartridges Shelf #}
+  <section class="space-y-5">
+    <div class="flex flex-wrap items-baseline justify-between gap-3 border-b-2 border-stone-900 pb-3">
+      <h2 class="font-pixel text-base text-stone-900 sm:text-lg">Snap-in Plugin Cartridges</h2>
+      <div class="flex items-center gap-4">
+        <span class="hidden font-mono text-xs text-stone-600 sm:inline">homebody-plugin.toml + WASM hooks</span>
+        <a href="/plugins" class="btn-link">All plugins &rarr;</a>
       </div>
+    </div>
+
+    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      {% for plugin in plugins %}
+        <a href="/plugins/{{ plugin.slug }}" class="cartridge">
+          <div class="cartridge-stripe stripe-{{ plugin.category.as_str() }}"></div>
+          <div class="flex flex-1 flex-col justify-between p-4">
+            <div>
+              <div class="flex items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-wide text-stone-500">
+                <span>{{ plugin.category.label() }}</span>
+                <span>v{{ plugin.version }}</span>
+              </div>
+              <h3 class="mt-1 text-sm font-bold text-stone-900">{{ plugin.name }}</h3>
+              <p class="mt-1.5 text-xs leading-relaxed text-stone-600">{{ plugin.description }}</p>
+            </div>
+            <div class="mt-4 flex items-center justify-between border-t border-stone-200 pt-2.5 font-mono text-[11px] text-stone-500">
+              <span class="truncate">{{ plugin.runtime_image() }}</span>
+              <span class="shrink-0 font-semibold text-stone-800">{{ plugin.export_count() }} env</span>
+            </div>
+          </div>
+        </a>
+      {% endfor %}
+    </div>
+  </section>
+
+  {# Compute Providers: Self-hosted, AWS, GCP #}
+  <section class="space-y-5">
+    <div class="flex flex-wrap items-baseline justify-between gap-3 border-b-2 border-stone-900 pb-3">
+      <h2 class="font-pixel text-base text-stone-900 sm:text-lg">One Canvas, Any Compute</h2>
       <a href="/providers" class="btn-link">Configure providers &rarr;</a>
     </div>
 
     <div class="grid gap-4 md:grid-cols-3">
-      <div class="card card-body space-y-3">
+      <div class="card card-body space-y-2.5">
         <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <svg viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art h-5 w-5" aria-hidden="true">
-              <rect x="2" y="2" width="12" height="5" fill="#272e47"/>
-              <rect x="3" y="3" width="10" height="3" fill="#141726"/>
-              <rect x="4" y="4" width="2" height="1" fill="#4fd1a5"/>
-              <rect x="7" y="4" width="4" height="1" fill="#424d73"/>
-              <rect x="2" y="9" width="12" height="5" fill="#272e47"/>
-              <rect x="3" y="10" width="10" height="3" fill="#141726"/>
-              <rect x="4" y="11" width="2" height="1" fill="#f5c06b"/>
-              <rect x="7" y="11" width="4" height="1" fill="#424d73"/>
-            </svg>
-            <h3 class="text-sm font-semibold text-slate-100">In-House Docker</h3>
-          </div>
-          <span class="badge-success">default</span>
+          <span class="badge-success">IN-HOUSE</span>
+          <span class="font-mono text-[11px] text-stone-500">docker.sock</span>
         </div>
-        <p class="text-sm leading-relaxed text-slate-400">
-          Connects straight to your local socket or remote Docker host with isolated per-environment bridge networks and internal DNS.
+        <h3 class="text-sm font-bold text-stone-900">Self-Hosted Docker</h3>
+        <p class="text-xs leading-relaxed text-stone-600">
+          Run totally in-house on a homelab or VPS with isolated per-environment bridge networks, internal DNS, and automatic Caddy TLS.
         </p>
-        <div class="font-mono text-[11px] text-slate-500">unix:///var/run/docker.sock</div>
       </div>
 
-      <div class="card card-body space-y-3">
+      <div class="card card-body space-y-2.5">
         <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <svg viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art h-5 w-5" aria-hidden="true">
-              <rect x="5" y="4" width="6" height="2" fill="#f5c06b"/>
-              <rect x="3" y="6" width="10" height="4" fill="#f5c06b"/>
-              <rect x="2" y="8" width="12" height="3" fill="#d99b43"/>
-            </svg>
-            <h3 class="text-sm font-semibold text-slate-100">AWS ECS &amp; EC2</h3>
-          </div>
-          <span class="badge-warning">aws</span>
+          <span class="badge-warning">AWS</span>
+          <span class="font-mono text-[11px] text-stone-500">ECS / EC2</span>
         </div>
-        <p class="text-sm leading-relaxed text-slate-400">
-          Attach your AWS credentials (encrypted at rest with AES-256-GCM) and deploy services into your own ECS clusters.
+        <h3 class="text-sm font-bold text-stone-900">Hook Up AWS</h3>
+        <p class="text-xs leading-relaxed text-stone-600">
+          Store AWS credentials encrypted at rest (AES-256-GCM) and deploy services straight to your ECS clusters from the same project canvas.
         </p>
-        <div class="font-mono text-[11px] text-slate-500">arn:aws:ecs:*:cluster</div>
       </div>
 
-      <div class="card card-body space-y-3">
+      <div class="card card-body space-y-2.5">
         <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <svg viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art h-5 w-5" aria-hidden="true">
-              <rect x="5" y="4" width="6" height="2" fill="#7cc4fa"/>
-              <rect x="3" y="6" width="10" height="4" fill="#7cc4fa"/>
-              <rect x="2" y="8" width="12" height="3" fill="#4f99d4"/>
-            </svg>
-            <h3 class="text-sm font-semibold text-slate-100">GCP Cloud Run</h3>
-          </div>
-          <span class="badge-info">gcp</span>
+          <span class="badge-info">GCP</span>
+          <span class="font-mono text-[11px] text-stone-500">Cloud Run</span>
         </div>
-        <p class="text-sm leading-relaxed text-slate-400">
-          Point Homebody at a GCP project and service account to roll out managed revisions without leaving your workflow.
+        <h3 class="text-sm font-bold text-stone-900">Or Ship To GCP</h3>
+        <p class="text-xs leading-relaxed text-stone-600">
+          Attach a GCP project and service account to schedule managed Cloud Run revisions with zero vendor lock-in.
         </p>
-        <div class="font-mono text-[11px] text-slate-500">projects/*/locations/*/services</div>
       </div>
     </div>
   </section>
 
-  {# First-Class Plugin System Spotlight #}
-  <section class="card overflow-hidden">
-    <div class="grid items-center gap-8 p-6 sm:p-8 lg:grid-cols-12">
+  {# First-Class Plugin Manifest + Mascot CTA #}
+  <section class="retro-win">
+    <div class="retro-win-bar">
+      <div class="retro-dots" aria-hidden="true">
+        <span class="retro-dot retro-dot-coral"></span>
+        <span class="retro-dot retro-dot-amber"></span>
+        <span class="retro-dot retro-dot-mint"></span>
+      </div>
+      <span>homebody-plugin.toml</span>
+    </div>
+
+    <div class="grid items-center gap-8 p-6 lg:grid-cols-12">
       <div class="space-y-4 lg:col-span-6">
-        <span class="badge-indigo">first-class plugins</span>
-        <h2 class="font-pixel text-lg leading-snug text-slate-100 sm:text-xl">
-          Declarative blueprints.<br />
-          Hybrid WASM &amp; webhook hooks.
-        </h2>
-        <p class="text-sm leading-relaxed text-slate-400">
-          Every database, proxy, cache, and community add-on in Homebody is just a <code class="text-xs text-slate-200">homebody-plugin.toml</code> manifest. Define containers, auto-generated secrets, exported env vars, and lifecycle hooks in one file.
+        <div class="flex items-center gap-3">
+          <img
+            src="{{ shared.asset("/assets/images/homebody-mascot.png") }}"
+            alt="Homebody pixel cloud mascot"
+            width="56"
+            height="56"
+            class="pixel-art h-14 w-14 shrink-0"
+          />
+          <div>
+            <span class="badge-indigo">COMMUNITY DRIVEN</span>
+            <h2 class="font-pixel mt-1 text-base text-stone-900">Build a plugin in 15 lines.</h2>
+          </div>
+        </div>
+        <p class="text-sm leading-relaxed text-stone-600">
+          Describe a container blueprint, typed config fields, auto-wired environment variables, and hybrid webhook or WASM lifecycle hooks in one declarative manifest.
         </p>
-        <div class="flex flex-wrap items-center gap-3 pt-1">
-          <a href="/plugins" class="btn-primary">Browse Plugin Hub</a>
-          <a href="/releases" class="btn-ghost">Read Releases &rarr;</a>
+        <div class="flex flex-wrap items-center gap-3">
+          <a href="/plugins" class="btn-primary">Explore Plugin Hub</a>
+          <a href="/releases" class="btn-secondary">Read Releases</a>
         </div>
       </div>
 
       <div class="lg:col-span-6">
-        <div class="terminal-box overflow-hidden">
-          <div class="flex items-center justify-between border-b border-slate-800/90 bg-slate-950/80 px-3.5 py-2 text-[11px] text-slate-400">
-            <span>homebody-plugin.toml</span>
-            <span class="text-emerald-400">postgres</span>
-          </div>
-          <pre class="overflow-x-auto p-4 text-xs leading-relaxed text-slate-300"><code><span class="text-rose-300">[plugin]</span>
+        <pre class="terminal-box overflow-x-auto p-4 text-xs leading-relaxed"><code><span class="text-rose-300">[plugin]</span>
 slug = <span class="text-emerald-300">"postgres"</span>
 category = <span class="text-emerald-300">"database"</span>
 
 <span class="text-rose-300">[runtime]</span>
 image = <span class="text-emerald-300">"postgres:17-alpine"</span>
-internal_port = <span class="text-amber-200">5432</span>
+internal_port = <span class="text-amber-300">5432</span>
 
 <span class="text-rose-300">[[exports]]</span>
 key = <span class="text-emerald-300">"DATABASE_URL"</span>
@@ -245,61 +209,8 @@ template = <span class="text-emerald-300">"postgres://homebody:&#123;&#123;DB_PA
 <span class="text-rose-300">[[hooks]]</span>
 event = <span class="text-emerald-300">"post_deploy"</span>
 runtime = <span class="text-sky-300">"wasm"</span></code></pre>
-        </div>
       </div>
     </div>
-  </section>
-
-  {# Built-in Starter Plugins Grid #}
-  <section class="space-y-5">
-    <div class="flex flex-wrap items-end justify-between gap-3">
-      <div>
-        <h2 class="font-pixel text-lg text-slate-100 sm:text-xl">Built-in starter plugins</h2>
-        <p class="mt-1 text-sm text-slate-400">Everything you need to run totally in-house from day one.</p>
-      </div>
-      <a href="/plugins" class="btn-link">View all plugins &rarr;</a>
-    </div>
-
-    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      {% for plugin in plugins %}
-        <a href="/plugins/{{ plugin.slug }}" class="card card-hover flex flex-col justify-between p-4">
-          <div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-sm font-semibold text-slate-100">{{ plugin.name }}</span>
-              <span class="badge-neutral">{{ plugin.category.label() }}</span>
-            </div>
-            <p class="mt-2 text-xs leading-relaxed text-slate-400">{{ plugin.description }}</p>
-          </div>
-          <div class="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-3 font-mono text-[11px] text-slate-500">
-            <span class="truncate text-slate-400">{{ plugin.runtime_image() }}</span>
-            <span class="shrink-0">v{{ plugin.version }}</span>
-          </div>
-        </a>
-      {% endfor %}
-    </div>
-  </section>
-
-  {# Cozy bottom CTA strip with Cottage-Bot #}
-  <section class="pixel-canvas flex flex-col items-center justify-between gap-6 px-6 py-7 sm:flex-row sm:px-8">
-    <div class="flex items-center gap-4">
-      <img
-        src="{{ shared.asset("/assets/images/homebody-mascot.png") }}"
-        alt="Homebody mascot"
-        width="64"
-        height="64"
-        class="pixel-art mascot-glow h-16 w-16 shrink-0"
-      />
-      <div>
-        <h2 class="font-pixel text-base text-slate-100 sm:text-lg">Bring your stack home.</h2>
-        <p class="mt-1 text-sm text-slate-400">Create a project, drop in Postgres &amp; Caddy, and deploy in under a minute.</p>
-      </div>
-    </div>
-    {% match shared.user %}
-      {% when Some with (_user) %}
-        <a href="/projects" class="btn-primary shrink-0 px-5 py-2">Open Projects &rarr;</a>
-      {% when None %}
-        <a href="/sign-up" class="btn-primary shrink-0 px-5 py-2">Start Self-Hosting &rarr;</a>
-    {% endmatch %}
   </section>
 </div>
 {% endblock %}

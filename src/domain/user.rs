@@ -939,6 +939,14 @@ impl User {
         matches!(self.role, Role::Professional)
     }
 
+    pub fn plan_label(&self) -> &'static str {
+        match self.role {
+            Role::Admin => "Admin",
+            Role::Professional => "Pro",
+            Role::Free => "Free",
+        }
+    }
+
     pub fn ensure_can_read<T>(&self, entity: &T) -> Result<()>
     where
         Self: Access<T>,

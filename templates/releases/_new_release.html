@@ -1,8 +1,8 @@
 <div class="space-y-5">
-  <div class="flex items-center justify-between gap-4 border-b border-indigo-900/80 pb-3">
+  <div class="flex items-center justify-between gap-4 border-b border-stone-200 pb-3">
     <div>
-      <h2 class="text-base font-semibold text-slate-100">Publish Release</h2>
-      <p class="mt-0.5 text-xs text-indigo-300/80">Release notes support Markdown.</p>
+      <h2 class="text-base font-bold text-stone-900">Publish Release</h2>
+      <p class="mt-0.5 text-xs text-stone-500">Release notes support Markdown.</p>
     </div>
     <button type="button" class="btn-ghost px-2 py-1 text-base" data-close-modal aria-label="Close">&times;</button>
   </div>
@@ -10,23 +10,23 @@
   <form hx-put="/releases" hx-encoding="multipart/form-data" hx-swap="none" class="space-y-4">
     <label class="block">
       <span class="label">Release Title / Version</span>
-      <input type="text" name="title" placeholder="v0.1.0 — Cozy Midnight Launch" class="input mt-1.5" required maxlength="200" />
+      <input type="text" name="title" placeholder="v0.1.0 — Cozy Launch" class="input mt-1.5" required maxlength="200" />
     </label>
 
     {% if uploads_enabled %}
       <label class="block">
-        <span class="label">Banner Image <span class="text-[11px] font-normal normal-case text-indigo-300/75">(optional; PNG, JPEG, GIF or WebP, up to 5 MB)</span></span>
+        <span class="label">Banner Image <span class="text-[11px] font-normal text-stone-500">(optional; PNG, JPEG, GIF or WebP, up to 5 MB)</span></span>
         <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp" class="input mt-1.5" />
       </label>
     {% endif %}
 
     <label class="block">
-      <span class="label">{% if uploads_enabled %}Or a Banner Image URL{% else %}Banner Image URL{% endif %} <span class="text-[11px] font-normal normal-case text-indigo-300/75">(optional)</span></span>
+      <span class="label">{% if uploads_enabled %}Or a Banner Image URL{% else %}Banner Image URL{% endif %} <span class="text-[11px] font-normal text-stone-500">(optional)</span></span>
       <input type="url" name="image_url" class="input mt-1.5" maxlength="2000" placeholder="https://…" />
     </label>
 
     <label class="block">
-      <span class="label">Release Notes <span class="text-[11px] font-normal normal-case text-indigo-300/75">(Markdown)</span></span>
+      <span class="label">Release Notes <span class="text-[11px] font-normal text-stone-500">(Markdown)</span></span>
       <textarea name="content" rows="12" class="input mt-1.5 font-mono-dev text-xs" required></textarea>
     </label>
 

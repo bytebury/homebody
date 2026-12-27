@@ -179,6 +179,13 @@ impl SharedContext {
         &self.state.app_name
     }
 
+    /// Whether this request is a local development session (debug build on
+    /// localhost), enabling local-only developer shortcuts like the nav tier
+    /// switcher.
+    pub fn is_local_dev(&self) -> bool {
+        cfg!(debug_assertions) && origin::is_current_request_local()
+    }
+
     /// Whether Stripe is configured, so billing links can be hidden.
     pub fn payments_enabled(&self) -> bool {
         self.state.payments_use_cases.is_some()

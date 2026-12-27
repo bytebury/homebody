@@ -176,3 +176,20 @@ test("localhost debug builds offer a quick local development sign-in panel", asy
   await page.goto("/admin/monitoring");
   await expect(page.getByRole("heading", { name: "Monitoring", level: 1 })).toBeVisible();
 });
+
+test("sign-in and sign-up pages show the app icon and link to each other", async ({
+  page,
+}) => {
+  await page.goto("/sign-in");
+  const main = page.locator("main");
+  await expect(main.locator('img[src*="/assets/images/app-icon.svg"]')).toBeVisible();
+  await expect(main.getByText("Don't have an account?")).toBeVisible();
+  await main.getByRole("link", { name: "Create an account" }).click();
+
+  await page.waitForURL((url) => url.pathname === "/sign-up");
+  await expect(main.locator('img[src*="/assets/images/app-icon.svg"]')).toBeVisible();
+  await expect(main.getByText("Already have an account?")).toBeVisible();
+  await main.getByRole("link", { name: "Sign in", exact: true }).click();
+
+  await page.waitForURL((url) => url.pathname === "/sign-in");
+});

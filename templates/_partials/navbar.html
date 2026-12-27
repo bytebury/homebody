@@ -5,9 +5,9 @@
       <img
         src="{{ shared.asset("/assets/images/app-icon.png") }}"
         alt=""
-        width="28"
-        height="28"
-        class="pixel-art h-7 w-7 shrink-0"
+        width="30"
+        height="30"
+        class="pixel-art h-7.5 w-7.5 shrink-0"
       />
       <span>{{ shared.app_name() }}</span>
     </a>
@@ -26,16 +26,39 @@
           {% endif %}
 
           <details class="menu account-menu relative ml-1.5">
-            <summary class="flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-full border border-slate-700 bg-slate-900 p-0.5 transition hover:border-slate-500 [&::-webkit-details-marker]:hidden" aria-label="Account menu">
-              <img src="{{ user.image_url }}" alt="" width="28" height="28" class="h-full w-full rounded-full bg-slate-800 object-cover" referrerpolicy="no-referrer" />
+            <summary class="flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-full border-2 border-stone-900 bg-white p-0.5 transition hover:opacity-90 [&::-webkit-details-marker]:hidden" aria-label="Account menu">
+              <img src="{{ user.image_url }}" alt="" width="28" height="28" class="h-full w-full rounded-full bg-stone-100 object-cover" referrerpolicy="no-referrer" />
             </summary>
             <div class="menu-items absolute right-0 top-full z-50 mt-2 flex w-60 flex-col gap-0.5 p-2">
-              <div class="border-b border-slate-800 px-2.5 pb-2 text-xs">
-                <div class="truncate font-medium text-slate-100">{{ user.full_name }}</div>
-                <div class="truncate text-slate-400">{{ user.email }}</div>
+              <div class="border-b border-stone-200 px-2.5 pb-2 text-xs">
+                <div class="truncate font-semibold text-stone-900">{{ user.full_name }}</div>
+                <div class="truncate text-stone-500">{{ user.email }}</div>
               </div>
 
-              <div class="flex flex-col gap-0.5 border-b border-slate-800 py-1 md:hidden">
+              {% if shared.is_local_dev() %}
+                <div data-menu-keep-open class="space-y-1.5 border-b border-stone-200 px-2 py-2">
+                  <div class="flex items-center justify-between gap-2 px-0.5">
+                    <span class="font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-700">Local Dev Tier</span>
+                    <span class="font-mono text-[10px] text-stone-500">{{ user.plan_label() }}</span>
+                  </div>
+                  <div class="grid grid-cols-3 gap-1">
+                    <form hx-post="/auth/dev/tier" hx-swap="none" hx-disabled-elt="find button">
+                      <input type="hidden" name="role" value="free" />
+                      <button type="submit" class="nav-tier-pill w-full {% if user.is_free() %}is-active{% endif %}">Free</button>
+                    </form>
+                    <form hx-post="/auth/dev/tier" hx-swap="none" hx-disabled-elt="find button">
+                      <input type="hidden" name="role" value="professional" />
+                      <button type="submit" class="nav-tier-pill w-full {% if user.is_pro() %}is-active{% endif %}">Pro</button>
+                    </form>
+                    <form hx-post="/auth/dev/tier" hx-swap="none" hx-disabled-elt="find button">
+                      <input type="hidden" name="role" value="admin" />
+                      <button type="submit" class="nav-tier-pill w-full {% if user.is_admin() %}is-active{% endif %}">Admin</button>
+                    </form>
+                  </div>
+                </div>
+              {% endif %}
+
+              <div class="flex flex-col gap-0.5 border-b border-stone-200 py-1 md:hidden">
                 <a href="/projects" class="navbar-link flex items-center gap-2">Projects</a>
                 <a href="/plugins" class="navbar-link flex items-center gap-2">Plugins</a>
                 <a href="/providers" class="navbar-link flex items-center gap-2">Providers</a>
@@ -43,13 +66,13 @@
               </div>
 
               {% if user.is_admin() %}
-                <div class="px-2.5 pt-2 text-[11px] font-medium text-slate-500">Admin</div>
+                <div class="px-2.5 pt-2 font-mono text-[10px] font-semibold uppercase tracking-wider text-stone-500">Admin</div>
                 <a href="/users" class="navbar-link flex items-center gap-2">Users</a>
                 <a href="/admin/monitoring" class="navbar-link flex items-center gap-2">Monitoring</a>
                 <a href="/admin/feature-toggles" class="navbar-link flex items-center gap-2">Feature toggles</a>
                 <a href="/countries" class="navbar-link flex items-center gap-2">Countries</a>
                 <a href="/announcements" class="navbar-link flex items-center gap-2">Announcements</a>
-                <div class="my-1 border-t border-slate-800"></div>
+                <div class="my-1 border-t border-stone-200"></div>
               {% endif %}
 
               <a href="/settings" class="navbar-link flex items-center gap-2">Settings</a>
@@ -61,8 +84,7 @@
         {% when None %}
           <a href="/plugins" class="navbar-link hidden sm:inline-block">Plugins</a>
           <a href="/releases" class="navbar-link hidden sm:inline-block">Releases</a>
-          <a href="/sign-in" class="navbar-link ml-1">Sign in</a>
-          <a href="/sign-up" class="btn-primary ml-1">Get started</a>
+          <a href="/sign-in" class="btn-ink ml-2">Sign in</a>
       {% endmatch %}
     </div>
   </div>

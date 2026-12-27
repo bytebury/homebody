@@ -1,6 +1,6 @@
 <div class="space-y-5">
-  <div class="flex items-center justify-between gap-4 border-b border-indigo-900/80 pb-3">
-    <h2 class="text-base font-semibold text-slate-100">Add Service to {{ project.name }}</h2>
+  <div class="flex items-center justify-between gap-4 border-b border-stone-200 pb-3">
+    <h2 class="text-base font-bold text-stone-900">Add Service to {{ project.name }}</h2>
     <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
   </div>
 
@@ -61,7 +61,7 @@
 
     <label class="block">
       <span class="label">Environment Variables (KEY=VALUE per line, encrypted at rest)</span>
-      <textarea name="env_vars" rows="3" placeholder="RUST_LOG=info&#10;PORT=8080" class="input mt-1.5 font-mono-dev"></textarea>
+      <textarea name="env_vars" rows="3" placeholder="RUST_LOG=info&#10;PORT=8080" class="input mt-1.5 font-mono-dev text-xs"></textarea>
     </label>
 
     <div class="flex justify-end gap-2 pt-2">

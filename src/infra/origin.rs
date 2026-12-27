@@ -31,6 +31,15 @@ pub fn current_request_origin() -> Option<String> {
     REQUEST_ORIGIN.try_with(Clone::clone).ok().flatten()
 }
 
+/// Whether the current HTTP request's inferred origin targets a local loopback
+/// hostname (`localhost`, `127.0.0.1`, or `[::1]`).
+pub fn is_current_request_local() -> bool {
+    current_request_origin()
+        .as_deref()
+        .and_then(|origin| origin.split("://").nth(1))
+        .is_some_and(is_local_host)
+}
+
 /// Explicit site origin from `PUBLIC_SITE_URL` or `APP_ORIGIN`, if configured.
 pub fn configured() -> Option<String> {
     for key in ["PUBLIC_SITE_URL", "APP_ORIGIN"] {
@@ -214,5 +223,31 @@ mod tests {
             let h = headers(&[("host", bad)]);
             assert_eq!(from_headers(&h), None, "should reject {bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn reports_whether_the_scoped_request_origin_is_local() {
+        assert!(!is_current_request_local());
+        assert!(
+            REQUEST_ORIGIN
+                .scope(Some("http://localhost:8080".to_string()), async {
+                    is_current_request_local()
+                })
+                .await
+        );
+        assert!(
+            REQUEST_ORIGIN
+                .scope(Some("http://127.0.0.1:8090".to_string()), async {
+                    is_current_request_local()
+                })
+                .await
+        );
+        assert!(
+            !REQUEST_ORIGIN
+                .scope(Some("https://app.example.com".to_string()), async {
+                    is_current_request_local()
+                })
+                .await
+        );
     }
 }

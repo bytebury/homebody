@@ -3,6 +3,8 @@ use crate::domain::user::{CreateUser, SignUp, SignUpForm, User};
 use crate::domain::value_objects::email::Email;
 use crate::infra::api::SharedContext;
 use crate::infra::api::auth_test;
+#[cfg(debug_assertions)]
+use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::real_ip::RealIp;
 use crate::infra::auth::google;
@@ -136,6 +138,12 @@ struct DevSignInForm {
     role: String,
 }
 
+#[cfg(debug_assertions)]
+#[derive(Debug, Deserialize)]
+struct DevSwitchTierForm {
+    role: String,
+}
+
 pub fn routes() -> Router<SharedState> {
     // Each of these sends an email or checks a code, so they're limited per
     // IP. Not while the test-auth shim is on: the Playwright suite sends
@@ -156,7 +164,9 @@ pub fn routes() -> Router<SharedState> {
         .route("/auth", delete(sign_out));
 
     #[cfg(debug_assertions)]
-    let router = router.route("/auth/dev", post(dev_sign_in));
+    let router = router
+        .route("/auth/dev", post(dev_sign_in))
+        .route("/auth/dev/tier", post(dev_switch_tier));
 
     router
 }
@@ -275,6 +285,55 @@ async fn dev_sign_in(
     info!(user_id = user.id, role = %role, "local dev sign-in");
 
     Ok((cookies.add(auth_cookie(&user)?), redirect!("/", &headers)))
+}
+
+/// Switches the signed-in user's tier in-place: debug builds on loopback only.
+/// Never compiled into release builds.
+#[cfg(debug_assertions)]
+async fn dev_switch_tier(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Form(form): Form<DevSwitchTierForm>,
+) -> Result<impl IntoResponse> {
+    use crate::domain::user::Role;
+
+    if !is_local_dev_sign_in_allowed(&headers, peer) {
+        return Err(AppError::Forbidden(
+            "Local dev tier switcher is only available on localhost in debug builds.".to_string(),
+        ));
+    }
+
+    let role = match form.role.trim().to_ascii_lowercase().as_str() {
+        "free" => Role::Free,
+        "professional" | "pro" => Role::Professional,
+        "admin" => Role::Admin,
+        _ => return Err(AppError::BadRequest("Invalid tier.".to_string())),
+    };
+
+    let db = state.db.as_ref();
+    User::set_role(db, user.id, &role).await?;
+    let updated = User::find_by_id(db, user.id).await?;
+    info!(user_id = updated.id, role = %updated.role, "local dev tier switched");
+
+    let dest = referer_local_path(&headers).unwrap_or_else(|| "/".to_string());
+    Ok((
+        cookies.add(auth_cookie(&updated)?),
+        redirect!(&dest, &headers),
+    ))
+}
+
+#[cfg(debug_assertions)]
+fn referer_local_path(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(axum::http::header::REFERER)?.to_str().ok()?;
+    let parsed = url::Url::parse(raw).ok()?;
+    let path = match parsed.query() {
+        Some(query) => format!("{}?{}", parsed.path(), query),
+        None => parsed.path().to_string(),
+    };
+    is_local_path(&path).then_some(path)
 }
 
 /// Creates an unverified account and emails it a code. Entering the code on
@@ -680,5 +739,27 @@ mod tests {
 
         let proxied_remote = headers(&[("host", "localhost:8080"), ("x-real-ip", "203.0.113.10")]);
         assert!(!is_local_dev_sign_in_allowed(&proxied_remote, loopback));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn referer_local_path_preserves_path_and_query_safely() {
+        use super::referer_local_path;
+
+        assert_eq!(
+            referer_local_path(&headers(&[(
+                "referer",
+                "http://localhost:8080/settings?tab=profile"
+            )])),
+            Some("/settings?tab=profile".to_string())
+        );
+        assert_eq!(
+            referer_local_path(&headers(&[("referer", "http://localhost:8080/blogs")])),
+            Some("/blogs".to_string())
+        );
+        assert_eq!(
+            referer_local_path(&headers(&[("referer", "not-a-url")])),
+            None
+        );
     }
 }

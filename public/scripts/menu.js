@@ -1,6 +1,10 @@
 document.addEventListener("click", function (event) {
     document.querySelectorAll("details.menu[open]").forEach(function (menu) {
-        if (!menu.contains(event.target) || event.target.closest(".menu-items")) {
+        if (
+            !menu.contains(event.target) ||
+            (event.target.closest(".menu-items") &&
+                !event.target.closest("[data-menu-keep-open]"))
+        ) {
             menu.open = false;
         }
     });

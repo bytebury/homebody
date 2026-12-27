@@ -5,12 +5,12 @@
 <div class="space-y-6">
   <div class="page-header">
     <div>
-      <div class="flex items-center gap-2 text-xs text-indigo-300/80">
-        <a href="/plugins" class="hover:text-amber-300">Plugin Hub</a>
+      <div class="flex items-center gap-2 font-mono text-xs text-stone-500">
+        <a href="/plugins" class="hover:text-stone-900">Plugin Hub</a>
         <span>/</span>
         <span>{{ plugin.slug }}</span>
       </div>
-      <div class="mt-1 flex flex-wrap items-center gap-3">
+      <div class="mt-1 flex flex-wrap items-center gap-2.5">
         <h1 class="page-title">{{ plugin.name }}</h1>
         {% if plugin.is_official %}
           <span class="badge-indigo">OFFICIAL</span>
@@ -41,24 +41,23 @@
   </div>
 
   <div class="grid gap-6 lg:grid-cols-12">
-    {# Left: Blueprint, Exports, Config & Hooks #}
     <div class="space-y-6 lg:col-span-8">
       <div class="card card-body space-y-4">
-        <p class="text-sm leading-relaxed text-indigo-100">{{ plugin.description }}</p>
+        <p class="text-sm leading-relaxed text-stone-700">{{ plugin.description }}</p>
 
         {% if let Some(rt) = manifest.runtime %}
           <div class="terminal-box grid gap-3 p-4 text-xs sm:grid-cols-3">
             <div>
-              <div class="text-[10px] uppercase text-indigo-400">Container Image</div>
+              <div class="text-[10px] uppercase text-stone-400">Container Image</div>
               <div class="mt-1 font-bold text-emerald-300">{{ rt.image }}</div>
             </div>
             <div>
-              <div class="text-[10px] uppercase text-indigo-400">Internal Port</div>
+              <div class="text-[10px] uppercase text-stone-400">Internal Port</div>
               <div class="mt-1 font-bold text-amber-300">{{ rt.internal_port }}</div>
             </div>
             <div>
-              <div class="text-[10px] uppercase text-indigo-400">Volumes</div>
-              <div class="mt-1 text-indigo-200">
+              <div class="text-[10px] uppercase text-stone-400">Volumes</div>
+              <div class="mt-1 text-stone-200">
                 {% if rt.volumes.is_empty() %}stateless{% else %}{{ rt.volumes.len() }} mounted{% endif %}
               </div>
             </div>
@@ -74,11 +73,11 @@
           </div>
           <div class="card-body space-y-3">
             {% for exp in manifest.exports %}
-              <div class="terminal-box px-3 py-2.5 text-xs">
+              <div class="terminal-box px-3.5 py-2.5 text-xs">
                 <div class="font-bold text-amber-300">{{ exp.key }}</div>
-                <div class="mt-0.5 break-all text-indigo-200">{{ exp.template }}</div>
+                <div class="mt-0.5 break-all text-stone-200">{{ exp.template }}</div>
                 {% if !exp.description.is_empty() %}
-                  <div class="mt-1 text-[11px] text-indigo-400">{{ exp.description }}</div>
+                  <div class="mt-1 text-[11px] text-stone-400">{{ exp.description }}</div>
                 {% endif %}
               </div>
             {% endfor %}
@@ -94,12 +93,12 @@
           </div>
           <div class="card-body space-y-2.5">
             {% for hook in manifest.hooks %}
-              <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-950/50 px-3 py-2 text-xs">
+              <div class="flex flex-wrap items-center justify-between gap-2 rounded border border-stone-300 bg-[#f5f0e6] px-3 py-2 text-xs">
                 <div class="flex items-center gap-2">
                   <span class="badge-warning">{{ hook.event }}</span>
                   <span class="badge-info">{{ hook.runtime }}</span>
                 </div>
-                <code class="text-[11px] text-emerald-300">{{ hook.target }}</code>
+                <code class="text-[11px] text-stone-800">{{ hook.target }}</code>
               </div>
             {% endfor %}
           </div>
@@ -117,7 +116,6 @@
       </div>
     </div>
 
-    {# Right: 1-Click Install Panel #}
     <div class="space-y-6 lg:col-span-4">
       <div class="card">
         <div class="card-header">
@@ -127,12 +125,12 @@
           {% match shared.user %}
             {% when Some with (_user) %}
               {% if projects.is_empty() %}
-                <p class="text-xs leading-relaxed text-indigo-200/85">
+                <p class="text-xs leading-relaxed text-stone-600">
                   Create a project first, then drop <strong>{{ plugin.name }}</strong> onto its canvas in one click.
                 </p>
                 <a href="/projects" class="btn-primary w-full">Go to Projects</a>
               {% else if !plugin.enabled %}
-                <p class="text-xs text-rose-300">This plugin is currently disabled.</p>
+                <p class="text-xs text-rose-700">This plugin is currently disabled.</p>
               {% else %}
                 <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="space-y-4">
                   <label class="block">
@@ -153,7 +151,7 @@
                 </form>
               {% endif %}
             {% when None %}
-              <p class="text-xs leading-relaxed text-indigo-200/85">
+              <p class="text-xs leading-relaxed text-stone-600">
                 Sign in to install <strong>{{ plugin.name }}</strong> onto your self-hosted, AWS, or GCP project canvas.
               </p>
               <a href="/sign-in" class="btn-primary w-full">Sign in to Install</a>
@@ -168,14 +166,14 @@
           </div>
           <div class="card-body space-y-2.5 text-xs">
             {% for field in manifest.config %}
-              <div class="border-b border-indigo-900/60 pb-2 last:border-b-0 last:pb-0">
+              <div class="border-b border-stone-200 pb-2 last:border-b-0 last:pb-0">
                 <div class="flex items-center justify-between gap-2">
-                  <span class="font-bold text-indigo-100">{{ field.label }}</span>
+                  <span class="font-semibold text-stone-900">{{ field.label }}</span>
                   <span class="badge-neutral text-[10px]">{{ field.field_type }}</span>
                 </div>
-                <div class="mt-0.5 text-[11px] text-amber-300">{{ field.key }}</div>
+                <div class="mt-0.5 font-mono text-[11px] text-rose-700">{{ field.key }}</div>
                 {% if !field.description.is_empty() %}
-                  <p class="mt-0.5 text-[11px] text-indigo-300/80">{{ field.description }}</p>
+                  <p class="mt-0.5 text-[11px] text-stone-600">{{ field.description }}</p>
                 {% endif %}
               </div>
             {% endfor %}

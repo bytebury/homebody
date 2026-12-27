@@ -82,3 +82,22 @@ test("users rename themselves from the settings page", async ({
   await expect(accountMenu(page)).toContainText("Grace Hopper");
 });
 
+test("localhost debug builds offer a tier switcher inside the account menu", async ({
+  page,
+  request,
+}, testInfo) => {
+  const email = testEmail(testInfo, "dev-tier");
+  await signInAs(request, page.context(), email, "free");
+  await page.goto("/settings");
+
+  const menu = await openAccountMenu(page);
+  await expect(menu.getByText("Local Dev Tier")).toBeVisible();
+  await menu.getByRole("button", { name: "Admin", exact: true }).click();
+  await expect(page.locator(".plan-name")).toHaveText("Admin");
+
+  const adminMenu = await openAccountMenu(page);
+  await expect(adminMenu.getByRole("link", { name: "Monitoring", exact: true })).toBeVisible();
+  await adminMenu.getByRole("button", { name: "Pro", exact: true }).click();
+  await expect(page.locator(".plan-name")).toHaveText("Professional");
+});
+
