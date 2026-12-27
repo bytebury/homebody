@@ -1,23 +1,18 @@
+{% import "_macros/mascot.html" as mascot %}
 <footer class="footer">
   <div class="footer-inner">
     <div class="footer-brand sm:col-span-2">
       <div class="footer-brand-name">
-        <img
-          src="{{ shared.asset("/assets/images/app-icon.png") }}"
-          alt=""
-          width="24"
-          height="24"
-          class="pixel-art h-6 w-6"
-        />
-        <span>{{ shared.app_name() }}</span>
+        {% call mascot::server_buddy("h-5 w-5") %}{% endcall %}
+        <span>homebody</span>
       </div>
       <p class="footer-tagline">
-        Run-it-yourself cloud orchestrator. Host totally in-house on Docker, or plug into AWS and GCP with first-class community plugins.
+        Run-it-yourself cloud orchestrator for Docker, AWS, and GCP with first-class community plugins.
       </p>
     </div>
 
     <nav class="footer-col" aria-labelledby="footer_product">
-      <h2 class="footer-heading" id="footer_product">Product</h2>
+      <h2 class="footer-heading" id="footer_product">Orchestrator</h2>
       <a href="/projects" class="footer-link">Projects</a>
       <a href="/plugins" class="footer-link">Plugins</a>
       <a href="/providers" class="footer-link">Providers</a>
@@ -34,7 +29,7 @@
   <div class="footer-bottom">
     <div class="mx-auto flex max-w-5xl flex-col items-center justify-between gap-2 px-6 sm:flex-row">
       <span>&copy; {{ shared.current_year }} {{ shared.app_name() }}</span>
-      <span>self-hosted &middot; aws &middot; gcp &middot; plugins</span>
+      <span>[self-hosted · aws · gcp · plugins]</span>
     </div>
   </div>
 </footer>

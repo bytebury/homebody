@@ -74,9 +74,9 @@ impl WebAppConfig {
             name: env_non_empty("WEB_APP_NAME").unwrap_or_else(|| app_name.to_string()),
             short_name: env_non_empty("WEB_APP_SHORT_NAME").unwrap_or_else(|| app_name.to_string()),
             theme_color: env_non_empty("WEB_APP_THEME_COLOR")
-                .unwrap_or_else(|| "#f5f0e6".to_string()),
+                .unwrap_or_else(|| "#0a0a0d".to_string()),
             background_color: env_non_empty("WEB_APP_BACKGROUND_COLOR")
-                .unwrap_or_else(|| "#f5f0e6".to_string()),
+                .unwrap_or_else(|| "#0a0a0d".to_string()),
             display,
             service_worker_enabled,
         }

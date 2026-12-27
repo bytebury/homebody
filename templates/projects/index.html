@@ -1,11 +1,12 @@
 {% extends "_layouts/base.html" %}
+{% import "_macros/mascot.html" as mascot %}
 
 {% block content %}
 <div class="space-y-6">
   <div class="page-header">
     <div>
       <h1 class="page-title">Projects</h1>
-      <p class="page-subtitle">Each project gives you isolated environments, a service canvas, and 1-click plugin cartridges.</p>
+      <p class="page-subtitle">Isolated environments, a service canvas, and 1-click backing plugins.</p>
     </div>
     <div class="flex flex-wrap items-center gap-2">
       <a href="/providers" class="btn-secondary">Providers ({{ providers.len() }})</a>
@@ -16,42 +17,36 @@
   </div>
 
   {% if projects.is_empty() %}
-    <div class="pixel-canvas flex flex-col items-center justify-center px-6 py-14 text-center">
-      <img
-        src="{{ shared.asset("/assets/images/homebody-mascot.png") }}"
-        alt="Homebody mascot"
-        width="88"
-        height="88"
-        class="pixel-art h-22 w-22"
-      />
-      <h2 class="font-pixel mt-4 text-base text-stone-900">No projects yet</h2>
-      <p class="mt-2 max-w-md text-sm leading-relaxed text-stone-600">
-        Spin up your first Homebody project to deploy containers, snap in Postgres or Redis plugins, and pick between In-House Docker, AWS, or GCP.
+    <div class="pixel-canvas flex flex-col items-center justify-center px-6 py-16 text-center">
+      {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
+      <h2 class="mt-4 text-base font-medium text-zinc-100">No projects yet</h2>
+      <p class="mt-2 max-w-md text-sm text-zinc-400">
+        Create your first project to deploy containers, attach Postgres or Redis plugins, and pick between In-House Docker, AWS, or GCP.
       </p>
       <button type="button" hx-get="/projects/new" hx-target="#modal" class="btn-primary mt-5">
-        + Create Your First Project
+        + Create Project
       </button>
     </div>
   {% else %}
-    <div class="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
       {% for card in projects %}
         <a href="/projects/{{ card.project.id }}" class="card card-hover flex flex-col justify-between p-5">
           <div>
             <div class="flex items-start justify-between gap-2">
               <div>
-                <h2 class="text-base font-bold text-stone-900">{{ card.project.name }}</h2>
-                <div class="mt-0.5 font-mono text-xs text-stone-500">{{ card.project.slug }}</div>
+                <h2 class="text-sm font-semibold text-zinc-100">{{ card.project.name }}</h2>
+                <div class="mt-0.5 font-mono text-xs text-zinc-500">{{ card.project.slug }}</div>
               </div>
-              <span class="badge-indigo">{{ card.service_count }} SVC</span>
+              <span class="badge-neutral">{{ card.service_count }} svc</span>
             </div>
             {% if !card.project.description.is_empty() %}
-              <p class="mt-3 text-xs leading-relaxed text-stone-600">{{ card.project.description }}</p>
+              <p class="mt-3 text-xs leading-relaxed text-zinc-400">{{ card.project.description }}</p>
             {% else %}
-              <p class="mt-3 text-xs italic text-stone-400">No description yet.</p>
+              <p class="mt-3 text-xs italic text-zinc-600">No description</p>
             {% endif %}
           </div>
 
-          <div class="mt-5 flex items-center justify-between border-t border-stone-200 pt-3 font-mono text-[11px] text-stone-500">
+          <div class="mt-5 flex items-center justify-between border-t border-zinc-800/80 pt-3 font-mono text-[11px] text-zinc-500">
             <span>{{ card.provider_label }}</span>
             <span><time data-utc="{{ card.project.updated_at }}"></time></span>
           </div>

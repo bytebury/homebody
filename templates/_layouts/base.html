@@ -29,8 +29,8 @@
     <meta name="apple-mobile-web-app-title" content="{{ shared.web_app.short_name }}" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <link rel="manifest" href="/site.webmanifest" />
-    <link rel="icon" href="{{ shared.asset("/assets/images/app-icon.png") }}" type="image/png" />
-    <link rel="apple-touch-icon" href="{{ shared.asset("/assets/images/app-icon.png") }}" />
+    <link rel="icon" href="{{ shared.asset("/assets/images/app-icon.svg") }}" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="{{ shared.asset("/assets/images/app-icon.svg") }}" />
     <meta name="csrf-token" content="{{ shared.csrf_token() }}" />
     <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}' />
     <script type="application/ld+json">{{ shared.structured_data_json()|safe }}</script>

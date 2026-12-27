@@ -13,21 +13,21 @@
           sizes="(min-width: 1024px) 976px, calc(100vw - 48px)"
         {% endif %}
         alt=""
-        class="aspect-[5/2] w-full border-b border-stone-900 bg-stone-200 object-cover"
+        class="aspect-[5/2] w-full border-b border-zinc-800 bg-zinc-950 object-cover"
         referrerpolicy="no-referrer"
       />
     {% endif %}
     <div class="card-body">
-      <header class="mb-6 border-b border-stone-200 pb-5">
+      <header class="mb-6 border-b border-zinc-800 pb-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <h1 class="text-2xl font-bold tracking-tight text-stone-900 sm:text-3xl">{{ release.title }}</h1>
+          <h1 class="text-2xl font-semibold tracking-tight text-zinc-100 sm:text-3xl">{{ release.title }}</h1>
           {% if is_admin %}
             <button type="button" hx-get="/releases/{{ release.id }}/edit" hx-target="#modal" class="btn-secondary">Edit Release</button>
             <script src="{{ shared.asset("/assets/scripts/release_editor.js") }}" defer></script>
           {% endif %}
         </div>
-        <p class="mt-2 flex items-center gap-2 font-mono text-xs text-stone-500">
-          <span class="badge-indigo">RELEASE</span>
+        <p class="mt-2 flex items-center gap-2 font-mono text-xs text-zinc-500">
+          <span class="badge-neutral">release</span>
           <time datetime="{{ release.created_at.to_rfc3339() }}">{{ release.display_date() }}</time>
           <span>&middot;</span>
           <span>{{ release.reading_time() }} min read</span>
@@ -41,7 +41,7 @@
   </article>
 
   <p>
-    <a href="/releases" class="btn-link">&larr; All releases</a>
+    <a href="/releases" class="btn-link">&larr; all releases</a>
   </p>
 </div>
 {% endblock %}

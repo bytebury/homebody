@@ -1,12 +1,13 @@
 {% extends "_layouts/base.html" %}
 {% import "_macros/buttons.html" as ui %}
+{% import "_macros/mascot.html" as mascot %}
 
 {% block content %}
 <div class="space-y-6">
   <div class="page-header">
     <div>
-      <div class="flex items-center gap-2 font-mono text-xs text-stone-500">
-        <a href="/projects" class="hover:text-stone-900">Projects</a>
+      <div class="flex items-center gap-2 font-mono text-xs text-zinc-500">
+        <a href="/projects" class="hover:text-zinc-200">projects</a>
         <span>/</span>
         <span>{{ project.slug }}</span>
       </div>
@@ -43,32 +44,26 @@
       </button>
     </div>
 
-    <div class="font-mono text-xs text-stone-600">
-      Network: <code class="rounded bg-stone-200/80 px-1.5 py-0.5 text-stone-900">homebody-{{ project.slug }}-{{ active_env.slug }}</code>
+    <div class="font-mono text-xs text-zinc-500">
+      net: <code class="text-zinc-300">homebody-{{ project.slug }}-{{ active_env.slug }}</code>
     </div>
   </div>
 
   {# Project Architecture Canvas #}
   <section class="pixel-canvas min-h-[24rem] p-5 sm:p-6">
     {% if services.is_empty() %}
-      <div class="flex flex-col items-center justify-center py-12 text-center">
-        <img
-          src="{{ shared.asset("/assets/images/homebody-mascot.png") }}"
-          alt="Homebody mascot"
-          width="80"
-          height="80"
-          class="pixel-art h-20 w-20"
-        />
-        <h2 class="font-pixel mt-4 text-base text-stone-900">Canvas ready for {{ active_env.name }}</h2>
-        <p class="mt-1.5 max-w-md text-sm text-stone-600">
-          Add a container image or Git repository service, or snap in a built-in database/proxy cartridge below.
+      <div class="flex flex-col items-center justify-center py-14 text-center">
+        {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
+        <h2 class="mt-4 text-base font-medium text-zinc-100">Canvas ready for {{ active_env.name }}</h2>
+        <p class="mt-1.5 max-w-md text-sm text-zinc-400">
+          Add a container image or Git repository service, or drop in a built-in plugin below.
         </p>
         <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary mt-5">
           + Add First Service
         </button>
       </div>
     {% else %}
-      <div class="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
+      <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
         {% for svc in services %}
           <article class="service-node">
             <div class="space-y-3">
@@ -76,9 +71,9 @@
                 <div class="min-w-0">
                   <div class="flex items-center gap-2">
                     <span class="led led-{{ svc.status }}" aria-hidden="true"></span>
-                    <h2 class="truncate text-sm font-bold text-stone-900">{{ svc.name }}</h2>
+                    <h2 class="truncate text-sm font-medium text-zinc-100">{{ svc.name }}</h2>
                   </div>
-                  <div class="mt-1 truncate font-mono text-[11px] text-stone-500">
+                  <div class="mt-1 truncate font-mono text-[11px] text-zinc-500">
                     {{ svc.internal_hostname() }}:{{ svc.internal_port }}
                   </div>
                 </div>
@@ -86,17 +81,17 @@
               </div>
 
               <div class="terminal-box px-3 py-2 text-[11px]">
-                <div class="truncate text-stone-100">{{ svc.source_summary() }}</div>
-                <div class="mt-1 flex items-center justify-between text-[10px] text-stone-400">
-                  <span>{{ svc.source_kind }} &middot; {{ svc.env_vars.len() }} env vars</span>
+                <div class="truncate text-zinc-200">{{ svc.source_summary() }}</div>
+                <div class="mt-1 flex items-center justify-between text-[10px] text-zinc-500">
+                  <span>{{ svc.source_kind }} &middot; {{ svc.env_vars.len() }} env</span>
                   {% if !svc.runtime_id.is_empty() %}
-                    <span class="truncate text-emerald-300">{{ svc.runtime_id }}</span>
+                    <span class="truncate text-emerald-400">{{ svc.runtime_id }}</span>
                   {% endif %}
                 </div>
               </div>
             </div>
 
-            <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-stone-200 pt-3">
+            <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
               <div class="flex items-center gap-1.5">
                 {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
                 {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
@@ -108,8 +103,8 @@
               </div>
 
               {% let inspect_url = format!("/projects/{}/services/{}", self.project.id, svc.id) %}
-              <button type="button" hx-get="{{ inspect_url }}" hx-target="#modal" class="btn-ghost py-1 px-2 text-xs">
-                Inspect &amp; Logs &rarr;
+              <button type="button" hx-get="{{ inspect_url }}" hx-target="#modal" class="btn-ghost py-1 px-2 font-mono text-xs">
+                inspect &rarr;
               </button>
             </div>
           </article>
@@ -118,29 +113,29 @@
     {% endif %}
   </section>
 
-  {# Quick-Add Plugin Cartridges #}
+  {# Quick-Add Plugins #}
   <section class="card">
     <div class="card-header">
       <div>
-        <h2 class="card-title">Snap-in Plugin Cartridges</h2>
+        <h2 class="card-title">Quick-add plugins</h2>
         <p class="card-subtitle">Drops a pre-wired service straight into {{ active_env.name }} with generated secrets &amp; exported env vars.</p>
       </div>
-      <a href="/plugins" class="btn-link">All Plugins &rarr;</a>
+      <a href="/plugins" class="btn-link">all plugins &rarr;</a>
     </div>
     <div class="card-body grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {% for plugin in plugins %}
-        <div class="flex items-center justify-between gap-3 rounded border border-stone-300 bg-[#f5f0e6] p-3">
+        <div class="flex items-center justify-between gap-3 rounded-xs border border-zinc-800 bg-zinc-950/60 p-3">
           <div class="min-w-0">
             <div class="flex items-center gap-2">
-              <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-bold text-stone-900 hover:text-rose-700">{{ plugin.name }}</a>
-              <span class="badge-neutral text-[10px]">{{ plugin.category.label() }}</span>
+              <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-medium text-zinc-100 hover:underline">{{ plugin.name }}</a>
+              <span class="badge-neutral text-[10px]">{{ plugin.category.as_str() }}</span>
             </div>
-            <div class="mt-0.5 truncate font-mono text-[11px] text-stone-500">{{ plugin.runtime_image() }}</div>
+            <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">{{ plugin.runtime_image() }}</div>
           </div>
           <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="shrink-0">
             <input type="hidden" name="project_id" value="{{ project.id }}" />
             <input type="hidden" name="environment_id" value="{{ active_env.id }}" />
-            <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">+ Add</button>
+            <button type="submit" class="btn-secondary px-2.5 py-1 font-mono text-xs">+ add</button>
           </form>
         </div>
       {% endfor %}

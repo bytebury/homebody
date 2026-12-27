@@ -3,7 +3,7 @@
   <button type="button" class="btn-secondary" data-insert-image>Insert image</button>
   <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" class="hidden" data-image-picker aria-label="Image to insert" />
   <label class="inline-flex items-center gap-2 text-xs">
-    <span class="text-stone-600">Size</span>
+    <span class="text-zinc-400">Size</span>
     <select class="input mt-0 w-auto" data-image-size>
       <option value="">Original</option>
       {% for width in crate::infra::images::SIZES %}
@@ -13,5 +13,5 @@
   </label>
   <button type="button" class="btn-secondary" data-insert-video>Insert video</button>
   <input type="file" accept="video/mp4,video/webm,video/quicktime" class="hidden" data-video-picker aria-label="Video to insert" />
-  <span class="text-[11px] text-stone-500">Inserts media at cursor.</span>
+  <span class="text-[11px] text-zinc-500">Inserts media at cursor.</span>
 </div>
