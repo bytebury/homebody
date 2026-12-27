@@ -4,9 +4,9 @@
 {% block content %}
 <div class="space-y-16 py-6 sm:py-10">
   {# Centered Obsidian Mono Hero with Animated Server Buddy #}
-  <section class="buddy-hero mx-auto flex max-w-2xl flex-col items-center text-center">
-    <div class="mb-5 flex h-16 w-16 items-center justify-center rounded-sm border border-zinc-800 bg-[#111116]">
-      {% call mascot::server_buddy("h-10 w-10") %}{% endcall %}
+  <section class="mx-auto flex max-w-2xl flex-col items-center text-center">
+    <div class="buddy-stage mb-5 flex h-20 w-20 cursor-pointer items-center justify-center border border-zinc-700 bg-[#111116] shadow-[2px_2px_0_#34d399] transition-colors hover:border-emerald-400">
+      {% call mascot::server_buddy("h-14 w-14") %}{% endcall %}
     </div>
 
     <div class="inline-flex items-center gap-2 rounded-xs border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-[11px] text-zinc-400">

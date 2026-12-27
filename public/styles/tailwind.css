@@ -88,36 +88,147 @@
         image-rendering: crisp-edges;
     }
 
-    /* Animated Server Buddy pixel sprite (blinking eyes + live antenna/LED) */
+    /* Animated Server Buddy pixel sprite (bounce, hop, stepping feet, darting eyes, ping & I/O LEDs) */
     .buddy-svg {
         display: inline-block;
         flex-shrink: 0;
-        transition: transform 0.12s steps(2, end);
+        overflow: visible;
     }
-    a:hover .buddy-svg,
-    .buddy-hero:hover .buddy-svg {
-        transform: translateY(-2px);
+    .buddy-body {
+        animation: buddy-bob 2.8s steps(1, end) infinite;
+    }
+    .buddy-foot-l {
+        animation: buddy-step-l 2.8s steps(1, end) infinite;
+    }
+    .buddy-foot-r {
+        animation: buddy-step-r 2.8s steps(1, end) infinite;
+    }
+    .buddy-shadow {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: buddy-shadow-scale 2.8s steps(1, end) infinite;
+    }
+    .buddy-eyes {
+        animation: buddy-look 4.2s steps(1, end) infinite;
     }
     .buddy-eye {
-        animation: buddy-blink 4.8s steps(1, end) infinite;
+        animation: buddy-blink 3.1s steps(1, end) infinite;
+    }
+    .buddy-smile {
+        animation: buddy-smile-flash 2.8s steps(1, end) infinite;
     }
     .buddy-antenna {
-        animation: buddy-signal 2.4s steps(2, end) infinite;
+        animation: buddy-antenna-wag 1.4s steps(1, end) infinite;
     }
-    .buddy-led {
-        animation: buddy-led-pulse 1.6s steps(2, end) infinite;
+    .buddy-ping-1 {
+        animation: buddy-ping-inner 2.2s steps(1, end) infinite;
+    }
+    .buddy-ping-2 {
+        animation: buddy-ping-outer 2.2s steps(1, end) infinite;
+    }
+    .buddy-led-a {
+        animation: buddy-io-a 0.9s steps(1, end) infinite;
+    }
+    .buddy-led-b {
+        animation: buddy-io-b 1.3s steps(1, end) infinite;
+    }
+
+    /* Excited jump + happy smile on hover */
+    a:hover .buddy-body,
+    .buddy-stage:hover .buddy-body {
+        animation: buddy-excited 0.45s steps(1, end) infinite;
+    }
+    a:hover .buddy-foot-l,
+    a:hover .buddy-foot-r,
+    .buddy-stage:hover .buddy-foot-l,
+    .buddy-stage:hover .buddy-foot-r {
+        animation: buddy-excited 0.45s steps(1, end) infinite;
+    }
+    a:hover .buddy-smile,
+    .buddy-stage:hover .buddy-smile {
+        opacity: 1;
+        animation: none;
+    }
+
+    @keyframes buddy-bob {
+        0%, 100% { transform: translateY(0); }
+        14%, 24% { transform: translateY(-1px); }
+        34%, 44% { transform: translateY(0); }
+        52%, 62% { transform: translateY(-1px); }
+        70%      { transform: translateY(0); }
+        76%, 84% { transform: translateY(-2px); }
+        88%      { transform: translateY(-1px); }
+        92%      { transform: translateY(0); }
+    }
+    @keyframes buddy-step-l {
+        0%, 100% { transform: translateY(0); }
+        14%, 24% { transform: translateY(-1px); }
+        34%, 70% { transform: translateY(0); }
+        76%, 84% { transform: translateY(-2px); }
+        88%      { transform: translateY(-1px); }
+        92%      { transform: translateY(0); }
+    }
+    @keyframes buddy-step-r {
+        0%, 44%  { transform: translateY(0); }
+        52%, 62% { transform: translateY(-1px); }
+        70%      { transform: translateY(0); }
+        76%, 84% { transform: translateY(-2px); }
+        88%      { transform: translateY(-1px); }
+        92%, 100% { transform: translateY(0); }
+    }
+    @keyframes buddy-shadow-scale {
+        0%, 70%, 92%, 100% { transform: scaleX(1); opacity: 0.9; }
+        76%, 84%           { transform: scaleX(0.65); opacity: 0.45; }
+        88%                { transform: scaleX(0.85); opacity: 0.65; }
+    }
+    @keyframes buddy-look {
+        0%, 18%   { transform: translate(0, 0); }
+        20%, 38%  { transform: translate(1px, 0); }
+        40%, 52%  { transform: translate(0, 0); }
+        54%, 72%  { transform: translate(-1px, 0); }
+        74%, 84%  { transform: translate(0, -1px); }
+        86%, 100% { transform: translate(0, 0); }
     }
     @keyframes buddy-blink {
-        0%, 92%, 96%, 100% { opacity: 1; }
-        93%, 95% { opacity: 0; }
+        0%, 44%, 49%, 86%, 91%, 94%, 100% { opacity: 1; }
+        45%, 48%, 87%, 90%, 92%, 93%      { opacity: 0; }
     }
-    @keyframes buddy-signal {
-        0%, 100% { opacity: 1; }
-        50% { opacity: 0.45; }
+    @keyframes buddy-smile-flash {
+        0%, 73%, 91%, 100% { opacity: 0; }
+        75%, 89%           { opacity: 1; }
     }
-    @keyframes buddy-led-pulse {
-        0%, 100% { opacity: 1; }
-        50% { opacity: 0.35; }
+    @keyframes buddy-antenna-wag {
+        0%, 49%  { transform: translateX(0); opacity: 1; }
+        50%, 74% { transform: translateX(-1px); opacity: 0.75; }
+        75%, 100% { transform: translateX(0); opacity: 1; }
+    }
+    @keyframes buddy-ping-inner {
+        0%, 58%, 88%, 100% { opacity: 0; }
+        60%, 76%           { opacity: 1; }
+        78%, 86%           { opacity: 0.35; }
+    }
+    @keyframes buddy-ping-outer {
+        0%, 68%, 94%, 100% { opacity: 0; }
+        70%, 84%           { opacity: 1; }
+        86%, 92%           { opacity: 0.3; }
+    }
+    @keyframes buddy-io-a {
+        0%, 24%   { opacity: 1; }
+        25%, 49%  { opacity: 0.2; }
+        50%, 64%  { opacity: 1; }
+        65%, 79%  { opacity: 0.2; }
+        80%, 100% { opacity: 1; }
+    }
+    @keyframes buddy-io-b {
+        0%, 35%   { opacity: 0.2; }
+        36%, 55%  { opacity: 1; }
+        56%, 72%  { opacity: 0.25; }
+        73%, 90%  { opacity: 1; }
+        91%, 100% { opacity: 0.2; }
+    }
+    @keyframes buddy-excited {
+        0%, 100% { transform: translateY(0); }
+        40%, 65% { transform: translateY(-2px); }
     }
 
     .font-mono-dev {
@@ -248,21 +359,28 @@
 
     /* Local dev tier switcher pills inside the account menu */
     .nav-tier-pill {
-        @apply inline-flex h-7 cursor-pointer items-center justify-center font-mono text-[11px] font-medium transition-colors disabled:opacity-50;
+        @apply inline-flex h-7 cursor-pointer items-center justify-center font-mono text-[11px] font-medium disabled:opacity-50;
         background-color: var(--hb-bg);
         color: var(--hb-text-muted);
-        border: 1px solid var(--hb-border);
-        border-radius: 3px;
+        border: 1px solid var(--hb-border-hi);
+        border-radius: 0;
+        box-shadow: 1px 1px 0 #050507;
+        transition: transform 60ms steps(2, end), box-shadow 60ms steps(2, end), border-color 80ms steps(2, end), color 80ms steps(2, end);
     }
     .nav-tier-pill:hover:not(:disabled) {
-        border-color: var(--hb-border-hi);
+        border-color: #6b6b80;
         color: var(--hb-text);
+    }
+    .nav-tier-pill:active:not(:disabled) {
+        transform: translate(1px, 1px);
+        box-shadow: none;
     }
     .nav-tier-pill.is-active {
         background-color: rgba(52, 211, 153, 0.14);
-        border-color: rgba(52, 211, 153, 0.45);
+        border-color: var(--hb-accent);
         color: #6ee7b7;
         font-weight: 600;
+        box-shadow: 1px 1px 0 #064e3b;
     }
 
     /* Popover menus */
@@ -317,63 +435,110 @@
         background-color: #14141b;
     }
 
-    /* Buttons — crisp monochrome primary + clean hairline secondary */
+    /* Buttons — tactile 1-bit pixel keycaps with crisp 0px corners & 2px stepped press shadow */
     .btn {
-        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-3.5 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50;
-        border: 1px solid var(--hb-border);
-        border-radius: 3px;
+        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-3.5 py-2 font-mono text-xs font-medium tracking-tight disabled:cursor-not-allowed disabled:opacity-50;
+        border: 1px solid var(--hb-border-hi);
+        border-radius: 0;
+        box-shadow: 2px 2px 0 #050507;
+        transition: transform 60ms steps(2, end), box-shadow 60ms steps(2, end), background-color 80ms steps(2, end), border-color 80ms steps(2, end);
     }
+    .btn:active:not(:disabled) {
+        transform: translate(2px, 2px);
+        box-shadow: none;
+    }
+
     .btn-primary {
-        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-4 py-1.5 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50;
+        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-4 py-2 font-mono text-xs font-bold tracking-tight disabled:cursor-not-allowed disabled:opacity-50;
         background-color: #f3f3f6;
         color: #0a0a0d;
         border: 1px solid #f3f3f6;
-        border-radius: 3px;
+        border-radius: 0;
+        box-shadow: inset -2px -2px 0 #c6c6d2, 2px 2px 0 var(--hb-accent);
+        transition: transform 60ms steps(2, end), box-shadow 60ms steps(2, end), background-color 80ms steps(2, end);
     }
     .btn-primary:hover:not(:disabled) {
         background-color: #ffffff;
+        transform: translate(-1px, -1px);
+        box-shadow: inset -2px -2px 0 #d0d0dc, 3px 3px 0 var(--hb-accent);
     }
+    .btn-primary:active:not(:disabled) {
+        transform: translate(2px, 2px);
+        box-shadow: inset 1px 1px 0 #b8b8c6, 0 0 0 var(--hb-accent);
+    }
+
     .btn-mint {
-        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-3.5 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50;
-        background-color: rgba(52, 211, 153, 0.12);
+        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-3.5 py-2 font-mono text-xs font-semibold tracking-tight disabled:cursor-not-allowed disabled:opacity-50;
+        background-color: #0d1f19;
         color: #6ee7b7;
-        border: 1px solid rgba(52, 211, 153, 0.32);
-        border-radius: 3px;
+        border: 1px solid var(--hb-accent);
+        border-radius: 0;
+        box-shadow: inset 1px 1px 0 rgba(52, 211, 153, 0.25), 2px 2px 0 #064e3b;
+        transition: transform 60ms steps(2, end), box-shadow 60ms steps(2, end), background-color 80ms steps(2, end);
     }
     .btn-mint:hover:not(:disabled) {
-        background-color: rgba(52, 211, 153, 0.2);
+        background-color: #112a22;
+        transform: translate(-1px, -1px);
+        box-shadow: inset 1px 1px 0 rgba(52, 211, 153, 0.35), 3px 3px 0 #064e3b;
     }
+    .btn-mint:active:not(:disabled) {
+        transform: translate(2px, 2px);
+        box-shadow: none;
+    }
+
     .btn-secondary {
-        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-3.5 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50;
-        background-color: var(--hb-surface);
+        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-3.5 py-2 font-mono text-xs font-medium tracking-tight disabled:cursor-not-allowed disabled:opacity-50;
+        background-color: #14141b;
         color: var(--hb-text);
-        border: 1px solid var(--hb-border-hi);
-        border-radius: 3px;
+        border: 1px solid #3c3c4e;
+        border-radius: 0;
+        box-shadow: inset 1px 1px 0 #262634, 2px 2px 0 #050507;
+        transition: transform 60ms steps(2, end), box-shadow 60ms steps(2, end), background-color 80ms steps(2, end), border-color 80ms steps(2, end);
     }
     .btn-secondary:hover:not(:disabled) {
-        background-color: var(--hb-surface-2);
-        border-color: #464659;
+        background-color: #1b1b26;
+        border-color: #6b6b82;
+        transform: translate(-1px, -1px);
+        box-shadow: inset 1px 1px 0 #323244, 3px 3px 0 #050507;
     }
+    .btn-secondary:active:not(:disabled) {
+        transform: translate(2px, 2px);
+        box-shadow: inset 1px 1px 0 #0a0a0d, 0 0 0 #050507;
+    }
+
     .btn-ghost {
-        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-2.5 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50;
+        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-2.5 py-1.5 font-mono text-xs font-medium tracking-tight disabled:cursor-not-allowed disabled:opacity-50;
         background-color: transparent;
         color: var(--hb-text-muted);
-        border-radius: 3px;
+        border: 1px solid transparent;
+        border-radius: 0;
+        transition: background-color 80ms steps(2, end), border-color 80ms steps(2, end), color 80ms steps(2, end);
     }
     .btn-ghost:hover:not(:disabled) {
         background-color: var(--hb-surface-2);
+        border-color: var(--hb-border-hi);
         color: var(--hb-text);
     }
+
     .btn-danger {
-        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-3.5 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50;
-        background-color: rgba(244, 63, 94, 0.12);
+        @apply inline-flex cursor-pointer items-center justify-center gap-2 px-3.5 py-2 font-mono text-xs font-semibold tracking-tight disabled:cursor-not-allowed disabled:opacity-50;
+        background-color: #1f0e13;
         color: #fda4af;
-        border: 1px solid rgba(244, 63, 94, 0.35);
-        border-radius: 3px;
+        border: 1px solid #f43f5e;
+        border-radius: 0;
+        box-shadow: inset 1px 1px 0 rgba(244, 63, 94, 0.22), 2px 2px 0 #4c0519;
+        transition: transform 60ms steps(2, end), box-shadow 60ms steps(2, end), background-color 80ms steps(2, end);
     }
     .btn-danger:hover:not(:disabled) {
-        background-color: rgba(244, 63, 94, 0.2);
+        background-color: #2b121a;
+        transform: translate(-1px, -1px);
+        box-shadow: inset 1px 1px 0 rgba(244, 63, 94, 0.3), 3px 3px 0 #4c0519;
     }
+    .btn-danger:active:not(:disabled) {
+        transform: translate(2px, 2px);
+        box-shadow: none;
+    }
+
     .btn-link {
         @apply font-mono text-xs font-medium hover:underline;
         color: var(--hb-text);
@@ -713,21 +878,28 @@
 
     /* Filter chips */
     .filter-chip {
-        @apply inline-flex cursor-pointer select-none items-center px-3 py-1 font-mono text-xs font-medium transition-colors;
+        @apply inline-flex cursor-pointer select-none items-center px-3 py-1 font-mono text-xs font-medium;
         background-color: var(--hb-surface);
         color: var(--hb-text-muted);
-        border: 1px solid var(--hb-border);
-        border-radius: 3px;
+        border: 1px solid var(--hb-border-hi);
+        border-radius: 0;
+        box-shadow: 2px 2px 0 #050507;
+        transition: transform 60ms steps(2, end), box-shadow 60ms steps(2, end), border-color 80ms steps(2, end), color 80ms steps(2, end);
     }
     .filter-chip:hover {
-        border-color: var(--hb-border-hi);
+        border-color: #6b6b82;
         color: var(--hb-text);
+    }
+    .filter-chip:active {
+        transform: translate(1px, 1px);
+        box-shadow: none;
     }
     .filter-chip:has(input:checked),
     .filter-chip-active {
         background-color: var(--hb-text);
         border-color: var(--hb-text);
         color: var(--hb-bg);
+        box-shadow: 2px 2px 0 var(--hb-accent);
     }
 
     /* Admin user activity strip */
