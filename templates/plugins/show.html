@@ -1,26 +1,32 @@
 {% extends "_layouts/base.html" %}
 {% import "_macros/buttons.html" as ui %}
+{% import "_macros/logos.html" as logos %}
 
 {% block content %}
 <div class="space-y-6">
   <div class="page-header">
-    <div>
-      <div class="flex items-center gap-2 font-mono text-xs text-zinc-500">
-        <a href="/plugins" class="hover:text-zinc-200">plugins</a>
-        <span>/</span>
-        <span>{{ plugin.slug }}</span>
+    <div class="flex items-start gap-4">
+      <div class="mt-1 flex h-12 w-12 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+        {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-8 w-8") %}{% endcall %}
       </div>
-      <div class="mt-1 flex flex-wrap items-center gap-2.5">
-        <h1 class="page-title">{{ plugin.name }}</h1>
-        {% if plugin.is_official %}
-          <span class="badge-success">official</span>
-        {% else %}
-          <span class="badge-neutral">community</span>
-        {% endif %}
-        <span class="badge-neutral">v{{ plugin.version }}</span>
-        <span class="badge-neutral">{{ plugin.category.as_str() }}</span>
+      <div>
+        <div class="flex items-center gap-2 font-mono text-xs text-zinc-500">
+          <a href="/plugins" class="hover:text-zinc-200">plugins</a>
+          <span>/</span>
+          <span>{{ plugin.slug }}</span>
+        </div>
+        <div class="mt-1 flex flex-wrap items-center gap-2.5">
+          <h1 class="page-title">{{ plugin.name }}</h1>
+          {% if plugin.is_official %}
+            <span class="badge-success">official</span>
+          {% else %}
+            <span class="badge-neutral">community</span>
+          {% endif %}
+          <span class="badge-neutral">v{{ plugin.version }}</span>
+          <span class="badge-neutral">{{ plugin.category.as_str() }}</span>
+        </div>
+        <p class="page-subtitle">by {{ plugin.author }} &middot; {{ plugin.install_count }} installs</p>
       </div>
-      <p class="page-subtitle">by {{ plugin.author }} &middot; {{ plugin.install_count }} installs</p>
     </div>
 
     {% if can_manage %}

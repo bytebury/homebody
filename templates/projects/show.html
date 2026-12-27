@@ -1,5 +1,6 @@
 {% extends "_layouts/base.html" %}
 {% import "_macros/buttons.html" as ui %}
+{% import "_macros/logos.html" as logos %}
 {% import "_macros/mascot.html" as mascot %}
 
 {% block content %}
@@ -125,12 +126,17 @@
     <div class="card-body grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {% for plugin in plugins %}
         <div class="flex items-center justify-between gap-3 rounded-xs border border-zinc-800 bg-zinc-950/60 p-3">
-          <div class="min-w-0">
-            <div class="flex items-center gap-2">
-              <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-medium text-zinc-100 hover:underline">{{ plugin.name }}</a>
-              <span class="badge-neutral text-[10px]">{{ plugin.category.as_str() }}</span>
+          <div class="flex min-w-0 items-center gap-2.5">
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+              {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-5 w-5") %}{% endcall %}
             </div>
-            <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">{{ plugin.runtime_image() }}</div>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-medium text-zinc-100 hover:underline">{{ plugin.name }}</a>
+                <span class="badge-neutral shrink-0 text-[10px]">{{ plugin.category.as_str() }}</span>
+              </div>
+              <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">{{ plugin.runtime_image() }}</div>
+            </div>
           </div>
           <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="shrink-0">
             <input type="hidden" name="project_id" value="{{ project.id }}" />

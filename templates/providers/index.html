@@ -1,5 +1,7 @@
 {% extends "_layouts/base.html" %}
 {% import "_macros/buttons.html" as ui %}
+{% import "_macros/logos.html" as logos %}
+{% import "_macros/mascot.html" as mascot %}
 
 {% block content %}
 <div class="space-y-6">
@@ -8,56 +10,175 @@
       <h1 class="page-title">Compute Providers</h1>
       <p class="page-subtitle">Run completely in-house on Docker Engine, or attach AWS and GCP targets behind Homebody's unified driver trait.</p>
     </div>
-    <button type="button" hx-get="/providers/new" hx-target="#modal" class="btn-primary">
-      + Connect Provider
-    </button>
+    {% match shared.user %}
+      {% when Some with (_user) %}
+        <button type="button" hx-get="/providers/new" hx-target="#modal" class="btn-primary">
+          + Connect Provider
+        </button>
+      {% when None %}
+        <a href="/sign-in" class="btn-primary">Sign in to connect</a>
+    {% endmatch %}
   </div>
 
-  <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-    {% for provider in providers %}
-      <article class="card flex flex-col justify-between p-5">
-        <div class="space-y-3">
-          <div class="flex items-start justify-between gap-2">
-            <div>
-              <div class="flex items-center gap-2">
-                <span class="led led-{{ provider.status }}" aria-hidden="true"></span>
-                <h2 class="text-sm font-medium text-zinc-100">{{ provider.name }}</h2>
+  {% match shared.user %}
+    {% when Some with (_user) %}
+      <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+        {% for provider in providers %}
+          <article class="card flex flex-col justify-between p-5">
+            <div class="space-y-3">
+              <div class="flex items-start justify-between gap-2">
+                <div class="flex min-w-0 items-center gap-3">
+                  <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                    {% call logos::provider_logo(provider.kind.as_str(), "h-6 w-6") %}{% endcall %}
+                  </div>
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="led led-{{ provider.status }}" aria-hidden="true"></span>
+                      <h2 class="truncate text-sm font-medium text-zinc-100">{{ provider.name }}</h2>
+                    </div>
+                    <div class="mt-0.5 font-mono text-[11px] text-zinc-500">{{ provider.kind.label() }}</div>
+                  </div>
+                </div>
+                <span class="{{ provider.status.badge_class() }} shrink-0">{{ provider.status }}</span>
               </div>
-              <div class="mt-1 font-mono text-[11px] text-zinc-500">{{ provider.kind.label() }}</div>
-            </div>
-            <span class="{{ provider.status.badge_class() }}">{{ provider.status }}</span>
-          </div>
 
-          <div class="terminal-box space-y-1 px-3 py-2.5 text-[11px]">
-            <div><span class="text-zinc-500">region:</span> {{ provider.region }}</div>
-            <div class="truncate">
-              <span class="text-zinc-500">endpoint:</span>
-              {% if provider.endpoint.is_empty() %}default{% else %}{{ provider.endpoint }}{% endif %}
-            </div>
-            <div>
-              <span class="text-zinc-500">credentials:</span>
-              {% if provider.has_credentials() %}
-                <span class="text-emerald-400">AES-256-GCM encrypted</span>
-              {% else %}
-                <span class="text-zinc-400">host socket / ambient</span>
+              <div class="terminal-box space-y-1 px-3 py-2.5 text-[11px]">
+                <div><span class="text-zinc-500">region:</span> {{ provider.region }}</div>
+                <div class="truncate">
+                  <span class="text-zinc-500">endpoint:</span>
+                  {% if provider.endpoint.is_empty() %}default{% else %}{{ provider.endpoint }}{% endif %}
+                </div>
+                <div>
+                  <span class="text-zinc-500">credentials:</span>
+                  {% if provider.has_credentials() %}
+                    <span class="text-emerald-400">AES-256-GCM encrypted</span>
+                  {% else %}
+                    <span class="text-zinc-400">host socket / ambient</span>
+                  {% endif %}
+                </div>
+              </div>
+
+              {% if !provider.status_message.is_empty() %}
+                <p class="text-xs leading-relaxed text-zinc-400">{{ provider.status_message }}</p>
               {% endif %}
             </div>
+
+            <div class="mt-5 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
+              {% let check_url = format!("/providers/{}/check", provider.id) %}
+              {% call ui::spinner_button("post", check_url.as_str(), "Test Connection", "btn-secondary px-2.5 py-1 text-xs") %}{% endcall %}
+
+              {% let delete_url = format!("/providers/{}", provider.id) %}
+              {% call ui::spinner_button("delete", delete_url.as_str(), "Remove", "btn-danger px-2.5 py-1 text-xs", "Remove this compute provider?") %}{% endcall %}
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+    {% when None %}
+      <div class="grid gap-4 md:grid-cols-3">
+        <article class="card flex flex-col justify-between p-5">
+          <div class="space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-3">
+                <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                  {% call logos::provider_logo("self_hosted", "h-6 w-6") %}{% endcall %}
+                </div>
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="led led-running" aria-hidden="true"></span>
+                    <h2 class="text-sm font-medium text-zinc-100">In-House Docker</h2>
+                  </div>
+                  <div class="mt-0.5 font-mono text-[11px] text-zinc-500">self_hosted</div>
+                </div>
+              </div>
+              <span class="badge-success shrink-0">default</span>
+            </div>
+
+            <div class="terminal-box space-y-1 px-3 py-2.5 text-[11px]">
+              <div><span class="text-zinc-500">runtime:</span> Docker Engine / OCI</div>
+              <div><span class="text-zinc-500">network:</span> homebody-net bridge</div>
+              <div><span class="text-zinc-500">auth:</span> host socket / SSH</div>
+            </div>
+
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Run your entire stack on a single VPS, homelab server, or bare-metal machine with zero cloud lock-in and automatic local networking.
+            </p>
           </div>
+        </article>
 
-          {% if !provider.status_message.is_empty() %}
-            <p class="text-xs leading-relaxed text-zinc-400">{{ provider.status_message }}</p>
-          {% endif %}
+        <article class="card flex flex-col justify-between p-5">
+          <div class="space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-3">
+                <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                  {% call logos::provider_logo("aws", "h-6 w-6") %}{% endcall %}
+                </div>
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="led led-running" aria-hidden="true"></span>
+                    <h2 class="text-sm font-medium text-zinc-100">Amazon Web Services</h2>
+                  </div>
+                  <div class="mt-0.5 font-mono text-[11px] text-zinc-500">aws</div>
+                </div>
+              </div>
+              <span class="badge-neutral shrink-0">ECS / EC2</span>
+            </div>
+
+            <div class="terminal-box space-y-1 px-3 py-2.5 text-[11px]">
+              <div><span class="text-zinc-500">runtime:</span> ECS Fargate &amp; EC2</div>
+              <div><span class="text-zinc-500">regions:</span> all AWS regions</div>
+              <div><span class="text-zinc-500">auth:</span> <span class="text-emerald-400">AES-256-GCM IAM</span></div>
+            </div>
+
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Attach your own AWS account to schedule services onto ECS or EC2 while keeping Railway-style project environments and plugin wiring.
+            </p>
+          </div>
+        </article>
+
+        <article class="card flex flex-col justify-between p-5">
+          <div class="space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-3">
+                <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                  {% call logos::provider_logo("gcp", "h-6 w-6") %}{% endcall %}
+                </div>
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="led led-running" aria-hidden="true"></span>
+                    <h2 class="text-sm font-medium text-zinc-100">Google Cloud Platform</h2>
+                  </div>
+                  <div class="mt-0.5 font-mono text-[11px] text-zinc-500">gcp</div>
+                </div>
+              </div>
+              <span class="badge-neutral shrink-0">Cloud Run / GCE</span>
+            </div>
+
+            <div class="terminal-box space-y-1 px-3 py-2.5 text-[11px]">
+              <div><span class="text-zinc-500">runtime:</span> Cloud Run &amp; GCE</div>
+              <div><span class="text-zinc-500">regions:</span> all GCP regions</div>
+              <div><span class="text-zinc-500">auth:</span> <span class="text-emerald-400">AES-256-GCM SA</span></div>
+            </div>
+
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Deploy containers to Cloud Run or Compute Engine nodes with encrypted service-account credentials and portable plugin manifests.
+            </p>
+          </div>
+        </article>
+      </div>
+
+      <section class="card flex flex-col items-start justify-between gap-4 p-6 sm:flex-row sm:items-center">
+        <div class="flex items-center gap-4">
+          {% call mascot::server_buddy("h-10 w-10") %}{% endcall %}
+          <div>
+            <h2 class="text-sm font-semibold text-zinc-100">Ready to connect your own compute?</h2>
+            <p class="mt-0.5 text-xs text-zinc-400">Sign in to inspect your in-house Docker daemon, test health checks, and attach AWS or GCP credentials.</p>
+          </div>
         </div>
-
-        <div class="mt-5 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
-          {% let check_url = format!("/providers/{}/check", provider.id) %}
-          {% call ui::spinner_button("post", check_url.as_str(), "Test Connection", "btn-secondary px-2.5 py-1 text-xs") %}{% endcall %}
-
-          {% let delete_url = format!("/providers/{}", provider.id) %}
-          {% call ui::spinner_button("delete", delete_url.as_str(), "Remove", "btn-danger px-2.5 py-1 text-xs", "Remove this compute provider?") %}{% endcall %}
+        <div class="flex shrink-0 items-center gap-2.5">
+          <a href="/sign-in" class="btn-primary">Sign in</a>
+          <a href="/plugins" class="btn-secondary">Browse plugins</a>
         </div>
-      </article>
-    {% endfor %}
-  </div>
+      </section>
+  {% endmatch %}
 </div>
 {% endblock %}

@@ -13,7 +13,9 @@
 
     <nav class="footer-col" aria-labelledby="footer_product">
       <h2 class="footer-heading" id="footer_product">Orchestrator</h2>
-      <a href="/projects" class="footer-link">Projects</a>
+      {% if shared.user.is_some() %}
+        <a href="/projects" class="footer-link">Projects</a>
+      {% endif %}
       <a href="/plugins" class="footer-link">Plugins</a>
       <a href="/providers" class="footer-link">Providers</a>
       <a href="/releases" class="footer-link">Releases</a>

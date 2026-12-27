@@ -2,6 +2,7 @@ use crate::domain::compute_provider::ComputeProvider;
 use crate::domain::value_objects::orchestrator::ProviderKind;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
+use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
@@ -27,20 +28,30 @@ struct ProvidersIndexTemplate {
 }
 
 async fn list_providers(
-    CurrentUser(user): CurrentUser,
+    MaybeCurrentUser(user): MaybeCurrentUser,
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
-    let providers = state.orchestrator.ensure_default_provider(&user).await?;
+    let (providers, meta) = match &user {
+        Some(user) => (
+            state.orchestrator.ensure_default_provider(user).await?,
+            PageMeta::new()
+                .title("Compute Providers")
+                .robots("noindex,nofollow"),
+        ),
+        None => (
+            Vec::new(),
+            PageMeta::new().title("Compute Providers").description(
+                "Run completely in-house on Docker Engine, or attach AWS and GCP targets behind Homebody's unified driver trait.",
+            ),
+        ),
+    };
+
     Ok(ProvidersIndexTemplate {
         shared: SharedContext::new(&state)
             .await
-            .with_user(Some(user))
+            .with_user(user)
             .with_canonical_path("/providers")
-            .with_meta(
-                PageMeta::new()
-                    .title("Compute Providers")
-                    .robots("noindex,nofollow"),
-            ),
+            .with_meta(meta),
         providers,
     })
 }
