@@ -1,0 +1,51 @@
+<div class="space-y-5">
+  <div class="flex items-center justify-between gap-4 border-b border-indigo-900/80 pb-3">
+    <h2 class="font-pixel text-base text-amber-300">Connect Compute Provider</h2>
+    <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
+  </div>
+
+  <form hx-post="/providers" hx-swap="none" class="space-y-4">
+    <div class="grid gap-4 sm:grid-cols-2">
+      <label class="block">
+        <span class="label">Display Name</span>
+        <input name="name" type="text" maxlength="80" placeholder="Homelab Node 1 / AWS Prod" class="input mt-1.5" required />
+      </label>
+
+      <label class="block">
+        <span class="label">Backend Kind</span>
+        <select name="kind" class="input mt-1.5">
+          <option value="self_hosted">Self-Hosted (Docker Engine)</option>
+          <option value="aws">AWS (ECS / EC2)</option>
+          <option value="gcp">GCP (Cloud Run / GCE)</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="grid gap-4 sm:grid-cols-2">
+      <label class="block">
+        <span class="label">Region</span>
+        <input name="region" type="text" placeholder="local / us-east-1 / us-central1" value="local" class="input mt-1.5" />
+      </label>
+
+      <label class="block">
+        <span class="label">Endpoint / Cluster / Project ID</span>
+        <input name="endpoint" type="text" placeholder="unix:///var/run/docker.sock or ssh://box" class="input mt-1.5" />
+      </label>
+    </div>
+
+    <label class="block">
+      <span class="label">Credentials JSON (optional, encrypted with AES-256-GCM)</span>
+      <textarea
+        name="credentials_json"
+        rows="4"
+        placeholder='{"access_key_id": "...", "secret_access_key": "...", "cluster": "homebody-prod"}'
+        class="input mt-1.5 font-mono-dev text-xs"
+      ></textarea>
+    </label>
+
+    <div class="flex justify-end gap-2 pt-2">
+      <button type="button" data-close-modal class="btn-ghost">Cancel</button>
+      <button type="submit" class="btn-primary">Connect &amp; Test</button>
+    </div>
+  </form>
+</div>

@@ -1,0 +1,281 @@
+use crate::domain::plugin::UpsertPlugin;
+use crate::domain::value_objects::orchestrator::PluginSourceKind;
+use crate::domain::value_objects::plugin_manifest::PluginManifest;
+use crate::domain::value_objects::slug::Slug;
+
+const BUILTIN_MANIFESTS: &[&str] = &[
+    r#"[plugin]
+slug = "postgres"
+name = "PostgreSQL 17"
+version = "17.2.0"
+author = "homebody"
+description = "Managed PostgreSQL relational database with automatic credentials and persistent volume for in-house or cloud stacks."
+category = "database"
+icon = "database"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted", "aws", "gcp"]
+
+[runtime]
+image = "postgres:17-alpine"
+internal_port = 5432
+volumes = ["/var/lib/postgresql/data"]
+healthcheck = "pg_isready -U homebody"
+
+[runtime.default_env]
+POSTGRES_DB = "{{DB_NAME}}"
+POSTGRES_USER = "homebody"
+POSTGRES_PASSWORD = "{{DB_PASSWORD}}"
+
+[[config]]
+key = "DB_NAME"
+label = "Database Name"
+field_type = "string"
+default = "app"
+required = true
+description = "Initial database created on first boot."
+
+[[config]]
+key = "DB_PASSWORD"
+label = "Database Password"
+field_type = "secret"
+default = ""
+required = false
+description = "Auto-generated securely if left blank."
+
+[[exports]]
+key = "DATABASE_URL"
+template = "postgres://homebody:{{DB_PASSWORD}}@{{INTERNAL_HOST}}:{{PORT}}/{{DB_NAME}}"
+description = "Full PostgreSQL connection string wired into sibling services."
+
+[[exports]]
+key = "PGHOST"
+template = "{{INTERNAL_HOST}}"
+description = "Internal DNS hostname inside the environment network."
+
+[[hooks]]
+event = "post_deploy"
+runtime = "wasm"
+target = "oci://ghcr.io/homebody-sh/hooks/pg-readiness:0.1.0"
+timeout_secs = 20
+"#,
+    r#"[plugin]
+slug = "redis"
+name = "Redis 7"
+version = "7.4.0"
+author = "homebody"
+description = "Fast in-memory cache, pub/sub broker, and job queue with append-only persistence."
+category = "cache"
+icon = "bolt"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted", "aws", "gcp"]
+
+[runtime]
+image = "redis:7-alpine"
+internal_port = 6379
+command = ["redis-server", "--appendonly", "yes", "--requirepass", "{{REDIS_PASSWORD}}"]
+volumes = ["/data"]
+healthcheck = "redis-cli ping"
+
+[runtime.default_env]
+REDIS_PASSWORD = "{{REDIS_PASSWORD}}"
+
+[[config]]
+key = "REDIS_PASSWORD"
+label = "Auth Password"
+field_type = "secret"
+default = ""
+required = false
+description = "Auto-generated securely if left blank."
+
+[[exports]]
+key = "REDIS_URL"
+template = "redis://:{{REDIS_PASSWORD}}@{{INTERNAL_HOST}}:{{PORT}}/0"
+description = "Authenticated Redis URI."
+"#,
+    r#"[plugin]
+slug = "caddy-proxy"
+name = "Caddy Edge Proxy"
+version = "2.9.0"
+author = "homebody"
+description = "Zero-config reverse proxy with automatic Let's Encrypt HTTPS and custom domain routing for self-hosted deployments."
+category = "networking"
+icon = "globe"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted"]
+
+[runtime]
+image = "caddy:2-alpine"
+internal_port = 80
+volumes = ["/data", "/config"]
+healthcheck = "caddy version"
+
+[runtime.default_env]
+CADDY_ADMIN = "0.0.0.0:2019"
+ACME_EMAIL = "{{ACME_EMAIL}}"
+
+[[config]]
+key = "ACME_EMAIL"
+label = "ACME TLS Email"
+field_type = "string"
+default = "ops@example.com"
+required = true
+description = "Contact email used for automatic Let's Encrypt certificates."
+
+[[exports]]
+key = "EDGE_ADMIN_URL"
+template = "http://{{INTERNAL_HOST}}:2019"
+description = "Internal Caddy Admin API used by Homebody to sync routes."
+
+[[hooks]]
+event = "post_deploy"
+runtime = "wasm"
+target = "oci://ghcr.io/homebody-sh/hooks/caddy-route-sync:0.1.0"
+timeout_secs = 10
+"#,
+    r#"[plugin]
+slug = "minio"
+name = "MinIO Object Storage"
+version = "2025.2.0"
+author = "homebody"
+description = "S3-compatible object storage bucket server so self-hosted apps never need external S3."
+category = "storage"
+icon = "archive"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted", "aws", "gcp"]
+
+[runtime]
+image = "minio/minio:latest"
+internal_port = 9000
+command = ["server", "/data", "--console-address", ":9001"]
+volumes = ["/data"]
+
+[runtime.default_env]
+MINIO_ROOT_USER = "{{ACCESS_KEY}}"
+MINIO_ROOT_PASSWORD = "{{SECRET_KEY}}"
+
+[[config]]
+key = "ACCESS_KEY"
+label = "Root Access Key"
+field_type = "string"
+default = "homebody"
+required = true
+
+[[config]]
+key = "SECRET_KEY"
+label = "Root Secret Key"
+field_type = "secret"
+default = ""
+required = false
+description = "Auto-generated securely if left blank."
+
+[[exports]]
+key = "S3_ENDPOINT"
+template = "http://{{INTERNAL_HOST}}:{{PORT}}"
+description = "S3-compatible API endpoint."
+
+[[exports]]
+key = "S3_ACCESS_KEY_ID"
+template = "{{ACCESS_KEY}}"
+
+[[exports]]
+key = "S3_SECRET_ACCESS_KEY"
+template = "{{SECRET_KEY}}"
+"#,
+    r#"[plugin]
+slug = "oci-registry"
+name = "Private OCI Registry"
+version = "2.8.3"
+author = "homebody"
+description = "In-house Docker/OCI container image registry for storing builds locally without Docker Hub limits."
+category = "runtime"
+icon = "layers"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted"]
+
+[runtime]
+image = "registry:2"
+internal_port = 5000
+volumes = ["/var/lib/registry"]
+
+[runtime.default_env]
+REGISTRY_STORAGE_DELETE_ENABLED = "true"
+
+[[exports]]
+key = "OCI_REGISTRY_URL"
+template = "{{INTERNAL_HOST}}:{{PORT}}"
+description = "Private registry endpoint for local builds and pulls."
+"#,
+    r#"[plugin]
+slug = "cron-runner"
+name = "Cron Scheduler"
+version = "1.0.0"
+author = "homebody"
+description = "Lightweight in-house cron runner that invokes internal service endpoints or container jobs on a schedule."
+category = "runtime"
+icon = "clock"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted", "aws", "gcp"]
+
+[runtime]
+image = "crazymax/yacron:latest"
+internal_port = 8080
+
+[runtime.default_env]
+CRON_SCHEDULE = "{{SCHEDULE}}"
+CRON_TARGET_URL = "{{TARGET_URL}}"
+
+[[config]]
+key = "SCHEDULE"
+label = "Cron Expression"
+field_type = "string"
+default = "*/5 * * * *"
+required = true
+description = "Standard 5-field cron expression."
+
+[[config]]
+key = "TARGET_URL"
+label = "Target Endpoint"
+field_type = "string"
+default = "http://api.homebody.internal:8080/internal/tick"
+required = true
+description = "Internal URL invoked on every schedule tick."
+"#,
+];
+
+pub fn catalog() -> Vec<UpsertPlugin> {
+    BUILTIN_MANIFESTS
+        .iter()
+        .map(|raw| {
+            let manifest =
+                PluginManifest::parse(raw).expect("built-in plugin manifest must always be valid");
+            UpsertPlugin {
+                owner_user_id: None,
+                slug: Slug::parse(&manifest.plugin.slug).expect("valid built-in slug"),
+                name: manifest.plugin.name,
+                version: manifest.plugin.version,
+                author: manifest.plugin.author,
+                description: manifest.plugin.description,
+                category: manifest.plugin.category,
+                source_kind: PluginSourceKind::Builtin,
+                source_url: manifest.plugin.repository,
+                icon: manifest.plugin.icon,
+                manifest_toml: (*raw).to_string(),
+                is_official: true,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_builtin_plugins_parse_cleanly() {
+        let items = catalog();
+        assert_eq!(items.len(), 6);
+        assert!(items.iter().any(|p| p.slug.as_str() == "postgres"));
+        assert!(items.iter().any(|p| p.slug.as_str() == "caddy-proxy"));
+        assert!(items.iter().any(|p| p.slug.as_str() == "oci-registry"));
+    }
+}

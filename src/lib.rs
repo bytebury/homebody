@@ -1,0 +1,97 @@
+use crate::domain::one_time_passcode::OneTimePasscode;
+use crate::domain::sign_in::SignIn;
+use crate::domain::user::User;
+use crate::domain::user_note::UserNote;
+use crate::domain::value_objects::admin_emails::AdminEmails;
+use crate::infra::assets::AssetManifest;
+use crate::infra::auth::jwt::Jwt;
+use crate::infra::bytebury::{self, Bibby};
+use crate::infra::db::SharedDatabase;
+use crate::infra::encryption::Encryption;
+use crate::infra::images::Images;
+use crate::infra::payments::Stripe;
+use crate::infra::plugins;
+use crate::infra::site::SiteSnapshotCache;
+use crate::prelude::*;
+use crate::use_cases::blog::BlogUseCases;
+use crate::use_cases::orchestrator::OrchestratorUseCases;
+use crate::use_cases::payments::PaymentsUseCases;
+use crate::use_cases::user::UserUseCases;
+use std::sync::Arc;
+
+mod domain;
+mod error;
+pub mod infra;
+mod prelude;
+#[cfg(test)]
+mod test_support;
+mod use_cases;
+
+pub use error::AppError;
+
+pub struct AppState {
+    pub db: SharedDatabase,
+    pub bytebury: Bibby,
+    pub assets: AssetManifest,
+    pub site_cache: SiteSnapshotCache,
+    pub user_use_cases: UserUseCases,
+    pub blog_use_cases: BlogUseCases,
+    pub orchestrator: OrchestratorUseCases,
+    pub images: Images,
+    /// `None` when `STRIPE_SECRET_KEY` isn't set: billing is then switched off
+    /// and its routes answer 404.
+    pub payments_use_cases: Option<PaymentsUseCases>,
+}
+
+impl AppState {
+    pub async fn new(db: SharedDatabase) -> Self {
+        Encryption::init();
+        User::encrypt_unencrypted_rows(db.as_ref())
+            .await
+            .expect("Failed to encrypt existing user rows");
+        SignIn::encrypt_unencrypted_rows(db.as_ref())
+            .await
+            .expect("Failed to encrypt existing user_sign_ins rows");
+        OneTimePasscode::encrypt_unencrypted_rows(db.as_ref())
+            .await
+            .expect("Failed to encrypt existing one_time_passcodes rows");
+        UserNote::encrypt_unencrypted_rows(db.as_ref())
+            .await
+            .expect("Failed to encrypt existing user_notes rows");
+        Jwt::encrypt_unencrypted_rows(db.as_ref())
+            .await
+            .expect("Failed to encrypt existing app_secrets rows");
+        Jwt::init(db.as_ref()).await;
+        plugins::seed_builtin_plugins(db.as_ref())
+            .await
+            .expect("Failed to seed built-in Homebody plugins");
+        let bytebury = bytebury::init();
+        let images = Images::new(db.clone(), bytebury.clone());
+        Self {
+            blog_use_cases: BlogUseCases::new(db.clone(), images.clone()),
+            orchestrator: OrchestratorUseCases::new(db.clone()),
+            user_use_cases: UserUseCases::new(
+                db.clone(),
+                Arc::new(AdminEmails::from_env()),
+                images.clone(),
+            ),
+            images,
+            bytebury,
+            payments_use_cases: Stripe::from_env()
+                .map(|stripe| PaymentsUseCases::new(&stripe, db.clone())),
+            assets: AssetManifest::load("public"),
+            site_cache: SiteSnapshotCache::new(),
+            db,
+        }
+    }
+}
+
+impl AppState {
+    pub fn payments(&self) -> Result<&PaymentsUseCases> {
+        self.payments_use_cases
+            .as_ref()
+            .ok_or_else(|| AppError::NotFound("Payments aren't set up here.".to_string()))
+    }
+}
+
+pub type SharedState = Arc<AppState>;

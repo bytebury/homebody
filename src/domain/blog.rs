@@ -1,0 +1,549 @@
+use crate::domain::Access;
+use crate::domain::user::User;
+use crate::domain::value_objects::markdown::Markdown;
+use crate::infra::markdown;
+use crate::infra::pagination::Paginate;
+use crate::prelude::*;
+
+/// Where an uploaded image (by its id) is served from.
+pub fn image_path(id: &str) -> String {
+    format!("/blogs/images/{id}")
+}
+
+/// Where an uploaded video (by its id) is served from.
+pub fn video_path(id: &str) -> String {
+    format!("/blogs/videos/{id}")
+}
+
+/// The widths an uploaded image is offered at in a `srcset` (each one of
+/// `images::SIZES`), so a browser downloads the smallest that is still
+/// sharp on its screen.
+const SRCSET_WIDTHS: [u32; 4] = [512, 800, 1200, 1600];
+
+/// A `srcset` for an uploaded image: `/blogs/images/{id}?w=512 512w, …`.
+/// Only for an image whose width CSS sets (the browser sizes the image from
+/// `sizes`, not from its pixels). The widest is the bare path, which serves
+/// the same 1600px file, so a body image and a cover share one cached copy.
+pub fn image_srcset(id: &str) -> String {
+    let path = image_path(id);
+    SRCSET_WIDTHS
+        .map(|w| match w {
+            1600 => format!("{path} {w}w"),
+            w => format!("{path}?w={w} {w}w"),
+        })
+        .join(", ")
+}
+
+/// An uploaded image a post links to: `/blogs/images/{id}`, or with a
+/// width picked in the editor's "Size" dropdown (one of `images::SIZES`) as
+/// `?w=`. Returns the image id and that width.
+pub fn uploaded_image(url: &str) -> Option<(&str, Option<u32>)> {
+    let rest = url.strip_prefix("/blogs/images/")?;
+    let (id, width) = match rest.split_once("?w=") {
+        Some((id, width)) => {
+            let width = width.parse().ok()?;
+            if !crate::infra::images::SIZES.contains(&width) {
+                return None;
+            }
+            (id, Some(width))
+        }
+        None => (rest, None),
+    };
+    crate::infra::images::is_image_id(id).then_some((id, width))
+}
+
+/// An uploaded video a post links to: `/blogs/videos/{id}`.
+pub fn uploaded_video(url: &str) -> Option<&str> {
+    let id = url.strip_prefix("/blogs/videos/")?;
+    crate::infra::images::is_image_id(id).then_some(id)
+}
+
+/// The uploaded images and videos `content` links to, each once, in order.
+/// Anything after `/blogs/images/` or `/blogs/videos/` that isn't a file id is
+/// skipped.
+pub fn referenced_image_ids(content: &str) -> Vec<String> {
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for prefix in ["/blogs/images/", "/blogs/videos/"] {
+        for (start, marker) in content.match_indices(prefix) {
+            let rest = &content[start + marker.len()..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(rest.len());
+            let id = &rest[..end];
+            if crate::infra::images::is_image_id(id) {
+                found.push((start, id.to_string()));
+            }
+        }
+    }
+    found.sort_by_key(|(start, _)| *start);
+    let mut ids: Vec<String> = Vec::new();
+    for (_, id) in found {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, Clone, FromRow)]
+pub struct Blog {
+    pub id: PrimaryKey,
+    pub user_id: PrimaryKey,
+    pub title: String,
+    pub content: Markdown,
+    pub image_url: String,
+    /// The id of an uploaded cover; it wins over `image_url`.
+    pub image_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Blog {
+    /// Where the cover image is served from: the app's own route for an
+    /// uploaded image, else the linked URL.
+    pub fn cover_url(&self) -> Option<String> {
+        match &self.image_id {
+            Some(id) => Some(image_path(id)),
+            None if !self.image_url.is_empty() => Some(self.image_url.clone()),
+            None => None,
+        }
+    }
+
+    /// The cover's `srcset` (see `image_srcset`), for an uploaded cover; a
+    /// linked one has only its one URL.
+    pub fn cover_srcset(&self) -> Option<String> {
+        self.image_id.as_deref().map(image_srcset)
+    }
+
+    /// First ~180 chars of the rendered prose (markdown syntax stripped),
+    /// broken on a word boundary, with an ellipsis if we truncated. Used as
+    /// the card excerpt on the public blog index — readers see "hello", not
+    /// "**hello**".
+    pub fn excerpt(&self) -> String {
+        const LIMIT: usize = 180;
+        let plain = markdown::to_plain_text(self.content.raw());
+        let trimmed = plain.trim();
+        if trimmed.chars().count() <= LIMIT {
+            return trimmed.to_string();
+        }
+        let cut: String = trimmed.chars().take(LIMIT).collect();
+        let cut = cut
+            .rsplit_once(char::is_whitespace)
+            .map(|(a, _)| a)
+            .unwrap_or(&cut);
+        format!("{}…", cut.trim_end_matches([',', '.', ';', ':']))
+    }
+
+    /// "Apr 26, 2026"
+    pub fn display_date(&self) -> String {
+        self.created_at.format("%b %-d, %Y").to_string()
+    }
+
+    /// Rough reading time in minutes, assuming 200 wpm and a 1-minute floor.
+    pub fn reading_time(&self) -> i64 {
+        let words = self.content.raw().split_whitespace().count() as i64;
+        std::cmp::max(1, (words + 199) / 200)
+    }
+
+    /// URL-safe slug derived from the title — e.g. "Three Jobs Every…"
+    /// becomes "three-jobs-every". Used for `/blogs/{id}/{slug}` SEO URLs.
+    /// Always returns at least `"post"` so the route never collapses to
+    /// `/blogs/{id}/`.
+    pub fn slug(&self) -> String {
+        let mut out = String::with_capacity(self.title.len());
+        let mut last_dash = true;
+        for ch in self.title.chars() {
+            if ch.is_ascii_alphanumeric() {
+                out.extend(ch.to_lowercase());
+                last_dash = false;
+            } else if !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        }
+        let trimmed = out.trim_matches('-');
+        if trimmed.is_empty() {
+            "post".to_string()
+        } else {
+            trimmed
+                .chars()
+                .take(80)
+                .collect::<String>()
+                .trim_end_matches('-')
+                .to_string()
+        }
+    }
+
+    pub async fn create<'e, E>(
+        exec: E,
+        user_id: PrimaryKey,
+        request: &BlogForm,
+        cover: &Cover,
+    ) -> Result<Blog>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let blog = sqlx::query_as!(
+            Blog,
+            r#"
+            INSERT INTO blogs (user_id, title, content, image_url, image_id)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING
+                id,
+                user_id,
+                title,
+                content as "content: Markdown",
+                image_url,
+                image_id,
+                created_at,
+                updated_at
+            "#,
+            user_id,
+            request.title,
+            request.content.raw(),
+            cover.url,
+            cover.id,
+        )
+        .fetch_one(exec)
+        .await?;
+        Ok(blog)
+    }
+
+    pub async fn find_by_id<'e, E>(exec: E, id: PrimaryKey) -> Result<Blog>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let blog = sqlx::query_as!(
+            Blog,
+            r#"
+            SELECT
+                id,
+                user_id,
+                title,
+                content as "content: Markdown",
+                image_url,
+                image_id,
+                created_at,
+                updated_at
+            FROM blogs WHERE id = $1
+            "#,
+            id,
+        )
+        .fetch_one(exec)
+        .await?;
+        Ok(blog)
+    }
+
+    pub async fn find_all_for_sitemap<'e, E>(exec: E) -> Result<Vec<Blog>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let blogs = sqlx::query_as!(
+            Blog,
+            r#"
+            SELECT
+                id,
+                user_id,
+                title,
+                content as "content: Markdown",
+                image_url,
+                image_id,
+                created_at,
+                updated_at
+            FROM blogs
+            ORDER BY updated_at DESC, id DESC
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(blogs)
+    }
+
+    pub async fn update<'e, E>(
+        exec: E,
+        blog_id: PrimaryKey,
+        request: &BlogForm,
+        cover: &Cover,
+    ) -> Result<Blog>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let blog = sqlx::query_as(
+            r#"
+            UPDATE blogs
+            SET title = $1, content = $2, image_url = $3, image_id = $4
+            WHERE id = $5
+            RETURNING
+                id,
+                user_id,
+                title,
+                content,
+                image_url,
+                image_id,
+                created_at,
+                updated_at
+            "#,
+        )
+        .bind(&request.title)
+        .bind(request.content.raw())
+        .bind(&cover.url)
+        .bind(&cover.id)
+        .bind(blog_id)
+        .fetch_one(exec)
+        .await?;
+        Ok(blog)
+    }
+
+    pub async fn destroy<'e, E>(exec: E, id: PrimaryKey) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query("DELETE FROM blogs WHERE id = $1")
+            .bind(id)
+            .execute(exec)
+            .await?;
+        Ok(())
+    }
+
+    /// Every uploaded file of every post by `user_id` (covers and body
+    /// images), for deleting them when the user, and so by cascade the posts,
+    /// is deleted.
+    pub async fn image_ids_by_user<'e, E>(exec: E, user_id: PrimaryKey) -> Result<Vec<String>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let ids = sqlx::query_scalar!(
+            r#"
+            SELECT image_id AS "image_id!" FROM blogs WHERE user_id = $1 AND image_id IS NOT NULL
+            UNION ALL
+            SELECT i.image_id FROM blog_images i JOIN blogs b ON b.id = i.blog_id WHERE b.user_id = $1
+            "#,
+            user_id,
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(ids)
+    }
+}
+
+impl Paginate for Blog {
+    fn table_name() -> &'static str {
+        "blogs"
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BlogForm {
+    pub title: String,
+    pub content: Markdown,
+    #[serde(default)]
+    pub image_url: String,
+    /// "Remove image" was ticked.
+    #[serde(default)]
+    pub remove_image: bool,
+}
+
+/// A submitted post: its fields plus the cover image, if one was chosen.
+pub struct BlogSubmission {
+    pub form: BlogForm,
+    pub image: Option<Vec<u8>>,
+}
+
+/// The cover a save leaves the post with.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cover {
+    pub url: String,
+    pub id: Option<String>,
+}
+
+impl Cover {
+    /// One cover at a time, and the most deliberate choice wins: a new upload,
+    /// then "Remove image", then a typed URL. Otherwise an uploaded cover is
+    /// kept; its URL field is empty in the form, so leaving that empty must
+    /// not drop it.
+    pub fn resolve(
+        existing_id: Option<&str>,
+        uploaded_id: Option<String>,
+        form: &BlogForm,
+    ) -> Self {
+        let url = form.image_url.trim();
+        let (url, id) = if uploaded_id.is_some() {
+            ("", uploaded_id)
+        } else if form.remove_image {
+            ("", None)
+        } else if !url.is_empty() {
+            (url, None)
+        } else {
+            ("", existing_id.map(str::to_string))
+        };
+        Self {
+            url: url.to_string(),
+            id,
+        }
+    }
+}
+
+impl Validate for BlogForm {
+    fn validate(&self) -> Result<()> {
+        if self.title.trim().is_empty() {
+            return Err(AppError::BadRequest("Title is required.".into()));
+        }
+        if self.content.is_blank() {
+            return Err(AppError::BadRequest("Content is required.".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Site content: anyone may read it, only admins may change it.
+impl Access<Blog> for User {
+    fn can_write(&self, _: &Blog) -> bool {
+        self.is_admin()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(image_url: &str, remove_image: bool) -> BlogForm {
+        BlogForm {
+            title: "T".into(),
+            content: Markdown("c".into()),
+            image_url: image_url.into(),
+            remove_image,
+        }
+    }
+
+    fn cover(url: &str, id: Option<&str>) -> Cover {
+        Cover {
+            url: url.into(),
+            id: id.map(str::to_string),
+        }
+    }
+
+    const A: &str = "4821";
+    const B: &str = "4822";
+
+    #[test]
+    fn a_new_upload_replaces_any_cover() {
+        let upload = Some(B.to_string());
+        assert_eq!(
+            Cover::resolve(Some(A), upload.clone(), &form("https://x/y.png", true)),
+            cover("", Some(B))
+        );
+    }
+
+    #[test]
+    fn removing_clears_both_kinds_of_cover() {
+        assert_eq!(
+            Cover::resolve(Some(A), None, &form("https://x/y.png", true)),
+            cover("", None)
+        );
+    }
+
+    #[test]
+    fn a_typed_url_replaces_an_uploaded_cover() {
+        assert_eq!(
+            Cover::resolve(Some(A), None, &form(" https://x/y.png ", false)),
+            cover("https://x/y.png", None)
+        );
+    }
+
+    #[test]
+    fn an_empty_url_keeps_an_uploaded_cover() {
+        assert_eq!(
+            Cover::resolve(Some(A), None, &form("", false)),
+            cover("", Some(A))
+        );
+        assert_eq!(
+            Cover::resolve(None, None, &form("", false)),
+            cover("", None)
+        );
+    }
+
+    #[test]
+    fn uploaded_covers_are_served_by_the_app() {
+        let blog = Blog {
+            image_id: Some(A.to_string()),
+            image_url: "https://ignored".into(),
+            ..Blog::default()
+        };
+        assert_eq!(blog.cover_url(), Some(format!("/blogs/images/{A}")));
+
+        let linked = Blog {
+            image_url: "https://x/y.png".into(),
+            ..Blog::default()
+        };
+        assert_eq!(linked.cover_url().as_deref(), Some("https://x/y.png"));
+        assert_eq!(Blog::default().cover_url(), None);
+    }
+
+    #[test]
+    fn only_uploaded_covers_offer_smaller_files() {
+        let uploaded = Blog {
+            image_id: Some(A.to_string()),
+            ..Blog::default()
+        };
+        assert_eq!(
+            uploaded.cover_srcset().unwrap(),
+            format!(
+                "/blogs/images/{A}?w=512 512w, /blogs/images/{A}?w=800 800w, \
+                 /blogs/images/{A}?w=1200 1200w, /blogs/images/{A} 1600w"
+            )
+        );
+        let linked = Blog {
+            image_url: "https://x/y.png".into(),
+            ..Blog::default()
+        };
+        assert_eq!(linked.cover_srcset(), None);
+    }
+
+    #[test]
+    fn srcset_widths_are_sizes_the_app_serves() {
+        use crate::infra::images::SIZES;
+        for width in SRCSET_WIDTHS {
+            assert!(SIZES.contains(&width), "{width}");
+        }
+    }
+
+    #[test]
+    fn reads_an_uploaded_image_and_its_chosen_size() {
+        assert_eq!(uploaded_image(&image_path(A)), Some((A, None)));
+        for width in [16, 400, 1600] {
+            assert_eq!(
+                uploaded_image(&format!("/blogs/images/{A}?w={width}")),
+                Some((A, Some(width)))
+            );
+        }
+        for url in [
+            format!("/blogs/images/{A}?w=401"),
+            format!("/blogs/images/{A}?w=2400"),
+            format!("/blogs/images/{A}?w=400&h=10"),
+            format!("/blogs/images/{A}?h=400"),
+            "/blogs/images/not-an-id".to_string(),
+            format!("https://example.com/blogs/images/{A}"),
+        ] {
+            assert_eq!(uploaded_image(&url), None, "{url}");
+        }
+        // A sized link still claims its image.
+        assert_eq!(
+            referenced_image_ids(&format!("![a](/blogs/images/{A}?w=400)")),
+            vec![A]
+        );
+    }
+
+    #[test]
+    fn finds_the_uploaded_images_a_post_links_to() {
+        let content = format!(
+            "![One]({a_path})\n\nSee {b_path}.\n\n![Again]({a_path} \"title\")\n\n\
+             ![Elsewhere](https://example.com/x.png) and /blogs/images/../../secret.png \
+             and /blogs/images/blogs/0b9f8c3e-6f1e-4b8a-9a63-2b1f0c1d2e3f.png \
+             and /blogs/images/{A}X",
+            a_path = image_path(A),
+            b_path = image_path(B),
+        );
+        assert_eq!(referenced_image_ids(&content), vec![A, B]);
+        assert!(referenced_image_ids("no images").is_empty());
+    }
+}

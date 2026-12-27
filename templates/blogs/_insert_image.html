@@ -1,0 +1,17 @@
+{#- "Insert image" and "Insert video" for a post's content; `public/scripts/blog_editor.js` does the upload. -#}
+<div class="flex flex-wrap items-center gap-3">
+  <button type="button" class="btn-secondary" data-insert-image>Insert image</button>
+  <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" class="hidden" data-image-picker aria-label="Image to insert" />
+  <label class="inline-flex items-center gap-2 text-sm">
+    <span class="text-gray-600">Size</span>
+    <select class="input mt-0 w-auto" data-image-size>
+      <option value="">Original</option>
+      {% for width in crate::infra::images::SIZES %}
+        <option value="{{ width }}">{{ width }}px</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button type="button" class="btn-secondary" data-insert-video>Insert video</button>
+  <input type="file" accept="video/mp4,video/webm,video/quicktime" class="hidden" data-video-picker aria-label="Video to insert" />
+  <span class="text-xs text-gray-500">Adds media to the content at the cursor.</span>
+</div>

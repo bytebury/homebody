@@ -1,0 +1,43 @@
+<div class="card-header">
+  <div>
+    <h2 class="card-title">Edit announcement</h2>
+    <p class="card-subtitle">Created <time data-utc="{{ announcement.created_at }}"></time></p>
+  </div>
+  <button type="button" class="btn-ghost" data-close-modal aria-label="Close">&times;</button>
+</div>
+
+<form hx-patch="/announcements/{{ announcement.id }}" hx-swap="none" class="card-body space-y-4">
+  <label class="block">
+    <span class="label">Title</span>
+    <input type="text" name="title" class="input mt-1" required maxlength="200" value="{{ announcement.title }}" />
+  </label>
+
+  <label class="block">
+    <span class="label">Message</span>
+    <textarea name="message" rows="4" class="input mt-1" required maxlength="2000">{{ announcement.message.raw() }}</textarea>
+  </label>
+
+  <label class="block">
+    <span class="label">Severity</span>
+    <select name="severity" class="input mt-1">
+      {% for level in announcement.severity.all() %}
+        <option value="{{ level }}" {% if *level == announcement.severity %}selected{% endif %}>{{ level.label() }}</option>
+      {% endfor %}
+    </select>
+  </label>
+
+  <label class="flex items-center gap-2">
+    <input type="checkbox" class="toggle" name="active" {% if announcement.active %}checked{% endif %} />
+    <span class="text-sm">Published</span>
+  </label>
+
+  <div class="flex justify-between pt-2">
+    <button
+      type="button"
+      hx-delete="/announcements/{{ announcement.id }}"
+      hx-confirm="Delete this announcement?"
+      class="btn-danger"
+    >Delete</button>
+    <button type="submit" class="btn-primary">Save</button>
+  </div>
+</form>

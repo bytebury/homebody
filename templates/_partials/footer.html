@@ -1,0 +1,40 @@
+<footer class="footer">
+  <div class="footer-inner">
+    <div class="footer-brand sm:col-span-2">
+      <div class="footer-brand-name">
+        <img
+          src="{{ shared.asset("/assets/images/app-icon.svg") }}"
+          alt=""
+          width="24"
+          height="24"
+          class="pixel-art h-6 w-6"
+        />
+        <span>{{ shared.app_name() }}</span>
+      </div>
+      <p class="footer-tagline">
+        Run-it-yourself cloud orchestrator. Ship on your own hardware, AWS, or GCP with first-class community plugins.
+      </p>
+    </div>
+
+    <nav class="footer-col" aria-labelledby="footer_product">
+      <h2 class="footer-heading" id="footer_product">Orchestrator</h2>
+      <a href="/projects" class="footer-link">Projects</a>
+      <a href="/plugins" class="footer-link">Plugin Hub</a>
+      <a href="/providers" class="footer-link">Providers</a>
+      <a href="/blogs" class="footer-link">Blog</a>
+    </nav>
+
+    <nav class="footer-col" aria-labelledby="footer_legal">
+      <h2 class="footer-heading" id="footer_legal">Legal</h2>
+      <a href="/privacy" class="footer-link">Privacy Policy</a>
+      <a href="/terms" class="footer-link">Terms of Service</a>
+    </nav>
+  </div>
+
+  <div class="footer-bottom">
+    <div class="mx-auto flex max-w-6xl flex-col items-center justify-between gap-2 px-6 sm:flex-row">
+      <span>&copy; {{ shared.current_year }} {{ shared.app_name() }}. Stay cozy, deploy anywhere.</span>
+      <span class="text-[11px] text-indigo-300/70">self-hosted &middot; aws &middot; gcp &middot; plugins</span>
+    </div>
+  </div>
+</footer>

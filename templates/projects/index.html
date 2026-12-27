@@ -1,0 +1,63 @@
+{% extends "_layouts/base.html" %}
+
+{% block content %}
+<div class="space-y-6">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Projects</h1>
+      <p class="page-subtitle">Each project gives you isolated environments, a pixel architecture canvas, and 1-click plugin services.</p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <a href="/providers" class="btn-secondary">Providers ({{ providers.len() }})</a>
+      <button type="button" hx-get="/projects/new" hx-target="#modal" class="btn-primary">
+        + New Project
+      </button>
+    </div>
+  </div>
+
+  {% if projects.is_empty() %}
+    <div class="pixel-canvas flex flex-col items-center justify-center px-6 py-14 text-center">
+      <img
+        src="{{ shared.asset("/assets/images/homebody-mascot.svg") }}"
+        alt="Homebody mascot"
+        width="72"
+        height="72"
+        class="pixel-art h-18 w-18"
+      />
+      <h2 class="mt-4 font-pixel text-lg text-amber-300">No projects running yet</h2>
+      <p class="mt-2 max-w-md text-xs leading-relaxed text-indigo-200/80">
+        Spin up your first Homebody project to deploy containers, wire up Postgres or Redis plugins, and pick between In-House Docker, AWS, or GCP.
+      </p>
+      <button type="button" hx-get="/projects/new" hx-target="#modal" class="btn-primary mt-5">
+        + Create Your First Project
+      </button>
+    </div>
+  {% else %}
+    <div class="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+      {% for card in projects %}
+        <a href="/projects/{{ card.project.id }}" class="card card-hover flex flex-col justify-between p-5">
+          <div>
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <h2 class="font-pixel text-base text-indigo-50">{{ card.project.name }}</h2>
+                <div class="mt-0.5 text-[11px] text-indigo-300/75">{{ card.project.slug }}</div>
+              </div>
+              <span class="badge-indigo">{{ card.service_count }} SVC</span>
+            </div>
+            {% if !card.project.description.is_empty() %}
+              <p class="mt-3 text-xs leading-relaxed text-indigo-200/80">{{ card.project.description }}</p>
+            {% else %}
+              <p class="mt-3 text-xs italic text-indigo-300/60">No description yet.</p>
+            {% endif %}
+          </div>
+
+          <div class="mt-5 flex items-center justify-between border-t border-indigo-900/70 pt-3 text-[11px] text-indigo-300/80">
+            <span>{{ card.provider_label }}</span>
+            <span>Updated <time data-utc="{{ card.project.updated_at }}"></time></span>
+          </div>
+        </a>
+      {% endfor %}
+    </div>
+  {% endif %}
+</div>
+{% endblock %}

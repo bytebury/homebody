@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{% block title %}{{ shared.title_tag() }}{% endblock %}</title>
+    <meta name="description" content="{{ shared.meta_description() }}" />
+    <meta name="robots" content="{{ shared.meta_robots() }}" />
+    <link rel="canonical" href="{{ shared.canonical_url() }}" />
+    <meta property="og:site_name" content="{{ shared.app_name() }}" />
+    <meta property="og:title" content="{{ shared.page_title() }}" />
+    <meta property="og:description" content="{{ shared.meta_description() }}" />
+    <meta property="og:type" content="{{ shared.page_meta.kind }}" />
+    <meta property="og:url" content="{{ shared.canonical_url() }}" />
+    {% if shared.has_image() %}
+      <meta property="og:image" content="{{ shared.image_url() }}" />
+    {% endif %}
+    <meta name="twitter:card" content="{% if shared.has_image() %}summary_large_image{% else %}summary{% endif %}" />
+    <meta name="twitter:title" content="{{ shared.page_title() }}" />
+    <meta name="twitter:description" content="{{ shared.meta_description() }}" />
+    {% if shared.has_image() %}
+      <meta name="twitter:image" content="{{ shared.image_url() }}" />
+    {% endif %}
+    {% if shared.has_twitter_handle() %}
+      <meta name="twitter:site" content="{{ shared.seo.twitter_handle }}" />
+    {% endif %}
+    <meta name="theme-color" content="{{ shared.web_app.theme_color }}" />
+    <meta name="application-name" content="{{ shared.web_app.name }}" />
+    <meta name="apple-mobile-web-app-title" content="{{ shared.web_app.short_name }}" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <link rel="icon" href="{{ shared.asset("/assets/images/app-icon.svg") }}" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="{{ shared.asset("/assets/images/app-icon.svg") }}" />
+    <meta name="csrf-token" content="{{ shared.csrf_token() }}" />
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}' />
+    <script type="application/ld+json">{{ shared.structured_data_json()|safe }}</script>
+    <link rel="stylesheet" href="{{ shared.asset("/assets/styles.css") }}" />
+    {% include "_partials/scripts.html" %}
+    {% include "_partials/google_analytics.html" %}
+    {% if shared.web_app.service_worker_enabled %}
+      <script src="{{ shared.asset("/assets/scripts/service_worker.js") }}" defer></script>
+    {% endif %}
+  </head>
+  <body class="flex min-h-screen flex-col antialiased">
+    <a href="#main" class="skip-link">Skip to content</a>
+    {#- Rendered with the page, so it doesn't push the content down after it paints. -#}
+    {% include "_partials/announcement_banner.html" %}
+    {% include "_partials/navbar.html" %}
+    <main id="main" tabindex="-1" class="container-page flex-1 py-8 focus:outline-none">
+      {% block content %}{% endblock %}
+    </main>
+    {% include "_partials/footer.html" %}
+    <div id="modal_wrapper" class="modal wrapper" hidden>
+      <div class="underlay" data-close-modal></div>
+      <div id="modal" class="content" role="dialog" aria-modal="true" tabindex="-1"></div>
+    </div>
+    <div id="tooltip" class="tooltip"></div>
+    <div id="toast" class="toast" role="alert" aria-live="assertive"></div>
+  </body>
+</html>

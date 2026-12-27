@@ -1,0 +1,758 @@
+use crate::domain::compute_provider::{ComputeProvider, CreateComputeProvider};
+use crate::domain::deployment::Deployment;
+use crate::domain::environment::Environment;
+use crate::domain::plugin::{Plugin, UpsertPlugin};
+use crate::domain::project::{CreateProject, Project};
+use crate::domain::service::{CreateService, Service};
+use crate::domain::user::User;
+use crate::domain::value_objects::orchestrator::{
+    DeploymentStatus, PluginSourceKind, ProviderKind, ServiceSourceKind, ServiceStatus,
+};
+use crate::domain::value_objects::plugin_manifest::{HookEvent, PluginManifest};
+use crate::domain::value_objects::slug::Slug;
+use crate::infra::db::SharedDatabase;
+use crate::infra::plugins::hooks::{HookDispatcher, HookPayload};
+use crate::infra::providers::{DeploySpec, DriverRegistry};
+use crate::prelude::*;
+use std::collections::BTreeMap;
+
+pub struct OrchestratorUseCases {
+    db: SharedDatabase,
+    drivers: DriverRegistry,
+    hooks: HookDispatcher,
+}
+
+impl OrchestratorUseCases {
+    pub fn new(db: SharedDatabase) -> Self {
+        Self {
+            db,
+            drivers: DriverRegistry::new(),
+            hooks: HookDispatcher::new(),
+        }
+    }
+
+    pub fn drivers(&self) -> &DriverRegistry {
+        &self.drivers
+    }
+
+    /// Ensures every user has at least an in-house local Docker provider ready
+    /// so they can start deploying immediately without cloud setup.
+    pub async fn ensure_default_provider(&self, user: &User) -> Result<Vec<ComputeProvider>> {
+        let mut providers = ComputeProvider::list_for_user(self.db.as_ref(), user.id).await?;
+        if providers.is_empty() {
+            let local = ComputeProvider::create(
+                self.db.as_ref(),
+                &CreateComputeProvider {
+                    user_id: user.id,
+                    name: "In-House Docker".to_string(),
+                    slug: Slug::parse("in-house-docker")?,
+                    kind: ProviderKind::SelfHosted,
+                    region: "local".to_string(),
+                    endpoint: "unix:///var/run/docker.sock".to_string(),
+                    credentials_json: "{}".to_string(),
+                    is_default: true,
+                },
+            )
+            .await?;
+            let health = self
+                .drivers
+                .driver_for(local.kind)
+                .health_check(&local)
+                .await;
+            ComputeProvider::update_status(
+                self.db.as_ref(),
+                local.id,
+                health.status,
+                &health.message,
+            )
+            .await?;
+            providers = ComputeProvider::list_for_user(self.db.as_ref(), user.id).await?;
+        }
+        Ok(providers)
+    }
+
+    pub async fn create_provider(
+        &self,
+        user: &User,
+        name: &str,
+        kind: ProviderKind,
+        region: &str,
+        endpoint: &str,
+        credentials_json: &str,
+    ) -> Result<ComputeProvider> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(AppError::BadRequest(
+                "Provider name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+        let creds = credentials_json.trim();
+        let normalized_creds = if creds.is_empty() {
+            "{}".to_string()
+        } else {
+            let _: serde_json::Value = serde_json::from_str(creds).map_err(|_| {
+                AppError::BadRequest("Credentials must be valid JSON (or left blank).".to_string())
+            })?;
+            creds.to_string()
+        };
+
+        let existing = ComputeProvider::list_for_user(self.db.as_ref(), user.id).await?;
+        let slug = Slug::from_name(name)?;
+        let provider = ComputeProvider::create(
+            self.db.as_ref(),
+            &CreateComputeProvider {
+                user_id: user.id,
+                name: name.to_string(),
+                slug,
+                kind,
+                region: if region.trim().is_empty() {
+                    "local".to_string()
+                } else {
+                    region.trim().to_string()
+                },
+                endpoint: endpoint.trim().to_string(),
+                credentials_json: normalized_creds,
+                is_default: existing.is_empty(),
+            },
+        )
+        .await?;
+
+        self.check_provider_health(user, provider.id).await
+    }
+
+    pub async fn check_provider_health(
+        &self,
+        user: &User,
+        provider_id: PrimaryKey,
+    ) -> Result<ComputeProvider> {
+        let provider = ComputeProvider::find_by_id(self.db.as_ref(), provider_id).await?;
+        user.ensure_can_write(&provider)?;
+        let health = self
+            .drivers
+            .driver_for(provider.kind)
+            .health_check(&provider)
+            .await;
+        ComputeProvider::update_status(
+            self.db.as_ref(),
+            provider.id,
+            health.status,
+            &health.message,
+        )
+        .await?;
+        ComputeProvider::find_by_id(self.db.as_ref(), provider.id).await
+    }
+
+    pub async fn delete_provider(&self, user: &User, provider_id: PrimaryKey) -> Result<()> {
+        let provider = ComputeProvider::find_by_id(self.db.as_ref(), provider_id).await?;
+        user.ensure_can_write(&provider)?;
+        ComputeProvider::delete(self.db.as_ref(), provider.id).await
+    }
+
+    pub async fn create_project(
+        &self,
+        user: &User,
+        name: &str,
+        description: &str,
+        default_provider_id: Option<PrimaryKey>,
+    ) -> Result<Project> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(AppError::BadRequest(
+                "Project name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+
+        let providers = self.ensure_default_provider(user).await?;
+        let provider_id = match default_provider_id {
+            Some(pid) => {
+                let p = ComputeProvider::find_by_id(self.db.as_ref(), pid).await?;
+                user.ensure_can_read(&p)?;
+                Some(p.id)
+            }
+            None => providers.first().map(|p| p.id),
+        };
+
+        let slug = Slug::from_name(name)?;
+        let project = Project::create(
+            self.db.as_ref(),
+            &CreateProject {
+                user_id: user.id,
+                name: name.to_string(),
+                slug,
+                description: description.trim().to_string(),
+                default_provider_id: provider_id,
+            },
+        )
+        .await?;
+
+        let prod_slug = Slug::parse("production")?;
+        Environment::create(self.db.as_ref(), project.id, "Production", &prod_slug, true).await?;
+
+        info!(
+            project_id = project.id,
+            user_id = user.id,
+            "project created"
+        );
+        Ok(project)
+    }
+
+    pub async fn delete_project(&self, user: &User, project_id: PrimaryKey) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+        Project::delete(self.db.as_ref(), project.id).await
+    }
+
+    pub async fn create_environment(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        name: &str,
+    ) -> Result<Environment> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err(AppError::BadRequest(
+                "Environment name must be between 1 and 40 characters.".to_string(),
+            ));
+        }
+        let slug = Slug::from_name(name)?;
+        Environment::create(self.db.as_ref(), project.id, name, &slug, false).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_service(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        environment_id: PrimaryKey,
+        provider_id: Option<PrimaryKey>,
+        name: &str,
+        source_kind: ServiceSourceKind,
+        image: &str,
+        git_repo: &str,
+        git_branch: &str,
+        start_command: &str,
+        internal_port: i32,
+        public_domain: &str,
+        raw_env: &str,
+    ) -> Result<Service> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+        let env = Environment::find_by_id(self.db.as_ref(), environment_id).await?;
+        if env.project_id != project.id {
+            return Err(AppError::Forbidden(
+                "Environment does not belong to this project.".to_string(),
+            ));
+        }
+
+        let resolved_provider = match provider_id.or(project.default_provider_id) {
+            Some(pid) => {
+                let p = ComputeProvider::find_by_id(self.db.as_ref(), pid).await?;
+                user.ensure_can_read(&p)?;
+                Some(p.id)
+            }
+            None => None,
+        };
+
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(AppError::BadRequest(
+                "Service name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+        if !(1..=65535).contains(&internal_port) {
+            return Err(AppError::BadRequest(
+                "Internal port must be between 1 and 65535.".to_string(),
+            ));
+        }
+        if source_kind == ServiceSourceKind::Image && image.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Container image is required (e.g. nginx:alpine).".to_string(),
+            ));
+        }
+        if source_kind == ServiceSourceKind::Git && git_repo.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Git repository URL is required.".to_string(),
+            ));
+        }
+
+        let slug = Slug::from_name(name)?;
+        let env_vars = Service::parse_env_text(raw_env)?;
+        let service = Service::create(
+            self.db.as_ref(),
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                provider_id: resolved_provider,
+                plugin_id: None,
+                name: name.to_string(),
+                slug,
+                source_kind,
+                image: image.trim().to_string(),
+                git_repo: git_repo.trim().to_string(),
+                git_branch: if git_branch.trim().is_empty() {
+                    "main".to_string()
+                } else {
+                    git_branch.trim().to_string()
+                },
+                start_command: start_command.trim().to_string(),
+                internal_port,
+                public_domain: public_domain.trim().to_string(),
+                env_vars,
+                plugin_config_json: "{}".to_string(),
+            },
+        )
+        .await?;
+
+        info!(
+            project_id = project.id,
+            service_id = service.id,
+            "service created"
+        );
+        Ok(service)
+    }
+
+    pub async fn install_plugin(
+        &self,
+        user: &User,
+        plugin_slug: &str,
+        project_id: PrimaryKey,
+        environment_id: Option<PrimaryKey>,
+        service_name: Option<&str>,
+        config_overrides: &BTreeMap<String, String>,
+    ) -> Result<Service> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+
+        let plugin = Plugin::find_by_slug(self.db.as_ref(), plugin_slug).await?;
+        if !plugin.enabled {
+            return Err(AppError::BadRequest(
+                "This plugin is currently disabled.".to_string(),
+            ));
+        }
+        let manifest = plugin.parsed_manifest()?;
+
+        let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+        let target_env = match environment_id {
+            Some(eid) => envs
+                .into_iter()
+                .find(|e| e.id == eid)
+                .ok_or_else(|| AppError::NotFound("Environment not found.".to_string()))?,
+            None => envs
+                .into_iter()
+                .next()
+                .ok_or_else(|| AppError::NotFound("Project has no environments.".to_string()))?,
+        };
+
+        let display_name = service_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&plugin.name);
+        let slug = Slug::from_name(display_name)?;
+        let env_vars = manifest.render_initial_env(slug.as_str(), config_overrides);
+        let (image, port, start_command) = match &manifest.runtime {
+            Some(rt) => (rt.image.clone(), rt.internal_port, rt.command.join(" ")),
+            None => (String::new(), 8080, String::new()),
+        };
+
+        let config_json = serde_json::to_string(config_overrides).unwrap_or_else(|_| "{}".into());
+
+        let service = Service::create(
+            self.db.as_ref(),
+            &CreateService {
+                project_id: project.id,
+                environment_id: target_env.id,
+                provider_id: project.default_provider_id,
+                plugin_id: Some(plugin.id),
+                name: display_name.to_string(),
+                slug,
+                source_kind: ServiceSourceKind::Plugin,
+                image,
+                git_repo: String::new(),
+                git_branch: "main".to_string(),
+                start_command,
+                internal_port: port,
+                public_domain: String::new(),
+                env_vars,
+                plugin_config_json: config_json,
+            },
+        )
+        .await?;
+
+        Plugin::increment_installs(self.db.as_ref(), plugin.id).await?;
+
+        let provision_logs = self
+            .hooks
+            .dispatch(
+                &manifest,
+                &HookPayload {
+                    event: HookEvent::OnProvision,
+                    plugin_slug: plugin.slug.to_string(),
+                    project_id: project.id,
+                    environment_id: target_env.id,
+                    service_id: service.id,
+                    service_slug: service.slug.to_string(),
+                },
+            )
+            .await;
+
+        if !provision_logs.is_empty() {
+            let _ = Deployment::create(
+                self.db.as_ref(),
+                service.id,
+                Some(user.id),
+                ProviderKind::SelfHosted,
+                DeploymentStatus::Succeeded,
+                "Plugin provisioned",
+                &provision_logs,
+                "",
+            )
+            .await;
+        }
+
+        info!(
+            project_id = project.id,
+            service_id = service.id,
+            plugin_id = plugin.id,
+            "plugin installed into project"
+        );
+        Ok(service)
+    }
+
+    pub async fn deploy_service(&self, user: &User, service_id: PrimaryKey) -> Result<Deployment> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+        let env = Environment::find_by_id(self.db.as_ref(), service.environment_id).await?;
+
+        let provider = match service.provider_id.or(project.default_provider_id) {
+            Some(pid) => {
+                let p = ComputeProvider::find_by_id(self.db.as_ref(), pid).await?;
+                user.ensure_can_read(&p)?;
+                p
+            }
+            None => {
+                let providers = self.ensure_default_provider(user).await?;
+                providers
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| AppError::BadRequest("No compute provider available.".into()))?
+            }
+        };
+
+        let plugin_manifest = match service.plugin_id {
+            Some(pid) => Plugin::find_by_id(self.db.as_ref(), pid)
+                .await
+                .ok()
+                .and_then(|p| p.parsed_manifest().ok()),
+            None => None,
+        };
+
+        let mut logs = String::new();
+        if let Some(manifest) = &plugin_manifest {
+            let pre = self
+                .hooks
+                .dispatch(
+                    manifest,
+                    &HookPayload {
+                        event: HookEvent::PreDeploy,
+                        plugin_slug: manifest.plugin.slug.clone(),
+                        project_id: project.id,
+                        environment_id: env.id,
+                        service_id: service.id,
+                        service_slug: service.slug.to_string(),
+                    },
+                )
+                .await;
+            logs.push_str(&pre);
+        }
+
+        let spec = DeploySpec {
+            project_slug: project.slug.to_string(),
+            environment_slug: env.slug.to_string(),
+            service_slug: service.slug.to_string(),
+            image: service.image.clone(),
+            git_repo: service.git_repo.clone(),
+            git_branch: service.git_branch.clone(),
+            start_command: service.start_command.clone(),
+            internal_port: service.internal_port,
+            public_domain: service.public_domain.clone(),
+            replicas: service.replicas,
+            env_vars: service.env_vars.clone(),
+        };
+
+        let outcome = self
+            .drivers
+            .driver_for(provider.kind)
+            .deploy(&provider, &spec)
+            .await?;
+        logs.push_str(&outcome.logs);
+
+        if outcome.succeeded
+            && let Some(manifest) = &plugin_manifest
+        {
+            let post = self
+                .hooks
+                .dispatch(
+                    manifest,
+                    &HookPayload {
+                        event: HookEvent::PostDeploy,
+                        plugin_slug: manifest.plugin.slug.clone(),
+                        project_id: project.id,
+                        environment_id: env.id,
+                        service_id: service.id,
+                        service_slug: service.slug.to_string(),
+                    },
+                )
+                .await;
+            logs.push_str(&post);
+        }
+
+        let (service_status, deploy_status) = if outcome.succeeded {
+            (ServiceStatus::Running, DeploymentStatus::Succeeded)
+        } else {
+            (ServiceStatus::Failed, DeploymentStatus::Failed)
+        };
+
+        Service::update_runtime_state(
+            self.db.as_ref(),
+            service.id,
+            service_status,
+            &outcome.runtime_ref,
+            true,
+        )
+        .await?;
+
+        let deployment = Deployment::create(
+            self.db.as_ref(),
+            service.id,
+            Some(user.id),
+            provider.kind,
+            deploy_status,
+            &outcome.summary,
+            &logs,
+            &outcome.runtime_ref,
+        )
+        .await?;
+
+        info!(
+            service_id = service.id,
+            deployment_id = deployment.id,
+            provider_kind = %provider.kind,
+            succeeded = outcome.succeeded,
+            "service deployment finished"
+        );
+        Ok(deployment)
+    }
+
+    pub async fn stop_service(&self, user: &User, service_id: PrimaryKey) -> Result<()> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+
+        if let Some(pid) = service.provider_id.or(project.default_provider_id)
+            && let Ok(provider) = ComputeProvider::find_by_id(self.db.as_ref(), pid).await
+        {
+            let _ = self
+                .drivers
+                .driver_for(provider.kind)
+                .stop(&provider, &service.runtime_id)
+                .await;
+        }
+
+        Service::update_runtime_state(
+            self.db.as_ref(),
+            service.id,
+            ServiceStatus::Stopped,
+            "",
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_service_env(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        raw_env: &str,
+    ) -> Result<()> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+        let parsed = Service::parse_env_text(raw_env)?;
+        Service::update_env_vars(self.db.as_ref(), service.id, &parsed).await
+    }
+
+    pub async fn delete_service(&self, user: &User, service_id: PrimaryKey) -> Result<PrimaryKey> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+        let _ = self.stop_service(user, service.id).await;
+        Service::delete(self.db.as_ref(), service.id).await?;
+        Ok(project.id)
+    }
+
+    pub async fn register_community_plugin(
+        &self,
+        user: &User,
+        manifest_toml: &str,
+        source_url: &str,
+    ) -> Result<Plugin> {
+        let manifest = PluginManifest::parse(manifest_toml)?;
+        let slug = Slug::parse(&manifest.plugin.slug)?;
+        let source_kind = if source_url.trim().starts_with("oci://") {
+            PluginSourceKind::Oci
+        } else if !source_url.trim().is_empty() {
+            PluginSourceKind::Git
+        } else {
+            PluginSourceKind::Manifest
+        };
+
+        let plugin = Plugin::create(
+            self.db.as_ref(),
+            &UpsertPlugin {
+                owner_user_id: Some(user.id),
+                slug,
+                name: manifest.plugin.name,
+                version: manifest.plugin.version,
+                author: manifest.plugin.author,
+                description: manifest.plugin.description,
+                category: manifest.plugin.category,
+                source_kind,
+                source_url: source_url.trim().to_string(),
+                icon: manifest.plugin.icon,
+                manifest_toml: manifest_toml.trim().to_string(),
+                is_official: false,
+            },
+        )
+        .await?;
+
+        info!(
+            plugin_id = plugin.id,
+            user_id = user.id,
+            "community plugin registered"
+        );
+        Ok(plugin)
+    }
+
+    pub async fn toggle_plugin(&self, user: &User, plugin_id: PrimaryKey) -> Result<Plugin> {
+        let plugin = Plugin::find_by_id(self.db.as_ref(), plugin_id).await?;
+        user.ensure_can_write(&plugin)?;
+        Plugin::set_enabled(self.db.as_ref(), plugin.id, !plugin.enabled).await?;
+        Plugin::find_by_id(self.db.as_ref(), plugin.id).await
+    }
+
+    pub async fn delete_plugin(&self, user: &User, plugin_id: PrimaryKey) -> Result<()> {
+        let plugin = Plugin::find_by_id(self.db.as_ref(), plugin_id).await?;
+        if plugin.is_official {
+            return Err(AppError::Forbidden(
+                "Official built-in plugins cannot be deleted (you may disable them).".to_string(),
+            ));
+        }
+        user.ensure_can_write(&plugin)?;
+        Plugin::delete(self.db.as_ref(), plugin.id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::user::Role;
+    use crate::infra::plugins;
+    use crate::test_support::insert_user;
+    use std::sync::Arc;
+
+    #[sqlx::test]
+    async fn project_plugin_install_and_idor_protection(pool: sqlx::PgPool) {
+        plugins::seed_builtin_plugins(&pool).await.unwrap();
+        // Seeding is idempotent across restarts.
+        plugins::seed_builtin_plugins(&pool).await.unwrap();
+
+        let owner = insert_user(&pool, "owner@example.com", Role::Free, "127.0.0.1").await;
+        let intruder = insert_user(&pool, "intruder@example.com", Role::Free, "127.0.0.2").await;
+
+        let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
+        let project = uc
+            .create_project(&owner, "Cozy Stack", "In-house homelab", None)
+            .await
+            .unwrap();
+        assert_eq!(project.slug.as_str(), "cozy-stack");
+
+        // Production environment & default self-hosted provider are created automatically.
+        let envs = Environment::list_for_project(&pool, project.id)
+            .await
+            .unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].slug.as_str(), "production");
+
+        let providers = ComputeProvider::list_for_user(&pool, owner.id)
+            .await
+            .unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].kind, ProviderKind::SelfHosted);
+
+        // Installing official postgres plugin wires DATABASE_URL and bumps install_count.
+        let pg_service = uc
+            .install_plugin(
+                &owner,
+                "postgres",
+                project.id,
+                None,
+                Some("Primary DB"),
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pg_service.slug.as_str(), "primary-db");
+        assert!(pg_service.env_vars.contains_key("DATABASE_URL"));
+        assert!(pg_service.env_vars.contains_key("POSTGRES_PASSWORD"));
+        let pg_plugin = Plugin::find_by_slug(&pool, "postgres").await.unwrap();
+        assert_eq!(pg_plugin.install_count, 1);
+
+        // Publishing a community plugin works end-to-end.
+        let community_toml = r#"
+[plugin]
+slug = "nats-jetstream"
+name = "NATS JetStream"
+version = "2.10.0"
+author = "community"
+description = "Cloud-native messaging system."
+category = "runtime"
+
+[runtime]
+image = "nats:2.10-alpine"
+internal_port = 4222
+
+[[exports]]
+key = "NATS_URL"
+template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
+"#;
+        let community = uc
+            .register_community_plugin(&owner, community_toml, "https://github.com/example/nats")
+            .await
+            .unwrap();
+        assert!(!community.is_official);
+        assert_eq!(community.slug.as_str(), "nats-jetstream");
+
+        // IDOR checks: intruder cannot mutate owner's project, service, provider, or community plugin.
+        assert!(matches!(
+            uc.delete_project(&intruder, project.id).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            uc.update_service_env(&intruder, pg_service.id, "FOO=bar")
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            uc.delete_provider(&intruder, providers[0].id).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            uc.delete_plugin(&intruder, community.id).await,
+            Err(AppError::Forbidden(_))
+        ));
+    }
+}

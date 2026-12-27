@@ -1,0 +1,63 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/buttons.html" as ui %}
+
+{% block content %}
+<div class="space-y-6">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Compute Providers</h1>
+      <p class="page-subtitle">Run completely in-house on Docker Engine, or attach AWS and GCP targets behind Homebody's unified driver trait.</p>
+    </div>
+    <button type="button" hx-get="/providers/new" hx-target="#modal" class="btn-primary">
+      + Connect Provider
+    </button>
+  </div>
+
+  <div class="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
+    {% for provider in providers %}
+      <article class="card flex flex-col justify-between p-5">
+        <div class="space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="led led-{{ provider.status }}" aria-hidden="true"></span>
+                <h2 class="font-pixel text-sm text-indigo-50">{{ provider.name }}</h2>
+              </div>
+              <div class="mt-1 text-[11px] text-indigo-300/80">{{ provider.kind.label() }}</div>
+            </div>
+            <span class="{{ provider.status.badge_class() }}">{{ provider.status }}</span>
+          </div>
+
+          <div class="terminal-box space-y-1 px-3 py-2.5 text-[11px]">
+            <div><span class="text-indigo-400">region:</span> {{ provider.region }}</div>
+            <div class="truncate">
+              <span class="text-indigo-400">endpoint:</span>
+              {% if provider.endpoint.is_empty() %}default{% else %}{{ provider.endpoint }}{% endif %}
+            </div>
+            <div>
+              <span class="text-indigo-400">credentials:</span>
+              {% if provider.has_credentials() %}
+                <span class="text-emerald-300">AES-256-GCM encrypted</span>
+              {% else %}
+                <span class="text-indigo-300/70">host socket / ambient</span>
+              {% endif %}
+            </div>
+          </div>
+
+          {% if !provider.status_message.is_empty() %}
+            <p class="text-xs leading-relaxed text-indigo-200/85">{{ provider.status_message }}</p>
+          {% endif %}
+        </div>
+
+        <div class="mt-5 flex items-center justify-between gap-2 border-t border-indigo-900/70 pt-3">
+          {% let check_url = format!("/providers/{}/check", provider.id) %}
+          {% call ui::spinner_button("post", check_url.as_str(), "Test Connection", "btn-secondary px-2.5 py-1 text-[11px]") %}{% endcall %}
+
+          {% let delete_url = format!("/providers/{}", provider.id) %}
+          {% call ui::spinner_button("delete", delete_url.as_str(), "Remove", "btn-danger px-2.5 py-1 text-[11px]", "Remove this compute provider?") %}{% endcall %}
+        </div>
+      </article>
+    {% endfor %}
+  </div>
+</div>
+{% endblock %}

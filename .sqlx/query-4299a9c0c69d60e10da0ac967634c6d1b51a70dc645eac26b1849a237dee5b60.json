@@ -1,0 +1,218 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT app_name,\n                   site_url,\n                   seo_default_title,\n                   seo_default_description,\n                   seo_default_image,\n                   seo_twitter_handle,\n                   seo_robots,\n                   web_app_name,\n                   web_app_short_name,\n                   web_app_theme_color,\n                   web_app_background_color,\n                   web_app_display,\n                   web_app_service_worker,\n                   stripe_monthly_pro,\n                   stripe_annual_pro,\n                   oauth_allowed_targets,\n                   updated_at\n            FROM app_settings\n            WHERE id = 1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "app_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "app_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "site_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "site_url"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "seo_default_title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "seo_default_title"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "seo_default_description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "seo_default_description"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "seo_default_image",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "seo_default_image"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "seo_twitter_handle",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "seo_twitter_handle"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "seo_robots",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "seo_robots"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "web_app_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "web_app_name"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "web_app_short_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "web_app_short_name"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "web_app_theme_color",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "web_app_theme_color"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "web_app_background_color",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "web_app_background_color"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "web_app_display",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "web_app_display"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "web_app_service_worker",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "web_app_service_worker"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "stripe_monthly_pro",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "stripe_monthly_pro"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "stripe_annual_pro",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "stripe_annual_pro"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "oauth_allowed_targets",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "oauth_allowed_targets"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "app_settings",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "4299a9c0c69d60e10da0ac967634c6d1b51a70dc645eac26b1849a237dee5b60"
+}

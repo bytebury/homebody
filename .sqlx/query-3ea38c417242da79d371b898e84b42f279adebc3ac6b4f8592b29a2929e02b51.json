@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE services\n                   SET status = $1,\n                       runtime_id = $2,\n                       last_deployed_at = NOW()\n                 WHERE id = $3\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3ea38c417242da79d371b898e84b42f279adebc3ac6b4f8592b29a2929e02b51"
+}

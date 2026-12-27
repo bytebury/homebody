@@ -1,0 +1,77 @@
+{% extends "_layouts/base.html" %}
+
+{% block content %}
+<div class="space-y-6">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Plugin Hub</h1>
+      <p class="page-subtitle">
+        First-class declarative <code class="text-amber-300">homebody-plugin.toml</code> services + hybrid WASM &amp; webhook lifecycle hooks.
+      </p>
+    </div>
+    {% match shared.user %}
+      {% when Some with (_user) %}
+        <button type="button" hx-get="/plugins/new" hx-target="#modal" class="btn-primary">
+          + Publish Plugin
+        </button>
+      {% when None %}
+        <a href="/sign-in" class="btn-primary">Sign in to Publish</a>
+    {% endmatch %}
+  </div>
+
+  {# Category Filter Chips #}
+  <div class="flex flex-wrap items-center gap-2">
+    <a href="/plugins" class="{% if active_category.is_empty() %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}">
+      All
+    </a>
+    {% for cat in categories %}
+      <a
+        href="/plugins?category={{ cat.as_str() }}"
+        class="{% if active_category == cat.as_str() %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+      >
+        {{ cat.label() }}
+      </a>
+    {% endfor %}
+  </div>
+
+  {% if plugins.is_empty() %}
+    <div class="card card-body py-12 text-center">
+      <p class="font-pixel text-sm text-amber-300">No plugins in this category yet.</p>
+      <p class="mt-2 text-xs text-indigo-300/80">Publish a community plugin manifest to share it across your projects.</p>
+    </div>
+  {% else %}
+    <div class="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+      {% for plugin in plugins %}
+        <a href="/plugins/{{ plugin.slug }}" class="card card-hover flex flex-col justify-between p-5">
+          <div class="space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <h2 class="truncate font-pixel text-sm text-indigo-50">{{ plugin.name }}</h2>
+                <div class="mt-0.5 text-[11px] text-indigo-300/75">by {{ plugin.author }} &middot; v{{ plugin.version }}</div>
+              </div>
+              {% if !plugin.enabled %}
+                <span class="badge-danger">DISABLED</span>
+              {% else if plugin.is_official %}
+                <span class="badge-indigo">OFFICIAL</span>
+              {% else %}
+                <span class="badge-info">COMMUNITY</span>
+              {% endif %}
+            </div>
+
+            <p class="text-xs leading-relaxed text-indigo-200/85">{{ plugin.description }}</p>
+
+            <div class="terminal-box truncate px-2.5 py-1.5 text-[11px] text-emerald-300/90">
+              {{ plugin.runtime_image() }}
+            </div>
+          </div>
+
+          <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-indigo-900/70 pt-3 text-[11px] text-indigo-300/80">
+            <span class="badge-neutral">{{ plugin.category.label() }}</span>
+            <span>{{ plugin.export_count() }} exports &middot; {{ plugin.hook_count() }} hooks &middot; {{ plugin.install_count }} installs</span>
+          </div>
+        </a>
+      {% endfor %}
+    </div>
+  {% endif %}
+</div>
+{% endblock %}

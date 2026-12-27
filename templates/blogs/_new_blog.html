@@ -1,0 +1,39 @@
+<div class="card-header">
+  <div>
+    <h2 class="card-title">New blog post</h2>
+    <p class="card-subtitle">Content supports Markdown.</p>
+  </div>
+  <button type="button" class="btn-ghost" data-close-modal aria-label="Close">&times;</button>
+</div>
+
+<form hx-put="/blogs" hx-encoding="multipart/form-data" hx-swap="none" class="card-body space-y-4">
+  <label class="block">
+    <span class="label">Title</span>
+    <input type="text" name="title" class="input mt-1" required maxlength="200" />
+  </label>
+
+  {% if uploads_enabled %}
+    <label class="block">
+      <span class="label">Cover image <span class="text-xs text-gray-500">(optional; PNG, JPEG, GIF or WebP, up to 5 MB)</span></span>
+      <input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp" class="input mt-1" />
+    </label>
+  {% endif %}
+
+  <label class="block">
+    <span class="label">{% if uploads_enabled %}Or a cover image URL{% else %}Cover image URL{% endif %} <span class="text-xs text-gray-500">(optional)</span></span>
+    <input type="url" name="image_url" class="input mt-1" maxlength="2000" placeholder="https://…" />
+  </label>
+
+  <label class="block">
+    <span class="label">Content <span class="text-xs text-gray-500">(Markdown)</span></span>
+    <textarea name="content" rows="14" class="input mt-1 font-mono text-sm" required></textarea>
+  </label>
+
+  {% if uploads_enabled %}
+    {% include "blogs/_insert_image.html" %}
+  {% endif %}
+
+  <div class="flex justify-end pt-2">
+    <button type="submit" class="btn-primary">Publish</button>
+  </div>
+</form>

@@ -1,0 +1,452 @@
+use crate::domain::compute_provider::ComputeProvider;
+use crate::domain::deployment::Deployment;
+use crate::domain::environment::Environment;
+use crate::domain::plugin::Plugin;
+use crate::domain::project::Project;
+use crate::domain::service::Service;
+use crate::domain::value_objects::orchestrator::ServiceSourceKind;
+use crate::infra::api::SharedContext;
+use crate::infra::api::extract::current_user::CurrentUser;
+use crate::infra::api::extract::validated_form::ValidatedForm;
+use crate::infra::seo::PageMeta;
+use crate::prelude::*;
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+
+pub fn routes() -> Router<SharedState> {
+    Router::new()
+        .route("/projects", get(list_projects).post(create_project))
+        .route("/projects/new", get(new_project_modal))
+        .route("/projects/{id}", get(show_project).delete(delete_project))
+        .route(
+            "/projects/{id}/environments/new",
+            get(new_environment_modal),
+        )
+        .route("/projects/{id}/environments", post(create_environment))
+        .route("/projects/{id}/services/new", get(new_service_modal))
+        .route("/projects/{id}/services", post(create_service))
+        .route(
+            "/projects/{id}/services/{service_id}",
+            get(inspect_service_modal).delete(delete_service),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/deploy",
+            post(deploy_service),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/stop",
+            post(stop_service),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/env",
+            post(update_service_env),
+        )
+}
+
+struct ProjectCard {
+    project: Project,
+    service_count: i64,
+    provider_label: String,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/index.html")]
+struct ProjectsIndexTemplate {
+    shared: SharedContext,
+    projects: Vec<ProjectCard>,
+    providers: Vec<ComputeProvider>,
+}
+
+async fn list_projects(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    let providers = state.orchestrator.ensure_default_provider(&user).await?;
+    let raw_projects = Project::list_for_user(state.db.as_ref(), user.id).await?;
+    let mut projects = Vec::with_capacity(raw_projects.len());
+    for project in raw_projects {
+        let service_count = Service::count_for_project(state.db.as_ref(), project.id).await?;
+        let provider_label = project
+            .default_provider_id
+            .and_then(|pid| providers.iter().find(|p| p.id == pid))
+            .map(|p| format!("{} ({})", p.name, p.kind.short_label()))
+            .unwrap_or_else(|| "In-House Docker".to_string());
+        projects.push(ProjectCard {
+            project,
+            service_count,
+            provider_label,
+        });
+    }
+
+    Ok(ProjectsIndexTemplate {
+        shared: SharedContext::new(&state)
+            .await
+            .with_user(Some(user))
+            .with_canonical_path("/projects")
+            .with_meta(PageMeta::new().title("Projects").robots("noindex,nofollow")),
+        projects,
+        providers,
+    })
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_new_project.html")]
+struct NewProjectModal {
+    providers: Vec<ComputeProvider>,
+}
+
+async fn new_project_modal(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    let providers = state.orchestrator.ensure_default_provider(&user).await?;
+    Ok(NewProjectModal { providers })
+}
+
+#[derive(Deserialize)]
+struct CreateProjectForm {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    default_provider_id: String,
+}
+
+impl Validate for CreateProjectForm {
+    fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(AppError::BadRequest("Project name is required.".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn create_project(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<CreateProjectForm>,
+) -> Result<impl IntoResponse> {
+    let provider_id = form.default_provider_id.trim().parse::<PrimaryKey>().ok();
+    let project = state
+        .orchestrator
+        .create_project(&user, &form.name, &form.description, provider_id)
+        .await?;
+    let url = format!("/projects/{}", project.id);
+    Ok(redirect!(&url, &headers))
+}
+
+#[derive(Deserialize, Default)]
+struct ProjectQuery {
+    env: Option<PrimaryKey>,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/show.html")]
+struct ProjectShowTemplate {
+    shared: SharedContext,
+    project: Project,
+    environments: Vec<Environment>,
+    active_env: Environment,
+    services: Vec<Service>,
+    plugins: Vec<Plugin>,
+}
+
+async fn show_project(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    Query(query): Query<ProjectQuery>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    user.ensure_can_read(&project)?;
+
+    let environments = Environment::list_for_project(state.db.as_ref(), project.id).await?;
+    let active_env = match query.env {
+        Some(env_id) => environments
+            .iter()
+            .find(|e| e.id == env_id)
+            .cloned()
+            .unwrap_or_else(|| environments[0].clone()),
+        None => environments
+            .first()
+            .cloned()
+            .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?,
+    };
+
+    let services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
+    let plugins = Plugin::list_enabled(state.db.as_ref()).await?;
+
+    let title = format!("{} — Canvas", project.name);
+    Ok(ProjectShowTemplate {
+        shared: SharedContext::new(&state)
+            .await
+            .with_user(Some(user))
+            .with_canonical_path(format!("/projects/{}", project.id))
+            .with_meta(PageMeta::new().title(title).robots("noindex,nofollow")),
+        project,
+        environments,
+        active_env,
+        services,
+        plugins,
+    })
+}
+
+async fn delete_project(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    state.orchestrator.delete_project(&user, id).await?;
+    Ok(redirect!("/projects", &headers))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_new_environment.html")]
+struct NewEnvironmentModal {
+    project: Project,
+}
+
+async fn new_environment_modal(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    user.ensure_can_write(&project)?;
+    Ok(NewEnvironmentModal { project })
+}
+
+#[derive(Deserialize)]
+struct CreateEnvironmentForm {
+    name: String,
+}
+
+impl Validate for CreateEnvironmentForm {
+    fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(AppError::BadRequest("Environment name is required.".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn create_environment(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<CreateEnvironmentForm>,
+) -> Result<impl IntoResponse> {
+    let env = state
+        .orchestrator
+        .create_environment(&user, id, &form.name)
+        .await?;
+    let url = format!("/projects/{}?env={}", id, env.id);
+    Ok(redirect!(&url, &headers))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_new_service.html")]
+struct NewServiceModal {
+    project: Project,
+    environment_id: PrimaryKey,
+    providers: Vec<ComputeProvider>,
+}
+
+async fn new_service_modal(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    Query(query): Query<ProjectQuery>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    user.ensure_can_write(&project)?;
+    let envs = Environment::list_for_project(state.db.as_ref(), project.id).await?;
+    let environment_id = query
+        .env
+        .filter(|eid| envs.iter().any(|e| e.id == *eid))
+        .or_else(|| envs.first().map(|e| e.id))
+        .ok_or_else(|| AppError::NotFound("Environment not found.".into()))?;
+    let providers = state.orchestrator.ensure_default_provider(&user).await?;
+    Ok(NewServiceModal {
+        project,
+        environment_id,
+        providers,
+    })
+}
+
+#[derive(Deserialize)]
+struct CreateServiceForm {
+    environment_id: PrimaryKey,
+    #[serde(default)]
+    provider_id: String,
+    name: String,
+    source_kind: String,
+    #[serde(default)]
+    image: String,
+    #[serde(default)]
+    git_repo: String,
+    #[serde(default)]
+    git_branch: String,
+    #[serde(default)]
+    start_command: String,
+    #[serde(default)]
+    internal_port: String,
+    #[serde(default)]
+    public_domain: String,
+    #[serde(default)]
+    env_vars: String,
+}
+
+impl Validate for CreateServiceForm {
+    fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(AppError::BadRequest("Service name is required.".into()));
+        }
+        ServiceSourceKind::parse(&self.source_kind)?;
+        Ok(())
+    }
+}
+
+async fn create_service(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<CreateServiceForm>,
+) -> Result<impl IntoResponse> {
+    let source_kind = ServiceSourceKind::parse(&form.source_kind)?;
+    let provider_id = form.provider_id.trim().parse::<PrimaryKey>().ok();
+    let internal_port = form.internal_port.trim().parse::<i32>().unwrap_or(8080);
+
+    state
+        .orchestrator
+        .create_service(
+            &user,
+            id,
+            form.environment_id,
+            provider_id,
+            &form.name,
+            source_kind,
+            &form.image,
+            &form.git_repo,
+            &form.git_branch,
+            &form.start_command,
+            internal_port,
+            &form.public_domain,
+            &form.env_vars,
+        )
+        .await?;
+
+    let url = format!("/projects/{}?env={}", id, form.environment_id);
+    Ok(redirect!(&url, &headers))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_inspect_service.html")]
+struct InspectServiceModal {
+    project: Project,
+    service: Service,
+    deployments: Vec<Deployment>,
+    env_text: String,
+}
+
+async fn inspect_service_modal(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_read(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let deployments = Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?;
+    let env_text = service.env_vars_text();
+    Ok(InspectServiceModal {
+        project,
+        service,
+        deployments,
+        env_text,
+    })
+}
+
+async fn deploy_service(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project_id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    state.orchestrator.deploy_service(&user, service.id).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn stop_service(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project_id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    state.orchestrator.stop_service(&user, service.id).await?;
+    Ok(refresh!(&headers))
+}
+
+#[derive(Deserialize)]
+struct UpdateEnvForm {
+    #[serde(default)]
+    env_vars: String,
+}
+
+impl Validate for UpdateEnvForm {
+    fn validate(&self) -> Result<()> {
+        Service::parse_env_text(&self.env_vars)?;
+        Ok(())
+    }
+}
+
+async fn update_service_env(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<UpdateEnvForm>,
+) -> Result<impl IntoResponse> {
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project_id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    state
+        .orchestrator
+        .update_service_env(&user, service.id, &form.env_vars)
+        .await?;
+    Ok(refresh!(&headers))
+}
+
+async fn delete_service(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project_id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let pid = state.orchestrator.delete_service(&user, service.id).await?;
+    let url = format!("/projects/{pid}");
+    Ok(redirect!(&url, &headers))
+}

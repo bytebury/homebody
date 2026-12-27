@@ -1,0 +1,152 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/buttons.html" as ui %}
+
+{% block content %}
+<div class="space-y-6">
+  {# Project Header #}
+  <div class="page-header">
+    <div>
+      <div class="flex items-center gap-2 text-xs text-indigo-300/80">
+        <a href="/projects" class="hover:text-amber-300">Projects</a>
+        <span>/</span>
+        <span>{{ project.slug }}</span>
+      </div>
+      <h1 class="page-title mt-1">{{ project.name }}</h1>
+      {% if !project.description.is_empty() %}
+        <p class="page-subtitle">{{ project.description }}</p>
+      {% endif %}
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      {% let new_service_url = format!("/projects/{}/services/new?env={}", self.project.id, self.active_env.id) %}
+      <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary">
+        + Add Service
+      </button>
+      <a href="/plugins" class="btn-secondary">+ Plugin Hub</a>
+      {% let delete_project_url = format!("/projects/{}", self.project.id) %}
+      {% call ui::spinner_button("delete", delete_project_url.as_str(), "Delete", "btn-danger", "Delete this project and all its services?") %}{% endcall %}
+    </div>
+  </div>
+
+  {# Environment Switcher Strip #}
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex flex-wrap items-center gap-2">
+      {% for env in environments %}
+        <a
+          href="/projects/{{ project.id }}?env={{ env.id }}"
+          class="{% if env.id == active_env.id %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+        >
+          {{ env.name }}
+        </a>
+      {% endfor %}
+      {% let new_env_url = format!("/projects/{}/environments/new", self.project.id) %}
+      <button type="button" hx-get="{{ new_env_url }}" hx-target="#modal" class="btn-ghost text-xs">
+        + Environment
+      </button>
+    </div>
+
+    <div class="text-xs text-indigo-300/80">
+      Network: <code class="text-amber-300">homebody-{{ project.slug }}-{{ active_env.slug }}</code>
+    </div>
+  </div>
+
+  {# Railway-Style Pixel Architecture Canvas #}
+  <section class="pixel-canvas min-h-[24rem] p-5 sm:p-6">
+    {% if services.is_empty() %}
+      <div class="flex flex-col items-center justify-center py-12 text-center">
+        <img
+          src="{{ shared.asset("/assets/images/homebody-mascot.svg") }}"
+          alt="Homebody mascot"
+          width="64"
+          height="64"
+          class="pixel-art h-16 w-16"
+        />
+        <h2 class="mt-4 font-pixel text-base text-amber-300">Canvas is ready for {{ active_env.name }}</h2>
+        <p class="mt-1.5 max-w-md text-xs text-indigo-200/80">
+          Add a container image or Git repository service, or drop in a built-in database/proxy plugin below.
+        </p>
+        <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary mt-5">
+          + Add First Service
+        </button>
+      </div>
+    {% else %}
+      <div class="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
+        {% for svc in services %}
+          <article class="service-node">
+            <div class="space-y-3">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2">
+                    <span class="led led-{{ svc.status }}" aria-hidden="true"></span>
+                    <h2 class="truncate font-pixel text-sm text-indigo-50">{{ svc.name }}</h2>
+                  </div>
+                  <div class="mt-1 truncate text-[11px] text-indigo-300/80">
+                    {{ svc.internal_hostname() }}:{{ svc.internal_port }}
+                  </div>
+                </div>
+                <span class="{{ svc.status.badge_class() }}">{{ svc.status }}</span>
+              </div>
+
+              <div class="terminal-box px-3 py-2 text-[11px]">
+                <div class="truncate text-indigo-200">{{ svc.source_summary() }}</div>
+                <div class="mt-1 flex items-center justify-between text-[10px] text-indigo-400">
+                  <span>{{ svc.source_kind }} &middot; {{ svc.env_vars.len() }} env vars</span>
+                  {% if !svc.runtime_id.is_empty() %}
+                    <span class="truncate text-emerald-300">{{ svc.runtime_id }}</span>
+                  {% endif %}
+                </div>
+              </div>
+            </div>
+
+            <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-indigo-900/70 pt-3">
+              <div class="flex items-center gap-1.5">
+                {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
+                {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-[11px]") %}{% endcall %}
+
+                {% if svc.status.as_str() == "running" %}
+                  {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, svc.id) %}
+                  {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-2.5 text-[11px]") %}{% endcall %}
+                {% endif %}
+              </div>
+
+              {% let inspect_url = format!("/projects/{}/services/{}", self.project.id, svc.id) %}
+              <button type="button" hx-get="{{ inspect_url }}" hx-target="#modal" class="btn-ghost py-1 px-2 text-[11px]">
+                Inspect &amp; Logs &rarr;
+              </button>
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </section>
+
+  {# Quick 1-Click Starter Plugins Dock #}
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Quick-Add Built-In &amp; Community Plugins</h2>
+        <p class="card-subtitle">Drops a pre-wired service straight into {{ active_env.name }} with generated secrets &amp; exported env vars.</p>
+      </div>
+      <a href="/plugins" class="btn-link">All Plugins &rarr;</a>
+    </div>
+    <div class="card-body grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {% for plugin in plugins %}
+        <div class="flex items-center justify-between gap-3 border-2 border-indigo-900/80 bg-slate-950/60 p-3">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-bold text-indigo-50 hover:text-amber-300">{{ plugin.name }}</a>
+              <span class="badge-neutral text-[10px]">{{ plugin.category.label() }}</span>
+            </div>
+            <div class="mt-0.5 truncate text-[11px] text-indigo-300/75">{{ plugin.runtime_image() }}</div>
+          </div>
+          <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="shrink-0">
+            <input type="hidden" name="project_id" value="{{ project.id }}" />
+            <input type="hidden" name="environment_id" value="{{ active_env.id }}" />
+            <button type="submit" class="btn-secondary px-2.5 py-1 text-[11px]">+ Add</button>
+          </form>
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+</div>
+{% endblock %}

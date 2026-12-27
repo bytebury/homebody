@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE users\n               SET last_known_ip = $1,\n                   last_known_ip_hash = $2,\n                   last_seen_at = NOW(),\n                   country_id = $3,\n                   region_id = $4,\n                   city_id = $5,\n                   locked = $6,\n                   session_version = session_version + CASE WHEN $6 AND NOT locked THEN 1 ELSE 0 END\n             WHERE id = $7\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fc8fac646289252895f42e303bc5d50d1783cf7a4fdfe4dc1159b986b5b32df2"
+}

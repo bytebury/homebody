@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE blog_images SET blog_id = $1\n             WHERE image_id = ANY($2) AND (blog_id IS NULL OR blog_id = $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "219df1a64120e6c76169968a77508d2a8731f199a78a05088c4c651ac1c274eb"
+}

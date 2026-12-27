@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jwt_secret FROM app_secrets WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "jwt_secret",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "app_secrets",
+            "name": "jwt_secret"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ed3abb06f51bd8bcda30f1a95bb012e5df265c25ef2d6092fd828adf163137cf"
+}

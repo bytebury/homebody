@@ -1,0 +1,48 @@
+{% extends "_layouts/base.html" %}
+
+{% block title %}{{ shared.title_tag() }}{% endblock %}
+
+{% block content %}
+  <header class="page-header">
+    <div>
+      <h1 class="page-title">Feature Toggles</h1>
+      <p class="page-subtitle">Switch features on for everyone. A switch saves as soon as you flip it; a value saves with its Save button.</p>
+    </div>
+  </header>
+
+  <div class="space-y-4">
+  {% for (toggle, feature) in toggles %}
+    <section class="card feature-toggle" aria-labelledby="toggle_{{ toggle.id }}">
+      <form hx-patch="/admin/feature-toggles/{{ toggle.id }}" hx-swap="none" hx-disabled-elt="find button" class="card-body space-y-4">
+        <div class="flex items-center justify-between gap-4">
+          <h2 class="card-title" id="toggle_{{ toggle.id }}">
+            <span class="tooltip-term" data-tooltip="{{ feature.description() }}">{{ feature.name() }}</span>
+          </h2>
+          <label class="inline-flex shrink-0 items-center gap-2">
+            {# Saves on its own, with whatever is typed in the value box; if
+               the server refuses (e.g. an invalid value), it flips back. #}
+            <input type="checkbox" class="toggle" name="enabled" {% if toggle.enabled %}checked{% endif %}
+                   hx-patch="/admin/feature-toggles/{{ toggle.id }}" hx-include="closest form"
+                   hx-trigger="change" hx-swap="none" hx-disabled-elt="this"
+                   data-revert-on-error />
+            <span class="text-sm">On</span>
+          </label>
+        </div>
+        {% if let Some(label) = feature.value_label() %}
+          <label class="block">
+            <span class="label">{{ label }}</span>
+            <input type="text" name="value" class="input mt-1" maxlength="100" autocomplete="off"
+                   value="{% if let Some(value) = toggle.value %}{{ value }}{% endif %}" />
+          </label>
+        {% endif %}
+        <div class="flex items-center justify-between gap-4">
+          <span class="text-xs text-gray-500">Updated <time id="toggle_updated_{{ toggle.id }}" data-utc="{{ toggle.updated_at }}"></time></span>
+          {% if feature.value_label().is_some() %}
+            <button type="submit" class="btn-primary">Save</button>
+          {% endif %}
+        </div>
+      </form>
+    </section>
+  {% endfor %}
+</div>
+{% endblock %}

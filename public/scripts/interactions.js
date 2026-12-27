@@ -1,0 +1,132 @@
+// Delegated UI interactions that avoid inline event handlers and HTMX eval.
+
+// Clickable table rows (`data-href="/..."`) that still let inner links/buttons work.
+document.addEventListener("click", function (event) {
+    const row = event.target.closest("[data-href]");
+    if (!row || event.target.closest("a, button, input, select, textarea, summary")) {
+        return;
+    }
+    const href = row.dataset.href;
+    if (href && href.startsWith("/") && !href.startsWith("//")) {
+        window.location.href = href;
+    }
+});
+
+// Checkboxes that optimistically toggle on change (`data-revert-on-error`)
+// flip back if the server rejects the request.
+document.addEventListener("htmx:afterRequest", function (event) {
+    const el = event.detail.elt;
+    if (el && el.matches("input[type='checkbox'][data-revert-on-error]") && !event.detail.successful) {
+        el.checked = !el.checked;
+    }
+    if (el && el.matches("form.avatar-picker-form") && !event.detail.successful) {
+        const preview = el.querySelector("[data-avatar-preview]");
+        if (preview && preview.dataset.originalSrc) {
+            preview.src = preview.dataset.originalSrc;
+            delete preview.dataset.originalSrc;
+        }
+        const input = el.querySelector("input[type='file']");
+        if (input) {
+            input.value = "";
+        }
+    }
+});
+
+// Auto-submit file inputs marked with `data-auto-submit` and show an immediate
+// local preview on `[data-avatar-preview]` inside the same form.
+document.addEventListener("change", function (event) {
+    const input = event.target.closest("input[type='file'][data-auto-submit]");
+    if (!input || !input.files || input.files.length === 0) {
+        return;
+    }
+    const form = input.closest("form");
+    if (!form) {
+        return;
+    }
+    const preview = form.querySelector("[data-avatar-preview]");
+    if (preview) {
+        if (!preview.dataset.originalSrc) {
+            preview.dataset.originalSrc = preview.src;
+        }
+        const url = URL.createObjectURL(input.files[0]);
+        const revoke = function () {
+            URL.revokeObjectURL(url);
+        };
+        preview.addEventListener("load", revoke, { once: true });
+        preview.addEventListener("error", revoke, { once: true });
+        preview.src = url;
+    }
+    form.requestSubmit();
+});
+
+// Drag-and-drop image upload onto forms marked with `data-drop-file="<id>"`.
+document.addEventListener("dragover", function (event) {
+    const zone = event.target.closest("[data-drop-file]");
+    if (!zone) {
+        return;
+    }
+    event.preventDefault();
+    zone.classList.add("is-dragging");
+});
+
+document.addEventListener("dragleave", function (event) {
+    const zone = event.target.closest("[data-drop-file]");
+    if (!zone || zone.contains(event.relatedTarget)) {
+        return;
+    }
+    zone.classList.remove("is-dragging");
+});
+
+document.addEventListener("drop", function (event) {
+    const zone = event.target.closest("[data-drop-file]");
+    if (!zone) {
+        return;
+    }
+    event.preventDefault();
+    zone.classList.remove("is-dragging");
+    const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+    const input = document.getElementById(zone.dataset.dropFile);
+    if (!file || !input) {
+        return;
+    }
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+});
+
+// Cooldown countdown for buttons like "Send a new code" (`data-cooldown="60"`),
+// matching the server's 60-second resend window so clicks always land.
+function initCooldowns() {
+    document.querySelectorAll("button[data-cooldown]").forEach(function (btn) {
+        if (btn.dataset.cooldownActive) {
+            return;
+        }
+        const total = parseInt(btn.dataset.cooldown, 10);
+        if (!total || total <= 0) {
+            return;
+        }
+        btn.dataset.cooldownActive = "1";
+        const label = btn.textContent.trim();
+        let remaining = total;
+        btn.disabled = true;
+        btn.textContent = label + " (" + remaining + "s)";
+        const timer = setInterval(function () {
+            if (!btn.isConnected) {
+                clearInterval(timer);
+                return;
+            }
+            remaining -= 1;
+            if (remaining <= 0) {
+                clearInterval(timer);
+                btn.disabled = false;
+                btn.textContent = label;
+            } else {
+                btn.textContent = label + " (" + remaining + "s)";
+            }
+        }, 1000);
+    });
+}
+
+document.addEventListener("htmx:afterSwap", initCooldowns);
+initCooldowns();

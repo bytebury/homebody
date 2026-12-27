@@ -1,0 +1,80 @@
+pub mod aws;
+pub mod docker;
+pub mod gcp;
+
+use crate::domain::compute_provider::ComputeProvider;
+use crate::domain::value_objects::orchestrator::{ProviderKind, ProviderStatus};
+use crate::prelude::*;
+use async_trait::async_trait;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct ProviderHealth {
+    pub status: ProviderStatus,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeploySpec {
+    pub project_slug: String,
+    pub environment_slug: String,
+    pub service_slug: String,
+    pub image: String,
+    pub git_repo: String,
+    pub git_branch: String,
+    pub start_command: String,
+    pub internal_port: i32,
+    pub public_domain: String,
+    pub replicas: i32,
+    pub env_vars: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeployOutcome {
+    pub succeeded: bool,
+    pub runtime_ref: String,
+    pub summary: String,
+    pub logs: String,
+}
+
+/// Pluggable compute backend. Self-hosted Docker Engine, AWS, GCP, and future
+/// community provider plugins all implement this contract.
+#[async_trait]
+pub trait ComputeDriver: Send + Sync {
+    fn kind(&self) -> ProviderKind;
+    async fn health_check(&self, provider: &ComputeProvider) -> ProviderHealth;
+    async fn deploy(&self, provider: &ComputeProvider, spec: &DeploySpec) -> Result<DeployOutcome>;
+    async fn stop(&self, provider: &ComputeProvider, runtime_id: &str) -> Result<String>;
+}
+
+#[derive(Clone)]
+pub struct DriverRegistry {
+    docker: Arc<dyn ComputeDriver>,
+    aws: Arc<dyn ComputeDriver>,
+    gcp: Arc<dyn ComputeDriver>,
+}
+
+impl Default for DriverRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DriverRegistry {
+    pub fn new() -> Self {
+        Self {
+            docker: Arc::new(docker::DockerDriver),
+            aws: Arc::new(aws::AwsDriver),
+            gcp: Arc::new(gcp::GcpDriver),
+        }
+    }
+
+    pub fn driver_for(&self, kind: ProviderKind) -> Arc<dyn ComputeDriver> {
+        match kind {
+            ProviderKind::SelfHosted => self.docker.clone(),
+            ProviderKind::Aws => self.aws.clone(),
+            ProviderKind::Gcp => self.gcp.clone(),
+        }
+    }
+}

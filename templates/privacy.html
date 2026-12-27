@@ -1,0 +1,235 @@
+{% extends "_layouts/base.html" %}
+
+{% block title %}{{ shared.title_tag() }}{% endblock %}
+
+{% block content %}
+  <article class="card">
+    <div class="card-body">
+      <header class="mb-6">
+        <h1 class="page-title">Privacy Policy</h1>
+        <p class="page-subtitle">Effective date: <strong>[EFFECTIVE DATE]</strong></p>
+      </header>
+
+      <div class="mb-6 rounded border border-yellow-200 bg-yellow-50 p-4 text-sm text-yellow-900">
+        <strong>Template notice — replace before launch.</strong> This page is a
+        starting point, not legal advice. Have a lawyer review and customize it
+        for your jurisdiction and the specifics of what {{ shared.app_name() }}
+        actually does before relying on it. Replace every <code>[BRACKETED]</code>
+        placeholder.
+      </div>
+
+      <div class="prose">
+        <p>
+          {{ shared.app_name() }} ("we", "us", "our") operates the
+          {{ shared.app_name() }} website and service (the "Service"). This page
+          explains what information we collect, how we use it, and the choices
+          you have.
+        </p>
+
+        <h2>Information we collect</h2>
+        <p>When you create an account, sign in, or use the Service, we collect:</p>
+        <ul>
+          <li>
+            <strong>Account information</strong> — your first name, last name,
+            and email address. If you sign up with your email, we assign you a
+            default avatar and email you a one-time code to confirm the address
+            and to sign you in; we keep only a hashed copy of each code, and it
+            expires after 10 minutes.
+          </li>
+          <li>
+            <strong>Information from Google</strong> — if you sign in with
+            Google, we receive your name, email address, and profile picture
+            URL, and use them in place of what you entered. We never receive
+            your Google password.
+          </li>
+          <li>
+            <strong>Sign-in and network information</strong> — your IP address
+            each time you sign in and the last IP address you used the Service
+            from. We look up the approximate city, region, and country of the
+            IP address you sign in from using a geolocation database. Each
+            sign-in (time, IP address, and location) is kept in a sign-in
+            history for 30 days; your most recent sign-in is kept for as long
+            as your account exists.
+          </li>
+          <li>
+            <strong>Activity information</strong> — when you were last active,
+            and a record of each day on which you used the Service while signed
+            in. We use this to measure how the Service is used.
+          </li>
+          <li>
+            <strong>Billing information</strong> — if you buy a paid plan,
+            payments are processed by Stripe. We store your Stripe customer
+            identifier and your plan. Your card details are entered with and
+            held by Stripe; they never reach our servers.
+          </li>
+          <li>
+            <strong>Content you submit</strong> — anything you post to the
+            Service and your account settings.
+          </li>
+          <li>
+            <strong>Cookies</strong> — see the cookies section below.
+          </li>
+        </ul>
+
+        <h2>Who can see it</h2>
+        <p>
+          Our administrators can see your account information, sign-in history,
+          locations, and activity, and can look up which accounts have signed in
+          from a given IP address. They may also keep private notes and flags on
+          an account. We use this to support you and to detect and prevent
+          fraud and abuse — for example, accounts that sign in from an IP
+          address tied to a suspended account, or from <strong>[RESTRICTED
+          COUNTRIES, if any]</strong>, may be suspended automatically.
+        </p>
+
+        <h2>How we use information</h2>
+        <ul>
+          <li>To create and authenticate your account, including emailing you
+            sign-in codes.</li>
+          <li>To process payments and manage your plan.</li>
+          <li>To operate, maintain, and improve the Service.</li>
+          <li>To detect, investigate, and prevent fraud or abuse.</li>
+          <li>To comply with legal obligations and enforce our terms.</li>
+          <li>To send you essential service messages (e.g. security notices).</li>
+        </ul>
+
+        <h2>How we share information</h2>
+        <p>
+          We do not sell your personal information. We share limited information
+          with:
+        </p>
+        <ul>
+          <li>
+            <strong>Service providers</strong> who run the Service on our
+            behalf: <strong>[HOSTING PROVIDER]</strong> for hosting and our
+            database, Google for sign-in (if you choose it), Stripe for
+            payments, and <strong>[EMAIL PROVIDER]</strong> for sending email.
+            They may use the data only to provide their service to us.
+          </li>
+          <li>
+            <strong>Legal and safety</strong> recipients when required by law,
+            valid legal process, or to protect the rights, property, or safety
+            of any person.
+          </li>
+          <li>
+            <strong>Successors</strong> in a merger, acquisition, or sale of all
+            or part of our business.
+          </li>
+        </ul>
+
+        <h2>Cookies and similar technologies</h2>
+        <p>We use a small set of strictly necessary cookies:</p>
+        <ul>
+          <li>
+            <code>auth_token</code> — a signed token that keeps you signed in
+            for up to a year, or until you sign out. HttpOnly, SameSite=Lax,
+            and Secure when the Service runs over HTTPS.
+          </li>
+          <li>
+            <code>oauth_nonce</code> — a random value set when you start
+            signing in with Google and removed when you finish. It ties the
+            sign-in to your browser to defend against cross-site request
+            forgery.
+          </li>
+        </ul>
+        {#- Follows the Google Analytics feature toggle, so the policy matches what the site loads. -#}
+        {% if shared.google_analytics_tag().is_some() %}
+          <p>
+            We also use Google Analytics to understand how the Service is used.
+            It sets its own cookies (<code>_ga</code> and <code>_ga_*</code>)
+            and sends usage data to Google, which processes it under
+            <a href="https://policies.google.com/privacy">Google's privacy policy</a>.
+          </p>
+        {% else %}
+          <p>
+            We do not use third-party analytics, advertising or cross-site
+            tracking cookies.
+          </p>
+        {% endif %}
+
+        <h2>Data retention</h2>
+        <p>
+          We retain account information for as long as your account is active.
+          Sign-in history older than 30 days is deleted automatically, except
+          your most recent sign-in. Deleting your account deletes its sign-in
+          history and activity records and the customer record we created at
+          Stripe.
+          You can request deletion at any time by contacting us at
+          <strong>[CONTACT EMAIL]</strong>; we will delete or anonymize your
+          personal data within <strong>[RETENTION WINDOW, e.g. 30 days]</strong>,
+          except where we are required to keep it for legal, accounting, or
+          security reasons.
+        </p>
+
+        <h2>Your rights</h2>
+        <p>
+          Depending on where you live, you may have the right to access,
+          correct, export, or delete the personal information we hold about
+          you, and to object to or restrict certain processing. To exercise any
+          of these rights, contact <strong>[CONTACT EMAIL]</strong>.
+        </p>
+
+        <h2>Children</h2>
+        <p>
+          The Service is not directed to children under <strong>[AGE, e.g. 13]
+          </strong>. We do not knowingly collect personal information from
+          children. If you believe we have, please contact us and we will
+          delete it.
+        </p>
+
+        <h2>International transfers</h2>
+        <p>
+          Our infrastructure and service providers may be located in countries
+          other than the one where you live. By using the Service, you
+          acknowledge that your information may be transferred to and processed
+          in <strong>[PRIMARY JURISDICTION]</strong> and other jurisdictions.
+        </p>
+
+        <h2>Security</h2>
+        <p>
+          We design and maintain our security controls in alignment with the
+          <strong>NIST Cybersecurity Framework (CSF)</strong> and
+          <strong>NIST SP 800-53</strong>, including:
+        </p>
+        <ul>
+          <li>
+            <strong>Post-quantum resistant encryption at rest</strong> — personal
+            account fields stored in our database (your name, email address,
+            profile picture URL, last known IP address, and Stripe customer
+            identifier) are encrypted at the application layer with
+            <strong>AES-256-GCM</strong> using a unique random nonce for each
+            write, with encryption keys kept separate from the database and
+            supporting zero-downtime rotation.
+          </li>
+          <li>
+            <strong>Keyed cryptographic lookup indexes</strong> — exact-match
+            lookups (such as signing in by email) use domain-separated
+            <strong>HMAC-SHA256</strong> hashes derived from a dedicated key
+            rather than plaintext database indexes.
+          </li>
+          <li>
+            <strong>Transport and session protection</strong> — TLS for data in
+            transit, signed HttpOnly session cookies, short-lived hashed
+            one-time sign-in codes, and access controls on our infrastructure.
+          </li>
+        </ul>
+        <p>
+          No system is perfectly secure; we cannot guarantee absolute security.
+        </p>
+
+        <h2>Changes to this policy</h2>
+        <p>
+          We may update this policy from time to time. We will post the new
+          effective date at the top of this page and, for material changes,
+          provide additional notice (such as an in-app banner or email).
+        </p>
+
+        <h2>Contact us</h2>
+        <p>
+          Questions about this policy? Contact us at
+          <strong>[CONTACT EMAIL]</strong> or <strong>[MAILING ADDRESS]</strong>.
+        </p>
+      </div>
+    </div>
+  </article>
+{% endblock %}

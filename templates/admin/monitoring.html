@@ -1,0 +1,57 @@
+{% extends "_layouts/base.html" %}
+
+{% block title %}{{ shared.title_tag() }}{% endblock %}
+
+{% block content %}
+  <header class="page-header">
+    <div>
+      <h1 class="page-title">Monitoring</h1>
+      <p class="page-subtitle">How the app is doing right now. Logs and request numbers are kept in memory on this server, so they start over when it restarts.</p>
+    </div>
+  </header>
+
+  <div class="flex flex-col gap-4">
+
+  <div id="monitoring-status"
+       hx-get="/admin/monitoring/status"
+       hx-trigger="poll"
+       hx-swap="innerHTML">
+    {% include "admin/_monitoring_status.html" %}
+  </div>
+
+  <section class="card" id="logs">
+    <div class="card-header flex-wrap gap-3">
+      <div>
+        <h2 class="card-title">Recent logs</h2>
+        <p class="card-subtitle">Newest first. Updates every 5 seconds.</p>
+      </div>
+      <form id="monitoring-logs-form"
+            class="flex flex-wrap items-end gap-2"
+            hx-get="/admin/monitoring/logs"
+            hx-target="#log-rows"
+            hx-swap="innerHTML"
+            hx-trigger="change, input changed delay:300ms from:#log-search, poll">
+        <div>
+          <label for="log-level" class="label text-xs">Level</label>
+          <select id="log-level" name="level" class="input">
+            <option value="info" {% if level != "warn" && level != "error" %}selected{% endif %}>Info and up</option>
+            <option value="warn" {% if level == "warn" %}selected{% endif %}>Warnings and errors</option>
+            <option value="error" {% if level == "error" %}selected{% endif %}>Errors only</option>
+          </select>
+        </div>
+        <div>
+          <label for="log-search" class="label text-xs">Search</label>
+          <input id="log-search" name="q" type="search" value="{{ q }}" placeholder="Text or module" autocomplete="off" class="input"/>
+        </div>
+        <label class="flex items-center gap-1 pb-2 text-sm text-gray-700">
+          <input type="checkbox" id="logs-paused"/> Pause
+        </label>
+      </form>
+    </div>
+    <div class="monitoring-logs" id="log-rows" tabindex="0" role="region" aria-label="Recent logs">
+      {% include "admin/_monitoring_logs.html" %}
+    </div>
+  </section>
+  <script src="{{ shared.asset("/assets/scripts/monitoring.js") }}" defer></script>
+</div>
+{% endblock %}

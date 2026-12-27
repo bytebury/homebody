@@ -1,0 +1,24 @@
+{#- Small status icons shown next to a user's name in admin lists. -#}
+{% macro status_icons(u, is_flagged) %}
+{% if !u.verified %}
+<span class="badge-warning" data-tooltip="Hasn't entered the code we emailed yet">unverified</span>
+{% endif %}
+{% if u.locked %}
+<span class="badge-danger">locked</span>
+{% endif %}
+{% if is_flagged %}
+<svg class="h-4 w-4 shrink-0 text-red-600 flag-icon" role="img" aria-label="Flagged" data-tooltip="Flagged" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path fill="currentColor" d="M5 21V4h9l.4 2H20v10h-7l-.4-2H7v7z"/>
+</svg>
+{% endif %}
+{% endmacro %}
+
+{% macro role_badge(role) %}
+{% if role == Role::Admin %}
+<span class="badge-warning">admin</span>
+{% else if role == Role::Professional %}
+<span class="badge-success">professional</span>
+{% else %}
+<span class="badge-neutral">free</span>
+{% endif %}
+{% endmacro %}

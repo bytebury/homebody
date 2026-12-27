@@ -1,0 +1,126 @@
+{% extends "_layouts/base.html" %}
+
+{% block title %}{{ shared.title_tag() }}{% endblock %}
+
+{% block content %}
+  <header class="page-header">
+    <div>
+      <h1 class="page-title">App Settings</h1>
+      <p class="page-subtitle">Configure branding, site URL, SEO, web app manifest, and billing IDs without editing environment variables. Changes take effect immediately.</p>
+    </div>
+  </header>
+
+  <form hx-post="/admin/settings" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
+    <section class="card">
+      <div class="card-body space-y-4">
+        <h2 class="card-title">General</h2>
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <label class="block">
+            <span class="label">App name</span>
+            <input type="text" name="app_name" class="input mt-1" required maxlength="120" value="{{ settings.app_name }}" />
+            <p class="mt-1 text-xs text-gray-500">Shown in the navbar, page titles, emails, and manifest defaults.</p>
+          </label>
+          <label class="block">
+            <span class="label">Site URL <span class="font-normal text-gray-500">(optional)</span></span>
+            <input type="url" name="site_url" class="input mt-1" placeholder="{{ inferred_origin }}" value="{{ settings.site_url }}" />
+            <p class="mt-1 text-xs text-gray-500">Leave blank to infer automatically (currently <code>{{ inferred_origin }}</code>).</p>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-body space-y-4">
+        <h2 class="card-title">SEO</h2>
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <label class="block">
+            <span class="label">Default title <span class="font-normal text-gray-500">(optional)</span></span>
+            <input type="text" name="seo_default_title" class="input mt-1" placeholder="{{ settings.app_name }}" value="{{ settings.seo_default_title }}" />
+          </label>
+          <label class="block">
+            <span class="label">Twitter / X handle <span class="font-normal text-gray-500">(optional)</span></span>
+            <input type="text" name="seo_twitter_handle" class="input mt-1" placeholder="@yourapp" value="{{ settings.seo_twitter_handle }}" />
+          </label>
+          <label class="block sm:col-span-2">
+            <span class="label">Default description <span class="font-normal text-gray-500">(optional)</span></span>
+            <textarea name="seo_default_description" rows="2" class="input mt-1" placeholder="{{ settings.app_name }} is a full-stack Rust web application.">{{ settings.seo_default_description }}</textarea>
+          </label>
+          <label class="block">
+            <span class="label">Default social image URL <span class="font-normal text-gray-500">(optional)</span></span>
+            <input type="text" name="seo_default_image" class="input mt-1" placeholder="/assets/images/og.png" value="{{ settings.seo_default_image }}" />
+          </label>
+          <label class="block">
+            <span class="label">Robots policy</span>
+            <input type="text" name="seo_robots" class="input mt-1" placeholder="index,follow" value="{{ settings.seo_robots }}" />
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-body space-y-4">
+        <h2 class="card-title">Web App (PWA)</h2>
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <label class="block">
+            <span class="label">Manifest name <span class="font-normal text-gray-500">(optional)</span></span>
+            <input type="text" name="web_app_name" class="input mt-1" placeholder="{{ settings.app_name }}" value="{{ settings.web_app_name }}" />
+          </label>
+          <label class="block">
+            <span class="label">Short name <span class="font-normal text-gray-500">(optional)</span></span>
+            <input type="text" name="web_app_short_name" class="input mt-1" placeholder="{{ settings.app_name }}" value="{{ settings.web_app_short_name }}" />
+          </label>
+          <label class="block">
+            <span class="label">Theme color</span>
+            <input type="text" name="web_app_theme_color" class="input mt-1 font-mono" placeholder="#111827" value="{{ settings.web_app_theme_color }}" />
+          </label>
+          <label class="block">
+            <span class="label">Background color</span>
+            <input type="text" name="web_app_background_color" class="input mt-1 font-mono" placeholder="#f9fafb" value="{{ settings.web_app_background_color }}" />
+          </label>
+          <label class="block">
+            <span class="label">Display mode</span>
+            <select name="web_app_display" class="input mt-1">
+              <option value="standalone"{% if settings.web_app_display == "standalone" %} selected{% endif %}>standalone</option>
+              <option value="minimal-ui"{% if settings.web_app_display == "minimal-ui" %} selected{% endif %}>minimal-ui</option>
+              <option value="fullscreen"{% if settings.web_app_display == "fullscreen" %} selected{% endif %}>fullscreen</option>
+              <option value="browser"{% if settings.web_app_display == "browser" %} selected{% endif %}>browser</option>
+            </select>
+          </label>
+          <div class="flex items-center pt-5">
+            <label class="inline-flex items-center gap-2">
+              <input type="checkbox" class="toggle" name="web_app_service_worker" {% if settings.web_app_service_worker %}checked{% endif %} />
+              <span class="text-sm text-gray-700">Register service worker</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-body space-y-4">
+        <h2 class="card-title">Billing &amp; OAuth Relay</h2>
+        <p class="text-xs text-gray-500">Secret keys (<code>STRIPE_SECRET_KEY</code>, <code>STRIPE_WEBHOOK_SECRET</code>, Google OAuth credentials) stay in environment variables. Non-secret IDs and relay targets live here.</p>
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <label class="block">
+            <span class="label">Stripe Monthly Pro price ID <span class="font-normal text-gray-500">(optional)</span></span>
+            <input type="text" name="stripe_monthly_pro" class="input mt-1 font-mono" placeholder="price_..." value="{{ settings.stripe_monthly_pro }}" />
+          </label>
+          <label class="block">
+            <span class="label">Stripe Annual Pro price ID <span class="font-normal text-gray-500">(optional)</span></span>
+            <input type="text" name="stripe_annual_pro" class="input mt-1 font-mono" placeholder="price_..." value="{{ settings.stripe_annual_pro }}" />
+          </label>
+          <label class="block sm:col-span-2">
+            <span class="label">OAuth allowed relay targets <span class="font-normal text-gray-500">(optional, comma-separated)</span></span>
+            <input type="text" name="oauth_allowed_targets" class="input mt-1 font-mono" placeholder="https://preview.example.com" value="{{ settings.oauth_allowed_targets }}" />
+            <p class="mt-1 text-xs text-gray-500">Additional origins this host may relay Google OAuth callbacks to.</p>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <div class="flex items-center justify-between gap-4">
+      <span class="text-xs text-gray-500">Updated <time data-utc="{{ settings.updated_at }}"></time></span>
+      <button type="submit" class="btn-primary">Save settings</button>
+    </div>
+  </form>
+{% endblock %}
