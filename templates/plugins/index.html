@@ -36,7 +36,7 @@
 
   {% if plugins.is_empty() %}
     <div class="card card-body py-12 text-center">
-      <p class="font-pixel text-sm text-amber-300">No plugins in this category yet.</p>
+      <p class="text-sm font-semibold text-slate-200">No plugins in this category yet.</p>
       <p class="mt-2 text-xs text-indigo-300/80">Publish a community plugin manifest to share it across your projects.</p>
     </div>
   {% else %}
@@ -46,7 +46,7 @@
           <div class="space-y-3">
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
-                <h2 class="truncate font-pixel text-sm text-indigo-50">{{ plugin.name }}</h2>
+                <h2 class="truncate text-sm font-semibold text-slate-100">{{ plugin.name }}</h2>
                 <div class="mt-0.5 text-[11px] text-indigo-300/75">by {{ plugin.author }} &middot; v{{ plugin.version }}</div>
               </div>
               {% if !plugin.enabled %}

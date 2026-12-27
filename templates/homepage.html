@@ -1,168 +1,81 @@
 {% extends "_layouts/base.html" %}
 
 {% block content %}
-<div class="space-y-10">
-  {# Cozy Midnight Hero #}
-  <section class="card overflow-hidden">
-    <div class="grid items-center gap-8 p-6 sm:p-10 lg:grid-cols-12">
-      <div class="space-y-5 lg:col-span-7">
-        <div class="inline-flex items-center gap-2 border border-indigo-700/80 bg-indigo-950/70 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-amber-300">
-          <span class="led led-running" aria-hidden="true"></span>
-          <span>Run-it-yourself Railway orchestrator</span>
-        </div>
+<div class="space-y-16 py-6 sm:py-10">
+  {# Centered, calm hero with Cottage-Bot #}
+  <section class="mx-auto flex max-w-2xl flex-col items-center text-center">
+    <img
+      src="{{ shared.asset("/assets/images/homebody-mascot.png") }}"
+      alt="Homebody mascot"
+      width="128"
+      height="128"
+      class="pixel-art h-32 w-32"
+    />
 
-        <h1 class="font-pixel text-2xl leading-tight text-indigo-50 sm:text-4xl">
-          Your cozy cloud,<br />
-          <span class="text-amber-400">on your own terms.</span>
-        </h1>
+    <h1 class="font-pixel mt-6 text-2xl tracking-tight text-slate-100 sm:text-4xl">
+      Run your own cloud.
+    </h1>
 
-        <p class="max-w-xl text-sm leading-relaxed text-indigo-200/85">
-          Deploy apps, databases, and background workers on your own self-hosted Docker box—or connect
-          <span class="font-bold text-indigo-100">AWS</span> and
-          <span class="font-bold text-indigo-100">GCP</span> behind one unified control plane.
-          Extend everything with first-class community plugins.
-        </p>
+    <p class="mt-4 max-w-lg text-base leading-relaxed text-slate-400">
+      A self-hosted Railway orchestrator. Ship on your own Docker host, or hook up AWS and GCP—extended with community plugins.
+    </p>
 
-        <div class="flex flex-wrap items-center gap-3 pt-1">
-          {% match shared.user %}
-            {% when Some with (_user) %}
-              <a href="/projects" class="btn-primary">Open Projects Canvas</a>
-              <a href="/plugins" class="btn-secondary">Browse Plugin Hub</a>
-              <a href="/providers" class="btn-ghost">Compute Providers</a>
-            {% when None %}
-              <a href="/sign-up" class="btn-primary">Start Self-Hosting</a>
-              <a href="/plugins" class="btn-secondary">Explore Plugins</a>
-              <a href="/sign-in" class="btn-ghost">Sign in</a>
-          {% endmatch %}
-        </div>
-
-        <div class="terminal-box mt-4 px-4 py-3 text-xs">
-          <div class="flex items-center gap-2 text-indigo-400">
-            <span class="text-emerald-400">$</span>
-            <span>homebody up --provider self-hosted --plugins postgres,redis,caddy-proxy</span>
-          </div>
-          <div class="mt-1.5 text-emerald-300/90">
-            &#x2713; wired DATABASE_URL, REDIS_URL &amp; TLS ingress on homebody.internal
-          </div>
-        </div>
-      </div>
-
-      {# Mascot + Mini Pixel Canvas Preview #}
-      <div class="lg:col-span-5">
-        <div class="pixel-canvas p-5">
-          <div class="flex items-center justify-between border-b border-indigo-900/80 pb-3">
-            <div class="flex items-center gap-2.5">
-              <img
-                src="{{ shared.asset("/assets/images/homebody-mascot.svg") }}"
-                alt="Homebody cozy server cottage mascot"
-                width="64"
-                height="64"
-                class="pixel-art h-16 w-16 shrink-0"
-              />
-              <div>
-                <div class="font-pixel text-sm text-amber-300">cozy-stack</div>
-                <div class="text-[11px] text-indigo-300/80">env: production &middot; in-house</div>
-              </div>
-            </div>
-            <span class="badge-success">
-              <span class="led led-running" aria-hidden="true"></span>
-              3 LIVE
-            </span>
-          </div>
-
-          <div class="mt-4 space-y-3">
-            <div class="flex items-center justify-between border-2 border-indigo-800/80 bg-slate-900/90 px-3 py-2.5">
-              <div>
-                <div class="flex items-center gap-2 text-xs font-bold text-indigo-50">
-                  <span class="led led-running" aria-hidden="true"></span>
-                  <span>caddy-proxy</span>
-                  <span class="badge-info">PLUGIN</span>
-                </div>
-                <div class="mt-0.5 text-[11px] text-indigo-300/75">caddy:2-alpine &middot; auto HTTPS</div>
-              </div>
-              <span class="text-[11px] text-emerald-300">:443</span>
-            </div>
-
-            <div class="flex items-center justify-between border-2 border-amber-500/70 bg-slate-900/90 px-3 py-2.5">
-              <div>
-                <div class="flex items-center gap-2 text-xs font-bold text-indigo-50">
-                  <span class="led led-running" aria-hidden="true"></span>
-                  <span>api-server</span>
-                  <span class="badge-warning">APP</span>
-                </div>
-                <div class="mt-0.5 text-[11px] text-indigo-300/75">api.homebody.internal:8080</div>
-              </div>
-              <span class="text-[11px] text-amber-300">2 ENV</span>
-            </div>
-
-            <div class="grid grid-cols-2 gap-3">
-              <div class="border-2 border-indigo-800/80 bg-slate-900/90 px-3 py-2">
-                <div class="flex items-center gap-1.5 text-xs font-bold text-indigo-50">
-                  <span class="led led-running" aria-hidden="true"></span>
-                  <span>postgres</span>
-                </div>
-                <div class="mt-0.5 text-[10px] text-indigo-300/75">DATABASE_URL &rarr;</div>
-              </div>
-              <div class="border-2 border-indigo-800/80 bg-slate-900/90 px-3 py-2">
-                <div class="flex items-center gap-1.5 text-xs font-bold text-indigo-50">
-                  <span class="led led-running" aria-hidden="true"></span>
-                  <span>redis</span>
-                </div>
-                <div class="mt-0.5 text-[10px] text-indigo-300/75">REDIS_URL &rarr;</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+    <div class="mt-7 flex flex-wrap items-center justify-center gap-3">
+      {% match shared.user %}
+        {% when Some with (_user) %}
+          <a href="/projects" class="btn-primary px-4 py-2">Open Projects</a>
+          <a href="/plugins" class="btn-secondary px-4 py-2">Browse Plugins</a>
+        {% when None %}
+          <a href="/sign-up" class="btn-primary px-4 py-2">Get started</a>
+          <a href="/plugins" class="btn-secondary px-4 py-2">Browse Plugins</a>
+      {% endmatch %}
     </div>
   </section>
 
-  {# Three Compute Backends #}
-  <section class="grid gap-5 md:grid-cols-3">
-    <div class="card card-body space-y-2.5">
-      <div class="flex items-center justify-between">
-        <span class="badge-success">IN-HOUSE</span>
-        <span class="text-[11px] text-indigo-300/70">docker.sock / ssh</span>
+  {# Quiet 3-column feature overview #}
+  <section class="grid gap-8 border-t border-slate-800/80 pt-12 md:grid-cols-3">
+    <div class="space-y-2">
+      <div class="flex items-center gap-2 text-xs font-medium text-emerald-400">
+        <span class="led led-running" aria-hidden="true"></span>
+        <span>In-house Docker</span>
       </div>
-      <h2 class="font-pixel text-base text-indigo-50">Self-Hosted First</h2>
-      <p class="text-xs leading-relaxed text-indigo-200/80">
-        Run totally in-house on a homelab, bare-metal box, or VPS via Docker Engine. Built-in Caddy edge proxy, Postgres, Redis, MinIO, and private OCI registry included.
+      <h2 class="text-base font-semibold text-slate-100">Self-host out of the box</h2>
+      <p class="text-sm leading-relaxed text-slate-400">
+        Run everything locally on your own server or homelab with isolated project networks, Postgres, Redis, Caddy, and a private OCI registry.
       </p>
     </div>
 
-    <div class="card card-body space-y-2.5">
-      <div class="flex items-center justify-between">
-        <span class="badge-warning">AWS</span>
-        <span class="text-[11px] text-indigo-300/70">ECS / EC2</span>
+    <div class="space-y-2">
+      <div class="flex items-center gap-2 text-xs font-medium text-amber-300">
+        <span class="led led-building" aria-hidden="true"></span>
+        <span>AWS &amp; GCP</span>
       </div>
-      <h2 class="font-pixel text-base text-indigo-50">Plug Into AWS</h2>
-      <p class="text-xs leading-relaxed text-indigo-200/80">
-        Connect your own AWS account with AES-256-GCM encrypted credentials and schedule services onto ECS Fargate clusters from the exact same canvas.
+      <h2 class="text-base font-semibold text-slate-100">Bring your own cloud</h2>
+      <p class="text-sm leading-relaxed text-slate-400">
+        Connect AWS ECS or GCP Cloud Run behind the same canvas with encrypted credentials. Switch backends without rewriting your stack.
       </p>
     </div>
 
-    <div class="card card-body space-y-2.5">
-      <div class="flex items-center justify-between">
-        <span class="badge-info">GCP</span>
-        <span class="text-[11px] text-indigo-300/70">Cloud Run / GCE</span>
+    <div class="space-y-2">
+      <div class="flex items-center gap-2 text-xs font-medium text-sky-300">
+        <span class="led led-running" aria-hidden="true"></span>
+        <span>Plugin ecosystem</span>
       </div>
-      <h2 class="font-pixel text-base text-indigo-50">Or Ship To GCP</h2>
-      <p class="text-xs leading-relaxed text-indigo-200/80">
-        Wire up a GCP service account to deploy revisions onto Cloud Run with zero lock-in. Move environments between local hardware and cloud anytime.
+      <h2 class="text-base font-semibold text-slate-100">Community-driven plugins</h2>
+      <p class="text-sm leading-relaxed text-slate-400">
+        Package services and lifecycle hooks in a single <code class="text-xs text-slate-200">homebody-plugin.toml</code> manifest and install them in one click.
       </p>
     </div>
   </section>
 
-  {# First-Class Plugin Ecosystem Showcase #}
-  <section class="space-y-4">
-    <div class="flex flex-wrap items-end justify-between gap-3">
+  {# Calm starter plugins grid #}
+  <section class="space-y-5 border-t border-slate-800/80 pt-12">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
       <div>
-        <h2 class="font-pixel text-xl text-indigo-50">First-Class Plugin Hub</h2>
-        <p class="mt-1 text-xs text-indigo-300/80">
-          Declarative <code class="text-amber-300">homebody-plugin.toml</code> blueprints + hybrid WASM &amp; webhook lifecycle hooks.
-        </p>
+        <h2 class="text-lg font-semibold text-slate-100">Built-in starter plugins</h2>
+        <p class="mt-0.5 text-sm text-slate-400">Ready for in-house self-hosting from day one.</p>
       </div>
-      <a href="/plugins" class="btn-secondary">View All Plugins &rarr;</a>
+      <a href="/plugins" class="btn-link">All plugins &rarr;</a>
     </div>
 
     <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -170,18 +83,14 @@
         <a href="/plugins/{{ plugin.slug }}" class="card card-hover flex flex-col justify-between p-4">
           <div>
             <div class="flex items-center justify-between gap-2">
-              <span class="font-pixel text-sm text-indigo-50">{{ plugin.name }}</span>
-              {% if plugin.is_official %}
-                <span class="badge-indigo">OFFICIAL</span>
-              {% else %}
-                <span class="badge-info">COMMUNITY</span>
-              {% endif %}
+              <span class="text-sm font-semibold text-slate-100">{{ plugin.name }}</span>
+              <span class="badge-neutral">{{ plugin.category.label() }}</span>
             </div>
-            <p class="mt-2 text-xs leading-relaxed text-indigo-200/80">{{ plugin.description }}</p>
+            <p class="mt-2 text-xs leading-relaxed text-slate-400">{{ plugin.description }}</p>
           </div>
-          <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-indigo-900/70 pt-3 text-[11px] text-indigo-300/80">
-            <span class="badge-neutral">{{ plugin.category.label() }}</span>
-            <span>v{{ plugin.version }} &middot; {{ plugin.export_count() }} exports</span>
+          <div class="mt-4 flex items-center justify-between text-xs text-slate-500">
+            <span class="font-mono-dev">v{{ plugin.version }}</span>
+            <span>{{ plugin.export_count() }} exports</span>
           </div>
         </a>
       {% endfor %}

@@ -55,13 +55,13 @@
     {% if services.is_empty() %}
       <div class="flex flex-col items-center justify-center py-12 text-center">
         <img
-          src="{{ shared.asset("/assets/images/homebody-mascot.svg") }}"
+          src="{{ shared.asset("/assets/images/homebody-mascot.png") }}"
           alt="Homebody mascot"
-          width="64"
-          height="64"
-          class="pixel-art h-16 w-16"
+          width="80"
+          height="80"
+          class="pixel-art h-20 w-20"
         />
-        <h2 class="mt-4 font-pixel text-base text-amber-300">Canvas is ready for {{ active_env.name }}</h2>
+        <h2 class="mt-4 text-base font-semibold text-slate-100">Canvas ready for {{ active_env.name }}</h2>
         <p class="mt-1.5 max-w-md text-xs text-indigo-200/80">
           Add a container image or Git repository service, or drop in a built-in database/proxy plugin below.
         </p>
@@ -78,7 +78,7 @@
                 <div class="min-w-0">
                   <div class="flex items-center gap-2">
                     <span class="led led-{{ svc.status }}" aria-hidden="true"></span>
-                    <h2 class="truncate font-pixel text-sm text-indigo-50">{{ svc.name }}</h2>
+                    <h2 class="truncate text-sm font-semibold text-slate-100">{{ svc.name }}</h2>
                   </div>
                   <div class="mt-1 truncate text-[11px] text-indigo-300/80">
                     {{ svc.internal_hostname() }}:{{ svc.internal_port }}
@@ -131,7 +131,7 @@
     </div>
     <div class="card-body grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {% for plugin in plugins %}
-        <div class="flex items-center justify-between gap-3 border-2 border-indigo-900/80 bg-slate-950/60 p-3">
+        <div class="flex items-center justify-between gap-3 rounded-md border border-slate-800 bg-slate-950/50 p-3">
           <div class="min-w-0">
             <div class="flex items-center gap-2">
               <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-bold text-indigo-50 hover:text-amber-300">{{ plugin.name }}</a>

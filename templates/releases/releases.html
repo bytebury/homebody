@@ -21,13 +21,13 @@
   {% if releases.data.is_empty() %}
     <div class="pixel-canvas flex flex-col items-center justify-center px-6 py-14 text-center">
       <img
-        src="{{ shared.asset("/assets/images/homebody-mascot.svg") }}"
+        src="{{ shared.asset("/assets/images/homebody-mascot.png") }}"
         alt="Homebody mascot"
-        width="64"
-        height="64"
-        class="pixel-art h-16 w-16"
+        width="80"
+        height="80"
+        class="pixel-art h-20 w-20"
       />
-      <h2 class="mt-4 font-pixel text-base text-amber-300">No releases published yet</h2>
+      <h2 class="mt-4 text-base font-semibold text-slate-100">No releases published yet</h2>
       <p class="mt-2 max-w-md text-xs text-indigo-200/80">
         Release notes and version changelogs will appear here as Homebody ships new updates.
       </p>
@@ -51,7 +51,7 @@
           {% endif %}
           <div class="card-body">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <h2 class="font-pixel text-base text-indigo-50">{{ release.title }}</h2>
+              <h2 class="text-base font-semibold text-slate-100">{{ release.title }}</h2>
               <span class="badge-indigo">
                 <time datetime="{{ release.created_at.to_rfc3339() }}">{{ release.display_date() }}</time>
               </span>

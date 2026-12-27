@@ -3,11 +3,11 @@
   <div class="navbar-inner">
     <a href="/" class="navbar-brand">
       <img
-        src="{{ shared.asset("/assets/images/app-icon.svg") }}"
+        src="{{ shared.asset("/assets/images/app-icon.png") }}"
         alt=""
-        width="30"
-        height="30"
-        class="pixel-art h-8 w-8 shrink-0"
+        width="28"
+        height="28"
+        class="pixel-art h-7 w-7 shrink-0"
       />
       <span>{{ shared.app_name() }}</span>
     </a>
@@ -25,37 +25,36 @@
             {% call ui::spinner_button("post", "/manage-subscriptions", "Billing", "btn-ghost hidden lg:inline-flex") %}{% endcall %}
           {% endif %}
 
-          <details class="menu account-menu relative ml-1">
-            <summary class="flex h-10 w-10 cursor-pointer list-none items-center justify-center border-2 border-amber-400 bg-slate-900 p-0.5 transition hover:border-amber-300 [&::-webkit-details-marker]:hidden" aria-label="Account menu">
-              <img src="{{ user.image_url }}" alt="" width="34" height="34" class="h-full w-full bg-slate-800 object-cover" referrerpolicy="no-referrer" />
+          <details class="menu account-menu relative ml-1.5">
+            <summary class="flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-full border border-slate-700 bg-slate-900 p-0.5 transition hover:border-slate-500 [&::-webkit-details-marker]:hidden" aria-label="Account menu">
+              <img src="{{ user.image_url }}" alt="" width="28" height="28" class="h-full w-full rounded-full bg-slate-800 object-cover" referrerpolicy="no-referrer" />
             </summary>
-            <div class="menu-items absolute right-0 top-full z-50 mt-2 flex w-64 flex-col gap-1 p-2">
-              <div class="border-b border-indigo-900/80 px-3 pb-2 text-xs">
-                <div class="truncate font-bold text-indigo-50">{{ user.full_name }}</div>
-                <div class="truncate text-indigo-300/80">{{ user.email }}</div>
+            <div class="menu-items absolute right-0 top-full z-50 mt-2 flex w-60 flex-col gap-0.5 p-2">
+              <div class="border-b border-slate-800 px-2.5 pb-2 text-xs">
+                <div class="truncate font-medium text-slate-100">{{ user.full_name }}</div>
+                <div class="truncate text-slate-400">{{ user.email }}</div>
               </div>
 
-              {# Compact navigation links on smaller screens #}
-              <div class="flex flex-col gap-1 border-b border-indigo-900/80 pb-1 md:hidden">
-                <a href="/projects" class="navbar-link flex items-center gap-2.5">Projects</a>
-                <a href="/plugins" class="navbar-link flex items-center gap-2.5">Plugins</a>
-                <a href="/providers" class="navbar-link flex items-center gap-2.5">Providers</a>
-                <a href="/releases" class="navbar-link flex items-center gap-2.5">Releases</a>
+              <div class="flex flex-col gap-0.5 border-b border-slate-800 py-1 md:hidden">
+                <a href="/projects" class="navbar-link flex items-center gap-2">Projects</a>
+                <a href="/plugins" class="navbar-link flex items-center gap-2">Plugins</a>
+                <a href="/providers" class="navbar-link flex items-center gap-2">Providers</a>
+                <a href="/releases" class="navbar-link flex items-center gap-2">Releases</a>
               </div>
 
               {% if user.is_admin() %}
-                <div class="px-3 pt-1 text-[10px] font-bold uppercase tracking-wider text-amber-400">Admin</div>
-                <a href="/users" class="navbar-link flex items-center gap-2.5">Users</a>
-                <a href="/admin/monitoring" class="navbar-link flex items-center gap-2.5">Monitoring</a>
-                <a href="/admin/settings" class="navbar-link flex items-center gap-2.5">App settings</a>
-                <a href="/admin/feature-toggles" class="navbar-link flex items-center gap-2.5">Feature toggles</a>
-                <a href="/countries" class="navbar-link flex items-center gap-2.5">Countries</a>
-                <a href="/announcements" class="navbar-link flex items-center gap-2.5">Announcements</a>
-                <div class="border-t border-indigo-900/80"></div>
+                <div class="px-2.5 pt-2 text-[11px] font-medium text-slate-500">Admin</div>
+                <a href="/users" class="navbar-link flex items-center gap-2">Users</a>
+                <a href="/admin/monitoring" class="navbar-link flex items-center gap-2">Monitoring</a>
+                <a href="/admin/settings" class="navbar-link flex items-center gap-2">App settings</a>
+                <a href="/admin/feature-toggles" class="navbar-link flex items-center gap-2">Feature toggles</a>
+                <a href="/countries" class="navbar-link flex items-center gap-2">Countries</a>
+                <a href="/announcements" class="navbar-link flex items-center gap-2">Announcements</a>
+                <div class="my-1 border-t border-slate-800"></div>
               {% endif %}
 
-              <a href="/settings" class="navbar-link flex items-center gap-2.5">Settings</a>
-              <button type="button" hx-delete="/auth" hx-swap="none" hx-disabled-elt="this" class="btn-ghost justify-start gap-2.5">
+              <a href="/settings" class="navbar-link flex items-center gap-2">Settings</a>
+              <button type="button" hx-delete="/auth" hx-swap="none" hx-disabled-elt="this" class="btn-ghost justify-start gap-2">
                 Sign out
               </button>
             </div>
@@ -63,8 +62,8 @@
         {% when None %}
           <a href="/plugins" class="navbar-link hidden sm:inline-block">Plugins</a>
           <a href="/releases" class="navbar-link hidden sm:inline-block">Releases</a>
-          <a href="/sign-in" class="btn-secondary ml-1">Sign in</a>
-          <a href="/sign-up" class="btn-primary ml-1">Launch</a>
+          <a href="/sign-in" class="navbar-link ml-1">Sign in</a>
+          <a href="/sign-up" class="btn-primary ml-1">Get started</a>
       {% endmatch %}
     </div>
   </div>

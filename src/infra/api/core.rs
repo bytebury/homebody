@@ -119,9 +119,9 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
         "theme_color": web_app.theme_color,
         "icons": [
             {
-                "src": state.assets.url("/assets/images/app-icon.svg"),
-                "sizes": "any",
-                "type": "image/svg+xml",
+                "src": state.assets.url("/assets/images/app-icon.png"),
+                "sizes": "128x128",
+                "type": "image/png",
                 "purpose": "any maskable"
             }
         ]

@@ -4,7 +4,7 @@
     <div>
       <div class="flex items-center gap-2">
         <span class="led led-{{ service.status }}" aria-hidden="true"></span>
-        <h2 class="font-pixel text-base text-amber-300">{{ service.name }}</h2>
+        <h2 class="text-base font-semibold text-slate-100">{{ service.name }}</h2>
         <span class="{{ service.status.badge_class() }}">{{ service.status }}</span>
       </div>
       <div class="mt-1 text-xs text-indigo-300/80">
@@ -39,7 +39,7 @@
 
   {# Deployment History & CRT Logs #}
   <div class="space-y-2.5">
-    <h3 class="font-pixel text-xs uppercase text-indigo-200">Recent Deployments</h3>
+    <h3 class="text-xs font-semibold uppercase tracking-wide text-slate-400">Recent Deployments</h3>
     {% if deployments.is_empty() %}
       <div class="terminal-box px-4 py-5 text-center text-xs text-indigo-300/70">
         No deployments yet. Click <strong>Deploy Now</strong> to launch this service.
@@ -47,7 +47,7 @@
     {% else %}
       <div class="space-y-3">
         {% for dep in deployments %}
-          <div class="border-2 border-indigo-900/80 bg-slate-950/70 p-3">
+          <div class="rounded-md border border-slate-800 bg-slate-950/60 p-3">
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div class="flex items-center gap-2">
                 <span class="{{ dep.status.badge_class() }}">{{ dep.status }}</span>

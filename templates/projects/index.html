@@ -18,13 +18,13 @@
   {% if projects.is_empty() %}
     <div class="pixel-canvas flex flex-col items-center justify-center px-6 py-14 text-center">
       <img
-        src="{{ shared.asset("/assets/images/homebody-mascot.svg") }}"
+        src="{{ shared.asset("/assets/images/homebody-mascot.png") }}"
         alt="Homebody mascot"
-        width="72"
-        height="72"
-        class="pixel-art h-18 w-18"
+        width="88"
+        height="88"
+        class="pixel-art h-22 w-22"
       />
-      <h2 class="mt-4 font-pixel text-lg text-amber-300">No projects running yet</h2>
+      <h2 class="mt-4 text-base font-semibold text-slate-100">No projects yet</h2>
       <p class="mt-2 max-w-md text-xs leading-relaxed text-indigo-200/80">
         Spin up your first Homebody project to deploy containers, wire up Postgres or Redis plugins, and pick between In-House Docker, AWS, or GCP.
       </p>
@@ -39,8 +39,8 @@
           <div>
             <div class="flex items-start justify-between gap-2">
               <div>
-                <h2 class="font-pixel text-base text-indigo-50">{{ card.project.name }}</h2>
-                <div class="mt-0.5 text-[11px] text-indigo-300/75">{{ card.project.slug }}</div>
+                <h2 class="text-base font-semibold text-slate-100">{{ card.project.name }}</h2>
+                <div class="mt-0.5 font-mono-dev text-xs text-slate-400">{{ card.project.slug }}</div>
               </div>
               <span class="badge-indigo">{{ card.service_count }} SVC</span>
             </div>
