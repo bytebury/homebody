@@ -77,6 +77,11 @@ async fn choose_pixel_avatar(
     headers: HeaderMap,
     Form(form): Form<PixelAvatarForm>,
 ) -> Result<impl IntoResponse> {
+    if !user.signs_in_with_email() {
+        return Err(AppError::Forbidden(
+            "Google accounts manage their profile in Google.".into(),
+        ));
+    }
     let url = avatar::preset_url(&form.slug)
         .ok_or_else(|| AppError::BadRequest("Unknown pixel avatar.".into()))?;
     User::set_image_url(state.db.as_ref(), user.id, &url).await?;
@@ -89,6 +94,11 @@ async fn update_name(
     headers: HeaderMap,
     Form(form): Form<NameForm>,
 ) -> Result<impl IntoResponse> {
+    if !user.signs_in_with_email() {
+        return Err(AppError::Forbidden(
+            "Google accounts manage their profile in Google.".into(),
+        ));
+    }
     let update = NameUpdate::try_from(form)?;
     User::update_name(state.db.as_ref(), user.id, &update).await?;
     Ok(refresh!(&headers))

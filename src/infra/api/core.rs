@@ -111,7 +111,10 @@ async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoRespon
 
 async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse {
     let web_app = &state.web_app;
-    let icon_url = state.assets.url("/assets/images/app-icon.svg");
+    let icon_svg = state.assets.url("/assets/images/app-icon.svg");
+    let icon_192 = state.assets.url("/assets/images/app-icon-192.png");
+    let icon_512 = state.assets.url("/assets/images/app-icon-512.png");
+    let icon_maskable_512 = state.assets.url("/assets/images/app-icon-maskable-512.png");
     let manifest = serde_json::json!({
         "name": web_app.name,
         "short_name": web_app.short_name,
@@ -124,10 +127,28 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
         "theme_color": web_app.theme_color,
         "icons": [
             {
-                "src": icon_url,
+                "src": icon_192,
+                "sizes": "192x192",
+                "type": "image/png",
+                "purpose": "any"
+            },
+            {
+                "src": icon_512,
+                "sizes": "512x512",
+                "type": "image/png",
+                "purpose": "any"
+            },
+            {
+                "src": icon_maskable_512,
+                "sizes": "512x512",
+                "type": "image/png",
+                "purpose": "maskable"
+            },
+            {
+                "src": icon_svg,
                 "sizes": "any",
                 "type": "image/svg+xml",
-                "purpose": "any maskable"
+                "purpose": "any"
             }
         ],
         "shortcuts": [
@@ -158,7 +179,7 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
 }
 
 async fn service_worker_js(State(state): State<SharedState>) -> impl IntoResponse {
-    let icon_url = state.assets.url("/assets/images/app-icon.svg");
+    let icon_url = state.assets.url("/assets/images/app-icon-192.png");
     let body = format!(
         r#"self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
