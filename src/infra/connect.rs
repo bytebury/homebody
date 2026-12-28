@@ -1716,7 +1716,7 @@ pub async fn relay_upsert_node_route(
     subdomain: &str,
     local_target: &str,
 ) -> Result<PublishedConnectRoute> {
-    if !local_target.starts_with("http://127.0.0.1:") {
+    if !cloudflare::is_valid_loopback_target(local_target) {
         return Err(AppError::BadRequest(
             "Route target must be a loopback URL (http://127.0.0.1:<port>).".to_string(),
         ));
@@ -1787,7 +1787,7 @@ pub async fn relay_sync_node_route(
     hostname: &str,
     local_target: &str,
 ) -> Result<bool> {
-    if !local_target.starts_with("http://127.0.0.1:") {
+    if !cloudflare::is_valid_loopback_target(local_target) {
         return Ok(false);
     }
     let mut routes = node.routes();
@@ -2320,7 +2320,7 @@ pub async fn publish_app_route(db: &PgPool, subdomain: &str, local_target: &str)
     let config = load_client(db)
         .await?
         .ok_or_else(|| AppError::BadRequest("Connect this node to Homebody Cloud first.".into()))?;
-    if !local_target.starts_with("http://127.0.0.1:") {
+    if !cloudflare::is_valid_loopback_target(local_target) {
         return Err(AppError::BadRequest(
             "Deploy this service first so it has a running local port to route to.".to_string(),
         ));
@@ -2357,7 +2357,8 @@ pub async fn sync_app_route(
     public_domain: &str,
     new_local_target: &str,
 ) -> Result<bool> {
-    if !public_domain.starts_with("https://") || !new_local_target.starts_with("http://127.0.0.1:")
+    if !public_domain.starts_with("https://")
+        || !cloudflare::is_valid_loopback_target(new_local_target)
     {
         return Ok(false);
     }
@@ -2478,6 +2479,29 @@ pub async fn sync_client_link_status(db: &PgPool) -> Result<Option<String>> {
             Some(config.linked_account_email)
         });
     };
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        // The tunnel/node was explicitly disconnected from homebody.cloud:
+        // tear down the dead local cloudflared container and clear stale config
+        // so /node immediately reflects the disconnected state.
+        warn!(
+            node_id = config.node_id,
+            "Homebody Connect node was disconnected remotely; cleaning up local tunnel"
+        );
+        let _ = node::execute_action(
+            NodeAction::StopCloudflareTunnel,
+            ActionInput {
+                sudo_password: None,
+                tunnel_token: None,
+                wg_host: None,
+            },
+        )
+        .await;
+        let _ = sqlx::query!("DELETE FROM homebody_connect_client WHERE id = 1")
+            .execute(db)
+            .await;
+        let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
+        return Ok(None);
+    }
     if !resp.status().is_success() {
         return Ok(if config.linked_account_email.is_empty() {
             None
@@ -2584,7 +2608,8 @@ pub async fn remove_app_route(db: &PgPool, hostname: &str) -> Result<()> {
 }
 
 pub async fn disconnect_client(db: &PgPool) -> Result<()> {
-    if let Some(config) = load_client(db).await?
+    let existing = load_client(db).await?;
+    if let Some(ref config) = existing
         && let Ok(client) = http_client()
     {
         let _ = client
@@ -2608,6 +2633,9 @@ pub async fn disconnect_client(db: &PgPool) -> Result<()> {
         .execute(db)
         .await?;
     cancel_pending(db).await?;
+    if let Some(config) = existing {
+        let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
+    }
     Ok(())
 }
 

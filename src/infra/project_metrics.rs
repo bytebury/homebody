@@ -217,6 +217,8 @@ impl ProjectUsageSnapshot {
 
 #[derive(Deserialize)]
 struct RawDockerStats {
+    #[serde(rename = "ID", default)]
+    id: String,
     #[serde(rename = "Name")]
     name: String,
     #[serde(rename = "CPUPerc")]
@@ -233,7 +235,7 @@ struct RawDockerStats {
     pids: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ContainerDiskInfo {
     writable_bytes: u64,
     virtual_bytes: u64,
@@ -244,7 +246,10 @@ fn docker_cmd(provider: Option<&ComputeProvider>) -> Command {
     let mut cmd = Command::new("docker");
     if let Some(p) = provider {
         let endpoint = p.endpoint.trim();
-        if !endpoint.is_empty() && endpoint != "unix:///var/run/docker.sock" {
+        if !endpoint.is_empty()
+            && endpoint != "unix:///var/run/docker.sock"
+            && crate::infra::providers::docker::validate_docker_endpoint(endpoint).is_ok()
+        {
             cmd.arg("-H").arg(endpoint);
         }
     }
@@ -259,16 +264,19 @@ pub async fn collect_project_usage(
     provider: Option<&ComputeProvider>,
     services: &[Service],
 ) -> ProjectUsageSnapshot {
-    let container_names: Vec<String> = services
+    let container_refs: Vec<String> = services
         .iter()
-        .filter(|s| !s.runtime_id.trim().is_empty())
+        .filter(|s| {
+            let rid = s.runtime_id.trim();
+            !rid.is_empty() && crate::infra::providers::docker::validate_runtime_id(rid).is_ok()
+        })
         .map(|s| s.runtime_id.trim().to_string())
         .collect();
 
     let (stats_res, disk_map, ip_map, host_disk) = tokio::join!(
-        fetch_docker_stats(provider, &container_names),
-        fetch_container_disk_and_uptime(provider, &container_names),
-        fetch_container_ips(provider, &container_names),
+        fetch_docker_stats(provider, &container_refs),
+        fetch_container_disk_and_uptime(provider, &container_refs),
+        fetch_container_ips(provider, &container_refs),
         fetch_host_disk_stats(),
     );
 
@@ -516,8 +524,24 @@ async fn fetch_docker_stats(
             continue;
         }
         if let Ok(parsed) = serde_json::from_str::<RawDockerStats>(trimmed) {
-            let key = parsed.name.trim_start_matches('/').to_string();
-            map.insert(key, parsed);
+            let name_key = parsed.name.trim_start_matches('/').to_string();
+            let id_key: String = parsed.id.trim().chars().take(12).collect();
+            if !id_key.is_empty() && id_key != name_key {
+                map.insert(
+                    id_key,
+                    RawDockerStats {
+                        id: parsed.id.clone(),
+                        name: parsed.name.clone(),
+                        cpu_perc: parsed.cpu_perc.clone(),
+                        mem_usage: parsed.mem_usage.clone(),
+                        mem_perc: parsed.mem_perc.clone(),
+                        net_io: parsed.net_io.clone(),
+                        block_io: parsed.block_io.clone(),
+                        pids: parsed.pids.clone(),
+                    },
+                );
+            }
+            map.insert(name_key, parsed);
         }
     }
     Ok(map)
@@ -537,7 +561,7 @@ async fn fetch_container_disk_and_uptime(
         "-a",
         "--size",
         "--format",
-        "{{.Names}}\t{{.Size}}\t{{.Status}}",
+        "{{.ID}}\t{{.Names}}\t{{.Size}}\t{{.Status}}",
     ]);
     let Ok(Ok(out)) = tokio::time::timeout(DOCKER_CMD_TIMEOUT, cmd.output()).await else {
         return map;
@@ -548,24 +572,29 @@ async fn fetch_container_disk_and_uptime(
     let wanted: std::collections::HashSet<&str> = containers.iter().map(String::as_str).collect();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut parts = line.split('\t');
-        let Some(name) = parts.next() else {
+        let Some(raw_id) = parts.next() else {
             continue;
         };
-        let name = name.trim().trim_start_matches('/');
-        if !wanted.contains(name) {
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let short_id: String = raw_id.trim().chars().take(12).collect();
+        let name = raw_name.trim().trim_start_matches('/');
+        if !wanted.contains(name) && !wanted.contains(short_id.as_str()) {
             continue;
         }
         let size_str = parts.next().unwrap_or("");
         let uptime = parts.next().unwrap_or("").trim().to_string();
         let (writable_bytes, virtual_bytes) = parse_docker_ps_size(size_str);
-        map.insert(
-            name.to_string(),
-            ContainerDiskInfo {
-                writable_bytes,
-                virtual_bytes,
-                uptime,
-            },
-        );
+        let info = ContainerDiskInfo {
+            writable_bytes,
+            virtual_bytes,
+            uptime,
+        };
+        if !short_id.is_empty() {
+            map.insert(short_id, info.clone());
+        }
+        map.insert(name.to_string(), info);
     }
     map
 }
@@ -582,7 +611,7 @@ async fn fetch_container_ips(
     cmd.args([
         "inspect",
         "--format",
-        "{{.Name}}\t{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+        "{{.Id}}\t{{.Name}}\t{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
     ]);
     for c in containers {
         cmd.arg(c);
@@ -591,11 +620,22 @@ async fn fetch_container_ips(
         return map;
     };
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Some((raw_name, raw_ips)) = line.split_once('\t') else {
+        let mut parts = line.splitn(3, '\t');
+        let Some(raw_id) = parts.next() else {
             continue;
         };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let Some(raw_ips) = parts.next() else {
+            continue;
+        };
+        let short_id: String = raw_id.trim().chars().take(12).collect();
         let name = raw_name.trim().trim_start_matches('/');
         if let Some(ip) = raw_ips.split_whitespace().find(|s| !s.is_empty()) {
+            if !short_id.is_empty() {
+                map.insert(short_id, ip.to_string());
+            }
             map.insert(name.to_string(), ip.to_string());
         }
     }

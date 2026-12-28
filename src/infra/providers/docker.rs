@@ -58,7 +58,10 @@ impl DockerDriver {
     fn command(provider: &ComputeProvider) -> Command {
         let mut cmd = Command::new("docker");
         let endpoint = provider.endpoint.trim();
-        if !endpoint.is_empty() && endpoint != "unix:///var/run/docker.sock" {
+        if !endpoint.is_empty()
+            && endpoint != "unix:///var/run/docker.sock"
+            && validate_docker_endpoint(endpoint).is_ok()
+        {
             cmd.arg("-H").arg(endpoint);
         }
         cmd
@@ -424,7 +427,18 @@ impl DockerDriver {
         );
 
         let image_to_run = if !spec.image.trim().is_empty() {
-            spec.image.trim().to_string()
+            let img = spec.image.trim();
+            if let Err(err) = validate_container_image(img) {
+                emit(&mut logs, &log_tx, &format!("[homebody] {err}"));
+                return Ok(DeployOutcome {
+                    succeeded: false,
+                    runtime_ref: String::new(),
+                    summary: err,
+                    logs,
+                    access_url: None,
+                });
+            }
+            img.to_string()
         } else if !spec.git_repo.trim().is_empty() {
             let latest_tag = Self::latest_image_tag(spec);
             if spec.reuse_cached_image
@@ -574,7 +588,7 @@ impl DockerDriver {
             run.arg("-e").arg(format!("{k}={v}"));
         }
 
-        run.arg(&image_to_run);
+        run.arg("--").arg(&image_to_run);
         if !spec.start_command.trim().is_empty() {
             for part in spec.start_command.split_whitespace() {
                 run.arg(part);
@@ -726,17 +740,17 @@ impl ComputeDriver for DockerDriver {
     }
 
     async fn stop(&self, provider: &ComputeProvider, runtime_id: &str) -> Result<String> {
-        if runtime_id.trim().is_empty() {
+        let id = runtime_id.trim();
+        if id.is_empty() {
             return Ok("Service had no active container.".to_string());
         }
+        validate_runtime_id(id).map_err(AppError::BadRequest)?;
         let out = Self::command(provider)
-            .args(["rm", "-f", runtime_id])
+            .args(["rm", "-f", "--", id])
             .output()
             .await;
         match out {
-            Ok(res) if res.status.success() => {
-                Ok(format!("Stopped Docker container {runtime_id}."))
-            }
+            Ok(res) if res.status.success() => Ok(format!("Stopped Docker container {id}.")),
             Ok(res) => Ok(format!(
                 "Docker stop returned: {}",
                 String::from_utf8_lossy(&res.stderr).trim()
@@ -746,13 +760,14 @@ impl ComputeDriver for DockerDriver {
     }
 
     async fn container_logs(&self, provider: &ComputeProvider, runtime_id: &str) -> Option<String> {
-        if runtime_id.trim().is_empty() {
+        let id = runtime_id.trim();
+        if id.is_empty() || validate_runtime_id(id).is_err() {
             return None;
         }
         let out = tokio::time::timeout(
             Duration::from_secs(2),
             Self::command(provider)
-                .args(["logs", "--tail", "50", runtime_id])
+                .args(["logs", "--tail", "50", "--", id])
                 .output(),
         )
         .await
@@ -781,7 +796,7 @@ impl ComputeDriver for DockerDriver {
         new_slug: &str,
     ) -> Result<()> {
         let id = runtime_id.trim();
-        if id.is_empty() || old_slug == new_slug {
+        if id.is_empty() || old_slug == new_slug || validate_runtime_id(id).is_err() {
             return Ok(());
         }
         let network = format!("homebody-{project_slug}-{environment_slug}");
@@ -808,6 +823,143 @@ impl ComputeDriver for DockerDriver {
         .await;
         Ok(())
     }
+
+    async fn cleanup_service_artifacts(
+        &self,
+        provider: &ComputeProvider,
+        project_slug: &str,
+        environment_slug: &str,
+        service_slug: &str,
+        runtime_id: &str,
+    ) -> Result<()> {
+        let id = runtime_id.trim();
+        if !id.is_empty() && validate_runtime_id(id).is_ok() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                Self::command(provider)
+                    .args(["rm", "-f", "--", id])
+                    .output(),
+            )
+            .await;
+        }
+        let container_name = format!("hb-{project_slug}-{environment_slug}-{service_slug}");
+        if container_name != id {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                Self::command(provider)
+                    .args(["rm", "-f", "--", &container_name])
+                    .output(),
+            )
+            .await;
+        }
+        // Remove locally built image tags for this service so deleted apps don't leak disk space.
+        let repo_prefix = format!("hb-build/{project_slug}-{environment_slug}-{service_slug}");
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            Self::command(provider)
+                .args([
+                    "images",
+                    "--format",
+                    "{{.Repository}}:{{.Tag}}",
+                    &repo_prefix,
+                ])
+                .output(),
+        )
+        .await
+            && out.status.success()
+        {
+            for tag in String::from_utf8_lossy(&out.stdout).lines() {
+                let tag = tag.trim();
+                if !tag.is_empty() && tag.starts_with(&repo_prefix) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        Self::command(provider)
+                            .args(["rmi", "-f", "--", tag])
+                            .output(),
+                    )
+                    .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_network(
+        &self,
+        provider: &ComputeProvider,
+        project_slug: &str,
+        environment_slug: &str,
+    ) -> Result<()> {
+        let network = format!("homebody-{project_slug}-{environment_slug}");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            Self::command(provider)
+                .args(["network", "rm", "--", &network])
+                .output(),
+        )
+        .await;
+        Ok(())
+    }
+}
+
+/// Validates an OCI container image reference against CLI option injection
+/// (rejecting leading `-`, whitespace, and shell/control metacharacters).
+pub fn validate_container_image(image: &str) -> std::result::Result<(), String> {
+    let trimmed = image.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err("Container image name must be between 1 and 255 characters.".to_string());
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('/') {
+        return Err("Container image name cannot start with '-' or '/'.".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@'))
+    {
+        return Err(
+            "Container image contains invalid characters (allowed: letters, digits, . _ - / : @)."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates a Docker daemon endpoint (`unix:///...`, `tcp://...`, `ssh://...`).
+pub fn validate_docker_endpoint(endpoint: &str) -> std::result::Result<(), String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 255 {
+        return Err("Invalid Docker endpoint.".to_string());
+    }
+    if !(trimmed.starts_with("unix://")
+        || trimmed.starts_with("tcp://")
+        || trimmed.starts_with("ssh://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://"))
+    {
+        return Err(
+            "Docker endpoint must start with unix://, tcp://, ssh://, http://, or https://."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates a Docker container ID or name before passing it to CLI commands.
+pub fn validate_runtime_id(id: &str) -> std::result::Result<(), String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with('-') {
+        return Err("Invalid container runtime ID.".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("Invalid container runtime ID.".to_string());
+    }
+    Ok(())
 }
 
 fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), String> {
@@ -1111,6 +1263,27 @@ mod tests {
             scrub_git_url("https://github.com/bytebury/homebody"),
             "https://github.com/bytebury/homebody"
         );
+    }
+
+    #[test]
+    fn validates_docker_images_endpoints_and_runtime_ids() {
+        assert!(validate_container_image("postgres:17-alpine").is_ok());
+        assert!(validate_container_image("ghcr.io/bytebury/homebody:latest").is_ok());
+        assert!(validate_container_image("nginx@sha256:abcdef123456").is_ok());
+        assert!(validate_container_image("--privileged").is_err());
+        assert!(validate_container_image("-v /:/host alpine").is_err());
+        assert!(validate_container_image("nginx:alpine; rm -rf /").is_err());
+
+        assert!(validate_docker_endpoint("").is_ok());
+        assert!(validate_docker_endpoint("unix:///var/run/docker.sock").is_ok());
+        assert!(validate_docker_endpoint("tcp://10.0.0.5:2376").is_ok());
+        assert!(validate_docker_endpoint("--config=/tmp").is_err());
+        assert!(validate_docker_endpoint("unix:///var/run/docker.sock --evil").is_err());
+
+        assert!(validate_runtime_id("0a9c7e629d0f").is_ok());
+        assert!(validate_runtime_id("hb-test-production-web").is_ok());
+        assert!(validate_runtime_id("--all").is_err());
+        assert!(validate_runtime_id("abc;id").is_err());
     }
 
     #[test]

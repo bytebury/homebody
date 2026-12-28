@@ -86,6 +86,29 @@ pub trait ComputeDriver: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+    /// Removes all runtime artifacts for a deleted service (container by both
+    /// `runtime_id` and deterministic container name, plus any locally built
+    /// `hb-build/...` image tags).
+    async fn cleanup_service_artifacts(
+        &self,
+        _provider: &ComputeProvider,
+        _project_slug: &str,
+        _environment_slug: &str,
+        _service_slug: &str,
+        _runtime_id: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Removes an environment's isolated bridge network once all of its
+    /// services have been torn down (e.g., on project deletion).
+    async fn remove_network(
+        &self,
+        _provider: &ComputeProvider,
+        _project_slug: &str,
+        _environment_slug: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]

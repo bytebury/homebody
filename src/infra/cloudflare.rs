@@ -492,6 +492,19 @@ pub fn hostname_from_url(url: &str) -> Option<String> {
     }
 }
 
+/// Strictly validates that a tunnel target is `http://127.0.0.1:<port>` with a
+/// valid non-zero TCP port and no userinfo, path, query, or host spoofing
+/// (blocking inputs like `http://127.0.0.1:80@evil.com`).
+pub fn is_valid_loopback_target(target: &str) -> bool {
+    let trimmed = target.trim().trim_end_matches('/');
+    let Some(port_str) = trimmed.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
 /// Publishes `hostname` through the configured Cloudflare Tunnel to `local_target`
 /// (must be loopback `http://127.0.0.1:<port>`) and upserts the proxied DNS CNAME.
 pub async fn publish_hostname(
@@ -503,7 +516,7 @@ pub async fn publish_hostname(
     if !is_valid_dns_name(hostname) {
         return Err(AppError::BadRequest("Invalid hostname.".to_string()));
     }
-    if !local_target.starts_with("http://127.0.0.1:") {
+    if !is_valid_loopback_target(local_target) {
         return Err(AppError::BadRequest(
             "Deploy this service first so it has a running local port to route to.".to_string(),
         ));
@@ -588,8 +601,7 @@ pub async fn sync_hostname_target(
     public_domain: &str,
     new_local_target: &str,
 ) -> Result<bool> {
-    if !public_domain.starts_with("https://") || !new_local_target.starts_with("http://127.0.0.1:")
-    {
+    if !public_domain.starts_with("https://") || !is_valid_loopback_target(new_local_target) {
         return Ok(false);
     }
     if crate::infra::connect::sync_app_route(db, public_domain, new_local_target)
@@ -687,5 +699,13 @@ mod tests {
             hostname_from_url("https://api.example.com/"),
             Some("api.example.com".to_string())
         );
+
+        assert!(is_valid_loopback_target("http://127.0.0.1:8080"));
+        assert!(is_valid_loopback_target("http://127.0.0.1:32846/"));
+        assert!(!is_valid_loopback_target("http://127.0.0.1:0"));
+        assert!(!is_valid_loopback_target("http://127.0.0.1:80@evil.com"));
+        assert!(!is_valid_loopback_target("http://127.0.0.1:8080/path"));
+        assert!(!is_valid_loopback_target("http://169.254.169.254:80"));
+        assert!(!is_valid_loopback_target("https://127.0.0.1:8080"));
     }
 }

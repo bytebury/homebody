@@ -182,11 +182,8 @@ impl PluginManifest {
             ));
         }
         if let Some(rt) = &self.runtime {
-            if rt.image.trim().is_empty() {
-                return Err(AppError::BadRequest(
-                    "Plugin [runtime] image cannot be empty.".to_string(),
-                ));
-            }
+            crate::infra::providers::docker::validate_container_image(&rt.image)
+                .map_err(AppError::BadRequest)?;
             if !(1..=65535).contains(&rt.internal_port) {
                 return Err(AppError::BadRequest(
                     "Plugin [runtime] internal_port must be between 1 and 65535.".to_string(),
@@ -200,16 +197,7 @@ impl PluginManifest {
                 ));
             }
             if hook.runtime == HookRuntime::Webhook {
-                let parsed = url::Url::parse(hook.target.trim()).map_err(|_| {
-                    AppError::BadRequest(
-                        "Webhook hook targets must be valid https:// URLs.".to_string(),
-                    )
-                })?;
-                if parsed.scheme() != "https" {
-                    return Err(AppError::BadRequest(
-                        "Webhook hook targets must use https://.".to_string(),
-                    ));
-                }
+                crate::infra::plugins::hooks::validate_webhook_url(hook.target.trim())?;
             }
         }
         Ok(())

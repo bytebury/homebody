@@ -632,6 +632,26 @@ impl Service {
         Ok(())
     }
 
+    /// Clears `public_domain` on any service pointing at a disconnected zone
+    /// (e.g. `https://*.homebody.nexus`) so stale links aren't left behind.
+    pub async fn clear_domains_for_zone<'e, E>(exec: E, zone_domain: &str) -> Result<u64>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let clean = zone_domain.trim().trim_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            return Ok(0);
+        }
+        let pattern = format!("https://%.{clean}");
+        let res = sqlx::query!(
+            "UPDATE services SET public_domain = '' WHERE LOWER(public_domain) LIKE $1",
+            pattern
+        )
+        .execute(exec)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     /// Resets any services left stuck in `building`/`deploying` after a server restart.
     pub async fn recover_interrupted_deploys<'e, E>(exec: E) -> Result<u64>
     where

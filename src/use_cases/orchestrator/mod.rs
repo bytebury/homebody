@@ -112,6 +112,11 @@ impl OrchestratorUseCases {
             creds.to_string()
         };
 
+        if kind == ProviderKind::SelfHosted {
+            crate::infra::providers::docker::validate_docker_endpoint(endpoint)
+                .map_err(AppError::BadRequest)?;
+        }
+
         let existing = ComputeProvider::list_for_user(self.db.as_ref(), user.id).await?;
         let slug = Slug::from_name(name)?;
         let provider = ComputeProvider::create(
@@ -215,6 +220,34 @@ impl OrchestratorUseCases {
     pub async fn delete_project(&self, user: &User, project_id: PrimaryKey) -> Result<()> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
         user.ensure_can_write(&project)?;
+
+        // Tear down every service container, published domain, build image, and
+        // isolated Docker bridge network BEFORE removing the DB records.
+        let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+        let fallback_provider = match project.default_provider_id {
+            Some(pid) => ComputeProvider::find_by_id(self.db.as_ref(), pid)
+                .await
+                .ok(),
+            None => ComputeProvider::list_for_user(self.db.as_ref(), project.user_id)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().next()),
+        };
+
+        for env in &envs {
+            let services = Service::list_for_environment(self.db.as_ref(), env.id).await?;
+            for svc in &services {
+                self.teardown_service_runtime(&project, env, svc).await;
+            }
+            if let Some(ref provider) = fallback_provider {
+                let _ = self
+                    .drivers
+                    .driver_for(provider.kind)
+                    .remove_network(provider, project.slug.as_str(), env.slug.as_str())
+                    .await;
+            }
+        }
+
         Project::delete(self.db.as_ref(), project.id).await
     }
 
@@ -300,6 +333,10 @@ impl OrchestratorUseCases {
                 "Enter either a Git URL / local folder path or a container image (e.g. nginx:alpine)."
                     .to_string(),
             ));
+        }
+        if !image.is_empty() {
+            crate::infra::providers::docker::validate_container_image(image)
+                .map_err(AppError::BadRequest)?;
         }
 
         let slug = Slug::from_name(name)?;
@@ -796,6 +833,7 @@ impl OrchestratorUseCases {
             false,
         )
         .await?;
+        Service::update_local_url(self.db.as_ref(), service.id, "").await?;
         Ok(())
     }
 
@@ -944,10 +982,15 @@ impl OrchestratorUseCases {
         } else {
             git_branch.trim()
         };
+        let image = image.trim();
+        if !image.is_empty() {
+            crate::infra::providers::docker::validate_container_image(image)
+                .map_err(AppError::BadRequest)?;
+        }
         Service::update_source(
             self.db.as_ref(),
             service.id,
-            image.trim(),
+            image,
             git_repo.trim(),
             branch,
             port,
@@ -1082,11 +1125,85 @@ impl OrchestratorUseCases {
         Service::update_env_vars(self.db.as_ref(), service.id, &service.env_vars).await
     }
 
+    /// Best-effort full teardown of a service's external/runtime footprint:
+    /// 1. Removes published `*.homebody.nexus` / Cloudflare Tunnel DNS & ingress routes
+    /// 2. Dispatches plugin `on_teardown` lifecycle hooks
+    /// 3. Removes the Docker container (by both `runtime_id` and deterministic name)
+    ///    plus any locally built `hb-build/...` images
+    async fn teardown_service_runtime(
+        &self,
+        project: &Project,
+        env: &Environment,
+        service: &Service,
+    ) {
+        if let Some(hostname) = crate::infra::cloudflare::hostname_from_url(&service.public_domain)
+        {
+            if let Ok(Some(hc)) = connect::load_client(self.db.as_ref()).await
+                && hc.owns_zone_hostname(&hostname)
+            {
+                let _ = connect::remove_app_route(self.db.as_ref(), &hostname).await;
+            } else if let Ok(Some(cf)) =
+                crate::infra::cloudflare::load_config(self.db.as_ref()).await
+            {
+                let _ = crate::infra::cloudflare::remove_hostname(&cf, &hostname).await;
+            }
+        }
+
+        if let Some(pid) = service.plugin_id
+            && let Ok(plugin) = Plugin::find_by_id(self.db.as_ref(), pid).await
+            && let Ok(manifest) = plugin.parsed_manifest()
+        {
+            let _ = self
+                .hooks
+                .dispatch(
+                    &manifest,
+                    &HookPayload {
+                        event: HookEvent::OnTeardown,
+                        plugin_slug: plugin.slug.to_string(),
+                        project_id: project.id,
+                        environment_id: env.id,
+                        service_id: service.id,
+                        service_slug: service.slug.to_string(),
+                    },
+                )
+                .await;
+        }
+
+        let provider = match service.provider_id.or(project.default_provider_id) {
+            Some(pid) => ComputeProvider::find_by_id(self.db.as_ref(), pid)
+                .await
+                .ok(),
+            None => ComputeProvider::list_for_user(self.db.as_ref(), project.user_id)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().next()),
+        };
+
+        if let Some(provider) = provider {
+            let _ = self
+                .drivers
+                .driver_for(provider.kind)
+                .cleanup_service_artifacts(
+                    &provider,
+                    project.slug.as_str(),
+                    env.slug.as_str(),
+                    service.slug.as_str(),
+                    &service.runtime_id,
+                )
+                .await;
+        }
+    }
+
     pub async fn delete_service(&self, user: &User, service_id: PrimaryKey) -> Result<PrimaryKey> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         user.ensure_can_write(&project)?;
-        let _ = self.stop_service(user, service.id).await;
+        if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await {
+            self.teardown_service_runtime(&project, &env, &service)
+                .await;
+        } else {
+            let _ = self.stop_service(user, service.id).await;
+        }
         Service::delete(self.db.as_ref(), service.id).await?;
         Ok(project.id)
     }

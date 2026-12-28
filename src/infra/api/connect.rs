@@ -23,16 +23,18 @@ use axum::routing::{delete, get, post, put};
 use serde_json::json;
 
 pub fn routes() -> Router<SharedState> {
-    let mut public_provision = Router::new()
+    let mut rate_limited = Router::new()
         .route("/api/connect/register", post(api_register_instant))
-        .route("/api/connect/device/start", post(api_device_start));
+        .route("/api/connect/device/start", post(api_device_start))
+        .route("/api/connect/sso/verify", post(api_verify_sso))
+        .route("/connect/approve", post(approve_submit))
+        .route("/connect/claim", post(claim_submit));
     if !auth_test::is_enabled() {
-        public_provision =
-            public_provision.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
+        rate_limited = rate_limited.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
     }
 
     Router::new()
-        .merge(public_provision)
+        .merge(rate_limited)
         .route("/api/connect/device/poll", post(api_device_poll))
         .route("/api/connect/node/routes", put(api_upsert_route))
         .route("/api/connect/node/routes/sync", post(api_sync_route))
@@ -41,11 +43,10 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/claim/start", post(api_start_claim))
         .route("/api/connect/node/status", get(api_node_status))
         .route("/api/connect/node/unlink", post(api_unlink_node))
-        .route("/api/connect/sso/verify", post(api_verify_sso))
         .route("/api/connect/node", delete(api_disconnect_node))
         .route("/connect", get(connect_dashboard))
-        .route("/connect/approve", get(approve_page).post(approve_submit))
-        .route("/connect/claim", get(claim_page).post(claim_submit))
+        .route("/connect/approve", get(approve_page))
+        .route("/connect/claim", get(claim_page))
         .route("/connect/nodes/{id}/open", get(open_node_sso))
         .route("/connect/nodes/{id}/unlink", post(unlink_node_from_web))
         .route(
