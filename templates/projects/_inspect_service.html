@@ -144,7 +144,9 @@
     <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env" hx-target="#modal" hx-swap="innerHTML" class="space-y-2">
       <div class="flex items-center justify-between">
         <label for="service-env-vars" class="label">Environment Variables (AES-256-GCM encrypted)</label>
-        <button type="submit" class="btn-primary py-1 px-3 text-xs">Save Env</button>
+        <button type="submit" class="btn-primary py-1 px-3 text-xs">
+          {% if service.last_deployed_at.is_some() %}Save &amp; Redeploy{% else %}Save Env{% endif %}
+        </button>
       </div>
       <textarea
         id="service-env-vars"

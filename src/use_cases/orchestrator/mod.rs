@@ -763,17 +763,32 @@ impl OrchestratorUseCases {
         Ok(())
     }
 
+    /// Updates encrypted env vars. Returns `true` if values changed AND an
+    /// automatic redeploy was triggered.
     pub async fn update_service_env(
         &self,
         user: &User,
         service_id: PrimaryKey,
         raw_env: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         user.ensure_can_write(&project)?;
         let parsed = Service::parse_env_text(raw_env)?;
-        Service::update_env_vars(self.db.as_ref(), service.id, &parsed).await
+        if parsed == service.env_vars {
+            return Ok(false);
+        }
+        Service::update_env_vars(self.db.as_ref(), service.id, &parsed).await?;
+
+        let should_redeploy = !service.status.is_in_progress()
+            && (service.last_deployed_at.is_some()
+                || service.status == ServiceStatus::Running
+                || !service.runtime_id.is_empty());
+        if should_redeploy {
+            self.deploy_service(user, service.id).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub async fn rename_service(

@@ -765,11 +765,12 @@ async fn update_service_env(
     if service.project_id != project_id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
-    state
+    let redeployed = state
         .orchestrator
         .update_service_env(&user, service.id, &form.env_vars)
         .await?;
-    let modal = load_inspect_modal(&state, &user, project, service.id, "variables", None).await?;
+    let tab = if redeployed { "logs" } else { "variables" };
+    let modal = load_inspect_modal(&state, &user, project, service.id, tab, None).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),
