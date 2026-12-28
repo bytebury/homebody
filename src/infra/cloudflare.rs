@@ -9,7 +9,7 @@
 //! 3. Auto-sync ingress targets whenever an app redeploys to a new loopback port.
 
 use crate::infra::encryption;
-use crate::infra::node::{self, ActionInput, NodeAction};
+use crate::infra::node;
 use crate::prelude::*;
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -220,6 +220,7 @@ pub async fn disconnect_config(db: &PgPool) -> Result<()> {
     sqlx::query!("DELETE FROM cloudflare_config WHERE id = 1")
         .execute(db)
         .await?;
+    node::stop_custom_cloudflared().await;
     Ok(())
 }
 
@@ -369,24 +370,14 @@ pub async fn connect_with_api_token(db: &PgPool, raw_token: &str) -> Result<Clou
         ));
     }
 
-    // 4. If `homebody-cloudflared` container isn't running yet, fetch the tunnel token and start it automatically!
-    let posture = node::inspect_node().await;
-    if !posture.cloudflared.running {
-        let tok_path = format!("/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token");
-        if let Ok(tok_resp) = cf_get(&client, token, &tok_path).await
-            && let Some(run_token) = tok_resp.get("result").and_then(|v| v.as_str())
-            && !run_token.is_empty()
-        {
-            let _ = node::execute_action(
-                NodeAction::StartCloudflareTunnel,
-                ActionInput {
-                    sudo_password: None,
-                    tunnel_token: Some(run_token),
-                    wg_host: None,
-                },
-            )
-            .await;
-        }
+    // 4. Launch the dedicated custom-domains tunnel (`homebody-cloudflared-custom`)
+    // side-by-side so custom Cloudflare domains never disrupt `*.homebody.nexus`.
+    let tok_path = format!("/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token");
+    if let Ok(tok_resp) = cf_get(&client, token, &tok_path).await
+        && let Some(run_token) = tok_resp.get("result").and_then(|v| v.as_str())
+        && !run_token.is_empty()
+    {
+        let _ = node::start_custom_cloudflared(run_token).await;
     }
 
     let default_zone = zones[0].clone();
@@ -528,19 +519,38 @@ pub async fn publish_hostname(
     upsert_tunnel_ingress(&client, config, hostname, Some(local_target)).await?;
 
     // 2. Upsert proxied CNAME DNS record -> <tunnel_id>.cfargotunnel.com
+    //    (If an existing A/AAAA record occupies this hostname, replace it cleanly
+    //    so 1-click migration to Cloudflare Tunnel just works.)
     let cname_target = format!("{}.cfargotunnel.com", config.tunnel_id);
     let lookup_path = format!(
         "/zones/{zone_id}/dns_records?name={}",
         url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
     );
     let existing_records = cf_get(&client, &config.api_token, &lookup_path).await?;
-    let existing_id = existing_records
-        .get("result")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|r| r.get("id"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let mut existing_cname_id: Option<String> = None;
+    if let Some(arr) = existing_records.get("result").and_then(|v| v.as_array()) {
+        for rec in arr {
+            let rec_type = rec
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let rec_id = rec
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if rec_id.is_empty() {
+                continue;
+            }
+            if rec_type == "CNAME" && existing_cname_id.is_none() {
+                existing_cname_id = Some(rec_id);
+            } else if matches!(rec_type.as_str(), "A" | "AAAA" | "CNAME") {
+                let del_path = format!("/zones/{zone_id}/dns_records/{rec_id}");
+                let _ = cf_delete(&client, &config.api_token, &del_path).await;
+            }
+        }
+    }
 
     let dns_payload = json!({
         "type": "CNAME",
@@ -551,7 +561,7 @@ pub async fn publish_hostname(
         "comment": "Managed by Homebody"
     });
 
-    if let Some(rec_id) = existing_id {
+    if let Some(rec_id) = existing_cname_id {
         let put_path = format!("/zones/{zone_id}/dns_records/{rec_id}");
         cf_put(&client, &config.api_token, &put_path, &dns_payload).await?;
     } else {
@@ -594,7 +604,7 @@ pub async fn remove_hostname(config: &CloudflareConfig, hostname: &str) -> Resul
     Ok(())
 }
 
-/// Restarts `homebody-cloudflared` using the stored BYO Cloudflare config's
+/// Restarts `homebody-cloudflared-custom` using the stored BYO Cloudflare config's
 /// tunnel connector token when the container has stopped or needs an upgrade.
 pub async fn restart_configured_tunnel(db: &PgPool) -> Result<bool> {
     let Some(config) = load_config(db).await? else {
@@ -613,15 +623,7 @@ pub async fn restart_configured_tunnel(db: &PgPool) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let outcome = node::execute_action(
-        NodeAction::StartCloudflareTunnel,
-        ActionInput {
-            sudo_password: None,
-            tunnel_token: Some(run_token),
-            wg_host: None,
-        },
-    )
-    .await;
+    let outcome = node::start_custom_cloudflared(run_token).await;
     Ok(matches!(outcome, node::ActionOutcome::Succeeded(_)))
 }
 

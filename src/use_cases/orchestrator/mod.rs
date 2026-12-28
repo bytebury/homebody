@@ -1284,7 +1284,18 @@ impl OrchestratorUseCases {
 
             if succeeded && let Some(ref url) = access_url {
                 let _ = Service::update_local_url(db.as_ref(), service.id, url).await;
-                if service.public_domain.starts_with("https://") {
+                let mut domain_urls: Vec<String> = Service::list_domains(db.as_ref(), service.id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.url)
+                    .collect();
+                if service.public_domain.starts_with("https://")
+                    && !domain_urls.contains(&service.public_domain)
+                {
+                    domain_urls.push(service.public_domain.clone());
+                }
+                if !domain_urls.is_empty() {
                     let telemetry_active =
                         Service::is_service_telemetry_attached(db.as_ref(), env.id, service.id)
                             .await
@@ -1295,28 +1306,29 @@ impl OrchestratorUseCases {
                         url,
                     )
                     .await;
-                    // Atomic <1ms cutover in Homebody's built-in proxy BEFORE
-                    // draining the old container slot.
-                    crate::infra::app_proxy::register_route(
-                        &service.public_domain,
-                        service.id,
-                        project.id,
-                        env.id,
-                        &upstream,
-                        telemetry_active,
-                    );
                     let tunnel_target = crate::infra::app_proxy::proxy_target_url();
-                    if let Ok(true) = crate::infra::cloudflare::sync_hostname_target(
-                        db.as_ref(),
-                        &service.public_domain,
-                        &tunnel_target,
-                    )
-                    .await
-                    {
-                        full_logs.push_str(&format!(
-                            "[cloudflare] synced {} -> {tunnel_target} (zero-downtime proxy -> {upstream})\n",
-                            service.public_domain
-                        ));
+                    for domain_url in domain_urls {
+                        // Atomic <1ms cutover in Homebody's built-in proxy BEFORE
+                        // draining the old container slot.
+                        crate::infra::app_proxy::register_route(
+                            &domain_url,
+                            service.id,
+                            project.id,
+                            env.id,
+                            &upstream,
+                            telemetry_active,
+                        );
+                        if let Ok(true) = crate::infra::cloudflare::sync_hostname_target(
+                            db.as_ref(),
+                            &domain_url,
+                            &tunnel_target,
+                        )
+                        .await
+                        {
+                            full_logs.push_str(&format!(
+                                "[cloudflare] synced {domain_url} -> {tunnel_target} (zero-downtime proxy -> {upstream})\n"
+                            ));
+                        }
                     }
                 }
             }
@@ -1750,17 +1762,29 @@ impl OrchestratorUseCases {
         env: &Environment,
         service: &Service,
     ) {
-        if let Some(hostname) = crate::infra::cloudflare::hostname_from_url(&service.public_domain)
+        let mut all_urls: Vec<String> = Service::list_domains(self.db.as_ref(), service.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.url)
+            .collect();
+        if service.public_domain.starts_with("https://")
+            && !all_urls.contains(&service.public_domain)
         {
-            crate::infra::app_proxy::remove_route(&service.public_domain);
-            if let Ok(Some(hc)) = connect::load_client(self.db.as_ref()).await
-                && hc.owns_zone_hostname(&hostname)
-            {
-                let _ = connect::remove_app_route(self.db.as_ref(), &hostname).await;
-            } else if let Ok(Some(cf)) =
-                crate::infra::cloudflare::load_config(self.db.as_ref()).await
-            {
-                let _ = crate::infra::cloudflare::remove_hostname(&cf, &hostname).await;
+            all_urls.push(service.public_domain.clone());
+        }
+        for domain_url in all_urls {
+            if let Some(hostname) = crate::infra::cloudflare::hostname_from_url(&domain_url) {
+                crate::infra::app_proxy::remove_route(&domain_url);
+                if let Ok(Some(hc)) = connect::load_client(self.db.as_ref()).await
+                    && hc.owns_zone_hostname(&hostname)
+                {
+                    let _ = connect::remove_app_route(self.db.as_ref(), &hostname).await;
+                } else if let Ok(Some(cf)) =
+                    crate::infra::cloudflare::load_config(self.db.as_ref()).await
+                {
+                    let _ = crate::infra::cloudflare::remove_hostname(&cf, &hostname).await;
+                }
             }
         }
 

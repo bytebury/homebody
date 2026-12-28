@@ -1578,6 +1578,86 @@ async fn try_docker_start_cloudflared(token: &str) -> Option<ActionOutcome> {
     }
 }
 
+/// Launches the dedicated BYO Cloudflare Custom Domains tunnel container
+/// (`homebody-cloudflared-custom`) side-by-side with `homebody-cloudflared`
+/// so custom domains (e.g. `bytebury.com`) work without interrupting
+/// `*.homebody.nexus`.
+pub async fn start_custom_cloudflared(token: &str) -> ActionOutcome {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return ActionOutcome::Failed("Missing Cloudflare Tunnel token.".to_string());
+    }
+    let _ = Command::new("docker")
+        .args(["rm", "-f", "homebody-cloudflared-custom"])
+        .output()
+        .await;
+    let protocol = cloudflared_protocol();
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--name",
+                "homebody-cloudflared-custom",
+                "--restart",
+                "unless-stopped",
+                "--oom-score-adj",
+                "-500",
+                "--security-opt",
+                "no-new-privileges:true",
+                "--network",
+                "host",
+                "-e",
+                &format!("TUNNEL_TOKEN={trimmed}"),
+                "cloudflare/cloudflared:latest",
+                "tunnel",
+                "--no-autoupdate",
+                "--protocol",
+                protocol,
+                "--metrics",
+                "127.0.0.1:20242",
+                "--grace-period",
+                "30s",
+                "run",
+            ])
+            .output(),
+    )
+    .await;
+
+    match output {
+        Ok(Ok(out)) if out.status.success() => ActionOutcome::Succeeded(
+            "Custom domain Cloudflare Tunnel started (homebody-cloudflared-custom).".to_string(),
+        ),
+        Ok(Ok(out)) => ActionOutcome::Failed(
+            String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .next()
+                .unwrap_or("Failed to launch custom Cloudflare Tunnel container.")
+                .to_string(),
+        ),
+        _ => ActionOutcome::Failed(
+            "Timed out launching custom Cloudflare Tunnel container.".to_string(),
+        ),
+    }
+}
+
+pub async fn stop_custom_cloudflared() {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("docker")
+            .args(["rm", "-f", "homebody-cloudflared-custom"])
+            .output(),
+    )
+    .await;
+}
+
+pub async fn custom_cloudflared_running() -> bool {
+    docker_container_status("homebody-cloudflared-custom")
+        .await
+        .is_some_and(|s| s == "running")
+}
+
 async fn run_elevated(
     program: &str,
     args: &[String],

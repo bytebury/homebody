@@ -149,6 +149,31 @@ pub struct ServiceRuntimeSummary {
     pub runtime_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceDomain {
+    pub id: PrimaryKey,
+    pub service_id: PrimaryKey,
+    pub hostname: String,
+    pub url: String,
+    pub provider: String,
+    pub zone_id: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl ServiceDomain {
+    pub fn is_custom(&self) -> bool {
+        self.provider != "connect"
+    }
+
+    pub fn provider_badge(&self) -> &'static str {
+        match self.provider.as_str() {
+            "cloudflare" => "Cloudflare",
+            "manual" => "Custom DNS",
+            _ => "Homebody Connect",
+        }
+    }
+}
+
 impl Service {
     pub fn internal_hostname(&self) -> String {
         format!("{}.homebody.internal", self.slug)
@@ -910,6 +935,81 @@ impl Service {
         .execute(exec)
         .await?;
         Ok(())
+    }
+
+    pub async fn list_domains<'e, E>(exec: E, service_id: PrimaryKey) -> Result<Vec<ServiceDomain>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            ServiceDomain,
+            r#"
+            SELECT id, service_id, hostname, url, provider, zone_id, created_at
+              FROM service_domains
+             WHERE service_id = $1
+             ORDER BY CASE WHEN provider = 'connect' THEN 1 ELSE 0 END ASC, id ASC
+            "#,
+            service_id
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Attaches or updates an HTTPS domain on `service_id` and syncs the
+    /// primary `services.public_domain` column (preferring custom domains).
+    pub async fn upsert_domain(
+        db: &sqlx::PgPool,
+        service_id: PrimaryKey,
+        hostname: &str,
+        url: &str,
+        provider: &str,
+        zone_id: &str,
+    ) -> Result<()> {
+        let host = hostname.trim().to_ascii_lowercase();
+        sqlx::query!(
+            r#"
+            INSERT INTO service_domains (service_id, hostname, url, provider, zone_id)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (hostname) DO UPDATE SET
+                service_id = EXCLUDED.service_id,
+                url = EXCLUDED.url,
+                provider = EXCLUDED.provider,
+                zone_id = EXCLUDED.zone_id
+            "#,
+            service_id,
+            host,
+            url.trim(),
+            provider,
+            zone_id,
+        )
+        .execute(db)
+        .await?;
+
+        Self::sync_primary_public_domain(db, service_id).await
+    }
+
+    pub async fn remove_domain(
+        db: &sqlx::PgPool,
+        service_id: PrimaryKey,
+        hostname: &str,
+    ) -> Result<()> {
+        let host = hostname.trim().to_ascii_lowercase();
+        sqlx::query!(
+            "DELETE FROM service_domains WHERE service_id = $1 AND hostname = $2",
+            service_id,
+            host
+        )
+        .execute(db)
+        .await?;
+
+        Self::sync_primary_public_domain(db, service_id).await
+    }
+
+    async fn sync_primary_public_domain(db: &sqlx::PgPool, service_id: PrimaryKey) -> Result<()> {
+        let domains = Self::list_domains(db, service_id).await?;
+        let primary = domains.first().map(|d| d.url.as_str()).unwrap_or("");
+        Self::update_public_domain(db, service_id, primary).await
     }
 
     pub async fn update_local_url<'e, E>(exec: E, id: PrimaryKey, local_url: &str) -> Result<()>

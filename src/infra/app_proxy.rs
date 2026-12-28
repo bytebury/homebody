@@ -247,7 +247,13 @@ pub async fn init_from_db(db: &PgPool) {
 
     let Ok(rows) = sqlx::query!(
         r#"
-        SELECT id, project_id, environment_id, public_domain, local_url
+        SELECT s.id, s.project_id, s.environment_id, d.url AS domain_url, s.local_url
+          FROM service_domains d
+          JOIN services s ON s.id = d.service_id
+         WHERE d.url LIKE 'https://%'
+           AND s.local_url LIKE 'http://127.0.0.1:%'
+        UNION
+        SELECT id, project_id, environment_id, public_domain AS domain_url, local_url
           FROM services
          WHERE public_domain LIKE 'https://%'
            AND local_url LIKE 'http://127.0.0.1:%'
@@ -261,16 +267,29 @@ pub async fn init_from_db(db: &PgPool) {
 
     let mut domains = Vec::with_capacity(rows.len());
     for row in rows {
-        let upstream = resolve_upstream_for_service(db, row.id, &row.local_url).await;
+        let Some(service_id) = row.id else { continue };
+        let Some(project_id) = row.project_id else {
+            continue;
+        };
+        let Some(environment_id) = row.environment_id else {
+            continue;
+        };
+        let Some(domain_url) = row.domain_url else {
+            continue;
+        };
+        let Some(local_url) = row.local_url else {
+            continue;
+        };
+        let upstream = resolve_upstream_for_service(db, service_id, &local_url).await;
         register_route(
-            &row.public_domain,
-            row.id,
-            row.project_id,
-            row.environment_id,
+            &domain_url,
+            service_id,
+            project_id,
+            environment_id,
             &upstream,
-            telemetry_attached.contains(&row.id),
+            telemetry_attached.contains(&service_id),
         );
-        domains.push(row.public_domain);
+        domains.push(domain_url);
     }
 
     if !domains.is_empty() && !crate::infra::connect::is_relay_enabled() {
@@ -299,21 +318,33 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
     let proxy_target = proxy_target_url();
 
     for svc in services {
-        if !svc.public_domain.starts_with("https://")
-            || !cloudflare::is_valid_loopback_target(&svc.local_url)
-        {
+        if !cloudflare::is_valid_loopback_target(&svc.local_url) {
+            continue;
+        }
+        let mut urls: Vec<String> = Service::list_domains(db, svc.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.url)
+            .collect();
+        if svc.public_domain.starts_with("https://") && !urls.contains(&svc.public_domain) {
+            urls.push(svc.public_domain.clone());
+        }
+        if urls.is_empty() {
             continue;
         }
         let upstream = resolve_upstream_for_service(db, svc.id, &svc.local_url).await;
-        register_route(
-            &svc.public_domain,
-            svc.id,
-            svc.project_id,
-            svc.environment_id,
-            &upstream,
-            attached.contains(&svc.id),
-        );
-        let _ = cloudflare::sync_hostname_target(db, &svc.public_domain, &proxy_target).await;
+        for url in urls {
+            register_route(
+                &url,
+                svc.id,
+                svc.project_id,
+                svc.environment_id,
+                &upstream,
+                attached.contains(&svc.id),
+            );
+            let _ = cloudflare::sync_hostname_target(db, &url, &proxy_target).await;
+        }
     }
 }
 
@@ -707,12 +738,18 @@ async fn check_and_heal_tunnel(
     checked_upgrade: &mut bool,
 ) {
     let connect_cfg = crate::infra::connect::load_client(db).await.ok().flatten();
-    let byo_cf_cfg = if connect_cfg.is_none() {
-        cloudflare::load_config(db).await.ok().flatten()
-    } else {
-        None
-    };
-    if connect_cfg.is_none() && byo_cf_cfg.is_none() {
+    let byo_cf_cfg = cloudflare::load_config(db).await.ok().flatten();
+
+    // Keep the dedicated custom-domains tunnel (`homebody-cloudflared-custom`)
+    // alive whenever BYO Cloudflare is connected — independent of Homebody Connect.
+    if byo_cf_cfg.is_some() && !node::custom_cloudflared_running().await {
+        warn!("watchdog restarting stopped homebody-cloudflared-custom");
+        if let Err(err) = cloudflare::restart_configured_tunnel(db).await {
+            warn!(error = %err, "watchdog failed to restart custom Cloudflare tunnel");
+        }
+    }
+
+    if connect_cfg.is_none() {
         *consecutive_unready = 0;
         return;
     }
@@ -846,26 +883,51 @@ async fn reconcile_published_service_ports(db: &PgPool) {
             .await;
 
             let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
-            register_route(
-                &row.public_domain,
-                row.id,
-                row.project_id,
-                row.environment_id,
-                &upstream,
-                is_telemetry,
-            );
-        } else if cloudflare::hostname_from_url(&row.public_domain)
-            .is_some_and(|h| lookup_target(&h).is_none())
-        {
-            let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
-            register_route(
-                &row.public_domain,
-                row.id,
-                row.project_id,
-                row.environment_id,
-                &upstream,
-                is_telemetry,
-            );
+            let mut urls: Vec<String> = Service::list_domains(db, row.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| d.url)
+                .collect();
+            if row.public_domain.starts_with("https://") && !urls.contains(&row.public_domain) {
+                urls.push(row.public_domain.clone());
+            }
+            for u in urls {
+                register_route(
+                    &u,
+                    row.id,
+                    row.project_id,
+                    row.environment_id,
+                    &upstream,
+                    is_telemetry,
+                );
+            }
+        } else {
+            let mut urls: Vec<String> = Service::list_domains(db, row.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| d.url)
+                .collect();
+            if row.public_domain.starts_with("https://") && !urls.contains(&row.public_domain) {
+                urls.push(row.public_domain.clone());
+            }
+            let needs_any = urls.iter().any(|u| {
+                cloudflare::hostname_from_url(u).is_some_and(|h| lookup_target(&h).is_none())
+            });
+            if needs_any {
+                let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
+                for u in urls {
+                    register_route(
+                        &u,
+                        row.id,
+                        row.project_id,
+                        row.environment_id,
+                        &upstream,
+                        is_telemetry,
+                    );
+                }
+            }
         }
     }
 }

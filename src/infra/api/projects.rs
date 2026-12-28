@@ -134,8 +134,16 @@ pub fn routes() -> Router<SharedState> {
             post(connect_service_cloudflare),
         )
         .route(
+            "/projects/{id}/services/{service_id}/cloudflare/disconnect",
+            post(disconnect_service_cloudflare),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/domain",
             post(publish_service_domain),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/custom-domain",
+            post(publish_custom_domain),
         )
         .route(
             "/projects/{id}/services/{service_id}/domain/remove",
@@ -1213,6 +1221,7 @@ struct InspectServiceModal {
     connect_pending: Option<PendingConnect>,
     connect_domain: String,
     default_subdomain: String,
+    service_domains: Vec<crate::domain::service::ServiceDomain>,
     domain_error: Option<String>,
 }
 
@@ -1270,6 +1279,9 @@ async fn load_inspect_modal(
         Some(hc) => hc.default_app_subdomain(service.slug.as_str()),
         None => service.slug.to_string(),
     };
+    let service_domains = Service::list_domains(state.db.as_ref(), service.id)
+        .await
+        .unwrap_or_default();
     let update_notice = match service.plugin_id {
         Some(pid) => Plugin::find_by_id(state.db.as_ref(), pid)
             .await
@@ -1358,6 +1370,7 @@ async fn load_inspect_modal(
         connect_pending,
         connect_domain,
         default_subdomain,
+        service_domains,
         domain_error,
     })
 }
@@ -2132,6 +2145,26 @@ async fn connect_service_cloudflare(
     ))
 }
 
+async fn disconnect_service_cloudflare(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to disconnect Cloudflare.".into(),
+        ));
+    }
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let _ = cloudflare::disconnect_config(state.db.as_ref()).await;
+    let modal = load_inspect_modal(&state, &user, project, service_id, "networking", None).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
 #[derive(Deserialize)]
 struct PublishDomainForm {
     #[serde(default)]
@@ -2148,6 +2181,125 @@ impl Validate for PublishDomainForm {
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+struct PublishCustomDomainForm {
+    #[serde(default)]
+    subdomain: String,
+    zone_id: String,
+}
+
+impl Validate for PublishCustomDomainForm {
+    fn validate(&self) -> Result<()> {
+        if self.zone_id.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Select one of your Cloudflare domains.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RemoveDomainForm {
+    #[serde(default)]
+    hostname: String,
+}
+
+impl Validate for RemoveDomainForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn publish_custom_domain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<PublishCustomDomainForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to publish custom domains.".into(),
+        ));
+    }
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    let telemetry_active = Service::is_service_telemetry_attached(
+        state.db.as_ref(),
+        service.environment_id,
+        service.id,
+    )
+    .await
+    .unwrap_or(false);
+    let use_app_proxy = cloudflare::is_valid_loopback_target(&service.local_url);
+    let tunnel_target = if use_app_proxy {
+        crate::infra::app_proxy::proxy_target_url()
+    } else {
+        service.local_url.clone()
+    };
+
+    let err = match cloudflare::load_config(state.db.as_ref()).await? {
+        None => Some("Connect your Cloudflare account first to add custom domains.".to_string()),
+        Some(cf) => match cf.zone_for_id(form.zone_id.trim()) {
+            None => Some("Selected Cloudflare domain was not found on your account.".to_string()),
+            Some(zone) => match cloudflare::build_hostname(&form.subdomain, &zone.name) {
+                Err(e) => Some(e.to_string()),
+                Ok(hostname) => {
+                    match cloudflare::publish_hostname(&cf, &zone.id, &hostname, &tunnel_target)
+                        .await
+                    {
+                        Ok(https_url) => {
+                            Service::upsert_domain(
+                                state.db.as_ref(),
+                                service.id,
+                                &hostname,
+                                &https_url,
+                                "cloudflare",
+                                &zone.id,
+                            )
+                            .await?;
+                            if use_app_proxy {
+                                let upstream =
+                                    crate::infra::app_proxy::resolve_upstream_for_service(
+                                        state.db.as_ref(),
+                                        service.id,
+                                        &service.local_url,
+                                    )
+                                    .await;
+                                crate::infra::app_proxy::register_route(
+                                    &https_url,
+                                    service.id,
+                                    project.id,
+                                    service.environment_id,
+                                    &upstream,
+                                    telemetry_active,
+                                );
+                            }
+                            None
+                        }
+                        Err(e) => Some(e.to_string()),
+                    }
+                }
+            },
+        },
+    };
+
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
 }
 
 async fn publish_service_domain(
@@ -2186,7 +2338,20 @@ async fn publish_service_domain(
     let err = if connect::load_client(state.db.as_ref()).await?.is_some() {
         match connect::publish_app_route(state.db.as_ref(), &form.subdomain, &tunnel_target).await {
             Ok(https_url) => {
-                Service::update_public_domain(state.db.as_ref(), service.id, &https_url).await?;
+                if let Some(hostname) = cloudflare::hostname_from_url(&https_url) {
+                    Service::upsert_domain(
+                        state.db.as_ref(),
+                        service.id,
+                        &hostname,
+                        &https_url,
+                        "connect",
+                        "",
+                    )
+                    .await?;
+                } else {
+                    Service::update_public_domain(state.db.as_ref(), service.id, &https_url)
+                        .await?;
+                }
                 if use_app_proxy {
                     let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
                         state.db.as_ref(),
@@ -2208,52 +2373,9 @@ async fn publish_service_domain(
             Err(e) => Some(e.to_string()),
         }
     } else {
-        match cloudflare::load_config(state.db.as_ref()).await? {
-            None => Some(format!(
-                "Connect {allowed_domain} first to publish app domains."
-            )),
-            Some(cf) => match cf.zone_for_hostname(&allowed_domain) {
-                None => Some(format!(
-                    "Zone '{allowed_domain}' was not found on the connected Cloudflare account."
-                )),
-                Some(zone) => match cloudflare::build_hostname(&form.subdomain, &zone.name) {
-                    Err(e) => Some(e.to_string()),
-                    Ok(hostname) => {
-                        match cloudflare::publish_hostname(&cf, &zone.id, &hostname, &tunnel_target)
-                            .await
-                        {
-                            Ok(https_url) => {
-                                Service::update_public_domain(
-                                    state.db.as_ref(),
-                                    service.id,
-                                    &https_url,
-                                )
-                                .await?;
-                                if use_app_proxy {
-                                    let upstream =
-                                        crate::infra::app_proxy::resolve_upstream_for_service(
-                                            state.db.as_ref(),
-                                            service.id,
-                                            &service.local_url,
-                                        )
-                                        .await;
-                                    crate::infra::app_proxy::register_route(
-                                        &https_url,
-                                        service.id,
-                                        project.id,
-                                        service.environment_id,
-                                        &upstream,
-                                        telemetry_active,
-                                    );
-                                }
-                                None
-                            }
-                            Err(e) => Some(e.to_string()),
-                        }
-                    }
-                },
-            },
-        }
+        Some(format!(
+            "Connect {allowed_domain} first to publish a free *.{allowed_domain} domain, or use Custom Domain below."
+        ))
     };
 
     let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
@@ -2271,10 +2393,11 @@ async fn remove_service_domain(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<RemoveDomainForm>,
 ) -> Result<impl IntoResponse> {
     if !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Admin privileges are required to remove Cloudflare domains.".into(),
+            "Admin privileges are required to remove domains.".into(),
         ));
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
@@ -2284,8 +2407,14 @@ async fn remove_service_domain(
         return Err(AppError::NotFound("Service not found.".into()));
     }
 
+    let target_hostname = if !form.hostname.trim().is_empty() {
+        cloudflare::hostname_from_url(&form.hostname)
+    } else {
+        cloudflare::hostname_from_url(&service.public_domain)
+    };
+
     let mut err = None;
-    if let Some(hostname) = cloudflare::hostname_from_url(&service.public_domain) {
+    if let Some(hostname) = target_hostname {
         if let Some(hc) = connect::load_client(state.db.as_ref()).await?
             && hc.owns_zone_hostname(&hostname)
         {
@@ -2297,10 +2426,11 @@ async fn remove_service_domain(
         {
             err = Some(e.to_string());
         }
-    }
-    if err.is_none() {
-        crate::infra::app_proxy::remove_route(&service.public_domain);
-        Service::update_public_domain(state.db.as_ref(), service.id, "").await?;
+        if err.is_none() {
+            let full_url = format!("https://{hostname}");
+            crate::infra::app_proxy::remove_route(&full_url);
+            Service::remove_domain(state.db.as_ref(), service.id, &hostname).await?;
+        }
     }
 
     let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
