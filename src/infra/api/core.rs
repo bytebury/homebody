@@ -445,22 +445,26 @@ JSON
   done
 fi
 
-# 2.5 Auto-configure a 2GB swapfile on low-RAM Linux servers (<2GB RAM, 0 swap)
-#     so Docker image builds never OOM-kill Homebody or the tunnel on small VPSes.
-if [ "$OS" = "Linux" ] && [ -r /proc/meminfo ] && [ ! -f /swapfile ]; then
+# 2.5 Auto-configure a 2GB swapfile on low-RAM Linux servers & Raspberry Pis
+#     (<4GB RAM and <1GB existing swap, with >3GB free disk) so Docker builds
+#     never OOM-kill Homebody or the tunnel, while low swappiness protects SD cards.
+if [ "$OS" = "Linux" ] && [ -r /proc/meminfo ] && [ ! -f /swapfile.homebody ]; then
   _mem_kb="$(awk '/^MemTotal:/ {{print $2}}' /proc/meminfo 2>/dev/null || echo 0)"
   _swap_kb="$(awk '/^SwapTotal:/ {{print $2}}' /proc/meminfo 2>/dev/null || echo 0)"
   _avail_kb="$(df -k / 2>/dev/null | awk 'NR==2 {{print $4}}' || echo 0)"
-  if [ "$_mem_kb" -gt 0 ] && [ "$_mem_kb" -lt 2097152 ] && [ "$_swap_kb" -eq 0 ] && [ "$_avail_kb" -gt 3145728 ]; then
-    echo "Low-RAM server detected (<2GB RAM, 0 swap) — creating 2GB swapfile for reliable builds..."
-    if run_as_root fallocate -l 2G /swapfile 2>/dev/null || run_as_root dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none 2>/dev/null; then
-      run_as_root chmod 600 /swapfile
-      run_as_root mkswap /swapfile >/dev/null 2>&1 || true
-      run_as_root swapon /swapfile >/dev/null 2>&1 || true
-      if ! grep -q '^/swapfile ' /etc/fstab 2>/dev/null; then
-        printf '/swapfile none swap sw 0 0\n' | run_as_root tee -a /etc/fstab >/dev/null
+  if [ "$_mem_kb" -gt 0 ] && [ "$_mem_kb" -lt 4194304 ] && [ "$_swap_kb" -lt 1048576 ] && [ "$_avail_kb" -gt 3145728 ]; then
+    echo "Low-RAM host detected (<4GB RAM, <1GB swap) — adding 2GB swapfile (/swapfile.homebody)..."
+    if run_as_root fallocate -l 2G /swapfile.homebody 2>/dev/null || run_as_root dd if=/dev/zero of=/swapfile.homebody bs=1M count=2048 status=none 2>/dev/null; then
+      run_as_root chmod 600 /swapfile.homebody
+      run_as_root mkswap /swapfile.homebody >/dev/null 2>&1 || true
+      run_as_root swapon /swapfile.homebody >/dev/null 2>&1 || true
+      if ! grep -q '^/swapfile\.homebody ' /etc/fstab 2>/dev/null; then
+        printf '/swapfile.homebody none swap sw 0 0\n' | run_as_root tee -a /etc/fstab >/dev/null
       fi
       run_as_root sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true
+      if [ -d /etc/sysctl.d ]; then
+        printf 'vm.swappiness=20\n' | run_as_root tee /etc/sysctl.d/99-homebody-swap.conf >/dev/null 2>&1 || true
+      fi
     fi
   fi
 fi
