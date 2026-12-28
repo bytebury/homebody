@@ -1,4 +1,4 @@
-{% import "_macros/mascot.html" as mascot %}
+{% import "_macros/logos.html" as logos %}
 <div id="homebody_connect_card" class="card border-emerald-500/30 p-5">
   {% if let Some(err) = connect_error %}
     <div class="mb-4 border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200" role="alert">
@@ -10,7 +10,7 @@
     <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
       <div class="flex items-start gap-3.5 min-w-0">
         <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-emerald-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
-          {% call mascot::server_buddy("h-8 w-8") %}{% endcall %}
+          {% call logos::connect_logo("h-7 w-7") %}{% endcall %}
         </div>
         <div class="min-w-0 space-y-1">
           <div class="flex flex-wrap items-center gap-2">
@@ -72,7 +72,7 @@
     >
       <div class="flex items-start gap-3.5 min-w-0">
         <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-emerald-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
-          {% call mascot::server_buddy("h-8 w-8") %}{% endcall %}
+          {% call logos::connect_logo("h-7 w-7") %}{% endcall %}
         </div>
         <div class="min-w-0 space-y-1.5">
           <div class="flex flex-wrap items-center gap-2">
@@ -112,7 +112,7 @@
     <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
       <div class="flex items-start gap-3.5">
         <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-emerald-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
-          {% call mascot::server_buddy("h-8 w-8") %}{% endcall %}
+          {% call logos::connect_logo("h-7 w-7") %}{% endcall %}
         </div>
         <div class="space-y-1">
           <div class="flex flex-wrap items-center gap-2">

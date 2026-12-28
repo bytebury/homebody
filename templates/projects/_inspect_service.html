@@ -182,7 +182,7 @@
     <div class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-4">
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2">
-          {% call logos::plugin_logo("cloudflare-tunnel", "networking", "h-5 w-5") %}{% endcall %}
+          {% call logos::connect_logo("h-5 w-5") %}{% endcall %}
           <h3 class="text-sm font-semibold text-zinc-100">One-Click HTTPS Domain</h3>
         </div>
         {% if connect_client.is_some() || cloudflare.is_some() %}

@@ -1,5 +1,5 @@
 {% extends "_layouts/base.html" %}
-{% import "_macros/mascot.html" as mascot %}
+{% import "_macros/logos.html" as logos %}
 
 {% block content %}
 <div class="mx-auto max-w-4xl space-y-6">
@@ -52,7 +52,7 @@
 
           {% if nodes.is_empty() %}
             <div class="card flex flex-col items-center gap-3 p-8 text-center">
-              {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
+              {% call logos::connect_logo("h-10 w-10") %}{% endcall %}
               <div class="space-y-1">
                 <h3 class="text-sm font-semibold text-zinc-100">No home servers connected yet</h3>
                 <p class="max-w-md text-xs text-zinc-400">
@@ -111,7 +111,7 @@
         </section>
       {% when None %}
         <section class="card flex flex-col items-center gap-4 p-8 text-center">
-          {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
+          {% call logos::connect_logo("h-10 w-10") %}{% endcall %}
           <div class="space-y-1">
             <h2 class="text-base font-semibold text-zinc-100">Sign in to manage your Homebody nodes</h2>
             <p class="max-w-md text-xs text-zinc-400">
