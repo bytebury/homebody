@@ -77,6 +77,74 @@ pub fn proxy_target_url() -> String {
     format!("http://127.0.0.1:{}", node::host_port())
 }
 
+/// Validates an upstream target accepted by the built-in app proxy:
+/// either a loopback URL (`http://127.0.0.1:<port>`) for bare-metal hosts, or
+/// a deterministic Homebody Docker container DNS target (`http://hb-...:<port>`)
+/// when Homebody itself runs inside Docker.
+fn is_valid_upstream_target(raw: &str) -> bool {
+    if cloudflare::is_valid_loopback_target(raw) {
+        return true;
+    }
+    let Some(rest) = raw.trim().strip_prefix("http://") else {
+        return false;
+    };
+    let rest = rest.trim_end_matches('/');
+    let Some((host, port_str)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    host.starts_with("hb-")
+        && host.len() <= 128
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Resolves the best HTTP upstream for proxying a published service:
+/// - Bare-metal host: `local_url` (`http://127.0.0.1:<host_port>`).
+/// - Inside Docker (`HOMEBODY_CONTAINER=1`): attaches Homebody to the
+///   service's Docker bridge network and routes to `http://hb-...:<port>`
+///   directly so `127.0.0.1` container-namespace isolation never causes 502s.
+pub async fn resolve_upstream_for_service(
+    db: &PgPool,
+    service_id: PrimaryKey,
+    local_url: &str,
+) -> String {
+    if !node::is_container_mode() {
+        return local_url.to_string();
+    }
+    let row = sqlx::query!(
+        r#"
+        SELECT p.slug AS project_slug,
+               e.slug AS env_slug,
+               s.slug AS service_slug,
+               s.internal_port
+          FROM services s
+          JOIN projects p ON p.id = s.project_id
+          JOIN environments e ON e.id = s.environment_id
+         WHERE s.id = $1
+        "#,
+        service_id
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(r) = row
+        && let Some(target) = crate::infra::providers::docker::resolve_container_proxy_target(
+            &r.project_slug,
+            &r.env_slug,
+            &r.service_slug,
+            r.internal_port,
+        )
+        .await
+    {
+        return target;
+    }
+    local_url.to_string()
+}
+
 /// Registers or updates a published service route in memory.
 pub fn register_route(
     public_domain: &str,
@@ -88,7 +156,7 @@ pub fn register_route(
     let Some(host) = cloudflare::hostname_from_url(public_domain) else {
         return;
     };
-    if !cloudflare::is_valid_loopback_target(upstream_url) {
+    if !is_valid_upstream_target(upstream_url) {
         return;
     }
     let clean_upstream = upstream_url.trim().trim_end_matches('/').to_string();
@@ -151,12 +219,13 @@ pub async fn init_from_db(db: &PgPool) {
     };
     let mut domains = Vec::with_capacity(rows.len());
     for (service_id, project_id, environment_id, public_domain, local_url) in rows {
+        let upstream = resolve_upstream_for_service(db, service_id, &local_url).await;
         register_route(
             &public_domain,
             service_id,
             project_id,
             environment_id,
-            &local_url,
+            &upstream,
         );
         domains.push(public_domain);
     }
@@ -193,12 +262,13 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
             continue;
         }
         if attached.contains(&svc.id) {
+            let upstream = resolve_upstream_for_service(db, svc.id, &svc.local_url).await;
             register_route(
                 &svc.public_domain,
                 svc.id,
                 svc.project_id,
                 svc.environment_id,
-                &svc.local_url,
+                &upstream,
             );
             let _ = cloudflare::sync_hostname_target(db, &svc.public_domain, &proxy_target).await;
         } else {
@@ -418,6 +488,21 @@ mod tests {
     }
 
     #[test]
+    fn validates_loopback_and_docker_container_upstreams() {
+        assert!(is_valid_upstream_target("http://127.0.0.1:32769"));
+        assert!(is_valid_upstream_target(
+            "http://hb-bytebury-com-production-portfolio:80"
+        ));
+        assert!(is_valid_upstream_target("http://hb-demo-prod-web:8080/"));
+
+        assert!(!is_valid_upstream_target("http://evil.com:80"));
+        assert!(!is_valid_upstream_target("http://169.254.169.254:80"));
+        assert!(!is_valid_upstream_target("https://hb-demo-prod-web:80"));
+        assert!(!is_valid_upstream_target("http://hb-demo-prod-web:0"));
+        assert!(!is_valid_upstream_target("http://hb-demo.evil.com:80"));
+    }
+
+    #[test]
     fn registers_and_clears_proxy_routes() {
         register_route(
             "https://demo-proxy-test.homebody.nexus",
@@ -429,6 +514,16 @@ mod tests {
         let found = lookup_target("demo-proxy-test.homebody.nexus").unwrap();
         assert_eq!(found.service_id, 42);
         assert_eq!(found.upstream_url, "http://127.0.0.1:39999");
+
+        register_route(
+            "https://demo-proxy-test.homebody.nexus",
+            42,
+            1,
+            2,
+            "http://hb-demo-prod-web:80",
+        );
+        let found = lookup_target("demo-proxy-test.homebody.nexus").unwrap();
+        assert_eq!(found.upstream_url, "http://hb-demo-prod-web:80");
 
         remove_route("https://demo-proxy-test.homebody.nexus");
         assert!(lookup_target("demo-proxy-test.homebody.nexus").is_none());

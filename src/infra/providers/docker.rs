@@ -955,6 +955,7 @@ impl ComputeDriver for DockerDriver {
         environment_slug: &str,
     ) -> Result<()> {
         let network = format!("homebody-{project_slug}-{environment_slug}");
+        detach_self_from_network(&network).await;
         let _ = tokio::time::timeout(
             Duration::from_secs(5),
             Self::command(provider)
@@ -964,6 +965,140 @@ impl ComputeDriver for DockerDriver {
         .await;
         Ok(())
     }
+}
+
+fn self_container_id() -> Option<String> {
+    if !crate::infra::node::is_container_mode() {
+        return None;
+    }
+    let raw = std::fs::read_to_string("/etc/hostname").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// When Homebody itself runs inside Docker, attaches the Homebody container to
+/// an environment's bridge network so `app_proxy` can forward directly to
+/// `http://hb-<project>-<env>-<service>:<port>` across Docker DNS.
+pub async fn attach_self_to_network(network: &str) {
+    let Some(self_id) = self_container_id() else {
+        return;
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("docker")
+            .args(["network", "connect", "--", network, &self_id])
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.status.success() => {}
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.to_ascii_lowercase().contains("already exists") {
+                warn!(
+                    network = %network,
+                    container = %self_id,
+                    stderr = %stderr.trim(),
+                    "failed to attach homebody container to environment network"
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            warn!(network = %network, error = %err, "docker network connect failed");
+        }
+        Err(_) => {
+            warn!(network = %network, "docker network connect timed out");
+        }
+    }
+}
+
+/// Detaches the Homebody container from an environment bridge network before
+/// deleting that network during environment/project teardown.
+pub async fn detach_self_from_network(network: &str) {
+    let Some(self_id) = self_container_id() else {
+        return;
+    };
+    let _ = tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("docker")
+            .args(["network", "disconnect", "-f", "--", network, &self_id])
+            .output(),
+    )
+    .await;
+}
+
+/// Resolves an in-Docker HTTP upstream URL (`http://hb-<project>-<env>-<svc>:<port>`)
+/// when Homebody runs inside Docker and proxies traffic through `app_proxy`.
+/// Inspects the running container's published `NetworkSettings.Ports` so even
+/// auto-detected ports (e.g. `80/tcp`) are matched accurately.
+pub async fn resolve_container_proxy_target(
+    project_slug: &str,
+    env_slug: &str,
+    service_slug: &str,
+    fallback_port: i32,
+) -> Option<String> {
+    if !crate::infra::node::is_container_mode() {
+        return None;
+    }
+    let network = format!("homebody-{project_slug}-{env_slug}");
+    let container = format!("hb-{project_slug}-{env_slug}-{service_slug}");
+    attach_self_to_network(&network).await;
+
+    let detected_port = match tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("docker")
+            .args([
+                "inspect",
+                "--format",
+                "{{json .NetworkSettings.Ports}}",
+                &container,
+            ])
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.status.success() => {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            extract_published_container_port(&raw)
+        }
+        _ => None,
+    };
+
+    let port = detected_port
+        .or_else(|| {
+            (1..=65535)
+                .contains(&fallback_port)
+                .then_some(fallback_port)
+        })
+        .unwrap_or(8080);
+    Some(format!("http://{container}:{port}"))
+}
+
+fn extract_published_container_port(ports_json: &str) -> Option<i32> {
+    let parsed: serde_json::Value = serde_json::from_str(ports_json.trim()).ok()?;
+    let obj = parsed.as_object()?;
+    for (key, bindings) in obj {
+        let has_binding = bindings.as_array().is_some_and(|arr| !arr.is_empty());
+        if !has_binding {
+            continue;
+        }
+        let (port_str, proto) = key.split_once('/').unwrap_or((key, "tcp"));
+        if proto.eq_ignore_ascii_case("tcp")
+            && let Ok(port) = port_str.parse::<i32>()
+            && (1..=65535).contains(&port)
+        {
+            return Some(port);
+        }
+    }
+    None
 }
 
 /// Validates an OCI container image reference against CLI option injection
@@ -1366,6 +1501,17 @@ fn pick_exposed_port(exposed_json: &str, configured_port: i32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_published_container_port_from_docker_inspect() {
+        assert_eq!(
+            extract_published_container_port(
+                r#"{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"32769"}],"443/tcp":null}"#
+            ),
+            Some(80)
+        );
+        assert_eq!(extract_published_container_port(r#"{"80/tcp":null}"#), None);
+    }
 
     #[test]
     fn picks_exposed_http_port_when_default_8080_is_not_exposed() {

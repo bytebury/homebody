@@ -1106,12 +1106,18 @@ impl OrchestratorUseCases {
                             .await
                             .unwrap_or(false);
                     let tunnel_target = if telemetry_active {
+                        let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
+                            db.as_ref(),
+                            service.id,
+                            url,
+                        )
+                        .await;
                         crate::infra::app_proxy::register_route(
                             &service.public_domain,
                             service.id,
                             project.id,
                             env.id,
-                            url,
+                            &upstream,
                         );
                         crate::infra::app_proxy::proxy_target_url()
                     } else {

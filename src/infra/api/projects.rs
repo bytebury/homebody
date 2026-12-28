@@ -1769,12 +1769,18 @@ async fn publish_service_domain(
             Ok(https_url) => {
                 Service::update_public_domain(state.db.as_ref(), service.id, &https_url).await?;
                 if telemetry_active {
+                    let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
+                        state.db.as_ref(),
+                        service.id,
+                        &service.local_url,
+                    )
+                    .await;
                     crate::infra::app_proxy::register_route(
                         &https_url,
                         service.id,
                         project.id,
                         service.environment_id,
-                        &service.local_url,
+                        &upstream,
                     );
                 }
                 None
@@ -1804,12 +1810,19 @@ async fn publish_service_domain(
                                 )
                                 .await?;
                                 if telemetry_active {
+                                    let upstream =
+                                        crate::infra::app_proxy::resolve_upstream_for_service(
+                                            state.db.as_ref(),
+                                            service.id,
+                                            &service.local_url,
+                                        )
+                                        .await;
                                     crate::infra::app_proxy::register_route(
                                         &https_url,
                                         service.id,
                                         project.id,
                                         service.environment_id,
-                                        &service.local_url,
+                                        &upstream,
                                     );
                                 }
                                 None
