@@ -463,21 +463,6 @@
         stroke: #0a0a0d;
         stroke-width: 1px;
     }
-    .canvas-link-label-bg {
-        fill: #0d0d11;
-        stroke: rgba(52, 211, 153, 0.55);
-        stroke-width: 1px;
-    }
-    .canvas-link-group.is-active .canvas-link-label-bg {
-        fill: #0d1f19;
-        stroke: #6ee7b7;
-    }
-    .canvas-link-label {
-        fill: #6ee7b7;
-        font-family: "JetBrains Mono", ui-monospace, monospace;
-        font-size: 9.5px;
-        font-weight: 600;
-    }
     @keyframes canvas-flow {
         from { stroke-dashoffset: 18; }
         to   { stroke-dashoffset: 0; }

@@ -165,14 +165,17 @@
           .map((c) => c.getBoundingClientRect());
 
         const geom = buildPath(srcRect, dstRect, stageRect, pairIndex++, obstacles);
-        const labelText =
-          link.vars.length === 1 ? link.vars[0] : `${link.vars.length} vars`;
+        const titleText = `${link.slug} → ${dstSlug}: ${link.vars.join(", ")}`;
 
         const g = el("g", {
           class: "canvas-link-group",
           "data-from": link.slug,
           "data-to": dstSlug,
         });
+
+        const titleEl = el("title");
+        titleEl.textContent = titleText;
+        g.appendChild(titleEl);
 
         // Subtle dark halo behind path for crisp contrast over dot grid
         g.appendChild(
@@ -203,27 +206,6 @@
             class: "canvas-link-port",
           })
         );
-
-        // Compact mono label pill centered along the arrow
-        const pillW = Math.max(46, labelText.length * 6.4 + 14);
-        const pillH = 18;
-        g.appendChild(
-          el("rect", {
-            x: geom.labelX - pillW / 2,
-            y: geom.labelY - pillH / 2,
-            width: pillW,
-            height: pillH,
-            class: "canvas-link-label-bg",
-          })
-        );
-        const txt = el("text", {
-          x: geom.labelX,
-          y: geom.labelY + 3.5,
-          "text-anchor": "middle",
-          class: "canvas-link-label",
-        });
-        txt.textContent = labelText;
-        g.appendChild(txt);
 
         svg.appendChild(g);
         linkGroups.push(g);
