@@ -155,7 +155,8 @@ async fn view_release(
         );
     }
     let canonical_path = format!("/releases/{}/{}", release.id, canonical_slug);
-    let is_admin = user.as_ref().map(|u| u.is_admin()).unwrap_or(false);
+    let is_admin = crate::infra::connect::is_relay_enabled()
+        && user.as_ref().map(|u| u.is_admin()).unwrap_or(false);
     Ok(ReleaseTemplate {
         shared: SharedContext::new(&state)
             .await

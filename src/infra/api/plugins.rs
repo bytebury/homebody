@@ -1,4 +1,3 @@
-use crate::domain::Access;
 use crate::domain::plugin::{Plugin, RegistryPluginEntry};
 use crate::domain::project::Project;
 use crate::domain::value_objects::orchestrator::PluginCategory;
@@ -255,10 +254,11 @@ struct NewPluginModal {
     sample_manifest: &'static str,
 }
 
-async fn new_plugin_modal(CurrentUser(_user): CurrentUser) -> impl IntoResponse {
-    NewPluginModal {
+async fn new_plugin_modal(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_cloud_hub_admin(&user)?;
+    Ok(NewPluginModal {
         sample_manifest: SAMPLE_MANIFEST,
-    }
+    })
 }
 
 #[derive(Deserialize)]
@@ -281,6 +281,7 @@ async fn register_plugin(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<RegisterPluginForm>,
 ) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_cloud_hub_admin(&user)?;
     let plugin = state
         .orchestrator
         .register_community_plugin(&user, &form.manifest_toml, &form.source_url)
@@ -306,7 +307,9 @@ async fn show_plugin(
 ) -> Result<impl IntoResponse> {
     let plugin = Plugin::find_by_slug(state.db.as_ref(), &slug).await?;
     let manifest = plugin.parsed_manifest()?;
-    let can_manage = user.as_ref().is_some_and(|u| u.can_write(&plugin));
+    let can_manage = user
+        .as_ref()
+        .is_some_and(|u| crate::infra::api::ensure_cloud_hub_admin(u).is_ok());
     let projects = match &user {
         Some(u) if crate::infra::api::ensure_local_host_admin(u).is_ok() => {
             Project::list_visible(state.db.as_ref(), u).await?
@@ -379,6 +382,7 @@ async fn toggle_plugin(
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_cloud_hub_admin(&user)?;
     let plugin = Plugin::find_by_slug(state.db.as_ref(), &slug).await?;
     state.orchestrator.toggle_plugin(&user, plugin.id).await?;
     Ok(refresh!(&headers))
@@ -390,6 +394,7 @@ async fn delete_plugin(
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_cloud_hub_admin(&user)?;
     let plugin = Plugin::find_by_slug(state.db.as_ref(), &slug).await?;
     state.orchestrator.delete_plugin(&user, plugin.id).await?;
     Ok(redirect!("/plugins", &headers))

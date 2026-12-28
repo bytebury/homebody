@@ -10,6 +10,12 @@ impl FromRequestParts<SharedState> for Admin {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &SharedState) -> Result<Self> {
+        if !crate::infra::connect::is_relay_enabled() {
+            return Err(AppError::Forbidden(
+                "Control panel routes are only available to site administrators on homebody.cloud."
+                    .into(),
+            ));
+        }
         match session_user(parts, state).await? {
             Some(user) if user.is_admin() => Ok(Admin(user)),
             _ => Err(AppError::Forbidden(

@@ -22,14 +22,11 @@
           Check for Updates
         </button>
       {% endif %}
-      {% match shared.user %}
-        {% when Some with (_user) %}
-          <button type="button" hx-get="/plugins/new" hx-target="#modal" class="btn-primary">
-            + Publish Plugin
-          </button>
-        {% when None %}
-          <a href="/sign-in" class="btn-primary">Sign in to Publish</a>
-      {% endmatch %}
+      {% if shared.is_cloud_admin() %}
+        <button type="button" hx-get="/plugins/new" hx-target="#modal" class="btn-primary">
+          + Publish Plugin
+        </button>
+      {% endif %}
     </div>
   </div>
 

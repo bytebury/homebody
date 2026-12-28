@@ -276,10 +276,16 @@ impl SharedContext {
         crate::infra::connect::is_relay_enabled()
     }
 
+    /// Whether the current visitor is a site admin on the hosted
+    /// `homebody.cloud` hub (Control Panel + official plugin registry).
+    pub fn is_cloud_admin(&self) -> bool {
+        self.is_cloud_hub() && self.user.as_ref().is_some_and(|u| u.is_admin())
+    }
+
     /// Whether the current visitor is a Homebody admin on the hosted
     /// `homebody.cloud` hub and may release official plugin updates.
     pub fn can_publish_official_plugins(&self) -> bool {
-        self.is_cloud_hub() && self.user.as_ref().is_some_and(|u| u.is_admin())
+        self.is_cloud_admin()
     }
 
     /// Whether the current visitor can manage local host orchestration

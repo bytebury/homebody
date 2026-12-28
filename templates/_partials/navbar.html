@@ -72,7 +72,7 @@
                 <a href="/releases" class="navbar-link flex items-center gap-2">Releases</a>
               </div>
 
-              {% if user.is_admin() %}
+              {% if shared.is_cloud_admin() %}
                 <div class="px-2.5 pt-2 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Admin</div>
                 <a href="/users" class="navbar-link flex items-center gap-2">Users</a>
                 <a href="/admin/monitoring" class="navbar-link flex items-center gap-2">Monitoring</a>

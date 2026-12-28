@@ -11,11 +11,9 @@
       <h1 class="page-title">Releases</h1>
       <p class="page-subtitle">Changelog, release notes, and platform milestones for {{ shared.app_name() }}.</p>
     </div>
-    {% if let Some(user) = shared.user %}
-      {% if user.is_admin() %}
-        <button type="button" hx-get="/releases/new" hx-target="#modal" class="btn-primary">+ New Release</button>
-        <script src="{{ shared.asset("/assets/scripts/release_editor.js") }}" defer></script>
-      {% endif %}
+    {% if shared.is_cloud_admin() %}
+      <button type="button" hx-get="/releases/new" hx-target="#modal" class="btn-primary">+ New Release</button>
+      <script src="{{ shared.asset("/assets/scripts/release_editor.js") }}" defer></script>
     {% endif %}
   </header>
 
