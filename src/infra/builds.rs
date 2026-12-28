@@ -286,20 +286,18 @@ pub async fn inspect_status(db: &PgPool, error: Option<String>) -> BuildsStatusV
 
     let (ready, status_label, status_badge_class) = match config.backend {
         BuildsBackend::GithubActions => {
-            if !github.authenticated {
-                (false, "connect GitHub".to_string(), "badge-warning")
-            } else if !github.has_workflow_scope {
-                (false, "needs workflow scope".to_string(), "badge-warning")
+            if !github.authenticated || !github.has_workflow_scope {
+                (false, "setup needed".to_string(), "badge-warning")
             } else {
-                (true, "ready".to_string(), "badge-success")
+                (true, "active".to_string(), "badge-success")
             }
         }
         BuildsBackend::RemoteBuildkit => {
             if config.remote_builder_endpoint.is_empty() || config.remote_registry_prefix.is_empty()
             {
-                (false, "configure builder".to_string(), "badge-warning")
+                (false, "setup needed".to_string(), "badge-warning")
             } else {
-                (true, "ready".to_string(), "badge-success")
+                (true, "active".to_string(), "badge-success")
             }
         }
     };

@@ -6,17 +6,17 @@
   hx-swap="outerHTML"
 >
   <div class="flex flex-wrap items-center justify-between gap-2">
-    <span class="font-mono text-xs font-medium text-amber-300">Authorize GitHub for Homebody Builds</span>
-    <span class="badge-warning">waiting for approval...</span>
+    <span class="font-mono text-xs font-medium text-amber-300">Finish in GitHub (takes 10 seconds)</span>
+    <span class="badge-warning">waiting...</span>
   </div>
-  <ol class="list-decimal space-y-1 pl-4 text-xs text-zinc-300">
-    <li>Copy this one-time code: <code class="border border-zinc-700 bg-[#08080b] px-2 py-0.5 font-mono text-sm font-semibold text-emerald-300 select-all">{{ challenge.user_code }}</code></li>
-    <li>Open GitHub, paste the code, and approve <code class="text-zinc-200">repo, read:packages, workflow</code>.</li>
+  <ol class="list-decimal space-y-1.5 pl-4 text-xs text-zinc-300">
+    <li>Copy this code: <code class="border border-zinc-700 bg-[#08080b] px-2 py-0.5 font-mono text-sm font-semibold text-emerald-300 select-all">{{ challenge.user_code }}</code></li>
+    <li>Tap <strong>Open GitHub</strong> below, paste the code, and click <strong>Authorize</strong>.</li>
   </ol>
   <div class="flex flex-wrap items-center gap-2 pt-1">
-    <a href="{{ challenge.verification_uri }}" target="_blank" rel="noopener noreferrer" class="btn-primary px-3 py-1.5 text-xs">
-      Open GitHub Login &nearr;
+    <a href="{{ challenge.verification_uri }}" target="_blank" rel="noopener noreferrer" class="btn-primary px-3.5 py-1.5 text-xs">
+      Open GitHub &nearr;
     </a>
-    <span class="font-mono text-[10px] text-zinc-500">This card flips to ready automatically once approved.</span>
+    <span class="font-mono text-[10px] text-zinc-500">Updates automatically once approved.</span>
   </div>
 </div>
