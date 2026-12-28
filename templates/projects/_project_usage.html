@@ -1,3 +1,4 @@
+{% import "_macros/charts.html" as charts %}
 <section
   id="project-usage-panel"
   class="card"
@@ -23,21 +24,16 @@
   </div>
 
   <div class="card-body space-y-5">
-    {# Top-Level KPI Cards with Live Rolling Sparklines #}
-    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+    {# Top-Level KPI Cards with Interactive Hover Charts #}
+    <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
       {# CPU #}
       <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
         <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
           <span>CPU</span>
-          <span class="text-emerald-400">total</span>
+          <span class="text-emerald-400">{{ usage.running_count }} live</span>
         </div>
         <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.cpu_display() }}</div>
-        {% if !usage.cpu_sparkline.is_empty() %}
-          <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
-            <polyline fill="none" stroke="#34d399" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.cpu_sparkline }}" />
-          </svg>
-        {% endif %}
-        <div class="font-mono text-[10px] text-zinc-500">across {{ usage.running_count }} service(s)</div>
+        {% call charts::interactive_chart(usage.cpu_chart, "#34d399", "text-emerald-300") %}{% endcall %}
       </div>
 
       {# Memory / RAM #}
@@ -46,53 +42,31 @@
           <span>Memory / RAM</span>
           <span class="text-zinc-300">{{ usage.mem_pct_display() }}</span>
         </div>
-        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.mem_used_human() }}</div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">
+          {{ usage.mem_used_human() }}
+          <span class="text-[11px] font-normal text-zinc-500">/ {{ usage.mem_limit_human() }}</span>
+        </div>
         <svg viewBox="0 0 100 4" class="h-1 w-full" preserveAspectRatio="none" aria-hidden="true">
           <rect x="0" y="0" width="100" height="4" fill="#27272a" />
           <rect x="0" y="0" width="{{ usage.mem_bar_width() }}" height="4" fill="#34d399" />
         </svg>
-        <div class="font-mono text-[10px] text-zinc-500">limit {{ usage.mem_limit_human() }}</div>
-      </div>
-
-      {# Disk Space #}
-      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
-        <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-          <span>Disk Space</span>
-          <span class="text-zinc-400">rw + img</span>
-        </div>
-        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.disk_virtual_human() }}</div>
-        {% if let Some(host_disk) = usage.host_disk %}
-          <svg viewBox="0 0 100 4" class="h-1 w-full" preserveAspectRatio="none" aria-hidden="true">
-            <rect x="0" y="0" width="100" height="4" fill="#27272a" />
-            <rect x="0" y="0" width="{{ host_disk.bar_width() }}" height="4" fill="#60a5fa" />
-          </svg>
-          <div class="font-mono text-[10px] text-zinc-500">
-            {{ usage.disk_writable_human() }} rw &middot; {{ host_disk.avail_human() }} host free
-          </div>
-        {% else %}
-          <div class="font-mono text-[10px] text-zinc-500">{{ usage.disk_writable_human() }} writable layer</div>
-        {% endif %}
+        {% call charts::interactive_chart(usage.mem_chart, "#60a5fa", "text-blue-300") %}{% endcall %}
       </div>
 
       {# Network Egress / Ingress #}
       <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
         <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
           <span>Net Egress</span>
-          <span class="text-sky-400">TX</span>
+          <span class="text-sky-400">RX {{ usage.net_ingress_human() }}</span>
         </div>
         <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.net_egress_human() }}</div>
-        {% if !usage.egress_sparkline.is_empty() %}
-          <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
-            <polyline fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.egress_sparkline }}" />
-          </svg>
-        {% endif %}
-        <div class="font-mono text-[10px] text-zinc-500">RX ingress {{ usage.net_ingress_human() }}</div>
+        {% call charts::interactive_chart(usage.egress_chart, "#38bdf8", "text-sky-300") %}{% endcall %}
       </div>
 
       {# Latency & Real User Traffic (powered by optional Telemetry plugin) #}
       <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
         <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-          <span>Latency</span>
+          <span>User Latency</span>
           {% if usage.telemetry_enabled %}
             <span class="text-amber-400">p95 {{ usage.p95_display() }}</span>
           {% else if usage.has_telemetry_plugin %}
@@ -102,19 +76,19 @@
           {% endif %}
         </div>
         {% if usage.telemetry_enabled %}
-          <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.avg_latency_display() }}</div>
-          {% if !usage.latency_sparkline.is_empty() %}
-            <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
-              <polyline fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.latency_sparkline }}" />
-            </svg>
-          {% endif %}
-          <div class="font-mono text-[10px] text-zinc-500">
-            {% if usage.total_requests == 0 %}
-              waiting for user traffic ({{ usage.telemetry_attached_count }} attached)
-            {% else %}
+          <div class="flex items-baseline justify-between gap-2">
+            <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.avg_latency_display() }}</div>
+            <div class="font-mono text-[10px] text-zinc-500">
               {{ usage.requests_per_min }} req/m &middot; {{ usage.total_requests }} total{% if usage.errors_5xx > 0 %} &middot; <span class="text-rose-400">{{ usage.errors_5xx }} 5xx</span>{% endif %}
-            {% endif %}
+            </div>
           </div>
+          {% if !usage.latency_chart.is_empty() %}
+            {% call charts::interactive_chart(usage.latency_chart, "#fbbf24", "text-amber-300") %}{% endcall %}
+          {% else %}
+            <div class="border border-zinc-800/80 bg-[#08080b] px-3 py-5 text-center font-mono text-[10px] text-zinc-500">
+              waiting for user traffic ({{ usage.telemetry_attached_count }} attached)
+            </div>
+          {% endif %}
         {% else if let Some(tel_id) = usage.telemetry_service_id %}
           <div class="font-mono text-xs text-zinc-400">Pick services to monitor</div>
           <button
@@ -134,6 +108,20 @@
           </form>
         {% endif %}
       </div>
+    </div>
+
+    {# Disk Summary Strip #}
+    <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800 bg-[#0d0d11] px-3.5 py-2.5 font-mono text-xs">
+      <span class="text-[11px] text-zinc-500">
+        Disk Footprint: <strong class="text-zinc-200">{{ usage.disk_virtual_human() }}</strong>
+        <span class="text-zinc-500">({{ usage.disk_writable_human() }} writable)</span>
+      </span>
+      {% if let Some(host_disk) = usage.host_disk %}
+        <span class="text-[11px] text-zinc-400">
+          Host Disk: {{ host_disk.used_human() }} / {{ host_disk.total_human() }}
+          (<span class="text-emerald-400">{{ host_disk.avail_human() }} free</span>)
+        </span>
+      {% endif %}
     </div>
 
     {# Per-Service Resource Breakdown Table #}

@@ -26,6 +26,7 @@ const DOCKER_CMD_TIMEOUT: Duration = Duration::from_secs(6);
 #[derive(Debug, Clone, Copy)]
 struct SamplePoint {
     at: Instant,
+    wall_at: DateTime<Utc>,
     cpu_pct: f64,
     mem_bytes: u64,
     net_egress_bytes: u64,
@@ -34,8 +35,28 @@ struct SamplePoint {
 #[derive(Debug, Clone, Copy)]
 struct RequestSample {
     at: Instant,
+    wall_at: DateTime<Utc>,
     status: u16,
     latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MetricChart {
+    pub line_points: String,
+    pub area_points: String,
+    pub points_json: String,
+    pub min_label: String,
+    pub avg_label: String,
+    pub max_label: String,
+    pub latest_label: String,
+    pub window_label: String,
+    pub sample_count: usize,
+}
+
+impl MetricChart {
+    pub fn is_empty(&self) -> bool {
+        self.line_points.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -92,13 +113,27 @@ impl TrafficBucket {
             }
         }
 
-        // Keep chronological order for the sparkline (last 48 real requests)
-        let recent_start = latencies.len().saturating_sub(HISTORY_CAPACITY);
-        let spark_vals: Vec<f64> = latencies[recent_start..]
+        // Keep chronological order for the interactive chart (last 48 real requests)
+        let recent_start = self.samples.len().saturating_sub(HISTORY_CAPACITY);
+        let chart_samples: Vec<(f64, i64, String)> = self
+            .samples
             .iter()
-            .map(|&m| m as f64)
+            .skip(recent_start)
+            .map(|s| {
+                (
+                    s.latency_ms as f64,
+                    s.wall_at.timestamp_millis(),
+                    format!("HTTP {}", s.status),
+                )
+            })
             .collect();
+        let spark_vals: Vec<f64> = chart_samples.iter().map(|(v, _, _)| *v).collect();
         let latency_sparkline = sparkline_points(&spark_vals, 120.0, 26.0);
+        let latency_chart = build_metric_chart(
+            &chart_samples,
+            format_ms_value,
+            format!("last {} reqs", chart_samples.len()),
+        );
 
         let avg_latency_ms = sum_ms.checked_div(latencies.len() as u64);
         latencies.sort_unstable();
@@ -114,6 +149,7 @@ impl TrafficBucket {
             errors_4xx,
             errors_5xx,
             latency_sparkline,
+            latency_chart,
         }
     }
 }
@@ -128,6 +164,7 @@ pub struct TrafficStats {
     pub errors_4xx: u64,
     pub errors_5xx: u64,
     pub latency_sparkline: String,
+    pub latency_chart: MetricChart,
 }
 
 type ProjectHistoryMap = HashMap<(PrimaryKey, PrimaryKey), VecDeque<SamplePoint>>;
@@ -155,6 +192,7 @@ pub fn record_user_request(
 ) {
     let sample = RequestSample {
         at: Instant::now(),
+        wall_at: Utc::now(),
         status,
         latency_ms,
     };
@@ -244,6 +282,10 @@ pub struct ServiceUsageRow {
     pub mem_sparkline: String,
     pub egress_sparkline: String,
     pub latency_sparkline: String,
+    pub cpu_chart: MetricChart,
+    pub mem_chart: MetricChart,
+    pub egress_chart: MetricChart,
+    pub latency_chart: MetricChart,
 }
 
 impl ServiceUsageRow {
@@ -340,6 +382,10 @@ pub struct ProjectUsageSnapshot {
     pub mem_sparkline: String,
     pub egress_sparkline: String,
     pub latency_sparkline: String,
+    pub cpu_chart: MetricChart,
+    pub mem_chart: MetricChart,
+    pub egress_chart: MetricChart,
+    pub latency_chart: MetricChart,
     pub services: Vec<ServiceUsageRow>,
     pub docker_available: bool,
 }
@@ -558,10 +604,11 @@ pub async fn collect_project_usage(
         total_net_ingress_bytes = total_net_ingress_bytes.saturating_add(net_ingress_bytes);
         total_net_egress_bytes = total_net_egress_bytes.saturating_add(net_egress_bytes);
 
-        let (cpu_spark, mem_spark, egress_spark) = record_and_sparkline_service(
+        let (cpu_chart, mem_chart, egress_chart) = record_and_charts_service(
             svc.id,
             SamplePoint {
                 at: Instant::now(),
+                wall_at: Utc::now(),
                 cpu_pct,
                 mem_bytes: mem_used_bytes,
                 net_egress_bytes,
@@ -596,10 +643,14 @@ pub async fn collect_project_usage(
             total_requests: traffic.total_requests,
             errors_4xx: traffic.errors_4xx,
             errors_5xx: traffic.errors_5xx,
-            cpu_sparkline: cpu_spark,
-            mem_sparkline: mem_spark,
-            egress_sparkline: egress_spark,
+            cpu_sparkline: cpu_chart.line_points.clone(),
+            mem_sparkline: mem_chart.line_points.clone(),
+            egress_sparkline: egress_chart.line_points.clone(),
             latency_sparkline: traffic.latency_sparkline,
+            cpu_chart,
+            mem_chart,
+            egress_chart,
+            latency_chart: traffic.latency_chart,
         });
     }
 
@@ -609,10 +660,11 @@ pub async fn collect_project_usage(
         0.0
     };
 
-    let (cpu_sparkline, mem_sparkline, egress_sparkline) = record_and_sparkline_project(
+    let (cpu_chart, mem_chart, egress_chart) = record_and_charts_project(
         (project_id, environment_id),
         SamplePoint {
             at: Instant::now(),
+            wall_at: Utc::now(),
             cpu_pct: total_cpu_pct,
             mem_bytes: total_mem_bytes,
             net_egress_bytes: total_net_egress_bytes,
@@ -643,10 +695,14 @@ pub async fn collect_project_usage(
         errors_4xx: project_traffic.errors_4xx,
         errors_5xx: project_traffic.errors_5xx,
         host_disk,
-        cpu_sparkline,
-        mem_sparkline,
-        egress_sparkline,
+        cpu_sparkline: cpu_chart.line_points.clone(),
+        mem_sparkline: mem_chart.line_points.clone(),
+        egress_sparkline: egress_chart.line_points.clone(),
         latency_sparkline: project_traffic.latency_sparkline,
+        cpu_chart,
+        mem_chart,
+        egress_chart,
+        latency_chart: project_traffic.latency_chart,
         services: rows,
         docker_available,
     }
@@ -703,6 +759,10 @@ pub async fn collect_service_usage(
         mem_sparkline: String::new(),
         egress_sparkline: String::new(),
         latency_sparkline: String::new(),
+        cpu_chart: MetricChart::default(),
+        mem_chart: MetricChart::default(),
+        egress_chart: MetricChart::default(),
+        latency_chart: MetricChart::default(),
     });
     (row, snap.host_disk)
 }
@@ -845,10 +905,10 @@ async fn fetch_host_disk_stats() -> Option<HostDiskStats> {
     })
 }
 
-fn record_and_sparkline_project(
+fn record_and_charts_project(
     key: (PrimaryKey, PrimaryKey),
     point: SamplePoint,
-) -> (String, String, String) {
+) -> (MetricChart, MetricChart, MetricChart) {
     let mut guard = PROJECT_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let buf = guard
         .entry(key)
@@ -857,13 +917,13 @@ fn record_and_sparkline_project(
         buf.pop_front();
     }
     buf.push_back(point);
-    build_resource_sparklines(buf)
+    build_resource_charts(buf)
 }
 
-fn record_and_sparkline_service(
+fn record_and_charts_service(
     service_id: PrimaryKey,
     point: SamplePoint,
-) -> (String, String, String) {
+) -> (MetricChart, MetricChart, MetricChart) {
     let mut guard = SERVICE_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let buf = guard
         .entry(service_id)
@@ -872,33 +932,180 @@ fn record_and_sparkline_service(
         buf.pop_front();
     }
     buf.push_back(point);
-    build_resource_sparklines(buf)
+    build_resource_charts(buf)
 }
 
-fn build_resource_sparklines(buf: &VecDeque<SamplePoint>) -> (String, String, String) {
-    let cpu: Vec<f64> = buf.iter().map(|s| s.cpu_pct).collect();
-    let mem: Vec<f64> = buf.iter().map(|s| s.mem_bytes as f64).collect();
-    let mut egress_rates: Vec<f64> = Vec::with_capacity(buf.len());
+fn format_window_span(buf: &VecDeque<SamplePoint>) -> String {
+    if buf.len() <= 1 {
+        return "live sample".to_string();
+    }
+    let secs = buf
+        .back()
+        .zip(buf.front())
+        .map(|(b, f)| b.at.saturating_duration_since(f.at).as_secs())
+        .unwrap_or(0);
+    if secs >= 120 {
+        format!("last {}m · {} pts", secs / 60, buf.len())
+    } else if secs > 0 {
+        format!("last {secs}s · {} pts", buf.len())
+    } else {
+        format!("{} pts", buf.len())
+    }
+}
+
+fn format_cpu_value(v: f64) -> String {
+    format!("{:.1}%", v.max(0.0))
+}
+
+fn format_mem_value(v: f64) -> String {
+    format_bytes(v.max(0.0).round() as u64)
+}
+
+fn format_rate_value(v: f64) -> String {
+    format!("{}/s", format_bytes(v.max(0.0).round() as u64))
+}
+
+fn format_ms_value(v: f64) -> String {
+    let ms = v.max(0.0).round() as u64;
+    if ms == 0 {
+        "<1 ms".to_string()
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+fn build_resource_charts(buf: &VecDeque<SamplePoint>) -> (MetricChart, MetricChart, MetricChart) {
+    let window = format_window_span(buf);
+    let cpu: Vec<(f64, i64, String)> = buf
+        .iter()
+        .map(|s| (s.cpu_pct, s.wall_at.timestamp_millis(), String::new()))
+        .collect();
+    let mem: Vec<(f64, i64, String)> = buf
+        .iter()
+        .map(|s| {
+            (
+                s.mem_bytes as f64,
+                s.wall_at.timestamp_millis(),
+                String::new(),
+            )
+        })
+        .collect();
+    let mut egress_rates: Vec<(f64, i64, String)> = Vec::with_capacity(buf.len());
     let mut prev: Option<&SamplePoint> = None;
     for sample in buf {
-        if let Some(p) = prev {
+        let rate = if let Some(p) = prev {
             let dt = sample
                 .at
                 .saturating_duration_since(p.at)
                 .as_secs_f64()
                 .max(0.1);
             let delta = sample.net_egress_bytes.saturating_sub(p.net_egress_bytes) as f64;
-            egress_rates.push(delta / dt);
+            delta / dt
         } else {
-            egress_rates.push(0.0);
-        }
+            0.0
+        };
+        egress_rates.push((
+            rate,
+            sample.wall_at.timestamp_millis(),
+            format!("total {}", format_bytes(sample.net_egress_bytes)),
+        ));
         prev = Some(sample);
     }
     (
-        sparkline_points(&cpu, 120.0, 26.0),
-        sparkline_points(&mem, 120.0, 26.0),
-        sparkline_points(&egress_rates, 120.0, 26.0),
+        build_metric_chart(&cpu, format_cpu_value, window.clone()),
+        build_metric_chart(&mem, format_mem_value, window.clone()),
+        build_metric_chart(&egress_rates, format_rate_value, window),
     )
+}
+
+/// Builds a full-width interactive SVG chart (`viewBox="0 0 240 56"`) with
+/// shaded area fill, min/avg/peak summary labels, and JSON hover coordinates.
+pub fn build_metric_chart(
+    samples: &[(f64, i64, String)],
+    format_val: impl Fn(f64) -> String,
+    window_label: String,
+) -> MetricChart {
+    if samples.is_empty() {
+        return MetricChart::default();
+    }
+
+    const WIDTH: f64 = 240.0;
+    const HEIGHT: f64 = 56.0;
+    const PAD_TOP: f64 = 6.0;
+    const PAD_BOTTOM: f64 = 4.0;
+    let baseline_y = HEIGHT - PAD_BOTTOM;
+    let usable_h = (baseline_y - PAD_TOP).max(1.0);
+
+    let min = samples
+        .iter()
+        .map(|(v, _, _)| *v)
+        .fold(f64::INFINITY, f64::min);
+    let max = samples
+        .iter()
+        .map(|(v, _, _)| *v)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = samples.iter().map(|(v, _, _)| *v).sum();
+    let avg = sum / samples.len() as f64;
+    let latest = samples.last().map(|(v, _, _)| *v).unwrap_or(0.0);
+
+    // Anchor Y-axis at 0 when non-negative so flat low usage doesn't look maxed out,
+    // while still expanding cleanly when max > 0.
+    let y_min = 0.0_f64.min(min);
+    let y_max = if max <= y_min { y_min + 1.0 } else { max };
+    let span = (y_max - y_min).max(0.0001);
+
+    let mut line_coords: Vec<String> = Vec::with_capacity(samples.len());
+    let mut json_pts: Vec<serde_json::Value> = Vec::with_capacity(samples.len());
+
+    if samples.len() == 1 {
+        let (v, ts, meta) = &samples[0];
+        let norm = if max > 0.0 { 0.5 } else { 0.0 };
+        let y = baseline_y - norm * usable_h;
+        line_coords.push(format!("0.0,{y:.1}"));
+        line_coords.push(format!("{WIDTH:.1},{y:.1}"));
+        json_pts.push(serde_json::json!({
+            "x": (WIDTH * 0.5 * 10.0).round() / 10.0,
+            "y": (y * 10.0).round() / 10.0,
+            "v": format_val(*v),
+            "ts": ts,
+            "m": meta,
+        }));
+    } else {
+        let step_x = WIDTH / (samples.len() - 1) as f64;
+        for (i, (v, ts, meta)) in samples.iter().enumerate() {
+            let x = i as f64 * step_x;
+            let norm = if (max - min).abs() < 0.0001 && max > 0.0 {
+                0.5
+            } else {
+                ((*v - y_min) / span).clamp(0.0, 1.0)
+            };
+            let y = baseline_y - norm * usable_h;
+            line_coords.push(format!("{x:.1},{y:.1}"));
+            json_pts.push(serde_json::json!({
+                "x": (x * 10.0).round() / 10.0,
+                "y": (y * 10.0).round() / 10.0,
+                "v": format_val(*v),
+                "ts": ts,
+                "m": meta,
+            }));
+        }
+    }
+
+    let line_points = line_coords.join(" ");
+    let area_points = format!("0.0,{baseline_y:.1} {line_points} {WIDTH:.1},{baseline_y:.1}");
+    let points_json = serde_json::to_string(&json_pts).unwrap_or_else(|_| "[]".to_string());
+
+    MetricChart {
+        line_points,
+        area_points,
+        points_json,
+        min_label: format_val(min),
+        avg_label: format_val(avg),
+        max_label: format_val(max),
+        latest_label: format_val(latest),
+        window_label,
+        sample_count: samples.len(),
+    }
 }
 
 /// Converts a series of values into an SVG `<polyline points="...">` string
@@ -1065,6 +1272,7 @@ mod tests {
         for (status, ms) in [(200, 10), (200, 20), (404, 30), (500, 100)] {
             bucket.push(RequestSample {
                 at: now,
+                wall_at: Utc::now(),
                 status,
                 latency_ms: ms,
             });
@@ -1077,5 +1285,9 @@ mod tests {
         assert_eq!(stats.errors_4xx, 1);
         assert_eq!(stats.errors_5xx, 1);
         assert!(!stats.latency_sparkline.is_empty());
+        assert_eq!(stats.latency_chart.sample_count, 4);
+        assert_eq!(stats.latency_chart.min_label, "10 ms");
+        assert_eq!(stats.latency_chart.max_label, "100 ms");
+        assert!(stats.latency_chart.points_json.contains("HTTP 500"));
     }
 }

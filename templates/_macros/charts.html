@@ -1,0 +1,39 @@
+{# Reusable, CSP-safe interactive SVG metric chart with dashed gridlines, shaded area, Y-axis scale, min/avg/peak footer, and smooth hover crosshair + live readout. #}
+
+{% macro interactive_chart(chart, stroke, value_color_class) %}
+{% if !chart.is_empty() %}
+<div class="space-y-1.5" data-metric-chart-card>
+  <div class="relative border border-zinc-800/80 bg-[#08080b] px-1.5 pt-1.5 pb-1">
+    <div class="pointer-events-none flex items-center justify-between font-mono text-[9px] text-zinc-500">
+      <span>peak {{ chart.max_label }}</span>
+      <span>{{ chart.window_label }}</span>
+    </div>
+    <svg
+      viewBox="0 0 240 56"
+      preserveAspectRatio="none"
+      class="mt-0.5 h-14 w-full cursor-crosshair select-none overflow-visible"
+      data-metric-chart
+      data-chart-points="{{ chart.points_json }}"
+      role="img"
+      aria-label="Metric trend chart (min {{ chart.min_label }}, avg {{ chart.avg_label }}, peak {{ chart.max_label }})"
+    >
+      <line x1="0" y1="6" x2="240" y2="6" stroke="#27272a" stroke-width="0.6" stroke-dasharray="2 2" />
+      <line x1="0" y1="29" x2="240" y2="29" stroke="#27272a" stroke-width="0.6" stroke-dasharray="2 2" />
+      <line x1="0" y1="52" x2="240" y2="52" stroke="#27272a" stroke-width="0.8" />
+      <polygon fill="{{ stroke }}" fill-opacity="0.14" points="{{ chart.area_points }}" />
+      <polyline fill="none" stroke="{{ stroke }}" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" points="{{ chart.line_points }}" />
+      <line data-chart-cursor x1="0" y1="4" x2="0" y2="52" stroke="#a1a1aa" stroke-width="1" stroke-dasharray="2 2" hidden />
+      <circle data-chart-dot cx="0" cy="0" r="3.5" fill="{{ stroke }}" stroke="#0a0a0d" stroke-width="1.5" hidden />
+    </svg>
+  </div>
+  <div class="flex min-h-[16px] flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px]">
+    <span class="text-zinc-500" data-chart-default>
+      min <span class="text-zinc-300">{{ chart.min_label }}</span>
+      &middot; avg <span class="text-zinc-300">{{ chart.avg_label }}</span>
+      &middot; peak <span class="{{ value_color_class }}">{{ chart.max_label }}</span>
+    </span>
+    <span class="hidden {{ value_color_class }}" data-chart-readout></span>
+  </div>
+</div>
+{% endif %}
+{% endmacro %}

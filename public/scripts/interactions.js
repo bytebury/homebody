@@ -213,3 +213,173 @@ function initCooldowns() {
 
 document.addEventListener("htmx:afterSwap", initCooldowns);
 initCooldowns();
+
+// Interactive hover & touch-scrub crosshairs for SVG metric charts (`[data-metric-chart]`).
+// Zero inline styles or inline handlers (strict CSP safe).
+(function initMetricCharts() {
+    function parseChartPoints(svg) {
+        if (svg._hbChartPoints) {
+            return svg._hbChartPoints;
+        }
+        try {
+            const parsed = JSON.parse(svg.getAttribute("data-chart-points") || "[]");
+            svg._hbChartPoints = Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+            svg._hbChartPoints = [];
+        }
+        return svg._hbChartPoints;
+    }
+
+    function formatClock(ts) {
+        if (!ts) {
+            return "";
+        }
+        try {
+            return new Date(ts).toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+            });
+        } catch (_) {
+            return "";
+        }
+    }
+
+    function setPanelHover(svg, active) {
+        const panel = svg.closest("#service-usage-panel, #project-usage-panel");
+        if (!panel) {
+            return;
+        }
+        if (active) {
+            panel.dataset.chartHovering = "1";
+        } else {
+            delete panel.dataset.chartHovering;
+        }
+    }
+
+    function scrubChart(svg, clientX) {
+        const points = parseChartPoints(svg);
+        if (!points.length) {
+            return;
+        }
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width) {
+            return;
+        }
+        const svgX = Math.max(0, Math.min(240, ((clientX - rect.left) / rect.width) * 240));
+        let best = points[0];
+        let bestDist = Math.abs(best.x - svgX);
+        for (let i = 1; i < points.length; i++) {
+            const d = Math.abs(points[i].x - svgX);
+            if (d < bestDist) {
+                best = points[i];
+                bestDist = d;
+            }
+        }
+
+        const cursor = svg.querySelector("[data-chart-cursor]");
+        const dot = svg.querySelector("[data-chart-dot]");
+        if (cursor) {
+            cursor.setAttribute("x1", String(best.x));
+            cursor.setAttribute("x2", String(best.x));
+            cursor.removeAttribute("hidden");
+        }
+        if (dot) {
+            dot.setAttribute("cx", String(best.x));
+            dot.setAttribute("cy", String(best.y));
+            dot.removeAttribute("hidden");
+        }
+
+        const card = svg.closest("[data-metric-chart-card]");
+        if (card) {
+            const defEl = card.querySelector("[data-chart-default]");
+            const readEl = card.querySelector("[data-chart-readout]");
+            if (defEl) {
+                defEl.classList.add("hidden");
+            }
+            if (readEl) {
+                const parts = [best.v];
+                const clock = formatClock(best.ts);
+                if (clock) {
+                    parts.push(clock);
+                }
+                if (best.m) {
+                    parts.push(best.m);
+                }
+                readEl.textContent = parts.join(" · ");
+                readEl.classList.remove("hidden");
+            }
+        }
+        setPanelHover(svg, true);
+    }
+
+    function clearChart(svg) {
+        const cursor = svg.querySelector("[data-chart-cursor]");
+        const dot = svg.querySelector("[data-chart-dot]");
+        if (cursor) {
+            cursor.setAttribute("hidden", "");
+        }
+        if (dot) {
+            dot.setAttribute("hidden", "");
+        }
+        const card = svg.closest("[data-metric-chart-card]");
+        if (card) {
+            const defEl = card.querySelector("[data-chart-default]");
+            const readEl = card.querySelector("[data-chart-readout]");
+            if (defEl) {
+                defEl.classList.remove("hidden");
+            }
+            if (readEl) {
+                readEl.classList.add("hidden");
+                readEl.textContent = "";
+            }
+        }
+        setPanelHover(svg, false);
+    }
+
+    document.addEventListener("pointermove", function (event) {
+        const svg = event.target.closest && event.target.closest("[data-metric-chart]");
+        if (!svg) {
+            return;
+        }
+        scrubChart(svg, event.clientX);
+    });
+
+    document.addEventListener("pointerout", function (event) {
+        const svg = event.target.closest && event.target.closest("[data-metric-chart]");
+        if (!svg) {
+            return;
+        }
+        if (event.relatedTarget && svg.contains(event.relatedTarget)) {
+            return;
+        }
+        clearChart(svg);
+    });
+
+    document.addEventListener(
+        "touchmove",
+        function (event) {
+            const svg = event.target.closest && event.target.closest("[data-metric-chart]");
+            if (!svg || !event.touches || !event.touches.length) {
+                return;
+            }
+            scrubChart(svg, event.touches[0].clientX);
+        },
+        { passive: true }
+    );
+
+    document.addEventListener("touchend", function (event) {
+        const svg = event.target.closest && event.target.closest("[data-metric-chart]");
+        if (svg) {
+            clearChart(svg);
+        }
+    });
+
+    // Pause 5s auto-refresh while the user is actively inspecting a chart spike.
+    document.addEventListener("htmx:beforeRequest", function (event) {
+        const elt = event.detail && event.detail.elt;
+        if (elt && elt.dataset && elt.dataset.chartHovering === "1") {
+            event.preventDefault();
+        }
+    });
+})();
