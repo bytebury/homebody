@@ -2032,7 +2032,7 @@ pub async fn instant_client_connect(
         .unwrap_or_else(detect_host_name);
     let local_port = port_override
         .map(i32::from)
-        .unwrap_or_else(|| node::configured_port().parse::<i32>().unwrap_or(8080));
+        .unwrap_or_else(|| node::host_port().parse::<i32>().unwrap_or(8080));
 
     let client = http_client()?;
     let resp = client
@@ -2145,7 +2145,7 @@ pub async fn start_client_connect(
         .filter(|v| !v.is_empty())
         .unwrap_or_else(detect_host_name);
     let port =
-        local_port.unwrap_or_else(|| node::configured_port().parse::<u16>().unwrap_or(8080)) as i32;
+        local_port.unwrap_or_else(|| node::host_port().parse::<u16>().unwrap_or(8080)) as i32;
 
     let client = http_client()?;
     let resp = client

@@ -56,7 +56,7 @@ static PROXY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 /// Homebody's own loopback proxy target (`http://127.0.0.1:<PORT>`), which
 /// Cloudflare Tunnel routes published service hostnames to.
 pub fn proxy_target_url() -> String {
-    format!("http://127.0.0.1:{}", node::configured_port())
+    format!("http://127.0.0.1:{}", node::host_port())
 }
 
 /// Registers or updates a published service route in memory.

@@ -46,6 +46,19 @@ pub fn configured_port() -> String {
         .unwrap_or_else(|| "8080".to_string())
 }
 
+/// Host-facing loopback port where `127.0.0.1:<port>` reaches Homebody.
+/// Inside Docker (`HOMEBODY_CONTAINER=1`), the container binds `PORT=8080`
+/// while the host maps `127.0.0.1:${HOMEBODY_PORT:-8080}:8080`, so tunnels
+/// running on the host network (`homebody-cloudflared`) must target
+/// `HOMEBODY_HOST_PORT` when set.
+pub fn host_port() -> String {
+    env::var("HOMEBODY_HOST_PORT")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(configured_port)
+}
+
 /// True when the bind address listens on all network interfaces (`0.0.0.0` / `::`).
 pub fn is_wildcard_bind(host: &str) -> bool {
     matches!(host.trim(), "0.0.0.0" | "::" | "[::]" | "*")
