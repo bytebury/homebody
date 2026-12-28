@@ -183,8 +183,10 @@
   <div class="space-y-2.5">
     <h3 class="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-500">Recent Deployments</h3>
     {% if deployments.is_empty() %}
-      <div class="terminal-box px-4 py-5 text-center text-xs text-zinc-500">
-        No deployments yet. Click <strong class="text-zinc-200">Deploy Now</strong> to launch this service.
+      <div class="terminal-box flex flex-col items-center gap-3 px-4 py-6 text-center text-xs text-zinc-500">
+        <span>No deployments yet. Launch this service to build and start its container.</span>
+        {% let empty_deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, self.service.id) %}
+        {% call ui::spinner_button("post", empty_deploy_url.as_str(), "Deploy Now", "btn-mint") %}{% endcall %}
       </div>
     {% else %}
       <div class="space-y-3">
