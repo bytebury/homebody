@@ -177,7 +177,7 @@
         opacity: 0;
         animation: hero-poof-flash 14s steps(1, end) infinite;
     }
-    /* Hovering immediately shows the beating pixel heart! */
+    /* Hovering on homepage shows the beating pixel heart; on /node (.buddy-stage-lock) shows the Secured padlock */
     .buddy-stage:hover .hero-buddy-form,
     .buddy-stage:hover .hero-cloud-form,
     .buddy-stage:hover .hero-lock-form,
@@ -186,6 +186,14 @@
         opacity: 0;
     }
     .buddy-stage:hover .hero-heart-form {
+        animation: none;
+        opacity: 1;
+    }
+    .buddy-stage-lock:hover .hero-heart-form {
+        animation: none;
+        opacity: 0;
+    }
+    .buddy-stage-lock:hover .hero-lock-form {
         animation: none;
         opacity: 1;
     }
