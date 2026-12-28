@@ -428,6 +428,9 @@ impl DockerDriver {
                 .env("DOCKER_BUILDKIT", "1")
                 .arg("--progress=plain");
         }
+        if host_total_memory_mb().is_some_and(|mb| mb < 2048) {
+            build_cmd.arg("--build-arg").arg("CARGO_BUILD_JOBS=1");
+        }
         build_cmd
             .arg("-t")
             .arg(&image_tag)
@@ -497,7 +500,19 @@ impl DockerDriver {
                 emit(logs, log_tx, &format!("[build] image ready: {image_tag}"));
                 Ok(image_tag)
             }
-            Ok(Ok(_)) => Err("Docker image build failed (see build logs)".to_string()),
+            Ok(Ok(_)) => {
+                let summary = summarize_build_failure(&build_lines);
+                if summary.contains("out of disk space") {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        Self::command(provider)
+                            .args(["builder", "prune", "-f", "--keep-storage", "512MB"])
+                            .output(),
+                    )
+                    .await;
+                }
+                Err(summary)
+            }
             Ok(Err(err)) => {
                 emit(logs, log_tx, &format!("[docker] wait error: {err}"));
                 Err("Docker build error".to_string())
@@ -1452,6 +1467,48 @@ fn extract_published_container_port(ports_json: &str) -> Option<i32> {
     None
 }
 
+fn host_total_memory_mb() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+fn summarize_build_failure(lines: &[String]) -> String {
+    let tail_slice = if lines.len() > 60 {
+        &lines[lines.len() - 60..]
+    } else {
+        lines
+    };
+    let joined_lower = tail_slice.join("\n").to_ascii_lowercase();
+    if joined_lower.contains("no space left on device") {
+        return "Build failed: out of disk space (pruned build cache; free disk space and retry)"
+            .to_string();
+    }
+    if joined_lower.contains("exit code: 137")
+        || joined_lower.contains("signal: killed")
+        || joined_lower.contains("out of memory")
+        || joined_lower.contains("cannot allocate memory")
+    {
+        return "Build failed: out of memory (OOM killed — add swap or use a pre-built Docker image)"
+            .to_string();
+    }
+    if let Some(err_line) = tail_slice
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .find(|l| l.starts_with("ERROR:") || l.starts_with("error[") || l.starts_with("error:"))
+    {
+        let clean: String = err_line.chars().take(120).collect();
+        return format!("Build failed: {clean}");
+    }
+    "Docker image build failed (see build logs)".to_string()
+}
+
 /// Validates an OCI container image reference against CLI option injection
 /// (rejecting leading `-`, whitespace, and shell/control metacharacters).
 pub fn validate_container_image(image: &str) -> std::result::Result<(), String> {
@@ -1852,6 +1909,21 @@ fn pick_exposed_port(exposed_json: &str, configured_port: i32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarizes_common_docker_build_failures() {
+        let oom = vec![
+            "#12 45.2 Compiling serde v1.0".to_string(),
+            "ERROR: process \"/bin/sh -c cargo build --release\" did not complete successfully: exit code: 137".to_string(),
+        ];
+        assert!(summarize_build_failure(&oom).contains("out of memory"));
+
+        let disk = vec!["failed to write layer: no space left on device".to_string()];
+        assert!(summarize_build_failure(&disk).contains("out of disk space"));
+
+        let syntax = vec!["ERROR: failed to solve: dockerfile parse error".to_string()];
+        assert!(summarize_build_failure(&syntax).contains("dockerfile parse error"));
+    }
 
     #[test]
     fn picks_alternating_blue_green_slots() {

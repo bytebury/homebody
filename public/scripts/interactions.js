@@ -163,6 +163,21 @@ function startSelfUpdateWatchers() {
 document.addEventListener("DOMContentLoaded", startSelfUpdateWatchers);
 document.addEventListener("htmx:afterSwap", startSelfUpdateWatchers);
 
+// Keep deployment & container log viewers scrolled to the newest lines at the bottom.
+function scrollLogsToBottom(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    scope.querySelectorAll("[data-scroll-bottom]").forEach(function (el) {
+        el.scrollTop = el.scrollHeight;
+    });
+}
+
+document.addEventListener("DOMContentLoaded", function () {
+    scrollLogsToBottom(document);
+});
+document.addEventListener("htmx:afterSwap", function (event) {
+    scrollLogsToBottom(event.target || document);
+});
+
 // Cooldown countdown for buttons like "Send a new code" (`data-cooldown="60"`),
 // matching the server's 60-second resend window so clicks always land.
 function initCooldowns() {

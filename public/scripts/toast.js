@@ -22,8 +22,33 @@ let toastTimer = null;
 
 document.body.addEventListener("htmx:responseError", function (event) {
     const xhr = event.detail.xhr;
-    const message = (xhr.responseText || "").trim() ||
-        "Something went wrong. Please try again.";
+    const elt = event.detail.elt;
+    const triggerAttr = elt ? (elt.getAttribute("hx-trigger") || "") : "";
+    const isBackgroundPoll = /\bevery\s+\d/.test(triggerAttr);
+    const status = xhr ? xhr.status : 0;
+    const contentType = (xhr && xhr.getResponseHeader("content-type")) || "";
+    const raw = ((xhr && xhr.responseText) || "").trim();
+    const looksLikeHtml =
+        contentType.toLowerCase().includes("text/html") ||
+        /^<!doctype\b|^<html\b|^<div\b/i.test(raw);
+    const isTransientGateway = status === 0 || status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 530);
+
+    // Never spam raw gateway/HTML errors from background `every Ns` pollers.
+    if (isBackgroundPoll && (isTransientGateway || looksLikeHtml)) {
+        return;
+    }
+
+    let message;
+    if (isTransientGateway || looksLikeHtml) {
+        message = isTransientGateway
+            ? "Server is temporarily busy or restarting. Please try again in a few seconds."
+            : "Server returned an unexpected error (HTTP " + status + "). Please try again.";
+    } else if (!raw) {
+        message = "Something went wrong. Please try again.";
+    } else {
+        message = raw.length > 240 ? raw.slice(0, 237) + "..." : raw;
+    }
+
     showToast(message);
 });
 
