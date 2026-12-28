@@ -241,22 +241,26 @@
       {% else %}
         <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/connect" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
           <p class="text-xs leading-relaxed text-zinc-400">
-            Connect your Cloudflare account once so Homebody can publish custom HTTPS domains for any app in 1 click.
-            <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" class="btn-link">
-              Create API Token &nearr;
-            </a>
-            with <strong>Account &rarr; Cloudflare Tunnel: Edit</strong> + <strong>Zone &rarr; DNS: Edit</strong> + <strong>Zone: Read</strong>.
+            Click below to open Cloudflare with the exact permissions pre-filled (just click <strong>Continue &rarr; Create Token</strong>), then paste it once for 1-click HTTPS domains on every app.
           </p>
-          <div class="flex flex-wrap gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <a
+              href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%5D&amp;accountId=%2A&amp;zoneId=all&amp;name=Homebody"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn-secondary shrink-0 px-3 py-1.5 text-xs"
+            >
+              1. Authorize in Cloudflare &nearr;
+            </a>
             <input
               name="api_token"
               type="password"
               required
               autocomplete="off"
-              placeholder="Paste Cloudflare API Token..."
+              placeholder="2. Paste token here..."
               class="input min-w-0 flex-1 font-mono text-xs"
             />
-            <button type="submit" class="btn-primary shrink-0 px-3 py-1.5 text-xs">Connect Cloudflare</button>
+            <button type="submit" class="btn-primary shrink-0 px-3 py-1.5 text-xs">Connect</button>
           </div>
         </form>
       {% endif %}

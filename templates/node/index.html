@@ -239,14 +239,17 @@
               {% endif %}
             {% else if is_admin %}
               <form hx-post="/node/cloudflare/connect" hx-swap="none" class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-2.5">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">Enable 1-Click Domains</span>
-                  <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" class="btn-link text-[10px]">
-                    get token &nearr;
-                  </a>
-                </div>
-                <input name="api_token" type="password" required autocomplete="off" placeholder="Cloudflare API Token (Tunnel + DNS Edit)" class="input py-1 font-mono text-[11px]" />
-                <button type="submit" class="btn-mint w-full py-1 text-xs">Connect for 1-Click Domains</button>
+                <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">1-Click Domains &amp; Phone URL</div>
+                <a
+                  href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%5D&amp;accountId=%2A&amp;zoneId=all&amp;name=Homebody"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn-secondary flex w-full items-center justify-center py-1 text-xs"
+                >
+                  1. Authorize in Cloudflare &nearr;
+                </a>
+                <input name="api_token" type="password" required autocomplete="off" placeholder="2. Paste token here..." class="input py-1 font-mono text-[11px]" />
+                <button type="submit" class="btn-mint w-full py-1 text-xs">Connect Cloudflare</button>
               </form>
             {% endif %}
           </div>
