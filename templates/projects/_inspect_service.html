@@ -56,6 +56,27 @@
     {% endif %}
   </div>
 
+  {% if service.is_scheduled_for_deletion() %}
+    <div class="flex flex-wrap items-center justify-between gap-3 border border-rose-500/40 bg-rose-500/10 px-3.5 py-3">
+      <div class="min-w-0 space-y-0.5">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="badge-danger text-[10px]">Scheduled for Deletion</span>
+          <span class="font-mono text-xs font-medium text-amber-200">{{ service.deletion_countdown_label() }}</span>
+        </div>
+        <p class="text-[11px] text-zinc-200">
+          Still running during the 7-day grace period. Permanent teardown <time data-utc="{{ service.scheduled_delete_iso() }}"></time>.
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        {% let restore_url = format!("/projects/{}/services/{}/restore", self.project.id, self.service.id) %}
+        {% call ui::spinner_button("post", restore_url.as_str(), "Restore", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+        {% let purge_url = format!("/projects/{}/services/{}/purge", self.project.id, self.service.id) %}
+        {% let purge_confirm = format!("Permanently delete {} right now? This immediately stops the container, removes its domains, and cannot be undone.", self.service.name) %}
+        {% call ui::spinner_button("delete", purge_url.as_str(), "Delete Immediately", "btn-danger py-1 px-3 text-xs", purge_confirm.as_str()) %}{% endcall %}
+      </div>
+    </div>
+  {% endif %}
+
   {% if service.is_telemetry_plugin() %}
     <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
       <div class="flex items-center justify-between gap-2">
@@ -706,13 +727,27 @@
       <input type="hidden" name="internal_port" value="{{ service.internal_port }}" />
     </form>
 
-    <div class="flex items-center justify-between gap-3 border border-rose-500/20 bg-rose-500/5 px-3.5 py-3">
-      <div>
-        <div class="font-mono text-xs font-medium text-rose-300">Danger Zone</div>
-        <p class="text-[11px] text-zinc-400">Stops the container and deletes this service from {{ project.name }}.</p>
-      </div>
-      {% let delete_url = format!("/projects/{}/services/{}", self.project.id, self.service.id) %}
-      {% call ui::spinner_button("delete", delete_url.as_str(), "Delete Service", "btn-danger py-1 px-3 text-xs", "Delete this service permanently?") %}{% endcall %}
+    <div class="flex flex-wrap items-center justify-between gap-3 border border-rose-500/20 bg-rose-500/5 px-3.5 py-3">
+      {% if service.is_scheduled_for_deletion() %}
+        <div class="min-w-0">
+          <div class="font-mono text-xs font-medium text-rose-300">Scheduled for Deletion &middot; {{ service.deletion_countdown_label() }}</div>
+          <p class="text-[11px] text-zinc-400">Still running until <time data-utc="{{ service.scheduled_delete_iso() }}"></time>. Restore to keep it or delete immediately to tear everything down now.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          {% let restore_url = format!("/projects/{}/services/{}/restore", self.project.id, self.service.id) %}
+          {% call ui::spinner_button("post", restore_url.as_str(), "Restore", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+          {% let purge_url = format!("/projects/{}/services/{}/purge", self.project.id, self.service.id) %}
+          {% let purge_confirm = format!("Permanently delete {} right now? This immediately stops the container, removes its domains, and cannot be undone.", self.service.name) %}
+          {% call ui::spinner_button("delete", purge_url.as_str(), "Delete Immediately", "btn-danger py-1 px-3 text-xs", purge_confirm.as_str()) %}{% endcall %}
+        </div>
+      {% else %}
+        <div class="min-w-0">
+          <div class="font-mono text-xs font-medium text-rose-300">Danger Zone</div>
+          <p class="text-[11px] text-zinc-400">Moves this service to Scheduled for Deletion while keeping it running for 7 days. You can restore it or delete it immediately anytime.</p>
+        </div>
+        {% let delete_url = format!("/projects/{}/services/{}", self.project.id, self.service.id) %}
+        {% call ui::spinner_button("delete", delete_url.as_str(), "Schedule Deletion", "btn-danger py-1 px-3 text-xs", "Move this service to Scheduled for Deletion? It will stay running for 7 days before permanent teardown.") %}{% endcall %}
+      {% endif %}
     </div>
   </div>
 </div>

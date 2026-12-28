@@ -49,6 +49,15 @@ pub async fn run_tick(state: &SharedState) {
         Err(error) => error!(%error, "blog image pruning job failed"),
     }
 
+    match state.orchestrator.purge_expired_scheduled_deletions().await {
+        Ok(0) => {}
+        Ok(count) => info!(
+            count,
+            "permanently tore down expired scheduled-deletion services"
+        ),
+        Err(error) => error!(%error, "scheduled service deletion purge job failed"),
+    }
+
     if !crate::infra::connect::is_relay_enabled() {
         match state
             .orchestrator

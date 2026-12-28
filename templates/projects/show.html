@@ -238,6 +238,71 @@
         </div>
       {% endif %}
     </section>
+
+    {% if !scheduled_deletions.is_empty() %}
+      <section class="card border-rose-500/30" aria-labelledby="scheduled-deletions-heading">
+        <div class="card-header">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="led led-building" aria-hidden="true"></span>
+              <h2 id="scheduled-deletions-heading" class="card-title text-rose-200">Scheduled for Deletion</h2>
+              <span class="badge-danger text-[10px]">{{ scheduled_deletions.len() }}</span>
+            </div>
+            <p class="card-subtitle mt-0.5">
+              These services stay running during their 7-day grace period before permanent teardown. Restore anytime or delete immediately.
+            </p>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+            {% for svc in scheduled_deletions %}
+              <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <div class="flex min-w-0 items-center gap-3">
+                  {% let logo = svc.logo_slug() %}
+                  {% if !logo.is_empty() %}
+                    <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+                      {% call logos::plugin_logo(logo, "runtime", "h-4 w-4") %}{% endcall %}
+                    </div>
+                  {% endif %}
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="led led-{{ svc.status }}" aria-hidden="true"></span>
+                      <span class="truncate text-sm font-medium text-zinc-100">{{ svc.name }}</span>
+                      <span class="{{ svc.status.badge_class() }} text-[10px]">{{ svc.status }}</span>
+                      <span class="badge-warning text-[10px]">{{ svc.deletion_countdown_label() }}</span>
+                    </div>
+                    <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-zinc-500">
+                      <span class="truncate">{{ svc.internal_hostname() }}:{{ svc.internal_port }}</span>
+                      <span>&middot;</span>
+                      <span>teardown <time data-utc="{{ svc.scheduled_delete_iso() }}"></time></span>
+                      {% let del_url = svc.primary_url() %}
+                      {% if !del_url.is_empty() && svc.status.as_str() == "running" %}
+                        <span>&middot;</span>
+                        <a href="{{ del_url }}" target="_blank" rel="noopener noreferrer" class="truncate text-emerald-400 hover:underline">{{ del_url }} &nearr;</a>
+                      {% endif %}
+                    </div>
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  {% let inspect_url = format!("/projects/{}/services/{}", self.project.id, svc.id) %}
+                  <button type="button" hx-get="{{ inspect_url }}" hx-target="#modal" class="btn-ghost py-1 px-2.5 font-mono text-xs">
+                    Inspect
+                  </button>
+
+                  {% let restore_url = format!("/projects/{}/services/{}/restore", self.project.id, svc.id) %}
+                  {% call ui::spinner_button("post", restore_url.as_str(), "Restore", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+
+                  {% let purge_url = format!("/projects/{}/services/{}/purge", self.project.id, svc.id) %}
+                  {% let purge_confirm = format!("Permanently delete {} right now? This immediately stops the container, removes its domains, and cannot be undone.", svc.name) %}
+                  {% call ui::spinner_button("delete", purge_url.as_str(), "Delete Immediately", "btn-danger py-1 px-2.5 text-xs", purge_confirm.as_str()) %}{% endcall %}
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+        </div>
+      </section>
+    {% endif %}
   {% else if active_tab == "usage" %}
     {# Live Project Monitoring & Usage (CPU, RAM, Disk, Network Egress, Latency) #}
     <section

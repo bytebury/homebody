@@ -486,7 +486,9 @@ impl OrchestratorUseCases {
         };
 
         for env in &envs {
-            let services = Service::list_for_environment(self.db.as_ref(), env.id).await?;
+            let services =
+                Service::list_all_for_environment_including_scheduled(self.db.as_ref(), env.id)
+                    .await?;
             for svc in &services {
                 self.teardown_service_runtime(&project, env, svc).await;
             }
@@ -549,7 +551,8 @@ impl OrchestratorUseCases {
             ));
         }
 
-        let services = Service::list_for_environment(self.db.as_ref(), env.id).await?;
+        let services =
+            Service::list_all_for_environment_including_scheduled(self.db.as_ref(), env.id).await?;
         for svc in &services {
             self.teardown_service_runtime(&project, &env, svc).await;
         }
@@ -1833,20 +1836,103 @@ impl OrchestratorUseCases {
         }
     }
 
+    /// Schedules a service for permanent deletion in 7 days while keeping its
+    /// container, routes, and data running during the grace period. Users can
+    /// restore it or delete it immediately from Scheduled for Deletion anytime.
     pub async fn delete_service(&self, user: &User, service_id: PrimaryKey) -> Result<PrimaryKey> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         user.ensure_can_write(&project)?;
+        let due_at = Service::schedule_deletion(self.db.as_ref(), service.id).await?;
+        if service.is_telemetry_plugin() {
+            crate::infra::app_proxy::sync_environment_telemetry(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
+        }
+        info!(
+            project_id = project.id,
+            service_id = service.id,
+            %due_at,
+            "service scheduled for deletion in 7 days"
+        );
+        Ok(project.id)
+    }
+
+    /// Cancels a pending scheduled deletion and moves the service straight back
+    /// onto the active project canvas with zero downtime.
+    pub async fn restore_service(&self, user: &User, service_id: PrimaryKey) -> Result<PrimaryKey> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+        Service::cancel_deletion(self.db.as_ref(), service.id).await?;
+        if service.is_telemetry_plugin() {
+            crate::infra::app_proxy::sync_environment_telemetry(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
+        }
+        info!(
+            project_id = project.id,
+            service_id = service.id,
+            "service restored from scheduled deletion"
+        );
+        Ok(project.id)
+    }
+
+    /// Immediately tears down a service (stops & removes container, built
+    /// images, published domains, proxy routes, plugin hooks, and DB record).
+    pub async fn purge_service_now(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+    ) -> Result<PrimaryKey> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+        self.purge_service_internal(&project, &service).await?;
+        Ok(project.id)
+    }
+
+    /// Permanently tears down every service whose 7-day scheduled deletion
+    /// grace period has elapsed. Called periodically by the background scheduler.
+    pub async fn purge_expired_scheduled_deletions(&self) -> Result<usize> {
+        let expired = Service::list_due_for_deletion(self.db.as_ref()).await?;
+        let mut purged = 0usize;
+        for service in expired {
+            match Project::find_by_id(self.db.as_ref(), service.project_id).await {
+                Ok(project) => {
+                    if let Err(err) = self.purge_service_internal(&project, &service).await {
+                        error!(
+                            service_id = service.id,
+                            project_id = service.project_id,
+                            %err,
+                            "failed to purge expired scheduled-deletion service"
+                        );
+                        continue;
+                    }
+                    purged += 1;
+                }
+                Err(_) => {
+                    if Service::delete(self.db.as_ref(), service.id).await.is_ok() {
+                        purged += 1;
+                    }
+                }
+            }
+        }
+        Ok(purged)
+    }
+
+    async fn purge_service_internal(&self, project: &Project, service: &Service) -> Result<()> {
         let was_telemetry = service.is_telemetry_plugin();
         let was_builds = service.is_builds_plugin();
-        if !was_telemetry && !was_builds {
-            if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
-            {
-                self.teardown_service_runtime(&project, &env, &service)
-                    .await;
-            } else {
-                let _ = self.stop_service(user, service.id).await;
-            }
+        if !was_telemetry
+            && !was_builds
+            && let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
+        {
+            self.teardown_service_runtime(project, &env, service).await;
         }
         Service::delete(self.db.as_ref(), service.id).await?;
         if was_telemetry {
@@ -1882,7 +1968,12 @@ impl OrchestratorUseCases {
                 }
             }
         }
-        Ok(project.id)
+        info!(
+            project_id = project.id,
+            service_id = service.id,
+            "service permanently torn down and deleted"
+        );
+        Ok(())
     }
 
     /// Attaches or detaches a specific service to/from the environment's
@@ -2800,5 +2891,123 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
             .expect("manual service should have pending CVE notice");
         assert!(notice.is_security_update);
         assert_eq!(notice.latest_version, "17.99.1");
+    }
+
+    #[sqlx::test]
+    async fn scheduled_service_deletion_keeps_running_and_supports_restore_and_purge(
+        pool: sqlx::PgPool,
+    ) {
+        let owner = insert_user(&pool, "del-owner@example.com", Role::Free, "127.0.0.1").await;
+        let intruder =
+            insert_user(&pool, "del-intruder@example.com", Role::Free, "127.0.0.2").await;
+        let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
+
+        let project = uc
+            .create_project(&owner, "Grace Stack", "", None)
+            .await
+            .unwrap();
+        let envs = Environment::list_for_project(&pool, project.id)
+            .await
+            .unwrap();
+        let env_id = envs[0].id;
+
+        let svc = uc
+            .create_service(
+                &owner,
+                project.id,
+                env_id,
+                None,
+                "Web App",
+                ServiceSourceKind::Image,
+                "nginx:alpine",
+                "",
+                "main",
+                "",
+                8080,
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+        Service::update_runtime_state(&pool, svc.id, ServiceStatus::Running, "cid-123", true)
+            .await
+            .unwrap();
+
+        // Deleting schedules teardown 7 days out and keeps the service running.
+        uc.delete_service(&owner, svc.id).await.unwrap();
+        let scheduled = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert!(scheduled.is_scheduled_for_deletion());
+        assert_eq!(scheduled.status, ServiceStatus::Running);
+        assert!(
+            Service::list_for_environment(&pool, env_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            Service::list_scheduled_for_deletion(&pool, env_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Intruder cannot restore or immediately purge.
+        assert!(matches!(
+            uc.restore_service(&intruder, svc.id).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            uc.purge_service_now(&intruder, svc.id).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Restoring returns the service to the active canvas cleanly.
+        uc.restore_service(&owner, svc.id).await.unwrap();
+        let restored = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert!(!restored.is_scheduled_for_deletion());
+        assert_eq!(
+            Service::list_for_environment(&pool, env_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Background auto-purge removes expired scheduled deletions automatically.
+        uc.delete_service(&owner, svc.id).await.unwrap();
+        sqlx::query!(
+            "UPDATE services SET scheduled_delete_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
+            svc.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let purged = uc.purge_expired_scheduled_deletions().await.unwrap();
+        assert_eq!(purged, 1);
+        assert!(Service::find_by_id(&pool, svc.id).await.is_err());
+
+        // Immediate purge deletes right away without waiting 7 days.
+        let svc2 = uc
+            .create_service(
+                &owner,
+                project.id,
+                env_id,
+                None,
+                "Temp Worker",
+                ServiceSourceKind::Image,
+                "alpine:latest",
+                "",
+                "main",
+                "",
+                8080,
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+        uc.delete_service(&owner, svc2.id).await.unwrap();
+        uc.purge_service_now(&owner, svc2.id).await.unwrap();
+        assert!(Service::find_by_id(&pool, svc2.id).await.is_err());
     }
 }

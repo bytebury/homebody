@@ -34,6 +34,7 @@ pub struct Service {
     pub canvas_x: i32,
     pub canvas_y: i32,
     pub last_deployed_at: Option<DateTime<Utc>>,
+    pub scheduled_delete_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -64,6 +65,7 @@ struct ServiceRow {
     canvas_x: i32,
     canvas_y: i32,
     last_deployed_at: Option<DateTime<Utc>>,
+    scheduled_delete_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -102,6 +104,7 @@ impl ServiceRow {
             canvas_x: self.canvas_x,
             canvas_y: self.canvas_y,
             last_deployed_at: self.last_deployed_at,
+            scheduled_delete_at: self.scheduled_delete_at,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -191,6 +194,23 @@ impl Service {
 
     pub fn is_custom_domain(&self) -> bool {
         self.public_domain.starts_with("https://")
+    }
+
+    pub fn is_scheduled_for_deletion(&self) -> bool {
+        self.scheduled_delete_at.is_some()
+    }
+
+    pub fn scheduled_delete_iso(&self) -> String {
+        self.scheduled_delete_at
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_default()
+    }
+
+    pub fn deletion_countdown_label(&self) -> String {
+        let Some(due_at) = self.scheduled_delete_at else {
+            return String::new();
+        };
+        format_deletion_countdown(due_at, Utc::now())
     }
 
     pub fn is_telemetry_plugin(&self) -> bool {
@@ -393,7 +413,8 @@ impl Service {
                    internal_port, public_domain, local_url, replicas,
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
-                   canvas_x, canvas_y, last_deployed_at, created_at, updated_at
+                   canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   created_at, updated_at
               FROM services
              WHERE id = $1
             "#,
@@ -423,7 +444,44 @@ impl Service {
                    internal_port, public_domain, local_url, replicas,
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
-                   canvas_x, canvas_y, last_deployed_at, created_at, updated_at
+                   canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   created_at, updated_at
+              FROM services
+             WHERE environment_id = $1
+               AND scheduled_delete_at IS NULL
+             ORDER BY created_at ASC, id ASC
+            "#,
+            environment_id
+        )
+        .fetch_all(exec)
+        .await?;
+        rows.into_iter().map(ServiceRow::decrypt).collect()
+    }
+
+    /// Lists every service in `environment_id`, including ones currently in the
+    /// 7-day Scheduled for Deletion grace period. Used when tearing down an
+    /// entire project or environment so no containers are ever orphaned.
+    pub async fn list_all_for_environment_including_scheduled<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT id, project_id, environment_id, provider_id, plugin_id,
+                   plugin_version,
+                   auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   name, slug as "slug: Slug",
+                   source_kind as "source_kind: ServiceSourceKind",
+                   image, git_repo, git_branch, start_command,
+                   internal_port, public_domain, local_url, replicas,
+                   status as "status: ServiceStatus",
+                   runtime_id, env_vars_encrypted, plugin_config_json,
+                   canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   created_at, updated_at
               FROM services
              WHERE environment_id = $1
              ORDER BY created_at ASC, id ASC
@@ -433,6 +491,107 @@ impl Service {
         .fetch_all(exec)
         .await?;
         rows.into_iter().map(ServiceRow::decrypt).collect()
+    }
+
+    /// Lists services in `environment_id` that are currently scheduled for
+    /// deletion (still running during their 7-day grace period).
+    pub async fn list_scheduled_for_deletion<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT id, project_id, environment_id, provider_id, plugin_id,
+                   plugin_version,
+                   auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   name, slug as "slug: Slug",
+                   source_kind as "source_kind: ServiceSourceKind",
+                   image, git_repo, git_branch, start_command,
+                   internal_port, public_domain, local_url, replicas,
+                   status as "status: ServiceStatus",
+                   runtime_id, env_vars_encrypted, plugin_config_json,
+                   canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   created_at, updated_at
+              FROM services
+             WHERE environment_id = $1
+               AND scheduled_delete_at IS NOT NULL
+             ORDER BY scheduled_delete_at ASC, id ASC
+            "#,
+            environment_id
+        )
+        .fetch_all(exec)
+        .await?;
+        rows.into_iter().map(ServiceRow::decrypt).collect()
+    }
+
+    /// Lists all services across every project whose 7-day deletion grace
+    /// period has elapsed and are ready for permanent teardown.
+    pub async fn list_due_for_deletion<'e, E>(exec: E) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT id, project_id, environment_id, provider_id, plugin_id,
+                   plugin_version,
+                   auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   name, slug as "slug: Slug",
+                   source_kind as "source_kind: ServiceSourceKind",
+                   image, git_repo, git_branch, start_command,
+                   internal_port, public_domain, local_url, replicas,
+                   status as "status: ServiceStatus",
+                   runtime_id, env_vars_encrypted, plugin_config_json,
+                   canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   created_at, updated_at
+              FROM services
+             WHERE scheduled_delete_at IS NOT NULL
+               AND scheduled_delete_at <= NOW()
+             ORDER BY scheduled_delete_at ASC, id ASC
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        rows.into_iter().map(ServiceRow::decrypt).collect()
+    }
+
+    /// Marks `id` for permanent deletion 7 days from now while leaving its
+    /// container and routes running. Idempotent if already scheduled.
+    pub async fn schedule_deletion<'e, E>(exec: E, id: PrimaryKey) -> Result<DateTime<Utc>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let due_at = sqlx::query_scalar!(
+            r#"
+            UPDATE services
+               SET scheduled_delete_at = COALESCE(scheduled_delete_at, NOW() + INTERVAL '7 days')
+             WHERE id = $1
+            RETURNING scheduled_delete_at as "scheduled_delete_at!"
+            "#,
+            id
+        )
+        .fetch_one(exec)
+        .await?;
+        Ok(due_at)
+    }
+
+    /// Cancels a pending scheduled deletion so the service moves straight back
+    /// onto the active project canvas with zero downtime.
+    pub async fn cancel_deletion<'e, E>(exec: E, id: PrimaryKey) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            "UPDATE services SET scheduled_delete_at = NULL WHERE id = $1",
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
     }
 
     pub async fn list_plugin_services<'e, E>(exec: E) -> Result<Vec<Self>>
@@ -451,9 +610,11 @@ impl Service {
                    internal_port, public_domain, local_url, replicas,
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
-                   canvas_x, canvas_y, last_deployed_at, created_at, updated_at
+                   canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   created_at, updated_at
               FROM services
              WHERE plugin_id IS NOT NULL
+               AND scheduled_delete_at IS NULL
              ORDER BY id ASC
             "#
         )
@@ -483,12 +644,14 @@ impl Service {
                    s.internal_port, s.public_domain, s.local_url, s.replicas,
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
-                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.created_at, s.updated_at
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
              WHERE s.environment_id = $1
                AND p.slug = 'telemetry'
                AND s.status = 'running'
+               AND s.scheduled_delete_at IS NULL
              ORDER BY s.id ASC
              LIMIT 1
             "#,
@@ -519,11 +682,13 @@ impl Service {
                    s.internal_port, s.public_domain, s.local_url, s.replicas,
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
-                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.created_at, s.updated_at
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
              WHERE s.environment_id = $1
                AND p.slug = 'telemetry'
+               AND s.scheduled_delete_at IS NULL
              ORDER BY s.id ASC
              LIMIT 1
             "#,
@@ -571,12 +736,14 @@ impl Service {
                    s.internal_port, s.public_domain, s.local_url, s.replicas,
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
-                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.created_at, s.updated_at
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
              WHERE s.environment_id = $1
                AND p.slug = 'homebody-builds'
                AND s.status = 'running'
+               AND s.scheduled_delete_at IS NULL
              ORDER BY s.id ASC
              LIMIT 1
             "#,
@@ -607,11 +774,13 @@ impl Service {
                    s.internal_port, s.public_domain, s.local_url, s.replicas,
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
-                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.created_at, s.updated_at
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
              WHERE s.environment_id = $1
                AND p.slug = 'homebody-builds'
+               AND s.scheduled_delete_at IS NULL
              ORDER BY s.id ASC
              LIMIT 1
             "#,
@@ -714,7 +883,7 @@ impl Service {
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let row = sqlx::query_scalar!(
-            r#"SELECT COUNT(*) as "count!" FROM services WHERE project_id = $1"#,
+            r#"SELECT COUNT(*) as "count!" FROM services WHERE project_id = $1 AND scheduled_delete_at IS NULL"#,
             project_id
         )
         .fetch_one(exec)
@@ -722,8 +891,8 @@ impl Service {
         Ok(row)
     }
 
-    /// Lightweight summary of all services across `project_ids` (skips decrypting
-    /// env vars so `/projects` usage snapshots stay fast).
+    /// Lightweight summary of all active services across `project_ids` (skips
+    /// decrypting env vars so `/projects` usage snapshots stay fast).
     pub async fn list_runtime_summaries_for_projects<'e, E>(
         exec: E,
         project_ids: &[PrimaryKey],
@@ -742,6 +911,7 @@ impl Service {
                    runtime_id
               FROM services
              WHERE project_id = ANY($1)
+               AND scheduled_delete_at IS NULL
             "#,
             project_ids
         )
@@ -778,7 +948,8 @@ impl Service {
                       internal_port, public_domain, local_url, replicas,
                       status as "status: ServiceStatus",
                       runtime_id, env_vars_encrypted, plugin_config_json,
-                      canvas_x, canvas_y, last_deployed_at, created_at, updated_at
+                      canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                      created_at, updated_at
             "#,
             req.project_id,
             req.environment_id,
@@ -1384,6 +1555,31 @@ fn is_valid_ref_slug(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn format_deletion_countdown(due_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let remaining_secs = due_at.signed_duration_since(now).num_seconds();
+    if remaining_secs <= 0 {
+        return "due for teardown".to_string();
+    }
+    let days = remaining_secs / 86_400;
+    let hours = (remaining_secs % 86_400) / 3_600;
+    let mins = (remaining_secs % 3_600) / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("deletes in {days}d {hours}h")
+        } else {
+            format!("deletes in {days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("deletes in {hours}h {mins}m")
+        } else {
+            format!("deletes in {hours}h")
+        }
+    } else {
+        format!("deletes in {}m", mins.max(1))
+    }
+}
+
 pub fn is_valid_env_key(k: &str) -> bool {
     !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -1423,9 +1619,35 @@ mod tests {
             canvas_x: 0,
             canvas_y: 0,
             last_deployed_at: None,
+            scheduled_delete_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn formats_deletion_countdown_labels() {
+        let now = Utc::now();
+        assert_eq!(
+            format_deletion_countdown(now + chrono::Duration::hours(7 * 24 - 1), now),
+            "deletes in 6d 23h"
+        );
+        assert_eq!(
+            format_deletion_countdown(now + chrono::Duration::days(3), now),
+            "deletes in 3d"
+        );
+        assert_eq!(
+            format_deletion_countdown(now + chrono::Duration::minutes(135), now),
+            "deletes in 2h 15m"
+        );
+        assert_eq!(
+            format_deletion_countdown(now + chrono::Duration::seconds(30), now),
+            "deletes in 1m"
+        );
+        assert_eq!(
+            format_deletion_countdown(now - chrono::Duration::seconds(1), now),
+            "due for teardown"
+        );
     }
 
     #[test]

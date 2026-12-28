@@ -70,6 +70,14 @@ pub fn routes() -> Router<SharedState> {
             get(inspect_service_modal).delete(delete_service),
         )
         .route(
+            "/projects/{id}/services/{service_id}/restore",
+            post(restore_service),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/purge",
+            axum::routing::delete(purge_service),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/usage",
             get(service_usage_partial),
         )
@@ -580,6 +588,7 @@ struct ProjectShowTemplate {
     active_env: Environment,
     active_tab: String,
     services: Vec<CanvasServiceCard>,
+    scheduled_deletions: Vec<Service>,
     plugins: Vec<Plugin>,
     any_deploying: bool,
     settings: Option<ProjectSettingsModal>,
@@ -627,6 +636,8 @@ async fn show_project(
     };
 
     let raw_services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
+    let scheduled_deletions =
+        Service::list_scheduled_for_deletion(state.db.as_ref(), active_env.id).await?;
     let any_deploying = raw_services.iter().any(|s| s.status.is_in_progress());
     let plugins = Plugin::list_enabled(state.db.as_ref()).await?;
     let active_telemetry: Option<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
@@ -728,6 +739,7 @@ async fn show_project(
         active_env,
         active_tab,
         services,
+        scheduled_deletions,
         plugins,
         any_deploying,
         settings,
@@ -2050,8 +2062,47 @@ async fn delete_service(
     if service.project_id != project_id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
+    let env_id = service.environment_id;
     let pid = state.orchestrator.delete_service(&user, service.id).await?;
-    let url = format!("/projects/{pid}");
+    let url = format!("/projects/{pid}?env={env_id}");
+    Ok(redirect!(&url, &headers))
+}
+
+async fn restore_service(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project_id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let env_id = service.environment_id;
+    let pid = state
+        .orchestrator
+        .restore_service(&user, service.id)
+        .await?;
+    let url = format!("/projects/{pid}?env={env_id}");
+    Ok(redirect!(&url, &headers))
+}
+
+async fn purge_service(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project_id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let env_id = service.environment_id;
+    let pid = state
+        .orchestrator
+        .purge_service_now(&user, service.id)
+        .await?;
+    let url = format!("/projects/{pid}?env={env_id}");
     Ok(redirect!(&url, &headers))
 }
 
