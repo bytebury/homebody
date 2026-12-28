@@ -301,6 +301,37 @@ impl Service {
         Ok(())
     }
 
+    pub async fn update_source<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        image: &str,
+        git_repo: &str,
+        git_branch: &str,
+        internal_port: i32,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            r#"
+            UPDATE services
+               SET image = $1,
+                   git_repo = $2,
+                   git_branch = $3,
+                   internal_port = $4
+             WHERE id = $5
+            "#,
+            image,
+            git_repo,
+            git_branch,
+            internal_port,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
     pub async fn update_runtime_state<'e, E>(
         exec: E,
         id: PrimaryKey,

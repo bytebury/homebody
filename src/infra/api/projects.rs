@@ -41,6 +41,10 @@ pub fn routes() -> Router<SharedState> {
             post(stop_service),
         )
         .route(
+            "/projects/{id}/services/{service_id}/source",
+            post(update_service_source),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/env",
             post(update_service_env),
         )
@@ -439,6 +443,64 @@ impl Validate for UpdateEnvForm {
         Service::parse_env_text(&self.env_vars)?;
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+struct UpdateSourceForm {
+    #[serde(default)]
+    image: String,
+    #[serde(default)]
+    git_repo: String,
+    #[serde(default)]
+    git_branch: String,
+    #[serde(default)]
+    internal_port: String,
+}
+
+impl Validate for UpdateSourceForm {
+    fn validate(&self) -> Result<()> {
+        if self.image.trim().is_empty() && self.git_repo.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Provide either a container image or a Git repo URL / local path.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn update_service_source(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<UpdateSourceForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let port = form
+        .internal_port
+        .trim()
+        .parse::<i32>()
+        .unwrap_or(service.internal_port);
+    state
+        .orchestrator
+        .update_service_source(
+            &user,
+            service.id,
+            &form.image,
+            &form.git_repo,
+            &form.git_branch,
+            port,
+        )
+        .await?;
+    let modal = load_inspect_modal(&state, project, service.id).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
 }
 
 async fn update_service_env(

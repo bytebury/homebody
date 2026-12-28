@@ -622,6 +622,39 @@ impl OrchestratorUseCases {
         Service::update_env_vars(self.db.as_ref(), service.id, &parsed).await
     }
 
+    pub async fn update_service_source(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        image: &str,
+        git_repo: &str,
+        git_branch: &str,
+        internal_port: i32,
+    ) -> Result<()> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+        let port = if (1..=65535).contains(&internal_port) {
+            internal_port
+        } else {
+            service.internal_port
+        };
+        let branch = if git_branch.trim().is_empty() {
+            "main"
+        } else {
+            git_branch.trim()
+        };
+        Service::update_source(
+            self.db.as_ref(),
+            service.id,
+            image.trim(),
+            git_repo.trim(),
+            branch,
+            port,
+        )
+        .await
+    }
+
     /// Links a single variable from a sibling service in the same environment
     /// using a live `${{source_slug.SOURCE_KEY}}` reference.
     pub async fn link_service_env(

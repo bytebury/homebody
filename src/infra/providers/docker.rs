@@ -77,8 +77,24 @@ impl DockerDriver {
         let build_dir = TempBuildDir::create(&Self::container_name(spec))
             .map_err(|e| format!("Failed to create temporary build directory: {e}"))?;
 
-        let clone_fut = Command::new("git")
-            .env("GIT_TERMINAL_PROMPT", "0")
+        let mut git_cmd = Command::new("git");
+        git_cmd.env("GIT_TERMINAL_PROMPT", "0");
+
+        // Auto-authenticate private GitHub HTTPS repos using service GITHUB_TOKEN or host `gh` CLI.
+        if repo.starts_with("https://github.com/")
+            && !repo.contains('@')
+            && let Some(token) = resolve_github_token(&spec.env_vars).await
+        {
+            use base64::Engine;
+            let basic =
+                base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+            git_cmd.arg("-c").arg(format!(
+                "http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"
+            ));
+            logs.push_str("[git] using authenticated GitHub credentials\n");
+        }
+
+        let clone_fut = git_cmd
             .args([
                 "clone",
                 "--depth",
@@ -438,12 +454,17 @@ impl ComputeDriver for DockerDriver {
 
 fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), String> {
     if repo.is_empty() || repo.starts_with('-') || repo.chars().any(char::is_whitespace) {
-        return Err("Invalid Git repository URL.".to_string());
+        return Err("Invalid Git repository URL or path.".to_string());
     }
-    let valid_scheme =
+    let is_remote =
         repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@");
-    if !valid_scheme {
-        return Err("Git repository URL must start with https://, http://, or git@.".to_string());
+    let is_local_git_dir =
+        repo.starts_with('/') && !repo.contains("..") && Path::new(repo).join(".git").exists();
+    if !is_remote && !is_local_git_dir {
+        return Err(
+            "Git source must be an https://, http://, or git@ URL—or an existing local Git directory (e.g. /home/user/my-app)."
+                .to_string(),
+        );
     }
     if branch.is_empty()
         || branch.starts_with('-')
@@ -455,6 +476,32 @@ fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), Stri
         return Err("Invalid Git branch name.".to_string());
     }
     Ok(())
+}
+
+async fn resolve_github_token(
+    env_vars: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(tok) = env_vars
+        .get("GITHUB_TOKEN")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok);
+    }
+    if let Ok(out) = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("gh").args(["auth", "token"]).output(),
+    )
+    .await
+        && let Ok(out) = out
+        && out.status.success()
+    {
+        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
 }
 
 /// Removes embedded `user:token@` credentials from Git URLs before logging.
@@ -470,16 +517,21 @@ fn scrub_git_url(url: &str) -> String {
 }
 
 fn scrub_git_output(raw: &str) -> String {
-    raw.split_whitespace()
-        .map(|tok| {
-            if tok.starts_with("https://") || tok.starts_with("http://") {
-                scrub_git_url(tok.trim_matches('\''))
-            } else {
-                tok.to_string()
-            }
+    raw.lines()
+        .map(|line| {
+            line.split_whitespace()
+                .map(|tok| {
+                    if tok.starts_with("https://") || tok.starts_with("http://") {
+                        scrub_git_url(tok.trim_matches('\''))
+                    } else {
+                        tok.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join("\n")
 }
 
 fn tail_lines(text: &str, max_lines: usize) -> String {
