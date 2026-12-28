@@ -120,6 +120,39 @@ impl Service {
         format!("{}.homebody.internal", self.slug)
     }
 
+    /// Infers a known project/plugin logo slug (for `logos::plugin_logo`) from
+    /// this service's image or slug so service cards are recognizable at a glance.
+    /// Returns `""` when no built-in project logo applies.
+    pub fn logo_slug(&self) -> &'static str {
+        let img = self.image.to_ascii_lowercase();
+        let slug = self.slug.as_str();
+        if img.contains("postgres") || slug.contains("postgres") {
+            "postgres"
+        } else if img.contains("litestream") || img.contains("sqlite") || slug.contains("sqlite") {
+            "sqlite"
+        } else if img.contains("redis") || slug.contains("redis") {
+            "redis"
+        } else if img.contains("caddy") || slug.contains("caddy") {
+            "caddy-proxy"
+        } else if img.contains("minio") || slug.contains("minio") {
+            "minio"
+        } else if img.starts_with("registry:") || img == "registry" || slug.contains("oci-registry")
+        {
+            "oci-registry"
+        } else if img.contains("yacron") || slug.contains("cron") {
+            "cron-runner"
+        } else if img.contains("tailscale") || slug.contains("tailscale") {
+            "tailscale"
+        } else if img.contains("wg-easy") || img.contains("wireguard") || slug.contains("wireguard")
+        {
+            "wireguard"
+        } else if img.contains("cloudflared") || slug.contains("cloudflare") {
+            "cloudflare-tunnel"
+        } else {
+            ""
+        }
+    }
+
     pub fn source_summary(&self) -> String {
         match self.source_kind {
             ServiceSourceKind::Image => self.image.clone(),
@@ -294,6 +327,21 @@ impl Service {
         sqlx::query!(
             "UPDATE services SET env_vars_encrypted = $1 WHERE id = $2",
             encrypted,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn rename<'e, E>(exec: E, id: PrimaryKey, name: &str, slug: &Slug) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            "UPDATE services SET name = $1, slug = $2 WHERE id = $3",
+            name,
+            slug.as_str(),
             id
         )
         .execute(exec)

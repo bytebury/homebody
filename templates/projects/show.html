@@ -88,13 +88,21 @@
             >
               <div class="space-y-3">
                 <div class="flex items-start justify-between gap-2">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2">
-                      <span class="led led-{{ svc.status }}" data-service-led aria-hidden="true"></span>
-                      <h2 class="truncate text-sm font-medium text-zinc-100">{{ svc.name }}</h2>
-                    </div>
-                    <div class="mt-1 truncate font-mono text-[11px] text-zinc-500">
-                      {{ svc.internal_hostname() }}:{{ svc.internal_port }}
+                  <div class="flex min-w-0 items-center gap-2.5">
+                    {% let logo = svc.logo_slug() %}
+                    {% if !logo.is_empty() %}
+                      <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                        {% call logos::plugin_logo(logo, "runtime", "h-5 w-5") %}{% endcall %}
+                      </div>
+                    {% endif %}
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2">
+                        <span class="led led-{{ svc.status }}" data-service-led aria-hidden="true"></span>
+                        <h2 class="truncate text-sm font-medium text-zinc-100">{{ svc.name }}</h2>
+                      </div>
+                      <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+                        {{ svc.internal_hostname() }}:{{ svc.internal_port }}
+                      </div>
                     </div>
                   </div>
                   <span class="{{ svc.status.badge_class() }}" data-service-badge>{{ svc.status }}</span>

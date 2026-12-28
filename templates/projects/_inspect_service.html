@@ -1,14 +1,23 @@
 {% import "_macros/buttons.html" as ui %}
+{% import "_macros/logos.html" as logos %}
 <div class="space-y-5" data-service-id="{{ service.id }}">
   <div class="flex items-start justify-between gap-4 border-b border-zinc-800 pb-3">
-    <div>
-      <div class="flex items-center gap-2">
-        <span class="led led-{{ service.status }}" data-service-led aria-hidden="true"></span>
-        <h2 class="text-base font-semibold text-zinc-100">{{ service.name }}</h2>
-        <span class="{{ service.status.badge_class() }}" data-service-badge>{{ service.status }}</span>
-      </div>
-      <div class="mt-1 font-mono text-xs text-zinc-500">
-        {{ service.internal_hostname() }}:{{ service.internal_port }} &middot; {{ service.source_summary() }}
+    <div class="flex min-w-0 items-start gap-3">
+      {% let logo = service.logo_slug() %}
+      {% if !logo.is_empty() %}
+        <div class="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+          {% call logos::plugin_logo(logo, "runtime", "h-6 w-6") %}{% endcall %}
+        </div>
+      {% endif %}
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="led led-{{ service.status }}" data-service-led aria-hidden="true"></span>
+          <h2 class="truncate text-base font-semibold text-zinc-100">{{ service.name }}</h2>
+          <span class="{{ service.status.badge_class() }}" data-service-badge>{{ service.status }}</span>
+        </div>
+        <div class="mt-1 truncate font-mono text-xs text-zinc-500">
+          {{ service.internal_hostname() }}:{{ service.internal_port }} &middot; {{ service.source_summary() }}
+        </div>
       </div>
     </div>
     <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
@@ -26,6 +35,26 @@
     {% let delete_url = format!("/projects/{}/services/{}", self.project.id, self.service.id) %}
     {% call ui::spinner_button("delete", delete_url.as_str(), "Delete Service", "btn-danger", "Delete this service permanently?") %}{% endcall %}
   </div>
+
+  {# Inline Rename Service (auto-updates internal hostname + linked sibling references) #}
+  <form
+    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/rename"
+    hx-target="#modal"
+    hx-swap="innerHTML"
+    class="flex flex-wrap items-center gap-2 border border-zinc-800 bg-[#0d0d11] px-3.5 py-2.5"
+  >
+    <label for="service-rename-input" class="label shrink-0">Name</label>
+    <input
+      id="service-rename-input"
+      type="text"
+      name="name"
+      maxlength="80"
+      value="{{ service.name }}"
+      class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
+      required
+    />
+    <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Rename</button>
+  </form>
 
   {# Editable Build Source (Git URL / local Git path or Container Image) #}
   <form

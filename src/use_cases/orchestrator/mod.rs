@@ -642,6 +642,78 @@ impl OrchestratorUseCases {
         Service::update_env_vars(self.db.as_ref(), service.id, &parsed).await
     }
 
+    pub async fn rename_service(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        new_name: &str,
+    ) -> Result<()> {
+        let mut service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 80 {
+            return Err(AppError::BadRequest(
+                "Service name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+
+        let new_slug = Slug::from_name(trimmed)?;
+        let siblings =
+            Service::list_for_environment(self.db.as_ref(), service.environment_id).await?;
+        if new_slug != service.slug
+            && siblings
+                .iter()
+                .any(|s| s.id != service.id && s.slug == new_slug)
+        {
+            return Err(AppError::BadRequest(format!(
+                "Another service in this environment already uses '{}'.",
+                new_slug
+            )));
+        }
+
+        let old_slug = service.slug.clone();
+        Service::rename(self.db.as_ref(), service.id, trimmed, &new_slug).await?;
+
+        if new_slug != old_slug {
+            // Keep self-referenced internal hostnames (e.g. DATABASE_URL / PGHOST) in sync.
+            let old_host = format!("{old_slug}.homebody.internal");
+            let new_host = format!("{new_slug}.homebody.internal");
+            let mut self_changed = false;
+            for v in service.env_vars.values_mut() {
+                if v.contains(&old_host) {
+                    *v = v.replace(&old_host, &new_host);
+                    self_changed = true;
+                }
+            }
+            if self_changed {
+                Service::update_env_vars(self.db.as_ref(), service.id, &service.env_vars).await?;
+            }
+
+            // Automatically rewrite `${{old_slug.VAR}}` references on sibling services so links never break.
+            let old_prefix = format!("${{{{{old_slug}.");
+            let new_prefix = format!("${{{{{new_slug}.");
+            for mut sib in siblings {
+                if sib.id == service.id {
+                    continue;
+                }
+                let mut sib_changed = false;
+                for v in sib.env_vars.values_mut() {
+                    if v.contains(&old_prefix) {
+                        *v = v.replace(&old_prefix, &new_prefix);
+                        sib_changed = true;
+                    }
+                }
+                if sib_changed {
+                    Service::update_env_vars(self.db.as_ref(), sib.id, &sib.env_vars).await?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub async fn update_service_source(
         &self,
         user: &User,
@@ -978,6 +1050,22 @@ mod tests {
             .await
             .unwrap();
         assert!(linked_n >= 2);
+
+        // Renaming Primary DB -> Postgres Main automatically migrates sibling ${{...}} references.
+        uc.rename_service(&owner, pg_service.id, "Postgres Main")
+            .await
+            .unwrap();
+        let renamed_pg = Service::find_by_id(&pool, pg_service.id).await.unwrap();
+        assert_eq!(renamed_pg.name, "Postgres Main");
+        assert_eq!(renamed_pg.slug.as_str(), "postgres-main");
+        let migrated_app = Service::find_by_id(&pool, app_service.id).await.unwrap();
+        assert_eq!(
+            migrated_app
+                .env_vars
+                .get("DATABASE_URL")
+                .map(String::as_str),
+            Some("${{postgres-main.DATABASE_URL}}")
+        );
 
         // Intruder cannot link vars on owner's service.
         assert!(matches!(

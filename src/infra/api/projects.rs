@@ -41,6 +41,10 @@ pub fn routes() -> Router<SharedState> {
             post(stop_service),
         )
         .route(
+            "/projects/{id}/services/{service_id}/rename",
+            post(rename_service),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/source",
             post(update_service_source),
         )
@@ -443,6 +447,50 @@ impl Validate for UpdateEnvForm {
         Service::parse_env_text(&self.env_vars)?;
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+struct RenameServiceForm {
+    name: String,
+}
+
+impl Validate for RenameServiceForm {
+    fn validate(&self) -> Result<()> {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 80 {
+            return Err(AppError::BadRequest(
+                "Service name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn rename_service(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<RenameServiceForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    state
+        .orchestrator
+        .rename_service(&user, service.id, &form.name)
+        .await?;
+    let modal = load_inspect_modal(&state, project, service.id).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
 }
 
 #[derive(Deserialize)]
