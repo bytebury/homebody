@@ -13,12 +13,44 @@
         <h1 class="page-title mt-1">Sign in to {{ shared.app_name() }}</h1>
       </div>
 
+      {% if show_cloud_sso %}
+        <a href="/auth/cloud-sso/start" class="btn-mint w-full justify-center py-2.5">
+          Sign in with homebody.cloud &nearr;
+        </a>
+        <div class="flex items-center gap-3">
+          <div class="h-px flex-1 bg-zinc-800"></div>
+          <span class="font-mono text-[11px] text-zinc-500">or sign in locally</span>
+          <div class="h-px flex-1 bg-zinc-800"></div>
+        </div>
+      {% endif %}
+
       {% let label = "Continue with Google" %}
       {% include "_partials/google_button.html" %}
 
+      {% if show_password_sign_in %}
+        <div id="password_sign_in_form">
+          <form hx-post="/sign-in/password" hx-target="#password_sign_in_form" hx-select="#password_sign_in_form" hx-swap="outerHTML" hx-disabled-elt="find button" class="space-y-3 border-b border-zinc-800 pb-5">
+            {% if let Some(error_message) = error_message %}
+              <div class="rounded-xs border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-center text-sm text-rose-200" role="alert">{{ error_message }}</div>
+            {% endif %}
+            <label class="block">
+              <span class="label">Email</span>
+              <input name="email" type="email" autocomplete="email" value="{{ email }}" placeholder="you@example.com" class="input mt-1" required />
+            </label>
+            <label class="block">
+              <span class="label">Password</span>
+              <input name="password" type="password" autocomplete="current-password" placeholder="Local password" class="input mt-1" required />
+            </label>
+            <button class="btn-primary w-full py-2" type="submit">Sign in with Password</button>
+          </form>
+        </div>
+      {% endif %}
+
       <div id="sign_in_form" class="space-y-4">
-        {% if let Some(error_message) = error_message %}
-        <div class="rounded-xs border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-center text-sm text-rose-200" role="alert">{{ error_message }}</div>
+        {% if !show_password_sign_in %}
+          {% if let Some(error_message) = error_message %}
+          <div class="rounded-xs border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-center text-sm text-rose-200" role="alert">{{ error_message }}</div>
+          {% endif %}
         {% endif %}
 
         {% if code_sent %}

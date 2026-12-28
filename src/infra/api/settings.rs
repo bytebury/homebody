@@ -5,7 +5,10 @@ use crate::infra::api::SharedContext;
 use crate::infra::api::auth::clear_auth_cookie;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::image_upload::AvatarUpload;
+use crate::infra::auth::local_auth;
+use crate::infra::connect;
 use crate::infra::images::MAX_IMAGE_BYTES;
+use crate::infra::origin;
 use crate::infra::push::{self, PushMessage};
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
@@ -22,6 +25,11 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/settings", get(settings_page).patch(update_name))
         .route("/settings/avatar", post(choose_pixel_avatar))
+        .route(
+            "/settings/password",
+            post(set_local_password).delete(remove_local_password),
+        )
+        .route("/settings/pair-phone", get(pair_phone_modal))
         .route("/settings/sessions", delete(sign_out_everywhere))
         .route(
             "/settings/photo",
@@ -45,6 +53,7 @@ struct SettingsTemplate {
     vapid_public_key: &'static str,
     push_subscriptions: Vec<PushSubscription>,
     pixel_avatars: &'static [AvatarChoice],
+    has_local_password: bool,
 }
 
 async fn settings_page(
@@ -52,6 +61,9 @@ async fn settings_page(
     CurrentUser(user): CurrentUser,
 ) -> Result<impl IntoResponse> {
     let push_subscriptions = PushSubscription::list_for_user(state.db.as_ref(), user.id).await?;
+    let has_local_password = local_auth::user_has_password(state.db.as_ref(), user.id)
+        .await
+        .unwrap_or(false);
     let shared = SharedContext::new(&state)
         .await
         .with_user(Some(user.clone()))
@@ -63,6 +75,70 @@ async fn settings_page(
         vapid_public_key: push::public_vapid_key(),
         push_subscriptions,
         pixel_avatars: &PIXEL_AVATARS,
+        has_local_password,
+    })
+}
+
+#[derive(Deserialize)]
+struct LocalPasswordForm {
+    password: String,
+    #[serde(default)]
+    confirm_password: String,
+}
+
+async fn set_local_password(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    Form(form): Form<LocalPasswordForm>,
+) -> Result<impl IntoResponse> {
+    if connect::is_relay_enabled() {
+        return Err(AppError::Forbidden(
+            "Local passwords are only used on self-hosted Homebody servers.".into(),
+        ));
+    }
+    if !form.confirm_password.is_empty() && form.password != form.confirm_password {
+        return Err(AppError::BadRequest("Passwords do not match.".into()));
+    }
+    local_auth::set_user_password(state.db.as_ref(), user.id, &form.password).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn remove_local_password(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    local_auth::clear_user_password(state.db.as_ref(), user.id).await?;
+    Ok(refresh!(&headers))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "settings/_pair_phone_modal.html")]
+struct PairPhoneModal {
+    pair_url: String,
+    qr_svg: String,
+    expires_minutes: i64,
+    is_public_https: bool,
+}
+
+async fn pair_phone_modal(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let base_url = if let Some(cfg) = connect::load_client(state.db.as_ref()).await? {
+        cfg.dashboard_url
+    } else {
+        origin::resolve(Some(&headers))
+    };
+    let is_public_https = base_url.starts_with("https://");
+    let info = local_auth::create_pair_token(state.db.as_ref(), user.id, &base_url).await?;
+    Ok(PairPhoneModal {
+        pair_url: info.pair_url,
+        qr_svg: info.qr_svg,
+        expires_minutes: info.expires_minutes,
+        is_public_https,
     })
 }
 

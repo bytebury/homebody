@@ -54,15 +54,32 @@
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  hx-post="/connect/nodes/{{ node.id }}/disconnect"
-                  hx-swap="none"
-                  hx-confirm="Disconnect {{ node.name }} and delete {{ node.dashboard_hostname }} plus its {{ node.route_count }} app routes?"
-                  class="btn-danger px-3 py-1.5 text-xs"
-                >
-                  Disconnect
-                </button>
+                <div class="flex shrink-0 flex-wrap items-center gap-2">
+                  <a
+                    href="/connect/nodes/{{ node.id }}/open"
+                    class="btn-mint px-3 py-1.5 text-xs"
+                  >
+                    Open Dashboard &nearr;
+                  </a>
+                  <button
+                    type="button"
+                    hx-post="/connect/nodes/{{ node.id }}/unlink"
+                    hx-swap="none"
+                    hx-confirm="Unlink {{ node.name }} from your homebody.cloud account? The tunnel will stay online."
+                    class="btn-secondary px-3 py-1.5 text-xs"
+                  >
+                    Unlink
+                  </button>
+                  <button
+                    type="button"
+                    hx-post="/connect/nodes/{{ node.id }}/disconnect"
+                    hx-swap="none"
+                    hx-confirm="Disconnect {{ node.name }} and delete {{ node.dashboard_hostname }} plus its {{ node.route_count }} app routes?"
+                    class="btn-danger px-3 py-1.5 text-xs"
+                  >
+                    Disconnect
+                  </button>
+                </div>
               </div>
 
               {% if !node.routes.is_empty() %}

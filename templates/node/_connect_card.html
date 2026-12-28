@@ -42,6 +42,14 @@
           </a>
           <button
             type="button"
+            hx-get="/settings/pair-phone"
+            hx-target="#modal"
+            class="btn-secondary px-3 py-1.5 text-xs"
+          >
+            Pair Phone (QR)
+          </button>
+          <button
+            type="button"
             hx-post="/node/connect/restart"
             hx-target="#homebody_connect_card"
             hx-swap="outerHTML"
@@ -68,35 +76,64 @@
     </div>
 
     {% if is_admin %}
-      <details class="mt-4 border-t border-zinc-800/80 pt-3">
-        <summary class="inline-flex cursor-pointer list-none items-center gap-1.5 font-mono text-[11px] text-zinc-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
-          <span>Edit custom URL</span>
-          <span class="text-zinc-600">({{ hc.node_slug }}.{{ hc.domain }})</span>
-        </summary>
-        <form
-          hx-post="/node/connect/rename"
-          hx-target="#homebody_connect_card"
-          hx-swap="outerHTML"
-          hx-disabled-elt="find button"
-          class="mt-2.5 flex flex-wrap items-center gap-2"
-        >
-          <div class="flex min-w-0 flex-1 items-center border border-zinc-800 bg-[#0d0d11] font-mono text-xs focus-within:border-emerald-400">
-            <span class="select-none pl-3 text-zinc-500">https://</span>
-            <input
-              type="text"
-              name="subdomain"
-              value="{{ hc.node_slug }}"
-              placeholder="my-home"
-              maxlength="63"
-              autocomplete="off"
-              class="min-w-0 flex-1 bg-transparent px-1 py-1.5 text-zinc-100 focus:outline-none"
-              required
-            />
-            <span class="select-none pr-3 text-zinc-500">.{{ hc.domain }}</span>
-          </div>
-          <button type="submit" class="btn-primary px-3 py-1.5 text-xs">Save URL</button>
-        </form>
-      </details>
+      <div class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+        <details class="min-w-0 flex-1">
+          <summary class="inline-flex cursor-pointer list-none items-center gap-1.5 font-mono text-[11px] text-zinc-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
+            <span>Edit custom URL</span>
+            <span class="text-zinc-600">({{ hc.node_slug }}.{{ hc.domain }})</span>
+          </summary>
+          <form
+            hx-post="/node/connect/rename"
+            hx-target="#homebody_connect_card"
+            hx-swap="outerHTML"
+            hx-disabled-elt="find button"
+            class="mt-2.5 flex flex-wrap items-center gap-2"
+          >
+            <div class="flex min-w-0 flex-1 items-center border border-zinc-800 bg-[#0d0d11] font-mono text-xs focus-within:border-emerald-400">
+              <span class="select-none pl-3 text-zinc-500">https://</span>
+              <input
+                type="text"
+                name="subdomain"
+                value="{{ hc.node_slug }}"
+                placeholder="my-home"
+                maxlength="63"
+                autocomplete="off"
+                class="min-w-0 flex-1 bg-transparent px-1 py-1.5 text-zinc-100 focus:outline-none"
+                required
+              />
+              <span class="select-none pr-3 text-zinc-500">.{{ hc.domain }}</span>
+            </div>
+            <button type="submit" class="btn-primary px-3 py-1.5 text-xs">Save URL</button>
+          </form>
+        </details>
+
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          {% if hc.is_linked_to_cloud() %}
+            <span class="badge-neutral">linked &middot; {{ hc.linked_account_email }}</span>
+            <button
+              type="button"
+              hx-post="/node/connect/unlink"
+              hx-target="#homebody_connect_card"
+              hx-swap="outerHTML"
+              hx-confirm="Unlink this server from {{ hc.linked_account_email }} on homebody.cloud? Your tunnel will stay running."
+              class="btn-ghost px-2 py-1 text-[11px]"
+            >
+              Unlink
+            </button>
+          {% else %}
+            <button
+              type="button"
+              hx-post="/node/connect/link"
+              hx-target="#homebody_connect_card"
+              hx-swap="outerHTML"
+              hx-disabled-elt="this"
+              class="btn-ghost px-2.5 py-1 text-[11px] text-emerald-300 hover:text-emerald-200"
+            >
+              Link to homebody.cloud &rarr;
+            </button>
+          {% endif %}
+        </div>
+      </div>
     {% endif %}
   {% else if connect_relay_enabled %}
     <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">

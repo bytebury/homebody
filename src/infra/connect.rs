@@ -202,6 +202,27 @@ pub struct PublishedConnectRoute {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimStartResponse {
+    pub claim_code: String,
+    pub claim_url: String,
+    pub expires_in: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SsoUserPayload {
+    pub email: String,
+    pub first_name: String,
+    pub last_name: Option<String>,
+    pub full_name: String,
+    pub image_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeStatusResponse {
+    pub linked_email: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectClientConfig {
     pub relay_url: String,
@@ -209,11 +230,15 @@ pub struct ConnectClientConfig {
     pub node_id: PrimaryKey,
     pub node_slug: String,
     pub dashboard_url: String,
+    pub linked_account_email: String,
     node_token: String,
     tunnel_token: String,
 }
 
 impl ConnectClientConfig {
+    pub fn is_linked_to_cloud(&self) -> bool {
+        !self.linked_account_email.trim().is_empty()
+    }
     /// Suggested single-level subdomain for a deployed service on `*.homebody.nexus`
     /// (keeps hostnames 1 level deep so Cloudflare Universal SSL is always $0).
     pub fn default_app_subdomain(&self, service_slug: &str) -> String {
@@ -1433,6 +1458,258 @@ pub async fn relay_list_user_nodes(
     Ok(rows.into_iter().map(|r| r.summary()).collect())
 }
 
+/// Starts an optional 10-minute claim so an already-connected home server can
+/// be linked to a `homebody.cloud` account for 1-click dashboard access & SSO.
+pub async fn relay_start_node_claim(
+    db: &PgPool,
+    node: &ConnectNodeRow,
+    relay_origin: &str,
+) -> Result<ClaimStartResponse> {
+    if !is_relay_enabled() {
+        return Err(AppError::NotFound(
+            "Homebody Connect relay is not enabled on this server.".to_string(),
+        ));
+    }
+
+    let _ =
+        sqlx::query!("DELETE FROM connect_node_claims WHERE expires_at < NOW() OR consumed = TRUE")
+            .execute(db)
+            .await;
+
+    let claim_code = generate_user_code();
+    let expires_at = Utc::now() + chrono::Duration::seconds(CHALLENGE_TTL_SECONDS);
+
+    sqlx::query!(
+        r#"
+        INSERT INTO connect_node_claims (claim_code, node_id, expires_at)
+        VALUES ($1, $2, $3)
+        "#,
+        claim_code,
+        node.id,
+        expires_at,
+    )
+    .execute(db)
+    .await?;
+
+    let origin = relay_origin.trim_end_matches('/');
+    Ok(ClaimStartResponse {
+        claim_url: format!("{origin}/connect/claim?code={claim_code}"),
+        claim_code,
+        expires_in: CHALLENGE_TTL_SECONDS,
+    })
+}
+
+pub async fn relay_lookup_node_claim(
+    db: &PgPool,
+    code: &str,
+) -> Result<Option<(ConnectNodeRow, DateTime<Utc>)>> {
+    let norm = normalize_user_code(code);
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    let claim = sqlx::query!(
+        r#"
+        SELECT node_id, expires_at
+        FROM connect_node_claims
+        WHERE claim_code = $1 AND consumed = FALSE AND expires_at > NOW()
+        "#,
+        norm
+    )
+    .fetch_optional(db)
+    .await?;
+
+    let Some(c) = claim else {
+        return Ok(None);
+    };
+    let node = relay_find_node_by_id(db, c.node_id).await?;
+    Ok(Some((node, c.expires_at)))
+}
+
+pub async fn relay_complete_node_claim(
+    db: &PgPool,
+    user: &User,
+    code: &str,
+) -> Result<ConnectNodeSummary> {
+    let norm = normalize_user_code(code);
+    let claim = sqlx::query!(
+        r#"
+        SELECT id, node_id
+        FROM connect_node_claims
+        WHERE claim_code = $1 AND consumed = FALSE AND expires_at > NOW()
+        "#,
+        norm
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| {
+        AppError::BadRequest(
+            "This link code is invalid or expired. Click Link to homebody.cloud again on your home server."
+                .to_string(),
+        )
+    })?;
+
+    let node = relay_find_node_by_id(db, claim.node_id).await?;
+    if node.user_id != Some(user.id) {
+        let existing_count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM connect_nodes WHERE user_id = $1",
+            user.id
+        )
+        .fetch_one(db)
+        .await?
+        .unwrap_or(0);
+        let quota = max_nodes_for_user(user);
+        if existing_count >= quota {
+            return Err(AppError::BadRequest(format!(
+                "You have reached your limit of {quota} linked home servers. Unlink or disconnect one first."
+            )));
+        }
+    }
+
+    let consumed = sqlx::query!(
+        "UPDATE connect_node_claims SET consumed = TRUE WHERE id = $1 AND consumed = FALSE",
+        claim.id
+    )
+    .execute(db)
+    .await?;
+    if consumed.rows_affected() == 0 {
+        return Err(AppError::BadRequest(
+            "This link code was already used.".into(),
+        ));
+    }
+
+    let updated = sqlx::query_as!(
+        ConnectNodeRow,
+        r#"
+        UPDATE connect_nodes
+        SET user_id = $1, updated_at = NOW(), last_seen_at = NOW()
+        WHERE id = $2
+        RETURNING
+            id, user_id, slug, name, tunnel_id, tunnel_name,
+            dashboard_hostname, routes_json, local_port, last_seen_at, created_at
+        "#,
+        user.id,
+        node.id,
+    )
+    .fetch_one(db)
+    .await?;
+
+    info!(
+        user_id = user.id,
+        node_id = updated.id,
+        hostname = %updated.dashboard_hostname,
+        "linked Homebody Connect node to homebody.cloud account"
+    );
+    Ok(updated.summary())
+}
+
+pub async fn relay_unlink_node(db: &PgPool, node: &ConnectNodeRow) -> Result<()> {
+    sqlx::query!(
+        "UPDATE connect_nodes SET user_id = NULL, updated_at = NOW() WHERE id = $1",
+        node.id
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn relay_node_linked_email(db: &PgPool, node: &ConnectNodeRow) -> Result<Option<String>> {
+    let Some(uid) = node.user_id else {
+        return Ok(None);
+    };
+    match User::find_by_id(db, uid).await {
+        Ok(u) => Ok(Some(u.email)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Mints a single-use 60-second federated SSO token allowing the owner of
+/// `node_id` on `homebody.cloud` to jump straight into their linked home server
+/// dashboard without needing Google OAuth or an email mailer at home.
+pub async fn relay_create_sso_handoff(
+    db: &PgPool,
+    user: &User,
+    node_id: PrimaryKey,
+) -> Result<String> {
+    let node = relay_find_node_by_id(db, node_id).await?;
+    if node.user_id != Some(user.id) {
+        return Err(AppError::Forbidden(
+            "Only the linked owner of this home server can open it via homebody.cloud.".into(),
+        ));
+    }
+
+    let _ =
+        sqlx::query!("DELETE FROM connect_sso_tokens WHERE expires_at < NOW() OR consumed = TRUE")
+            .execute(db)
+            .await;
+
+    let raw_token = random_token("hbsso_");
+    let token_hash = sha256_hex(&raw_token);
+    let expires_at = Utc::now() + chrono::Duration::seconds(60);
+
+    sqlx::query!(
+        r#"
+        INSERT INTO connect_sso_tokens (token_hash, node_id, user_id, expires_at)
+        VALUES ($1, $2, $3, $4)
+        "#,
+        token_hash,
+        node.id,
+        user.id,
+        expires_at,
+    )
+    .execute(db)
+    .await?;
+
+    Ok(format!(
+        "https://{}/auth/cloud-sso?token={}",
+        node.dashboard_hostname, raw_token
+    ))
+}
+
+/// Verifies and atomically consumes a single-use 60-second SSO token when
+/// called by the matching home server (`Bearer <node_token>`).
+pub async fn relay_verify_sso_token(
+    db: &PgPool,
+    node: &ConnectNodeRow,
+    raw_token: &str,
+) -> Result<SsoUserPayload> {
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest("Missing SSO token.".into()));
+    }
+    let hash = sha256_hex(trimmed);
+    let row = sqlx::query!(
+        r#"
+        UPDATE connect_sso_tokens
+        SET consumed = TRUE
+        WHERE token_hash = $1
+          AND node_id = $2
+          AND consumed = FALSE
+          AND expires_at > NOW()
+        RETURNING user_id
+        "#,
+        hash,
+        node.id,
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or(AppError::Unauthorized)?;
+
+    if node.user_id != Some(row.user_id) {
+        return Err(AppError::Forbidden(
+            "This home server is no longer linked to that homebody.cloud account.".into(),
+        ));
+    }
+
+    let user = User::find_by_id(db, row.user_id).await?;
+    Ok(SsoUserPayload {
+        email: user.email,
+        first_name: user.first_name,
+        last_name: user.last_name,
+        full_name: user.full_name,
+        image_url: user.image_url,
+    })
+}
+
 pub async fn relay_upsert_node_route(
     db: &PgPool,
     node: &ConnectNodeRow,
@@ -1632,7 +1909,7 @@ pub async fn load_client(db: &PgPool) -> Result<Option<ConnectClientConfig>> {
     let row = sqlx::query!(
         r#"
         SELECT relay_url, domain, node_id, node_slug, dashboard_url,
-               node_token_encrypted, tunnel_token_encrypted
+               linked_account_email, node_token_encrypted, tunnel_token_encrypted
         FROM homebody_connect_client
         WHERE id = 1
         "#
@@ -1651,6 +1928,7 @@ pub async fn load_client(db: &PgPool) -> Result<Option<ConnectClientConfig>> {
         node_id: r.node_id,
         node_slug: r.node_slug,
         dashboard_url: r.dashboard_url,
+        linked_account_email: r.linked_account_email,
         node_token,
         tunnel_token,
     }))
@@ -1810,6 +2088,7 @@ pub async fn instant_client_connect(
             node_id: reg.node_id,
             node_slug: reg.node_slug,
             dashboard_url: reg.dashboard_url,
+            linked_account_email: String::new(),
             node_token: reg.node_token,
             tunnel_token: reg.tunnel_token,
         },
@@ -1999,6 +2278,7 @@ pub async fn poll_client_connect(db: &PgPool) -> Result<ClientPollOutcome> {
                     node_id,
                     node_slug,
                     dashboard_url,
+                    linked_account_email: String::new(),
                     node_token,
                     tunnel_token,
                 },
@@ -2156,6 +2436,125 @@ pub async fn rename_client_subdomain(
     Ok(config)
 }
 
+pub async fn start_client_link(db: &PgPool) -> Result<ClaimStartResponse> {
+    let config = load_client(db)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Connect Home Server first.".into()))?;
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{}/api/connect/node/claim/start", config.relay_url))
+        .bearer_auth(&config.node_token)
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Homebody Connect request failed: {e}")))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Could not start homebody.cloud link",
+        ));
+    }
+    serde_json::from_str(&text)
+        .map_err(|e| AppError::BadRequest(format!("Invalid relay response: {e}")))
+}
+
+pub async fn sync_client_link_status(db: &PgPool) -> Result<Option<String>> {
+    let Some(config) = load_client(db).await? else {
+        return Ok(None);
+    };
+    let client = http_client()?;
+    let resp = client
+        .get(format!("{}/api/connect/node/status", config.relay_url))
+        .bearer_auth(&config.node_token)
+        .send()
+        .await;
+    let Ok(resp) = resp else {
+        return Ok(if config.linked_account_email.is_empty() {
+            None
+        } else {
+            Some(config.linked_account_email)
+        });
+    };
+    if !resp.status().is_success() {
+        return Ok(if config.linked_account_email.is_empty() {
+            None
+        } else {
+            Some(config.linked_account_email)
+        });
+    }
+    if let Ok(parsed) = resp.json::<NodeStatusResponse>().await {
+        let email = parsed.linked_email.unwrap_or_default();
+        if email != config.linked_account_email {
+            let _ = sqlx::query!(
+                "UPDATE homebody_connect_client SET linked_account_email = $1, updated_at = NOW() WHERE id = 1",
+                email
+            )
+            .execute(db)
+            .await;
+        }
+        return Ok(if email.is_empty() { None } else { Some(email) });
+    }
+    Ok(None)
+}
+
+pub async fn unlink_client_account(db: &PgPool) -> Result<()> {
+    let Some(config) = load_client(db).await? else {
+        return Ok(());
+    };
+    let client = http_client()?;
+    let _ = client
+        .post(format!("{}/api/connect/node/unlink", config.relay_url))
+        .bearer_auth(&config.node_token)
+        .send()
+        .await;
+    sqlx::query!(
+        "UPDATE homebody_connect_client SET linked_account_email = '', updated_at = NOW() WHERE id = 1"
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn verify_client_sso_token(db: &PgPool, raw_token: &str) -> Result<SsoUserPayload> {
+    let config = load_client(db).await?.ok_or_else(|| {
+        AppError::BadRequest("This home server is not connected to Homebody Connect.".into())
+    })?;
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{}/api/connect/sso/verify", config.relay_url))
+        .bearer_auth(&config.node_token)
+        .json(&json!({ "token": raw_token }))
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::BadRequest(format!("Could not verify homebody.cloud sign-in: {e}"))
+        })?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Sign-in link expired or invalid. Try opening your server again from homebody.cloud.",
+        ));
+    }
+    let payload: SsoUserPayload = serde_json::from_str(&text)
+        .map_err(|e| AppError::BadRequest(format!("Invalid SSO verification response: {e}")))?;
+
+    let _ = sqlx::query!(
+        "UPDATE homebody_connect_client SET linked_account_email = $1, updated_at = NOW() WHERE id = 1",
+        payload.email
+    )
+    .execute(db)
+    .await;
+
+    Ok(payload)
+}
+
 pub async fn remove_app_route(db: &PgPool, hostname: &str) -> Result<()> {
     let Some(config) = load_client(db).await? else {
         return Ok(());
@@ -2241,6 +2640,7 @@ mod tests {
             node_id: 1,
             node_slug: "marcello".to_string(),
             dashboard_url: "https://marcello.homebody.nexus".to_string(),
+            linked_account_email: String::new(),
             node_token: String::new(),
             tunnel_token: String::new(),
         };

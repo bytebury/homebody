@@ -38,9 +38,16 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/routes/sync", post(api_sync_route))
         .route("/api/connect/node/routes", delete(api_remove_route))
         .route("/api/connect/node/subdomain", put(api_rename_node))
+        .route("/api/connect/node/claim/start", post(api_start_claim))
+        .route("/api/connect/node/status", get(api_node_status))
+        .route("/api/connect/node/unlink", post(api_unlink_node))
+        .route("/api/connect/sso/verify", post(api_verify_sso))
         .route("/api/connect/node", delete(api_disconnect_node))
         .route("/connect", get(connect_dashboard))
         .route("/connect/approve", get(approve_page).post(approve_submit))
+        .route("/connect/claim", get(claim_page).post(claim_submit))
+        .route("/connect/nodes/{id}/open", get(open_node_sso))
+        .route("/connect/nodes/{id}/unlink", post(unlink_node_from_web))
         .route(
             "/connect/nodes/{id}/disconnect",
             post(disconnect_node_from_web),
@@ -249,6 +256,80 @@ async fn api_rename_node(
     }
 }
 
+async fn api_start_claim(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    let relay_origin = origin::resolve(Some(&headers));
+    match connect::relay_start_node_claim(state.db.as_ref(), &node, &relay_origin).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+async fn api_node_status(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_node_linked_email(state.db.as_ref(), &node).await {
+        Ok(linked_email) => (
+            StatusCode::OK,
+            Json(connect::NodeStatusResponse { linked_email }),
+        )
+            .into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+async fn api_unlink_node(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_unlink_node(state.db.as_ref(), &node).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "unlinked": true }))).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct VerifySsoRequest {
+    token: String,
+}
+
+async fn api_verify_sso(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(payload): Json<VerifySsoRequest>,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_verify_sso_token(state.db.as_ref(), &node, &payload.token).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
 async fn api_disconnect_node(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     let token = match extract_bearer(&headers) {
         Ok(t) => t,
@@ -430,6 +511,120 @@ async fn approve_submit(
             })
         }
     }
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "connect/claim.html")]
+struct ConnectClaimTemplate {
+    shared: SharedContext,
+    relay_enabled: bool,
+    code_input: String,
+    node_name: Option<String>,
+    dashboard_hostname: Option<String>,
+    claimed_node: Option<ConnectNodeSummary>,
+    error: Option<String>,
+}
+
+async fn claim_page(
+    MaybeCurrentUser(user): MaybeCurrentUser,
+    State(state): State<SharedState>,
+    Query(query): Query<ApproveQuery>,
+) -> Result<impl IntoResponse> {
+    let relay_enabled = connect::is_relay_enabled();
+    let code_input = connect::normalize_user_code(&query.code);
+    let lookup = if relay_enabled && !code_input.is_empty() {
+        connect::relay_lookup_node_claim(state.db.as_ref(), &code_input).await?
+    } else {
+        None
+    };
+    let (node_name, dashboard_hostname) = match lookup {
+        Some((node, _)) => (Some(node.name), Some(node.dashboard_hostname)),
+        None => (None, None),
+    };
+
+    Ok(ConnectClaimTemplate {
+        shared: SharedContext::new(&state)
+            .await
+            .with_user(user)
+            .with_canonical_path("/connect/claim")
+            .with_meta(PageMeta::private("Link Home Server")),
+        relay_enabled,
+        code_input,
+        node_name,
+        dashboard_hostname,
+        claimed_node: None,
+        error: None,
+    })
+}
+
+#[derive(Deserialize)]
+struct ClaimSubmitForm {
+    code: String,
+}
+
+async fn claim_submit(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    axum::Form(form): axum::Form<ClaimSubmitForm>,
+) -> Result<impl IntoResponse> {
+    let code_input = connect::normalize_user_code(&form.code);
+    match connect::relay_complete_node_claim(state.db.as_ref(), &user, &code_input).await {
+        Ok(node) => Ok(ConnectClaimTemplate {
+            shared: SharedContext::new(&state)
+                .await
+                .with_user(Some(user))
+                .with_canonical_path("/connect/claim")
+                .with_meta(PageMeta::private("Home Server Linked")),
+            relay_enabled: true,
+            code_input,
+            node_name: Some(node.name.clone()),
+            dashboard_hostname: Some(node.dashboard_hostname.clone()),
+            claimed_node: Some(node),
+            error: None,
+        }),
+        Err(err) => Ok(ConnectClaimTemplate {
+            shared: SharedContext::new(&state)
+                .await
+                .with_user(Some(user))
+                .with_canonical_path("/connect/claim")
+                .with_meta(PageMeta::private("Link Home Server")),
+            relay_enabled: true,
+            code_input,
+            node_name: None,
+            dashboard_hostname: None,
+            claimed_node: None,
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+async fn open_node_sso(
+    MaybeCurrentUser(user): MaybeCurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let Some(user) = user else {
+        return Ok(redirect!("/sign-in", &headers));
+    };
+    let url = connect::relay_create_sso_handoff(state.db.as_ref(), &user, id).await?;
+    Ok(axum::response::Redirect::temporary(&url).into_response())
+}
+
+async fn unlink_node_from_web(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let node = connect::relay_find_node_by_id(state.db.as_ref(), id).await?;
+    if node.user_id != Some(user.id) && !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "You do not have permission to unlink this node.".into(),
+        ));
+    }
+    connect::relay_unlink_node(state.db.as_ref(), &node).await?;
+    Ok(refresh!(&headers))
 }
 
 async fn disconnect_node_from_web(

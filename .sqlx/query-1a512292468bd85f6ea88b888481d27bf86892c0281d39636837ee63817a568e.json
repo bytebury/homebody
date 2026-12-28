@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE homebody_connect_client SET linked_account_email = '', updated_at = NOW() WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "1a512292468bd85f6ea88b888481d27bf86892c0281d39636837ee63817a568e"
+}

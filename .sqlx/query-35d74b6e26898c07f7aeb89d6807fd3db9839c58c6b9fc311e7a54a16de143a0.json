@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE connect_node_claims SET consumed = TRUE WHERE id = $1 AND consumed = FALSE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "35d74b6e26898c07f7aeb89d6807fd3db9839c58c6b9fc311e7a54a16de143a0"
+}

@@ -1,0 +1,84 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/logos.html" as logos %}
+
+{% block content %}
+<div class="mx-auto max-w-lg space-y-6 py-4">
+  <section class="card space-y-5 p-6">
+    <div class="flex items-center gap-3">
+      <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-emerald-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+        {% call logos::connect_logo("h-7 w-7") %}{% endcall %}
+      </div>
+      <div>
+        <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Homebody Cloud</div>
+        <h1 class="text-lg font-semibold text-zinc-100">Link Home Server to Account</h1>
+      </div>
+    </div>
+
+    {% if let Some(err) = error %}
+      <div class="border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200" role="alert">
+        {{ err }}
+      </div>
+    {% endif %}
+
+    {% if let Some(node) = claimed_node %}
+      <div class="space-y-4">
+        <div class="border border-emerald-500/30 bg-emerald-500/10 p-4 space-y-1.5">
+          <div class="flex items-center gap-2">
+            <span class="led led-running" aria-hidden="true"></span>
+            <span class="text-sm font-semibold text-emerald-200">{{ node.name }} is now linked!</span>
+          </div>
+          <p class="font-mono text-xs text-emerald-300">{{ node.dashboard_url }}</p>
+          <p class="text-xs text-zinc-300">
+            You can now open this home server in one click from <code class="text-zinc-100">homebody.cloud</code> on your phone or any browser &mdash; already signed in as admin.
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <a href="/connect/nodes/{{ node.id }}/open" class="btn-mint">Open Dashboard &nearr;</a>
+          <a href="/connect" class="btn-secondary">View My Home Servers</a>
+        </div>
+      </div>
+    {% else %}
+      {% match shared.user %}
+        {% when Some with (user) %}
+          {% if let Some(hostname) = dashboard_hostname %}
+            <div class="terminal-box space-y-1.5 p-4 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-zinc-500">server:</span>
+                <span class="text-zinc-100">{% if let Some(n) = node_name %}{{ n }}{% else %}Home Server{% endif %}</span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-zinc-500">url:</span>
+                <span class="text-emerald-400">https://{{ hostname }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-zinc-500">account:</span>
+                <span class="text-zinc-200">{{ user.email }}</span>
+              </div>
+            </div>
+
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Linking lets you open <code class="text-zinc-200">https://{{ hostname }}</code> directly from your <code class="text-zinc-200">homebody.cloud</code> account on any phone or computer with 1-click sign-in. You can unlink anytime.
+            </p>
+
+            <form hx-post="/connect/claim" hx-target="#main" hx-select="#main" hx-swap="outerHTML" hx-disabled-elt="find button" class="flex items-center justify-end gap-2">
+              <input type="hidden" name="code" value="{{ code_input }}" />
+              <a href="/connect" class="btn-ghost">Cancel</a>
+              <button type="submit" class="btn-primary">Link Home Server</button>
+            </form>
+          {% else %}
+            <p class="text-xs leading-relaxed text-zinc-400">
+              This link code is missing or expired. Open <code class="text-zinc-200">/node</code> on your home server and click <strong>Link to homebody.cloud</strong> to generate a fresh link.
+            </p>
+            <a href="/connect" class="btn-secondary">Back to Self-Host Hub</a>
+          {% endif %}
+        {% when None %}
+          <p class="text-xs leading-relaxed text-zinc-400">
+            Sign in to your <code class="text-zinc-200">homebody.cloud</code> account to link this home server for 1-click phone and remote access.
+          </p>
+          <a href="/sign-in" class="btn-primary w-full justify-center">Sign in to homebody.cloud</a>
+      {% endmatch %}
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

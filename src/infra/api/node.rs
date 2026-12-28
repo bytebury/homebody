@@ -27,6 +27,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/node/connect/poll", get(poll_node_connect))
         .route("/node/connect/cancel", post(cancel_node_connect))
         .route("/node/connect/rename", post(rename_node_connect))
+        .route("/node/connect/link", post(link_node_to_cloud))
+        .route("/node/connect/unlink", post(unlink_node_from_cloud))
         .route("/node/connect/restart", post(restart_node_connect))
         .route("/node/connect/disconnect", post(disconnect_node_connect))
         .route("/node/cloudflare/connect", post(connect_node_cloudflare))
@@ -98,10 +100,13 @@ async fn node_page(
                 .await
                 .ok()
                 .flatten(),
-            connect::load_client(state.db.as_ref())
-                .await
-                .ok()
-                .flatten(),
+            {
+                let _ = connect::sync_client_link_status(state.db.as_ref()).await;
+                connect::load_client(state.db.as_ref())
+                    .await
+                    .ok()
+                    .flatten()
+            },
             connect::load_pending(state.db.as_ref())
                 .await
                 .ok()
@@ -248,6 +253,40 @@ async fn rename_node_connect(
     }
     let err = match connect::rename_client_subdomain(state.db.as_ref(), &form.subdomain).await {
         Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    Ok(build_connect_card(&state, true, err).await)
+}
+
+async fn link_node_to_cloud(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to link this home server.".into(),
+        ));
+    }
+    match connect::start_client_link(state.db.as_ref()).await {
+        Ok(claim) => Ok(redirect!(&claim.claim_url, &headers)),
+        Err(e) => Ok(build_connect_card(&state, true, Some(e.to_string()))
+            .await
+            .into_response()),
+    }
+}
+
+async fn unlink_node_from_cloud(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to unlink this home server.".into(),
+        ));
+    }
+    let err = match connect::unlink_client_account(state.db.as_ref()).await {
+        Ok(()) => None,
         Err(e) => Some(e.to_string()),
     };
     Ok(build_connect_card(&state, true, err).await)

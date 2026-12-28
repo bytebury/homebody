@@ -9,7 +9,9 @@ use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::real_ip::RealIp;
 use crate::infra::auth::google;
 use crate::infra::auth::jwt::{Jwt, SESSION_DAYS, UserClaims};
+use crate::infra::auth::local_auth;
 use crate::infra::auth::oauth_state::{OAuthState, is_allowed_target};
+use crate::infra::connect;
 use crate::infra::origin;
 use crate::infra::rate_limit;
 use crate::infra::seo::PageMeta;
@@ -49,10 +51,31 @@ struct SignInTemplate {
     ttl_minutes: i64,
     /// Shows the quick local dev sign-in panel on localhost in debug builds.
     show_dev_sign_in: bool,
+    /// Shows 1-click "Sign in with homebody.cloud" on linked self-hosted nodes.
+    show_cloud_sso: bool,
+    /// Shows local Argon2id password sign-in when configured on a self-hosted node.
+    show_password_sign_in: bool,
 }
 
 impl SignInTemplate {
     async fn new(state: &SharedState, show_dev_sign_in: bool) -> Self {
+        let is_cloud = connect::is_relay_enabled();
+        let show_cloud_sso = if is_cloud {
+            false
+        } else {
+            connect::load_client(state.db.as_ref())
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.is_linked_to_cloud())
+        };
+        let show_password_sign_in = if is_cloud {
+            false
+        } else {
+            local_auth::any_local_password_configured(state.db.as_ref())
+                .await
+                .unwrap_or(false)
+        };
         Self {
             shared: SharedContext::new(state)
                 .await
@@ -65,6 +88,8 @@ impl SignInTemplate {
             resent: false,
             ttl_minutes: one_time_passcode::TTL_MINUTES,
             show_dev_sign_in,
+            show_cloud_sso,
+            show_password_sign_in,
         }
     }
 }
@@ -151,6 +176,7 @@ pub fn routes() -> Router<SharedState> {
     let mut limited = Router::new()
         .route("/sign-in/code", post(send_sign_in_code))
         .route("/sign-in/code/verify", post(verify_sign_in_code))
+        .route("/sign-in/password", post(sign_in_with_password))
         .route("/sign-up", post(sign_up_with_email));
     if !auth_test::is_enabled() {
         limited = limited.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
@@ -161,6 +187,9 @@ pub fn routes() -> Router<SharedState> {
         .route("/sign-up", get(sign_up_page))
         .route("/auth/google", get(sign_in_with_google))
         .route("/auth/google/callback", get(sign_in_with_google_callback))
+        .route("/auth/cloud-sso/start", get(start_cloud_sso))
+        .route("/auth/cloud-sso", get(complete_cloud_sso))
+        .route("/auth/pair", get(complete_device_pair))
         .route("/auth", delete(sign_out));
 
     #[cfg(debug_assertions)]
@@ -200,6 +229,162 @@ async fn sign_in_page(
     }
     let show_dev = is_local_dev_sign_in_allowed(&headers, peer);
     SignInTemplate::new(&state, show_dev).await.into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PasswordSignInForm {
+    email: String,
+    password: String,
+}
+
+async fn sign_in_with_password(
+    State(state): State<SharedState>,
+    RealIp(ip): RealIp,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Form(form): Form<PasswordSignInForm>,
+) -> Result<impl IntoResponse> {
+    use crate::domain::sign_in::SignIn;
+
+    if connect::is_relay_enabled() {
+        return Err(AppError::Forbidden(
+            "Local password sign-in is only enabled on self-hosted Homebody servers.".into(),
+        ));
+    }
+
+    let db = state.db.as_ref();
+    let user = match local_auth::authenticate_password(db, &form.email, &form.password).await {
+        Ok(u) => u,
+        Err(err) => {
+            let mut tpl = SignInTemplate::new(&state, false).await;
+            tpl.email = form.email;
+            tpl.error_message = Some(err.to_string());
+            return Ok(tpl.into_response());
+        }
+    };
+
+    let sign_in = CreateUser::from_existing(&user, ip);
+    let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
+    SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
+    let dest = if user.is_admin() { "/projects" } else { "/" };
+    Ok((cookies.add(auth_cookie(&user)?), redirect!(dest, &headers)).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenQuery {
+    #[serde(default)]
+    token: String,
+}
+
+/// Starts 1-click federated SSO from a linked self-hosted home server by
+/// bouncing through `homebody.cloud/connect/nodes/{id}/open`.
+async fn start_cloud_sso(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let Some(cfg) = connect::load_client(state.db.as_ref()).await? else {
+        return Ok(redirect!("/sign-in", &headers));
+    };
+    let url = format!("{}/connect/nodes/{}/open", cfg.relay_url, cfg.node_id);
+    Ok(axum::response::Redirect::temporary(&url).into_response())
+}
+
+/// Completes 1-click federated SSO from `homebody.cloud` by verifying the
+/// single-use 60-second handoff token with `homebody.cloud` using this node's
+/// bearer token, then signing the verified owner in locally as Admin.
+async fn complete_cloud_sso(
+    State(state): State<SharedState>,
+    RealIp(ip): RealIp,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Query(query): Query<TokenQuery>,
+) -> Result<impl IntoResponse> {
+    use crate::domain::avatar;
+    use crate::domain::sign_in::SignIn;
+    use crate::domain::user::{AuthProvider, Role};
+
+    if connect::is_relay_enabled() {
+        return Err(AppError::NotFound("Not found.".into()));
+    }
+
+    let payload = connect::verify_client_sso_token(state.db.as_ref(), &query.token).await?;
+    let db = state.db.as_ref();
+    let email = Email::parse(&payload.email)?;
+
+    let user = match User::find_by_email(db, email.as_str()).await {
+        Ok(u) => {
+            if !u.verified {
+                User::mark_verified(db, u.id).await?;
+            }
+            u
+        }
+        Err(AppError::NotFound(_)) => {
+            let image_url = if payload.image_url.trim().is_empty() {
+                avatar::random()
+            } else {
+                payload.image_url.clone()
+            };
+            User::create(
+                db,
+                &CreateUser {
+                    country_id: None,
+                    region_id: None,
+                    city_id: None,
+                    email: email.to_string(),
+                    first_name: payload.first_name.clone(),
+                    last_name: payload.last_name.clone(),
+                    full_name: payload.full_name.clone(),
+                    image_url,
+                    role: Role::Admin,
+                    verified: true,
+                    auth_provider: AuthProvider::Email,
+                    locked: false,
+                    last_known_ip: ip.clone(),
+                },
+            )
+            .await?
+        }
+        Err(err) => return Err(err),
+    };
+
+    // The verified linked owner of this home server gets local admin access.
+    if !user.is_admin() {
+        User::set_role(db, user.id, &Role::Admin).await?;
+    }
+    let sign_in = CreateUser::from_existing(&user, ip);
+    let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
+    SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
+    info!(user_id = user.id, "signed in via homebody.cloud SSO");
+
+    Ok((
+        cookies.add(auth_cookie(&user)?),
+        redirect!("/projects", &headers),
+    ))
+}
+
+/// Completes 1-click QR phone pairing (single-use 5-minute cryptographic token).
+async fn complete_device_pair(
+    State(state): State<SharedState>,
+    RealIp(ip): RealIp,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Query(query): Query<TokenQuery>,
+) -> Result<impl IntoResponse> {
+    use crate::domain::sign_in::SignIn;
+
+    let db = state.db.as_ref();
+    let user = local_auth::consume_pair_token(db, &query.token).await?;
+    let sign_in = CreateUser::from_existing(&user, ip);
+    let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
+    SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
+    info!(user_id = user.id, "signed in via QR phone pairing");
+
+    let dest = if user.is_admin() && !connect::is_relay_enabled() {
+        "/projects"
+    } else {
+        "/"
+    };
+    Ok((cookies.add(auth_cookie(&user)?), redirect!(dest, &headers)))
 }
 
 async fn sign_up_page(
