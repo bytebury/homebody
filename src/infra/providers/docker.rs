@@ -69,98 +69,120 @@ impl DockerDriver {
         };
         validate_git_source(repo, branch)?;
 
-        let safe_repo = scrub_git_url(repo);
-        logs.push_str(&format!(
-            "[git] cloning {safe_repo} (branch '{branch}')...\n"
-        ));
-
         let build_dir = TempBuildDir::create(&Self::container_name(spec))
             .map_err(|e| format!("Failed to create temporary build directory: {e}"))?;
 
-        let mut git_cmd = Command::new("git");
-        git_cmd.env("GIT_TERMINAL_PROMPT", "0");
-
-        // Auto-authenticate private GitHub HTTPS repos using service GITHUB_TOKEN or host `gh` CLI.
-        if repo.starts_with("https://github.com/")
-            && !repo.contains('@')
-            && let Some(token) = resolve_github_token(&spec.env_vars).await
-        {
-            use base64::Engine;
-            let basic =
-                base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
-            git_cmd.arg("-c").arg(format!(
-                "http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"
-            ));
-            logs.push_str("[git] using authenticated GitHub credentials\n");
-        }
-
-        let clone_fut = git_cmd
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "--branch",
-                branch,
-                "--single-branch",
-                "--",
-                repo,
-            ])
-            .arg(build_dir.path())
-            .output();
-
-        let clone_out = match tokio::time::timeout(GIT_CLONE_TIMEOUT, clone_fut).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(err)) => {
-                logs.push_str(&format!("[git] failed to invoke git CLI: {err}\n"));
-                return Err("Git CLI unavailable on host".to_string());
-            }
-            Err(_) => {
-                logs.push_str("[git] clone timed out after 90s\n");
-                return Err("Git clone timed out".to_string());
-            }
-        };
-
-        if !clone_out.status.success() {
-            let stderr = scrub_git_output(&String::from_utf8_lossy(&clone_out.stderr));
-            logs.push_str(&format!("[git] clone failed:\n{}\n", stderr.trim()));
-            let lower = stderr.to_ascii_lowercase();
-            if lower.contains("could not read username")
-                || lower.contains("authentication failed")
-                || lower.contains("repository not found")
+        let is_local_dir = repo.starts_with('/') && Path::new(repo).is_dir();
+        let (context_dir, short_sha) = if is_local_dir {
+            let local_path = PathBuf::from(repo);
+            logs.push_str(&format!("[local] building directly from {repo}\n"));
+            let sha = match Command::new("git")
+                .args(["rev-parse", "--short", "HEAD"])
+                .current_dir(&local_path)
+                .output()
+                .await
             {
-                logs.push_str("[git] tip: for private repos, include a read-only personal access token in the HTTPS URL (https://<token>@github.com/org/repo) or make the repo public.\n");
-                return Err(
-                    "Git clone failed (check repo URL, branch, or access token)".to_string()
-                );
-            }
-            return Err("Git clone failed".to_string());
-        }
-
-        let short_sha = match Command::new("git")
-            .args(["rev-parse", "--short", "HEAD"])
-            .current_dir(build_dir.path())
-            .output()
-            .await
-        {
-            Ok(out) if out.status.success() => {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if s.is_empty() {
-                    "latest".to_string()
-                } else {
-                    s
+                Ok(out) if out.status.success() => {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if s.is_empty() { "local".to_string() } else { s }
                 }
+                _ => "local".to_string(),
+            };
+            (local_path, sha)
+        } else {
+            let safe_repo = scrub_git_url(repo);
+            logs.push_str(&format!(
+                "[git] cloning {safe_repo} (branch '{branch}')...\n"
+            ));
+
+            let mut git_cmd = Command::new("git");
+            git_cmd.env("GIT_TERMINAL_PROMPT", "0");
+
+            // Auto-authenticate private GitHub HTTPS repos using service GITHUB_TOKEN or host `gh` CLI.
+            if repo.starts_with("https://github.com/")
+                && !repo.contains('@')
+                && let Some(token) = resolve_github_token(&spec.env_vars).await
+            {
+                use base64::Engine;
+                let basic = base64::engine::general_purpose::STANDARD
+                    .encode(format!("x-access-token:{token}"));
+                git_cmd.arg("-c").arg(format!(
+                    "http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"
+                ));
+                logs.push_str("[git] using authenticated GitHub credentials\n");
             }
-            _ => "latest".to_string(),
+
+            let clone_fut = git_cmd
+                .args([
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--branch",
+                    branch,
+                    "--single-branch",
+                    "--",
+                    repo,
+                ])
+                .arg(build_dir.path())
+                .output();
+
+            let clone_out = match tokio::time::timeout(GIT_CLONE_TIMEOUT, clone_fut).await {
+                Ok(Ok(out)) => out,
+                Ok(Err(err)) => {
+                    logs.push_str(&format!("[git] failed to invoke git CLI: {err}\n"));
+                    return Err("Git CLI unavailable on host".to_string());
+                }
+                Err(_) => {
+                    logs.push_str("[git] clone timed out after 90s\n");
+                    return Err("Git clone timed out".to_string());
+                }
+            };
+
+            if !clone_out.status.success() {
+                let stderr = scrub_git_output(&String::from_utf8_lossy(&clone_out.stderr));
+                logs.push_str(&format!("[git] clone failed:\n{}\n", stderr.trim()));
+                let lower = stderr.to_ascii_lowercase();
+                if lower.contains("could not read username")
+                    || lower.contains("authentication failed")
+                    || lower.contains("repository not found")
+                {
+                    logs.push_str("[git] tip: for private repos, include a read-only personal access token in the HTTPS URL (https://<token>@github.com/org/repo) or make the repo public.\n");
+                    return Err(
+                        "Git clone failed (check repo URL, branch, or access token)".to_string()
+                    );
+                }
+                return Err("Git clone failed".to_string());
+            }
+
+            let sha = match Command::new("git")
+                .args(["rev-parse", "--short", "HEAD"])
+                .current_dir(build_dir.path())
+                .output()
+                .await
+            {
+                Ok(out) if out.status.success() => {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if s.is_empty() {
+                        "latest".to_string()
+                    } else {
+                        s
+                    }
+                }
+                _ => "latest".to_string(),
+            };
+            logs.push_str(&format!("[git] checked out commit {sha}\n"));
+            (build_dir.path().to_path_buf(), sha)
         };
-        logs.push_str(&format!("[git] checked out commit {short_sha}\n"));
 
         let image_tag = format!(
             "hb-build/{}-{}-{}:{}",
             spec.project_slug, spec.environment_slug, spec.service_slug, short_sha
         );
 
+        // Write any generated Dockerfile into `build_dir` so local project directories stay clean.
         let dockerfile_path =
-            match detect_or_generate_dockerfile(build_dir.path(), spec.internal_port) {
+            match detect_or_generate_dockerfile(&context_dir, build_dir.path(), spec.internal_port)
+            {
                 Ok((path, strategy)) => {
                     logs.push_str(&format!("[build] {strategy}\n"));
                     path
@@ -179,7 +201,7 @@ impl DockerDriver {
             .arg(&image_tag)
             .arg("-f")
             .arg(&dockerfile_path)
-            .arg(build_dir.path());
+            .arg(&context_dir);
 
         let build_out = match tokio::time::timeout(DOCKER_BUILD_TIMEOUT, build_cmd.output()).await {
             Ok(Ok(out)) => out,
@@ -458,11 +480,10 @@ fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), Stri
     }
     let is_remote =
         repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@");
-    let is_local_git_dir =
-        repo.starts_with('/') && !repo.contains("..") && Path::new(repo).join(".git").exists();
-    if !is_remote && !is_local_git_dir {
+    let is_local_dir = repo.starts_with('/') && !repo.contains("..") && Path::new(repo).is_dir();
+    if !is_remote && !is_local_dir {
         return Err(
-            "Git source must be an https://, http://, or git@ URL—or an existing local Git directory (e.g. /home/user/my-app)."
+            "Source must be an https://, http://, or git@ URL—or an existing local folder path (e.g. /home/user/my-app)."
                 .to_string(),
         );
     }
@@ -551,6 +572,7 @@ fn tail_lines(text: &str, max_lines: usize) -> String {
 /// Dockerfile for Rust, Node.js, Go, Python, or Static sites.
 fn detect_or_generate_dockerfile(
     repo_dir: &Path,
+    scratch_dir: &Path,
     port: i32,
 ) -> std::result::Result<(PathBuf, String), String> {
     for candidate in ["Dockerfile", "dockerfile", "Containerfile"] {
@@ -560,7 +582,7 @@ fn detect_or_generate_dockerfile(
         }
     }
 
-    let generated_path = repo_dir.join(".homebody.Dockerfile");
+    let generated_path = scratch_dir.join(".homebody.Dockerfile");
     let (label, contents) = if repo_dir.join("Cargo.toml").is_file() {
         (
             "auto-detected Rust (Cargo.toml) — generated multi-stage Dockerfile",
@@ -684,16 +706,20 @@ mod tests {
     #[test]
     fn detects_existing_dockerfile_or_generates_smart_default() {
         let dir = TempBuildDir::create("test-detect").unwrap();
-        assert!(detect_or_generate_dockerfile(dir.path(), 8080).is_err());
+        let scratch = TempBuildDir::create("test-scratch").unwrap();
+        assert!(detect_or_generate_dockerfile(dir.path(), scratch.path(), 8080).is_err());
 
         std::fs::write(dir.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
-        let (path, strategy) = detect_or_generate_dockerfile(dir.path(), 3000).unwrap();
+        let (path, strategy) =
+            detect_or_generate_dockerfile(dir.path(), scratch.path(), 3000).unwrap();
         assert!(strategy.contains("Node.js"));
+        assert!(path.starts_with(scratch.path()));
         let df = std::fs::read_to_string(&path).unwrap();
         assert!(df.contains("EXPOSE 3000"));
 
         std::fs::write(dir.path().join("Dockerfile"), "FROM alpine:latest\n").unwrap();
-        let (path2, strategy2) = detect_or_generate_dockerfile(dir.path(), 3000).unwrap();
+        let (path2, strategy2) =
+            detect_or_generate_dockerfile(dir.path(), scratch.path(), 3000).unwrap();
         assert_eq!(path2.file_name().unwrap(), "Dockerfile");
         assert!(strategy2.contains("Dockerfile"));
     }
