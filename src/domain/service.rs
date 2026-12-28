@@ -238,6 +238,11 @@ impl Service {
         self.is_telemetry_plugin() || self.is_builds_plugin() || self.is_backups_plugin()
     }
 
+    pub fn is_database_service(&self) -> bool {
+        !self.is_native_builtin_plugin()
+            && crate::infra::db_viewer::DatabaseKind::detect(self).is_some()
+    }
+
     /// Returns the list of sibling service IDs explicitly attached to this
     /// Telemetry, Homebody Builds, or Homebody Backups plugin service.
     pub fn telemetry_attached_ids(&self) -> Vec<PrimaryKey> {

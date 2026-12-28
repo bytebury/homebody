@@ -1059,6 +1059,9 @@
         overflow-y: auto;
         overscroll-behavior: contain;
     }
+    .modal.wrapper > .content:has([data-wide-modal]) {
+        @apply max-w-4xl;
+    }
 
     /* Numbered, readable terminal log viewer */
     .log-viewer {

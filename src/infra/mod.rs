@@ -11,6 +11,7 @@ pub mod cloudflare;
 pub mod connect;
 pub mod csrf;
 pub mod db;
+pub mod db_viewer;
 pub mod email;
 pub mod encryption;
 pub mod geolocation;

@@ -1,0 +1,268 @@
+<div id="service-database-panel" class="space-y-3" data-plugin-filter-root>
+  {# Top Toolbar (Railway-style: Tables + Search + Connect + Refresh + New Table) #}
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+      {% if db.selected_table.is_some() || db.result.is_some() %}
+        <button
+          type="button"
+          hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database"
+          hx-target="#service-database-panel"
+          hx-swap="outerHTML"
+          class="btn-ghost border border-zinc-800 px-2.5 py-1 font-mono text-xs text-zinc-300 hover:text-zinc-100"
+        >
+          &larr; All {% if db.kind.as_str() == "redis" %}Keys{% else %}Tables{% endif %}
+        </button>
+      {% endif %}
+      <div class="flex items-center gap-2">
+        <span class="text-sm font-semibold text-zinc-100">
+          {% if let Some(tbl) = db.selected_table %}
+            {{ tbl }}
+          {% else if db.kind.as_str() == "redis" %}
+            Keys
+          {% else %}
+            Tables
+          {% endif %}
+        </span>
+        <span class="badge-neutral text-[10px]">{{ db.kind.label() }} &middot; {{ db.db_name }}</span>
+        {% if db.selected_table.is_none() %}
+          <span class="font-mono text-[11px] text-zinc-500" data-plugin-filter-count>{{ db.tables.len() }}</span>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5">
+      {% if db.selected_table.is_none() && !db.tables.is_empty() %}
+        <input
+          type="search"
+          placeholder="Filter tables..."
+          aria-label="Filter tables"
+          autocomplete="off"
+          data-plugin-filter-input
+          class="input w-36 py-1 font-mono text-xs sm:w-44"
+        />
+      {% endif %}
+      <button
+        type="button"
+        hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database{% if let Some(tbl) = db.selected_table %}?table={{ tbl }}&page={{ db.page }}{% endif %}"
+        hx-target="#service-database-panel"
+        hx-swap="outerHTML"
+        hx-disabled-elt="this"
+        title="Refresh"
+        class="btn-secondary px-2.5 py-1 font-mono text-xs"
+      >
+        Refresh
+      </button>
+    </div>
+  </div>
+
+  {# Quick Connect & New Table Collapsible Tools #}
+  <div class="flex flex-wrap gap-2">
+    <details class="min-w-0 flex-1 border border-zinc-800 bg-[#0d0d11]">
+      <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 font-mono text-[11px] text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
+        <span>Connect (Internal Network URI)</span>
+        <span class="text-[10px] text-zinc-500">{{ service.internal_hostname() }}:{{ service.internal_port }}</span>
+      </summary>
+      <div class="border-t border-zinc-800/80 px-3 py-2 font-mono text-[11px] text-emerald-300 break-all">
+        {{ db.connection_internal }}
+      </div>
+    </details>
+
+    {% if db.kind.as_str() != "redis" %}
+      <details class="min-w-0 flex-1 border border-zinc-800 bg-[#0d0d11]">
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
+          <span>+ New Table</span>
+          <span class="text-[10px] text-zinc-500">SQL DDL</span>
+        </summary>
+        <form
+          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/database/query"
+          hx-target="#service-database-panel"
+          hx-swap="outerHTML"
+          hx-disabled-elt="find button"
+          class="space-y-2 border-t border-zinc-800/80 p-3"
+        >
+          <textarea
+            name="sql"
+            rows="4"
+            class="input font-mono text-xs"
+            required
+          >CREATE TABLE items (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);</textarea>
+          <div class="flex justify-end">
+            <button type="submit" class="btn-mint px-3 py-1 text-xs">Create Table</button>
+          </div>
+        </form>
+      </details>
+    {% endif %}
+  </div>
+
+  {# Interactive SQL / Command Query Bar #}
+  <form
+    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/database/query"
+    hx-target="#service-database-panel"
+    hx-swap="outerHTML"
+    hx-disabled-elt="find button"
+    class="flex flex-col gap-2 sm:flex-row sm:items-stretch"
+  >
+    <input
+      type="text"
+      name="sql"
+      value="{{ db.sql_query }}"
+      placeholder="{{ db.kind.query_placeholder() }}"
+      aria-label="Database query"
+      autocomplete="off"
+      spellcheck="false"
+      class="input min-w-0 flex-1 font-mono text-xs"
+    />
+    <button type="submit" class="btn-mint shrink-0 px-4 py-1.5 font-mono text-xs">Run Query</button>
+  </form>
+
+  {# Connection / List Error #}
+  {% if let Some(err) = db.error %}
+    <div class="border border-rose-500/40 bg-rose-950/35 px-3.5 py-2.5 font-mono text-xs text-rose-200" role="alert">
+      {{ err }}
+    </div>
+  {% endif %}
+
+  {# Query / Table Browse Result #}
+  {% if let Some(qr) = db.result %}
+    {% if let Some(err) = qr.error %}
+      <div class="border border-rose-500/40 bg-rose-950/35 px-3.5 py-2.5 font-mono text-xs text-rose-200 whitespace-pre-wrap" role="alert">
+        {{ err }}
+      </div>
+    {% else %}
+      <div class="space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-zinc-400">
+          <div class="flex flex-wrap items-center gap-2">
+            {% if !qr.columns.is_empty() %}
+              <span class="text-emerald-400">{{ qr.row_count }} {% if qr.row_count == 1 %}row{% else %}rows{% endif %}</span>
+              <span>&middot;</span>
+              <span>{{ qr.columns.len() }} cols</span>
+              <span>&middot;</span>
+            {% endif %}
+            <span>{{ qr.duration_ms }} ms</span>
+            {% if qr.truncated %}
+              <span class="badge-warning text-[10px]">showing first 200 rows</span>
+            {% endif %}
+          </div>
+
+          {% if let Some(tbl) = db.selected_table %}
+            {% if db.has_prev || db.has_next %}
+              <div class="flex items-center gap-1.5">
+                {% if db.has_prev %}
+                  <button
+                    type="button"
+                    hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database?table={{ tbl }}&page={{ db.page - 1 }}"
+                    hx-target="#service-database-panel"
+                    hx-swap="outerHTML"
+                    class="btn-secondary px-2 py-0.5 text-[11px]"
+                  >
+                    &larr; Prev
+                  </button>
+                {% endif %}
+                <span class="text-zinc-500">page {{ db.page + 1 }}</span>
+                {% if db.has_next %}
+                  <button
+                    type="button"
+                    hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database?table={{ tbl }}&page={{ db.page + 1 }}"
+                    hx-target="#service-database-panel"
+                    hx-swap="outerHTML"
+                    class="btn-secondary px-2 py-0.5 text-[11px]"
+                  >
+                    Next &rarr;
+                  </button>
+                {% endif %}
+              </div>
+            {% endif %}
+          {% endif %}
+        </div>
+
+        {% if let Some(msg) = qr.message %}
+          <div class="border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 font-mono text-xs text-emerald-300">
+            {{ msg }}
+          </div>
+        {% endif %}
+
+        {% if !qr.columns.is_empty() && !qr.rows.is_empty() %}
+          <div class="max-h-96 overflow-auto border border-zinc-800 bg-[#0a0a0d]">
+            <table class="w-full border-collapse text-left font-mono text-[11px]">
+              <thead class="sticky top-0 z-10 border-b border-zinc-800 bg-[#111116] text-zinc-400">
+                <tr>
+                  {% for col in qr.columns %}
+                    <th class="whitespace-nowrap border-r border-zinc-800/70 px-3 py-2 font-medium last:border-r-0">
+                      {{ col }}
+                    </th>
+                  {% endfor %}
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-zinc-800/70 text-zinc-200">
+                {% for row in qr.rows %}
+                  <tr class="hover:bg-zinc-900/50">
+                    {% for cell in row %}
+                      <td class="max-w-xs truncate whitespace-nowrap border-r border-zinc-800/50 px-3 py-1.5 last:border-r-0" title="{{ cell }}">
+                        {% if cell == "NULL" %}
+                          <span class="italic text-zinc-600">NULL</span>
+                        {% else %}
+                          {{ cell }}
+                        {% endif %}
+                      </td>
+                    {% endfor %}
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        {% endif %}
+      </div>
+    {% endif %}
+  {% endif %}
+
+  {# Railway-Style Multi-Column Tables Grid (shown on overview or below query) #}
+  {% if db.selected_table.is_none() && db.error.is_none() %}
+    {% if db.tables.is_empty() %}
+      <div class="terminal-box px-4 py-8 text-center font-mono text-xs text-zinc-500">
+        {% if db.kind.as_str() == "redis" %}
+          No keys found in Redis yet. Run a command above or connect an app to populate keys.
+        {% else %}
+          No tables yet. Use <strong class="text-zinc-300">+ New Table</strong> above or run a migration from your app.
+        {% endif %}
+      </div>
+    {% else %}
+      <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {% for tbl in db.tables %}
+          <button
+            type="button"
+            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database?table={{ tbl.qualified_id() }}"
+            hx-target="#service-database-panel"
+            hx-swap="outerHTML"
+            data-plugin-search="{{ tbl.qualified_id() }} {{ tbl.schema }} {{ tbl.kind_badge }}"
+            class="group flex min-w-0 items-center justify-between gap-2 border border-zinc-800 bg-[#0d0d11] px-3 py-2.5 text-left transition-colors hover:border-emerald-400/60 hover:bg-zinc-900/60"
+          >
+            <div class="flex min-w-0 items-center gap-2">
+              <svg class="h-3.5 w-3.5 shrink-0 text-zinc-500 group-hover:text-emerald-400" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <rect x="2" y="2.5" width="12" height="11" rx="1" />
+                <path d="M2 6h12M6.5 6v7.5" />
+              </svg>
+              <span class="truncate font-mono text-xs text-zinc-200 group-hover:text-zinc-50">{{ tbl.qualified_id() }}</span>
+            </div>
+            <div class="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-zinc-500">
+              {% if !tbl.kind_badge.is_empty() %}
+                <span class="badge-neutral text-[9px]">{{ tbl.kind_badge }}</span>
+              {% else if let Some(rows) = tbl.row_estimate %}
+                <span>{{ rows }}</span>
+              {% endif %}
+              {% if !tbl.size_label.is_empty() %}
+                <span class="hidden sm:inline text-zinc-600">{{ tbl.size_label }}</span>
+              {% endif %}
+            </div>
+          </button>
+        {% endfor %}
+      </div>
+      <div class="py-6 text-center font-mono text-xs text-zinc-500" data-plugin-filter-empty hidden>
+        No tables match your filter.
+      </div>
+    {% endif %}
+  {% endif %}
+</div>

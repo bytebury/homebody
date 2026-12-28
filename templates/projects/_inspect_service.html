@@ -1,6 +1,6 @@
 {% import "_macros/buttons.html" as ui %}
 {% import "_macros/logos.html" as logos %}
-<div class="space-y-4" data-service-id="{{ service.id }}" data-inspect-tabs-root data-default-tab="{{ active_tab }}">
+<div class="space-y-4" data-service-id="{{ service.id }}" data-inspect-tabs-root data-default-tab="{{ active_tab }}"{% if service.is_database_service() %} data-wide-modal{% endif %}>
   {# Compact Header + Primary Actions #}
   <div class="flex items-start justify-between gap-3">
     <div class="flex min-w-0 items-center gap-3">
@@ -308,6 +308,11 @@
 
   {# Tab Strip — keeps every view focused & zero-scroll! #}
   <div class="modal-tabs" role="tablist" aria-label="Service inspector sections">
+    {% if service.is_database_service() %}
+      <button type="button" role="tab" data-inspect-tab="database" class="modal-tab {% if active_tab == "database" %}modal-tab-active{% endif %}">
+        Database
+      </button>
+    {% endif %}
     <button type="button" role="tab" data-inspect-tab="logs" class="modal-tab {% if active_tab == "logs" %}modal-tab-active{% endif %}">
       {% if service.is_builds_plugin() %}
         Build Jobs{% if active_build_count > 0 %} ({{ active_build_count }}){% endif %}
@@ -330,6 +335,22 @@
       Settings
     </button>
   </div>
+
+  {% if service.is_database_service() %}
+    {# TAB 0: Railway-Style Database Viewer & SQL Query Runner #}
+    <div data-inspect-panel="database" {% if active_tab != "database" %}hidden{% endif %}>
+      <div
+        id="service-database-panel"
+        hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database"
+        hx-trigger="load"
+        hx-target="#service-database-panel"
+        hx-swap="outerHTML"
+        class="border border-zinc-800 bg-[#0d0d11] p-6 text-center font-mono text-xs text-zinc-500"
+      >
+        Loading tables &amp; schema...
+      </div>
+    </div>
+  {% endif %}
 
   {# TAB 1: Deployments & Live Numbered Logs (or Encrypted Snapshots for Homebody Backups) #}
   <div data-inspect-panel="logs" {% if active_tab != "logs" %}hidden{% endif %}>

@@ -95,6 +95,14 @@ pub fn routes() -> Router<SharedState> {
             get(service_usage_partial),
         )
         .route(
+            "/projects/{id}/services/{service_id}/database",
+            get(service_database_partial),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/database/query",
+            post(run_service_database_query),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/deployments",
             get(service_deployments_partial),
         )
@@ -1036,6 +1044,79 @@ async fn service_usage_partial(
 }
 
 #[derive(Template, WebTemplate)]
+#[template(path = "projects/_service_database.html")]
+struct ServiceDatabasePartial {
+    project: Project,
+    service: Service,
+    db: crate::infra::db_viewer::DatabaseView,
+}
+
+#[derive(Deserialize, Default)]
+struct DatabaseBrowseQuery {
+    #[serde(default)]
+    table: String,
+    #[serde(default)]
+    page: usize,
+}
+
+async fn service_database_partial(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    Query(query): Query<DatabaseBrowseQuery>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_read(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
+    let selected = (!query.table.trim().is_empty()).then_some(query.table.as_str());
+    let db =
+        crate::infra::db_viewer::inspect_database(&project, &env, &service, selected, query.page)
+            .await;
+    Ok(ServiceDatabasePartial {
+        project,
+        service,
+        db,
+    })
+}
+
+#[derive(Deserialize)]
+struct DatabaseSqlForm {
+    #[serde(default)]
+    sql: String,
+}
+
+impl Validate for DatabaseSqlForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn run_service_database_query(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<DatabaseSqlForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
+    let db = crate::infra::db_viewer::run_query(&project, &env, &service, &form.sql).await;
+    Ok(ServiceDatabasePartial {
+        project,
+        service,
+        db,
+    })
+}
+
+#[derive(Template, WebTemplate)]
 #[template(path = "projects/_new_environment.html")]
 struct NewEnvironmentModal {
     project: Project,
@@ -1677,7 +1758,15 @@ async fn inspect_service_modal(
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     user.ensure_can_read(&project)?;
-    load_inspect_modal(&state, &user, project, service_id, "logs", None).await
+    let svc = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    let default_tab = if svc.is_database_service()
+        && svc.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+    {
+        "database"
+    } else {
+        "logs"
+    };
+    load_inspect_modal(&state, &user, project, service_id, default_tab, None).await
 }
 
 async fn service_deployments_partial(
