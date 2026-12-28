@@ -14,97 +14,6 @@
   </header>
 
   <div class="space-y-4">
-    {# Mobile PWA & Web Push Notifications #}
-    <section id="push-notifications" class="card" data-push-root data-vapid-key="{{ vapid_public_key }}">
-      <div class="card-header">
-        <div class="flex items-center gap-2.5">
-          {% call mascot::server_buddy("h-5 w-5") %}{% endcall %}
-          <h2 class="card-title">Mobile PWA &amp; Push Alerts</h2>
-        </div>
-        <span class="badge-neutral" data-push-status>checking...</span>
-      </div>
-      <div class="card-body space-y-4">
-        <p class="text-xs leading-relaxed text-zinc-400" data-push-hint>
-          Receive instant push notifications on your phone or desktop when deployments finish, fail, or need attention.
-        </p>
-
-        <div class="flex flex-wrap items-center gap-2.5">
-          <button type="button" class="btn-primary" data-push-toggle disabled>
-            Enable push alerts
-          </button>
-          <button type="button" hx-get="/settings/pair-phone" hx-target="#modal" class="btn-secondary">
-            Pair Phone (QR)
-          </button>
-          {% if !push_subscriptions.is_empty() %}
-            <button type="button" class="btn-secondary" data-push-test>
-              Send test push
-            </button>
-          {% endif %}
-          {% if shared.can_manage_local_host() %}
-            <a href="/node" class="btn-ghost">Remote HTTPS setup &rarr;</a>
-          {% else %}
-            <a href="/connect" class="btn-ghost">Self-host guide &rarr;</a>
-          {% endif %}
-        </div>
-
-        <div class="terminal-box px-3.5 py-2.5 text-[11px] leading-relaxed text-zinc-400">
-          <span class="text-emerald-400">mobile tip:</span> Open Homebody over your private HTTPS URL (Cloudflare Tunnel, WireGuard, or Tailscale) on iOS or Android, tap <strong>Add to Home Screen</strong>, then launch it from your home screen and enable alerts above.
-        </div>
-
-        {% if !push_subscriptions.is_empty() %}
-          <div class="space-y-2 border-t border-zinc-800/90 pt-4">
-            <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">
-              Subscribed Devices ({{ push_subscriptions.len() }})
-            </div>
-            <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
-              {% for sub in push_subscriptions %}
-                <div class="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2">
-                      <span class="led led-running" aria-hidden="true"></span>
-                      <span class="truncate font-mono text-xs text-zinc-100">{{ sub.display_device() }}</span>
-                    </div>
-                    <div class="mt-0.5 font-mono text-[11px] text-zinc-500">
-                      Added <time data-utc="{{ sub.created_at }}" data-format="date"></time>
-                      {% if let Some(used) = sub.last_used_at %}
-                        &middot; last push <time data-utc="{{ used }}" data-format="relative"></time>
-                      {% endif %}
-                    </div>
-                  </div>
-                  {% let del_url = format!("/settings/push/{}", sub.id) %}
-                  {% call ui::spinner_button("delete", del_url.as_str(), "Remove", "btn-danger px-2.5 py-1 text-xs", "Remove push alerts for this device?") %}{% endcall %}
-                </div>
-              {% endfor %}
-            </div>
-          </div>
-        {% endif %}
-      </div>
-    </section>
-
-    {% if shared.can_manage_local_host() %}
-      <section id="github-account" class="card">
-        <div class="card-header">
-          <h2 class="card-title">GitHub Account</h2>
-          <span class="badge-neutral">personal &amp; org repos</span>
-        </div>
-        <div class="card-body space-y-3">
-          <p class="text-xs leading-relaxed text-zinc-400">
-            Connect GitHub once to browse and deploy your public, private, and organization repositories with zero SSH keys.
-          </p>
-          <div
-            data-github-picker-slot
-            hx-get="/projects/github/repos"
-            hx-trigger="load"
-            hx-swap="innerHTML"
-          >
-            <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-3 font-mono text-xs text-zinc-500">
-              Checking GitHub connection...
-            </div>
-          </div>
-        </div>
-      </section>
-    {% endif %}
-
     <section class="card">
       <div class="card-header">
         <h2 class="card-title">Profile</h2>
@@ -222,6 +131,97 @@
         {% endif %}
       </div>
     </section>
+
+    {# Mobile PWA & Web Push Notifications #}
+    <section id="push-notifications" class="card" data-push-root data-vapid-key="{{ vapid_public_key }}">
+      <div class="card-header">
+        <div class="flex items-center gap-2.5">
+          {% call mascot::server_buddy("h-5 w-5") %}{% endcall %}
+          <h2 class="card-title">Mobile PWA &amp; Push Alerts</h2>
+        </div>
+        <span class="badge-neutral" data-push-status>checking...</span>
+      </div>
+      <div class="card-body space-y-4">
+        <p class="text-xs leading-relaxed text-zinc-400" data-push-hint>
+          Receive instant push notifications on your phone or desktop when deployments finish, fail, or need attention.
+        </p>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <button type="button" class="btn-primary" data-push-toggle disabled>
+            Enable push alerts
+          </button>
+          <button type="button" hx-get="/settings/pair-phone" hx-target="#modal" class="btn-secondary">
+            Pair Phone (QR)
+          </button>
+          {% if !push_subscriptions.is_empty() %}
+            <button type="button" class="btn-secondary" data-push-test>
+              Send test push
+            </button>
+          {% endif %}
+          {% if shared.can_manage_local_host() %}
+            <a href="/node" class="btn-ghost">Remote HTTPS setup &rarr;</a>
+          {% else %}
+            <a href="/connect" class="btn-ghost">Self-host guide &rarr;</a>
+          {% endif %}
+        </div>
+
+        <div class="terminal-box px-3.5 py-2.5 text-[11px] leading-relaxed text-zinc-400">
+          <span class="text-emerald-400">mobile tip:</span> Open Homebody over your private HTTPS URL (Cloudflare Tunnel, WireGuard, or Tailscale) on iOS or Android, tap <strong>Add to Home Screen</strong>, then launch it from your home screen and enable alerts above.
+        </div>
+
+        {% if !push_subscriptions.is_empty() %}
+          <div class="space-y-2 border-t border-zinc-800/90 pt-4">
+            <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+              Subscribed Devices ({{ push_subscriptions.len() }})
+            </div>
+            <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+              {% for sub in push_subscriptions %}
+                <div class="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="led led-running" aria-hidden="true"></span>
+                      <span class="truncate font-mono text-xs text-zinc-100">{{ sub.display_device() }}</span>
+                    </div>
+                    <div class="mt-0.5 font-mono text-[11px] text-zinc-500">
+                      Added <time data-utc="{{ sub.created_at }}" data-format="date"></time>
+                      {% if let Some(used) = sub.last_used_at %}
+                        &middot; last push <time data-utc="{{ used }}" data-format="relative"></time>
+                      {% endif %}
+                    </div>
+                  </div>
+                  {% let del_url = format!("/settings/push/{}", sub.id) %}
+                  {% call ui::spinner_button("delete", del_url.as_str(), "Remove", "btn-danger px-2.5 py-1 text-xs", "Remove push alerts for this device?") %}{% endcall %}
+                </div>
+              {% endfor %}
+            </div>
+          </div>
+        {% endif %}
+      </div>
+    </section>
+
+    {% if shared.can_manage_local_host() %}
+      <section id="github-account" class="card">
+        <div class="card-header">
+          <h2 class="card-title">GitHub Account</h2>
+          <span class="badge-neutral">personal &amp; org repos</span>
+        </div>
+        <div class="card-body space-y-3">
+          <p class="text-xs leading-relaxed text-zinc-400">
+            Connect GitHub once to browse and deploy your public, private, and organization repositories with zero SSH keys.
+          </p>
+          <div
+            data-github-picker-slot
+            hx-get="/projects/github/repos"
+            hx-trigger="load"
+            hx-swap="innerHTML"
+          >
+            <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-3 font-mono text-xs text-zinc-500">
+              Checking GitHub connection...
+            </div>
+          </div>
+        </div>
+      </section>
+    {% endif %}
 
     <section class="card">
       <div class="card-header">
