@@ -1,71 +1,93 @@
-<div class="space-y-5">
+<div class="space-y-5" data-new-service-form>
   <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
-    <h2 class="text-base font-semibold text-zinc-100">Add Service to {{ project.name }}</h2>
+    <div>
+      <h2 class="text-base font-semibold text-zinc-100">Add Service to {{ project.name }}</h2>
+      <p class="mt-0.5 font-mono text-[11px] text-zinc-500">Pick a source, name it, and deploy—smart defaults handle the rest.</p>
+    </div>
     <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
   </div>
 
   <form hx-post="/projects/{{ project.id }}/services" hx-swap="none" class="space-y-4">
     <input type="hidden" name="environment_id" value="{{ environment_id }}" />
+    <input type="hidden" name="source_kind" value="git" />
 
-    <div class="grid gap-4 sm:grid-cols-2">
-      <label class="block">
-        <span class="label">Service Name</span>
-        <input name="name" type="text" maxlength="80" placeholder="web-api" class="input mt-1.5" required />
-      </label>
-
-      <label class="block">
-        <span class="label">Source Kind</span>
-        <select name="source_kind" class="input mt-1.5">
-          <option value="git">Git Repository or Local Folder</option>
-          <option value="image">Container Image (OCI / Docker)</option>
-        </select>
-      </label>
+    {# Step 1: Pick source type #}
+    <div class="space-y-2">
+      <span class="label">1. Where does your app live?</span>
+      <div class="flex flex-wrap gap-2" role="group" aria-label="Service source">
+        <button type="button" data-source-tab="local" class="filter-chip filter-chip-active" aria-pressed="true">
+          Local Folder
+        </button>
+        <button type="button" data-source-tab="git" class="filter-chip" aria-pressed="false">
+          Git Repo
+        </button>
+        <button type="button" data-source-tab="image" class="filter-chip" aria-pressed="false">
+          Docker Image
+        </button>
+      </div>
     </div>
 
-    <div class="grid gap-4 sm:grid-cols-3">
-      <label class="block sm:col-span-2">
-        <span class="label">Git Repo URL or Local Folder Path</span>
-        <input name="git_repo" type="text" placeholder="https://github.com/you/app or /home/marcello/my-app" class="input mt-1.5" />
+    {# Step 2: Name + Source (just 2 clean inputs!) #}
+    <label class="block">
+      <span class="label">2. Service Name</span>
+      <input name="name" type="text" maxlength="80" placeholder="my-app" class="input mt-1.5" autofocus required />
+    </label>
+
+    <div data-source-panel="code" class="grid gap-3 sm:grid-cols-3">
+      <label class="block sm:col-span-3" data-repo-wrap>
+        <span class="label" data-repo-label>Local Folder Path</span>
+        <input name="git_repo" type="text" placeholder="/home/marcello/my-app" class="input mt-1.5 font-mono text-xs" />
       </label>
-      <label class="block">
+      <label class="block sm:col-span-3" data-branch-field hidden>
         <span class="label">Branch</span>
-        <input name="git_branch" type="text" value="main" class="input mt-1.5" />
+        <input name="git_branch" type="text" value="main" class="input mt-1.5 font-mono text-xs" />
       </label>
     </div>
 
-    <label class="block">
-      <span class="label">Or Container Image (optional if using Git / Local Folder)</span>
-      <input name="image" type="text" placeholder="ghcr.io/you/api:latest or nginx:alpine" class="input mt-1.5" />
-    </label>
-
-    <div class="grid gap-4 sm:grid-cols-3">
+    <div data-source-panel="image" hidden>
       <label class="block">
-        <span class="label">Internal Port</span>
-        <input name="internal_port" type="number" min="1" max="65535" value="8080" class="input mt-1.5" />
-      </label>
-
-      <label class="block sm:col-span-2">
-        <span class="label">Compute Provider</span>
-        <select name="provider_id" class="input mt-1.5">
-          {% for provider in providers %}
-            <option value="{{ provider.id }}">{{ provider.name }} ({{ provider.kind.short_label() }})</option>
-          {% endfor %}
-        </select>
+        <span class="label">Container Image</span>
+        <input name="image" type="text" placeholder="nginx:alpine or ghcr.io/you/api:latest" class="input mt-1.5 font-mono text-xs" />
       </label>
     </div>
 
-    <label class="block">
-      <span class="label">Start Command (optional)</span>
-      <input name="start_command" type="text" placeholder="e.g. ./server --port 8080" class="input mt-1.5" />
-    </label>
+    {# Optional Advanced Settings (collapsed by default with smart defaults!) #}
+    <details class="border border-zinc-800 bg-[#0d0d11]">
+      <summary class="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 font-mono text-xs text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
+        <span>Advanced options (port 8080, provider, start command, env)</span>
+        <span class="text-[10px] text-zinc-500">optional</span>
+      </summary>
+      <div class="space-y-3 border-t border-zinc-800 p-3.5">
+        <div class="grid gap-3 sm:grid-cols-3">
+          <label class="block">
+            <span class="label">Internal Port</span>
+            <input name="internal_port" type="number" min="1" max="65535" value="8080" class="input mt-1.5" />
+          </label>
 
-    <label class="block">
-      <span class="label">Environment Variables (KEY=VALUE per line, encrypted at rest)</span>
-      <textarea name="env_vars" rows="3" placeholder="RUST_LOG=info&#10;PORT=8080" class="input mt-1.5 font-mono-dev text-xs"></textarea>
-    </label>
+          <label class="block sm:col-span-2">
+            <span class="label">Compute Provider</span>
+            <select name="provider_id" class="input mt-1.5">
+              {% for provider in providers %}
+                <option value="{{ provider.id }}">{{ provider.name }} ({{ provider.kind.short_label() }})</option>
+              {% endfor %}
+            </select>
+          </label>
+        </div>
 
-    <div class="flex justify-end gap-2 pt-2">
-      <button type="button" data-close-modal class="btn-ghost">Cancel</button>
+        <label class="block">
+          <span class="label">Start Command (optional)</span>
+          <input name="start_command" type="text" placeholder="e.g. ./server --port 8080" class="input mt-1.5 font-mono text-xs" />
+        </label>
+
+        <label class="block">
+          <span class="label">Environment Variables (KEY=VALUE per line)</span>
+          <textarea name="env_vars" rows="3" placeholder="RUST_LOG=info&#10;PORT=8080" class="input mt-1.5 font-mono-dev text-xs"></textarea>
+        </label>
+      </div>
+    </details>
+
+    <div class="flex justify-end gap-2 pt-1">
+      <button type="button" data-close-modal class="btn-secondary">Cancel</button>
       <button type="submit" class="btn-primary">Add Service</button>
     </div>
   </form>
