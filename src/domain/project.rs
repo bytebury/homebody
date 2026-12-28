@@ -66,6 +66,39 @@ impl Project {
         Ok(rows)
     }
 
+    pub async fn list_all<'e, E>(exec: E) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            Project,
+            r#"
+            SELECT id, user_id, name,
+                   slug as "slug: Slug",
+                   description, default_provider_id, created_at, updated_at
+              FROM projects
+             ORDER BY updated_at DESC, id DESC
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Lists all projects visible to `user`. On a self-hosted Homebody node,
+    /// any local admin (whether signed in locally, via QR pair, or via
+    /// `homebody.cloud` SSO with a different email) sees all projects on the node.
+    pub async fn list_visible<'e, E>(exec: E, user: &User) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        if user.is_admin() {
+            Self::list_all(exec).await
+        } else {
+            Self::list_for_user(exec, user.id).await
+        }
+    }
+
     pub async fn create<'e, E>(exec: E, req: &CreateProject) -> Result<Self>
     where
         E: Executor<'e, Database = sqlx::Postgres>,

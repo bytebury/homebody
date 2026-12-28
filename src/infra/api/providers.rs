@@ -33,7 +33,7 @@ async fn list_providers(
 ) -> Result<impl IntoResponse> {
     let (providers, meta) = match &user {
         Some(user) => (
-            ComputeProvider::list_for_user(state.db.as_ref(), user.id).await?,
+            ComputeProvider::list_visible(state.db.as_ref(), user).await?,
             PageMeta::new()
                 .title("Compute Providers")
                 .robots("noindex,nofollow"),

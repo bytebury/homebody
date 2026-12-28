@@ -51,10 +51,10 @@ impl OrchestratorUseCases {
         &self.drivers
     }
 
-    /// Ensures every user has at least an in-house local Docker provider ready
+    /// Ensures every user/node has at least an in-house local Docker provider ready
     /// so they can start deploying immediately without cloud setup.
     pub async fn ensure_default_provider(&self, user: &User) -> Result<Vec<ComputeProvider>> {
-        let mut providers = ComputeProvider::list_for_user(self.db.as_ref(), user.id).await?;
+        let mut providers = ComputeProvider::list_visible(self.db.as_ref(), user).await?;
         if providers.is_empty() {
             let local = ComputeProvider::create(
                 self.db.as_ref(),
@@ -82,7 +82,7 @@ impl OrchestratorUseCases {
                 &health.message,
             )
             .await?;
-            providers = ComputeProvider::list_for_user(self.db.as_ref(), user.id).await?;
+            providers = ComputeProvider::list_visible(self.db.as_ref(), user).await?;
         }
         Ok(providers)
     }
@@ -117,7 +117,7 @@ impl OrchestratorUseCases {
                 .map_err(AppError::BadRequest)?;
         }
 
-        let existing = ComputeProvider::list_for_user(self.db.as_ref(), user.id).await?;
+        let existing = ComputeProvider::list_visible(self.db.as_ref(), user).await?;
         let slug = Slug::from_name(name)?;
         let provider = ComputeProvider::create(
             self.db.as_ref(),

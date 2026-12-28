@@ -309,7 +309,7 @@ async fn show_plugin(
     let can_manage = user.as_ref().is_some_and(|u| u.can_write(&plugin));
     let projects = match &user {
         Some(u) if crate::infra::api::ensure_local_host_admin(u).is_ok() => {
-            Project::list_for_user(state.db.as_ref(), u.id).await?
+            Project::list_visible(state.db.as_ref(), u).await?
         }
         _ => Vec::new(),
     };

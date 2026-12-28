@@ -577,8 +577,7 @@ async fn run_node_action(
     match outcome {
         ActionOutcome::Succeeded(_) => {
             if matches!(action, NodeAction::FixDocker | NodeAction::RunFullSetup)
-                && let Ok(providers) =
-                    ComputeProvider::list_for_user(state.db.as_ref(), user.id).await
+                && let Ok(providers) = ComputeProvider::list_visible(state.db.as_ref(), &user).await
             {
                 for p in providers
                     .into_iter()

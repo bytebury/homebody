@@ -132,6 +132,39 @@ impl ComputeProvider {
         rows.into_iter().map(ComputeProviderRow::decrypt).collect()
     }
 
+    pub async fn list_all<'e, E>(exec: E) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            ComputeProviderRow,
+            r#"
+            SELECT id, user_id, name,
+                   slug as "slug: Slug",
+                   kind as "kind: ProviderKind",
+                   region, endpoint, credentials_encrypted,
+                   status as "status: ProviderStatus",
+                   status_message, is_default, last_checked_at, created_at, updated_at
+              FROM compute_providers
+             ORDER BY is_default DESC, created_at ASC
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        rows.into_iter().map(ComputeProviderRow::decrypt).collect()
+    }
+
+    pub async fn list_visible<'e, E>(exec: E, user: &User) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        if user.is_admin() {
+            Self::list_all(exec).await
+        } else {
+            Self::list_for_user(exec, user.id).await
+        }
+    }
+
     pub async fn create<'e, E>(exec: E, req: &CreateComputeProvider) -> Result<Self>
     where
         E: Executor<'e, Database = sqlx::Postgres>,

@@ -1,0 +1,182 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT id, user_id, name,\n                   slug as \"slug: Slug\",\n                   kind as \"kind: ProviderKind\",\n                   region, endpoint, credentials_encrypted,\n                   status as \"status: ProviderStatus\",\n                   status_message, is_default, last_checked_at, created_at, updated_at\n              FROM compute_providers\n             ORDER BY is_default DESC, created_at ASC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "user_id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "slug: Slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kind: ProviderKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "region",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "region"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "endpoint",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "endpoint"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "credentials_encrypted",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "credentials_encrypted"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "status: ProviderStatus",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "status_message",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "status_message"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "is_default",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "is_default"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "last_checked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "last_checked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "compute_providers",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "889cc6c14fc12b5f11849893307fed024ddee58b68548cac27808640f549f3f4"
+}

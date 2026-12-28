@@ -136,7 +136,7 @@ async fn list_projects(
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
     let providers = state.orchestrator.ensure_default_provider(&user).await?;
-    let raw_projects = Project::list_for_user(state.db.as_ref(), user.id).await?;
+    let raw_projects = Project::list_visible(state.db.as_ref(), &user).await?;
     let mut projects = Vec::with_capacity(raw_projects.len());
     for project in raw_projects {
         let service_count = Service::count_for_project(state.db.as_ref(), project.id).await?;
