@@ -20,6 +20,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy)]
 struct SamplePoint {
+    at: Instant,
     cpu_pct: f64,
     mem_bytes: u64,
     net_egress_bytes: u64,
@@ -381,6 +382,7 @@ pub async fn collect_project_usage(
         let (cpu_spark, mem_spark, egress_spark, lat_spark) = record_and_sparkline_service(
             svc.id,
             SamplePoint {
+                at: Instant::now(),
                 cpu_pct,
                 mem_bytes: mem_used_bytes,
                 net_egress_bytes,
@@ -426,6 +428,7 @@ pub async fn collect_project_usage(
         record_and_sparkline_project(
             (project_id, environment_id),
             SamplePoint {
+                at: Instant::now(),
                 cpu_pct: total_cpu_pct,
                 mem_bytes: total_mem_bytes,
                 net_egress_bytes: total_net_egress_bytes,
@@ -690,8 +693,10 @@ async fn probe_service_latency(
             .redirect(reqwest::redirect::Policy::none())
             .build()
         {
+            // Use HEAD instead of GET so polling latency never downloads response
+            // bodies or artificially inflates the container's Net Egress counter.
             let started = Instant::now();
-            if let Ok(resp) = client.get(url).send().await {
+            if let Ok(resp) = client.head(url).send().await {
                 let ms = started.elapsed().as_millis() as u64;
                 return (Some(ms), format!("HTTP {}", resp.status().as_u16()));
             }
@@ -747,7 +752,25 @@ fn record_and_sparkline_service(
 fn build_sparklines(buf: &VecDeque<SamplePoint>) -> (String, String, String, String) {
     let cpu: Vec<f64> = buf.iter().map(|s| s.cpu_pct).collect();
     let mem: Vec<f64> = buf.iter().map(|s| s.mem_bytes as f64).collect();
-    let egress: Vec<f64> = buf.iter().map(|s| s.net_egress_bytes as f64).collect();
+    // Plot egress throughput rate (bytes/sec delta between samples) rather than
+    // the cumulative container counter, so idle containers stay flat instead of
+    // ramping upward.
+    let mut egress_rates: Vec<f64> = Vec::with_capacity(buf.len());
+    let mut prev: Option<&SamplePoint> = None;
+    for sample in buf {
+        if let Some(p) = prev {
+            let dt = sample
+                .at
+                .saturating_duration_since(p.at)
+                .as_secs_f64()
+                .max(0.1);
+            let delta = sample.net_egress_bytes.saturating_sub(p.net_egress_bytes) as f64;
+            egress_rates.push(delta / dt);
+        } else {
+            egress_rates.push(0.0);
+        }
+        prev = Some(sample);
+    }
     let lat: Vec<f64> = buf
         .iter()
         .filter_map(|s| s.latency_ms.map(|m| m as f64))
@@ -755,7 +778,7 @@ fn build_sparklines(buf: &VecDeque<SamplePoint>) -> (String, String, String, Str
     (
         sparkline_points(&cpu, 120.0, 26.0),
         sparkline_points(&mem, 120.0, 26.0),
-        sparkline_points(&egress, 120.0, 26.0),
+        sparkline_points(&egress_rates, 120.0, 26.0),
         sparkline_points(&lat, 120.0, 26.0),
     )
 }
