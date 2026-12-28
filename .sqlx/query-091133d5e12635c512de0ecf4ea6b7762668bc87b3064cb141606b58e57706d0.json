@@ -1,0 +1,98 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT relay_url, domain, node_id, node_slug, dashboard_url,\n               node_token_encrypted, tunnel_token_encrypted\n        FROM homebody_connect_client\n        WHERE id = 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "relay_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "homebody_connect_client",
+            "name": "relay_url"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "domain",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "homebody_connect_client",
+            "name": "domain"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "node_id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "homebody_connect_client",
+            "name": "node_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "node_slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "homebody_connect_client",
+            "name": "node_slug"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "dashboard_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "homebody_connect_client",
+            "name": "dashboard_url"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "node_token_encrypted",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "homebody_connect_client",
+            "name": "node_token_encrypted"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "tunnel_token_encrypted",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "homebody_connect_client",
+            "name": "tunnel_token_encrypted"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "091133d5e12635c512de0ecf4ea6b7762668bc87b3064cb141606b58e57706d0"
+}

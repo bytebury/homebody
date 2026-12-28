@@ -1,0 +1,143 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/mascot.html" as mascot %}
+
+{% block content %}
+<div class="mx-auto max-w-lg space-y-6 py-4">
+  <div id="connect_approve_card" class="card space-y-5 p-6">
+    <div class="flex items-center gap-3 border-b border-zinc-800 pb-4">
+      <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+        {% call mascot::server_buddy("h-8 w-8") %}{% endcall %}
+      </div>
+      <div>
+        <div class="font-mono text-[10px] uppercase tracking-wider text-emerald-400">Homebody Connect</div>
+        <h1 class="text-base font-semibold text-zinc-100">Connect Your Home Server</h1>
+      </div>
+    </div>
+
+    {% if !relay_enabled %}
+      <div class="border border-amber-500/40 bg-amber-950/30 px-3.5 py-3 text-xs text-amber-200">
+        Homebody Connect relay is not configured on this server yet (set <code>HOMEBODY_CONNECT_CF_API_TOKEN</code> on <code>{{ domain }}</code>).
+      </div>
+    {% else if let Some(node) = approved_node %}
+      <div class="space-y-4">
+        <div class="border border-emerald-500/40 bg-emerald-950/30 p-4 space-y-2">
+          <div class="flex items-center gap-2">
+            <span class="led led-running" aria-hidden="true"></span>
+            <span class="font-mono text-xs font-semibold uppercase tracking-wider text-emerald-300">Approved &amp; Provisioned</span>
+          </div>
+          <p class="text-xs leading-relaxed text-zinc-200">
+            <strong>{{ node.name }}</strong> is now connected! Your home server will pick up its tunnel automatically within a few seconds.
+          </p>
+          <a
+            href="{{ node.dashboard_url }}"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="block truncate border border-emerald-500/30 bg-[#0a0a0d] px-3 py-2 font-mono text-sm font-medium text-emerald-300 hover:underline"
+          >
+            {{ node.dashboard_url }} &nearr;
+          </a>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-mono text-[11px] text-zinc-500">You can close this tab or open your dashboard above.</span>
+          <a href="/connect" class="btn-secondary text-xs">View All Nodes</a>
+        </div>
+      </div>
+    {% else %}
+      {% if let Some(err) = error %}
+        <div class="border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200" role="alert">
+          {{ err }}
+        </div>
+      {% endif %}
+
+      {% match shared.user %}
+        {% when None %}
+          <div class="space-y-4">
+            {% if let Some(ch) = challenge %}
+              <div class="border border-zinc-800 bg-[#0d0d11] p-3.5 space-y-1">
+                <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Waiting to Approve</div>
+                <div class="text-sm font-semibold text-zinc-100">{{ ch.node_name }}</div>
+                <div class="font-mono text-xs text-emerald-400">Code: {{ ch.user_code }}</div>
+              </div>
+            {% endif %}
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Sign in to your <strong>{{ domain }}</strong> account to approve this home server and claim your instant HTTPS URL.
+            </p>
+            <div class="flex items-center justify-between gap-3">
+              <a href="/sign-in" class="btn-primary flex-1 text-center">Sign in to Approve</a>
+            </div>
+          </div>
+        {% when Some with (_u) %}
+          {% if let Some(ch) = challenge %}
+            <form
+              hx-post="/connect/approve"
+              hx-target="#connect_approve_card"
+              hx-select="#connect_approve_card"
+              hx-swap="outerHTML"
+              hx-disabled-elt="find button"
+              class="space-y-4"
+            >
+              <input type="hidden" name="code" value="{{ ch.user_code }}" />
+
+              <div class="border border-zinc-800 bg-[#0d0d11] p-3.5 space-y-1.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Home Server</span>
+                  <span class="badge-success font-mono">{{ ch.user_code }}</span>
+                </div>
+                <div class="text-sm font-semibold text-zinc-100">{{ ch.node_name }}</div>
+                <div class="font-mono text-[11px] text-zinc-500">
+                  Local target: 127.0.0.1:{{ ch.local_port }} &middot; zero open router ports
+                </div>
+              </div>
+
+              <label class="block">
+                <span class="label">Your Dashboard URL</span>
+                <div class="mt-1.5 flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    name="slug"
+                    value="{{ ch.suggested_slug }}"
+                    minlength="3"
+                    maxlength="48"
+                    pattern="[a-z0-9-]+"
+                    class="input min-w-0 flex-1 font-mono text-xs"
+                    required
+                  />
+                  <span class="shrink-0 font-mono text-xs text-zinc-400">.{{ ch.domain }}</span>
+                </div>
+                <span class="mt-1 block text-[11px] text-zinc-500">
+                  Pre-filled with a smart default &mdash; customize if you like, then click Approve.
+                </span>
+              </label>
+
+              <div class="flex items-center justify-end gap-2.5 pt-1">
+                <a href="/connect" class="btn-secondary">Cancel</a>
+                <button type="submit" class="btn-primary">Approve &amp; Connect</button>
+              </div>
+            </form>
+          {% else %}
+            <form method="get" action="/connect/approve" class="space-y-4">
+              <label class="block">
+                <span class="label">Enter Connect Code</span>
+                <input
+                  type="text"
+                  name="code"
+                  value="{{ code_input }}"
+                  placeholder="HB-7K4M-9P2Q"
+                  autocomplete="off"
+                  class="input mt-1.5 font-mono text-sm uppercase tracking-wider"
+                  autofocus
+                  required
+                />
+                <span class="mt-1 block text-[11px] text-zinc-500">
+                  Shown on your home server's <code>/node</code> page or in <code>homebody connect</code>.
+                </span>
+              </label>
+              <button type="submit" class="btn-primary w-full">Continue</button>
+            </form>
+          {% endif %}
+      {% endmatch %}
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

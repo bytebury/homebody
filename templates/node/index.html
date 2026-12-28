@@ -115,14 +115,21 @@
       {% endfor %}
     </section>
 
-    {# Pluggable Private Remote Access ($0 choices — zero vendor lock-in) #}
-    <section class="space-y-3">
+    {# Pluggable Private Remote Access ($0 choices — Homebody Connect default + zero vendor lock-in) #}
+    <section class="space-y-4">
       <div class="flex flex-wrap items-baseline justify-between gap-2">
         <div>
-          <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Pluggable Private Remote Access</div>
+          <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Remote Access &amp; 1-Click HTTPS</div>
           <h2 class="mt-0.5 text-base font-semibold text-zinc-100">Reach your home server from web &amp; mobile ($0)</h2>
         </div>
-        <span class="font-mono text-[11px] text-zinc-500">pick any one &middot; zero vendor lock-in</span>
+        <span class="font-mono text-[11px] text-zinc-500">1-click default &middot; zero vendor lock-in</span>
+      </div>
+
+      {# Default 1-Click Setup: Homebody Connect (*.homebody.nexus) #}
+      {% include "node/_connect_card.html" %}
+
+      <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500 pt-1">
+        Or bring your own remote access
       </div>
 
       <div class="grid gap-4 md:grid-cols-3">

@@ -178,17 +178,17 @@
       </div>
     </div>
 
-    {# One-Click Cloudflare Custom HTTPS Domain #}
+    {# One-Click HTTPS Domain (Homebody Connect default + optional BYO Cloudflare) #}
     <div class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-4">
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           {% call logos::plugin_logo("cloudflare-tunnel", "networking", "h-5 w-5") %}{% endcall %}
-          <h3 class="text-sm font-semibold text-zinc-100">One-Click Cloudflare Domain</h3>
+          <h3 class="text-sm font-semibold text-zinc-100">One-Click HTTPS Domain</h3>
         </div>
-        {% if cloudflare.is_some() %}
-          <span class="badge-success">$0 · auto https</span>
+        {% if connect_client.is_some() || cloudflare.is_some() %}
+          <span class="badge-success">$0 &middot; auto https</span>
         {% else %}
-          <span class="badge-neutral">1-time connect</span>
+          <span class="badge-success">1-click setup</span>
         {% endif %}
       </div>
 
@@ -207,64 +207,108 @@
             </a>
           </div>
           <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove" hx-target="#modal" hx-swap="innerHTML">
-            <button type="submit" class="btn-danger py-1 px-2.5 text-xs" hx-confirm="Remove {{ service.public_domain }} from Cloudflare Tunnel & DNS?">
+            <button type="submit" class="btn-danger py-1 px-2.5 text-xs" hx-confirm="Remove {{ service.public_domain }} from tunnel &amp; DNS?">
               Remove Domain
             </button>
           </form>
         </div>
       {% endif %}
 
-      {% if let Some(cf) = cloudflare %}
+      {% if connect_client.is_some() || cloudflare.is_some() %}
         <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
           <p class="text-xs text-zinc-400">
-            Creates the Cloudflare Tunnel route (<code class="text-zinc-200">{{ cf.tunnel_name }}</code>) + proxied HTTPS DNS record automatically—and keeps it synced across redeploys.
+            Creates the tunnel route + proxied HTTPS DNS record on <code class="text-emerald-300">*.{{ connect_domain }}</code> automatically &mdash; and keeps it synced across redeploys.
           </p>
-          <div class="grid gap-2 sm:grid-cols-12">
-            <label class="block sm:col-span-5">
-              <span class="label">Subdomain</span>
-              <input name="subdomain" type="text" value="{{ service.slug }}" placeholder="app (or @ for root)" class="input mt-1 font-mono text-xs" />
-            </label>
-            <label class="block sm:col-span-7">
-              <span class="label">Cloudflare Domain</span>
-              <select name="zone_id" class="input mt-1 font-mono text-xs">
-                {% for z in cf.zones %}
-                  <option value="{{ z.id }}">.{{ z.name }}</option>
-                {% endfor %}
-              </select>
-            </label>
-          </div>
+          <label class="block">
+            <span class="label">Subdomain</span>
+            <div class="mt-1 flex items-stretch">
+              <input
+                name="subdomain"
+                type="text"
+                value="{{ default_subdomain }}"
+                placeholder="my-app"
+                required
+                class="input min-w-0 flex-1 font-mono text-xs"
+              />
+              <span class="flex items-center border border-l-0 border-zinc-700 bg-[#08080b] px-3 font-mono text-xs text-zinc-400">
+                .{{ connect_domain }}
+              </span>
+            </div>
+          </label>
           <div class="flex items-center justify-between gap-2">
-            <span class="font-mono text-[10px] text-zinc-500">Zero open ports &middot; Cloudflare SSL included</span>
+            <span class="font-mono text-[10px] text-zinc-500">Zero open ports &middot; automatic SSL included</span>
             <button type="submit" class="btn-primary px-3 py-1.5 text-xs" {% if service.local_url.is_empty() %}disabled{% endif %}>
               {% if service.local_url.is_empty() %}Deploy First{% else %}Publish Domain{% endif %}
             </button>
           </div>
         </form>
       {% else %}
-        <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/connect" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
-          <p class="text-xs leading-relaxed text-zinc-400">
-            Click below to open Cloudflare with the exact permissions pre-filled (just click <strong>Continue &rarr; Create Token</strong>), then paste it once for 1-click HTTPS domains on every app.
-          </p>
-          <div class="flex flex-wrap items-center gap-2">
-            <a
-              href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%5D&amp;accountId=%2A&amp;zoneId=all&amp;name=Homebody"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="btn-secondary shrink-0 px-3 py-1.5 text-xs"
-            >
-              1. Authorize in Cloudflare &nearr;
-            </a>
-            <input
-              name="api_token"
-              type="password"
-              required
-              autocomplete="off"
-              placeholder="2. Paste token here..."
-              class="input min-w-0 flex-1 font-mono text-xs"
-            />
-            <button type="submit" class="btn-primary shrink-0 px-3 py-1.5 text-xs">Connect</button>
+        {% if let Some(pending) = connect_pending %}
+          <div
+            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/connect/poll"
+            hx-trigger="every 2s"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+            class="space-y-2.5 border border-emerald-500/30 bg-emerald-500/5 p-3"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono text-[11px] font-medium text-emerald-300">Waiting for approval on {{ connect_domain }}...</span>
+              <span class="badge-warning font-mono">{{ pending.user_code }}</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <a
+                href="{{ pending.verification_url }}"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn-primary px-3 py-1.5 text-xs"
+              >
+                Approve on {{ connect_domain }} &nearr;
+              </a>
+              <span class="font-mono text-[10px] text-zinc-400">This panel updates automatically once approved.</span>
+            </div>
           </div>
-        </form>
+        {% else %}
+          <div class="space-y-3">
+            <p class="text-xs leading-relaxed text-zinc-300">
+              Publish this app to <code class="text-emerald-300">https://{{ service.slug }}.{{ connect_domain }}</code> in one click &mdash; zero Cloudflare account or DNS setup required.
+            </p>
+            <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/connect/start" hx-target="#modal" hx-swap="innerHTML">
+              <button type="submit" class="btn-primary w-full py-2 text-xs">
+                Connect with {{ connect_domain }} ($0 &middot; 1-Click)
+              </button>
+            </form>
+          </div>
+        {% endif %}
+
+        <details class="border-t border-zinc-800/80 pt-3">
+          <summary class="cursor-pointer font-mono text-[11px] text-zinc-400 hover:text-zinc-200">
+            Or bring your own Cloudflare domain
+          </summary>
+          <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/connect" hx-target="#modal" hx-swap="innerHTML" class="mt-3 space-y-3">
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Click below to open Cloudflare with permissions pre-filled, then paste your API token once.
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <a
+                href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%5D&amp;accountId=%2A&amp;zoneId=all&amp;name=Homebody"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn-secondary shrink-0 px-3 py-1.5 text-xs"
+              >
+                1. Authorize in Cloudflare &nearr;
+              </a>
+              <input
+                name="api_token"
+                type="password"
+                required
+                autocomplete="off"
+                placeholder="2. Paste token here..."
+                class="input min-w-0 flex-1 font-mono text-xs"
+              />
+              <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Connect</button>
+            </div>
+          </form>
+        </details>
       {% endif %}
     </div>
   </div>

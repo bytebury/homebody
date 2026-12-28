@@ -9,6 +9,7 @@ use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::cloudflare::{self, CloudflareConfig};
+use crate::infra::connect::{self, ClientPollOutcome, ConnectClientConfig, PendingConnect};
 use crate::infra::log_format::{self, FormattedLogLine};
 use crate::infra::seo::PageMeta;
 use crate::infra::source_picker::{self, DirListing, GitHubLoginChallenge, GitHubReposState};
@@ -71,6 +72,14 @@ pub fn routes() -> Router<SharedState> {
         .route(
             "/projects/{id}/services/{service_id}/env/unlink",
             post(unlink_service_env),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/connect/start",
+            post(start_service_connect),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/connect/poll",
+            get(poll_service_connect),
         )
         .route(
             "/projects/{id}/services/{service_id}/cloudflare/connect",
@@ -494,6 +503,10 @@ struct InspectServiceModal {
     sibling_groups: Vec<SiblingVarGroup>,
     active_tab: &'static str,
     cloudflare: Option<CloudflareConfig>,
+    connect_client: Option<ConnectClientConfig>,
+    connect_pending: Option<PendingConnect>,
+    connect_domain: String,
+    default_subdomain: String,
     domain_error: Option<String>,
 }
 
@@ -535,6 +548,16 @@ async fn load_inspect_modal(
         .await
         .ok()
         .flatten();
+    let connect_client = connect::load_client(state.db.as_ref()).await.ok().flatten();
+    let connect_pending = connect::load_pending(state.db.as_ref())
+        .await
+        .ok()
+        .flatten();
+    let connect_domain = connect::relay_domain();
+    let default_subdomain = match &connect_client {
+        Some(hc) => hc.default_app_subdomain(service.slug.as_str()),
+        None => service.slug.to_string(),
+    };
     let env_text = service.env_vars_text();
     Ok(InspectServiceModal {
         project,
@@ -546,6 +569,10 @@ async fn load_inspect_modal(
         sibling_groups,
         active_tab,
         cloudflare,
+        connect_client,
+        connect_pending,
+        connect_domain,
+        default_subdomain,
         domain_error,
     })
 }
@@ -922,6 +949,56 @@ impl Validate for ConnectCloudflareForm {
     }
 }
 
+async fn start_service_connect(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to connect Homebody.".into(),
+        ));
+    }
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let err = match connect::start_client_connect(state.db.as_ref(), None, None, None).await {
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    let modal = load_inspect_modal(&state, &user, project, service_id, "networking", err).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+async fn poll_service_connect(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to poll Homebody Connect.".into(),
+        ));
+    }
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let err = match connect::poll_client_connect(state.db.as_ref()).await {
+        Ok(ClientPollOutcome::Connected { tunnel_warning, .. }) => tunnel_warning,
+        Ok(ClientPollOutcome::Pending(_)) | Ok(ClientPollOutcome::None) => None,
+        Ok(ClientPollOutcome::Expired) => {
+            Some("Connect code expired. Click Connect again.".to_string())
+        }
+        Err(e) => Some(e.to_string()),
+    };
+    let modal = load_inspect_modal(&state, &user, project, service_id, "networking", err).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
 async fn connect_service_cloudflare(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
@@ -950,13 +1027,15 @@ async fn connect_service_cloudflare(
 struct PublishDomainForm {
     #[serde(default)]
     subdomain: String,
-    zone_id: String,
 }
 
 impl Validate for PublishDomainForm {
     fn validate(&self) -> Result<()> {
-        if self.zone_id.trim().is_empty() {
-            return Err(AppError::BadRequest("Select a Cloudflare domain.".into()));
+        let sub = self.subdomain.trim().trim_matches('.');
+        if sub.is_empty() || sub == "@" {
+            return Err(AppError::BadRequest(
+                "Enter a subdomain (e.g. my-app).".into(),
+            ));
         }
         Ok(())
     }
@@ -970,7 +1049,7 @@ async fn publish_service_domain(
 ) -> Result<impl IntoResponse> {
     if !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Admin privileges are required to publish Cloudflare domains.".into(),
+            "Admin privileges are required to publish domains.".into(),
         ));
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
@@ -980,37 +1059,51 @@ async fn publish_service_domain(
         return Err(AppError::NotFound("Service not found.".into()));
     }
 
-    let err = match cloudflare::load_config(state.db.as_ref()).await? {
-        None => Some("Connect Cloudflare first to publish custom domains.".to_string()),
-        Some(cf) => {
-            let zone_name = cf
-                .zone_for_id(form.zone_id.trim())
-                .map(|z| z.name.clone())
-                .unwrap_or_default();
-            match cloudflare::build_hostname(&form.subdomain, &zone_name) {
-                Err(e) => Some(e.to_string()),
-                Ok(hostname) => {
-                    match cloudflare::publish_hostname(
-                        &cf,
-                        form.zone_id.trim(),
-                        &hostname,
-                        &service.local_url,
-                    )
-                    .await
-                    {
-                        Ok(https_url) => {
-                            Service::update_public_domain(
-                                state.db.as_ref(),
-                                service.id,
-                                &https_url,
-                            )
-                            .await?;
-                            None
-                        }
-                        Err(e) => Some(e.to_string()),
-                    }
-                }
+    let allowed_domain = connect::relay_domain();
+    let err = if connect::load_client(state.db.as_ref()).await?.is_some() {
+        match connect::publish_app_route(state.db.as_ref(), &form.subdomain, &service.local_url)
+            .await
+        {
+            Ok(https_url) => {
+                Service::update_public_domain(state.db.as_ref(), service.id, &https_url).await?;
+                None
             }
+            Err(e) => Some(e.to_string()),
+        }
+    } else {
+        match cloudflare::load_config(state.db.as_ref()).await? {
+            None => Some(format!(
+                "Connect {allowed_domain} first to publish app domains."
+            )),
+            Some(cf) => match cf.zone_for_hostname(&allowed_domain) {
+                None => Some(format!(
+                    "Zone '{allowed_domain}' was not found on the connected Cloudflare account."
+                )),
+                Some(zone) => match cloudflare::build_hostname(&form.subdomain, &zone.name) {
+                    Err(e) => Some(e.to_string()),
+                    Ok(hostname) => {
+                        match cloudflare::publish_hostname(
+                            &cf,
+                            &zone.id,
+                            &hostname,
+                            &service.local_url,
+                        )
+                        .await
+                        {
+                            Ok(https_url) => {
+                                Service::update_public_domain(
+                                    state.db.as_ref(),
+                                    service.id,
+                                    &https_url,
+                                )
+                                .await?;
+                                None
+                            }
+                            Err(e) => Some(e.to_string()),
+                        }
+                    }
+                },
+            },
         }
     };
 
@@ -1043,11 +1136,18 @@ async fn remove_service_domain(
     }
 
     let mut err = None;
-    if let Some(hostname) = cloudflare::hostname_from_url(&service.public_domain)
-        && let Some(cf) = cloudflare::load_config(state.db.as_ref()).await?
-        && let Err(e) = cloudflare::remove_hostname(&cf, &hostname).await
-    {
-        err = Some(e.to_string());
+    if let Some(hostname) = cloudflare::hostname_from_url(&service.public_domain) {
+        if let Some(hc) = connect::load_client(state.db.as_ref()).await?
+            && hc.owns_zone_hostname(&hostname)
+        {
+            if let Err(e) = connect::remove_app_route(state.db.as_ref(), &hostname).await {
+                err = Some(e.to_string());
+            }
+        } else if let Some(cf) = cloudflare::load_config(state.db.as_ref()).await?
+            && let Err(e) = cloudflare::remove_hostname(&cf, &hostname).await
+        {
+            err = Some(e.to_string());
+        }
     }
     if err.is_none() {
         Service::update_public_domain(state.db.as_ref(), service.id, "").await?;

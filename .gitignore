@@ -22,6 +22,10 @@ target
 .vscode/
 
 .env
+.env.*
+!.env.example
+*.pem
+*.key
 *.log
 *.db
 

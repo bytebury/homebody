@@ -1,0 +1,149 @@
+{% import "_macros/mascot.html" as mascot %}
+<div id="homebody_connect_card" class="card border-emerald-500/30 p-5">
+  {% if let Some(err) = connect_error %}
+    <div class="mb-4 border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200" role="alert">
+      {{ err }}
+    </div>
+  {% endif %}
+
+  {% if let Some(hc) = connect_client %}
+    <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+      <div class="flex items-start gap-3.5 min-w-0">
+        <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-emerald-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+          {% call mascot::server_buddy("h-8 w-8") %}{% endcall %}
+        </div>
+        <div class="min-w-0 space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="led {% if cloudflared_running %}led-running{% else %}led-building{% endif %}" aria-hidden="true"></span>
+            <h3 class="text-sm font-semibold text-zinc-100">Homebody Connect</h3>
+            <span class="badge-success">connected &middot; *.{{ hc.domain }}</span>
+            {% if !cloudflared_running %}
+              <span class="badge-warning">tunnel stopped</span>
+            {% endif %}
+          </div>
+          <a
+            href="{{ hc.dashboard_url }}"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="block truncate font-mono text-sm font-medium text-emerald-400 hover:underline"
+          >
+            {{ hc.dashboard_url }} &nearr;
+          </a>
+          <p class="text-xs text-zinc-400">
+            Zero Cloudflare account &middot; zero open router ports &middot; open on your phone for PWA Push &amp; publish 1-click <code class="text-zinc-200">*.{{ hc.domain }}</code> domains on every app.
+          </p>
+        </div>
+      </div>
+
+      {% if is_admin %}
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          <a href="{{ hc.dashboard_url }}" target="_blank" rel="noopener noreferrer" class="btn-mint px-3 py-1.5 text-xs">
+            Open HTTPS URL &nearr;
+          </a>
+          <button
+            type="button"
+            hx-post="/node/connect/restart"
+            hx-target="#homebody_connect_card"
+            hx-swap="outerHTML"
+            hx-disabled-elt="this"
+            class="btn-secondary px-3 py-1.5 text-xs"
+          >
+            {% if cloudflared_running %}Restart Tunnel{% else %}Start Tunnel{% endif %}
+          </button>
+          <button
+            type="button"
+            hx-post="/node/connect/disconnect"
+            hx-swap="none"
+            hx-confirm="Disconnect {{ hc.dashboard_url }} and stop the Homebody Connect tunnel?"
+            class="btn-danger px-3 py-1.5 text-xs"
+          >
+            Disconnect
+          </button>
+        </div>
+      {% endif %}
+    </div>
+  {% else if let Some(pending) = connect_pending %}
+    <div
+      hx-get="/node/connect/poll"
+      hx-trigger="every 2s"
+      hx-target="#homebody_connect_card"
+      hx-swap="outerHTML"
+      class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"
+    >
+      <div class="flex items-start gap-3.5 min-w-0">
+        <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-emerald-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+          {% call mascot::server_buddy("h-8 w-8") %}{% endcall %}
+        </div>
+        <div class="min-w-0 space-y-1.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="led led-building" aria-hidden="true"></span>
+            <h3 class="text-sm font-semibold text-zinc-100">Waiting for 1-Click Approval</h3>
+            <span class="badge-warning font-mono">{{ pending.user_code }}</span>
+          </div>
+          <p class="text-xs leading-relaxed text-zinc-300">
+            Click <strong>Approve on {{ connect_domain }}</strong> below. Once approved, this server automatically starts its encrypted tunnel and goes live in seconds.
+          </p>
+        </div>
+      </div>
+
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <a
+          href="{{ pending.verification_url }}"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn-primary px-4 py-2 text-xs"
+        >
+          Approve on {{ connect_domain }} &nearr;
+        </a>
+        {% if is_admin %}
+          <button
+            type="button"
+            hx-post="/node/connect/cancel"
+            hx-target="#homebody_connect_card"
+            hx-swap="outerHTML"
+            class="btn-secondary px-3 py-2 text-xs"
+          >
+            Cancel
+          </button>
+        {% endif %}
+      </div>
+    </div>
+  {% else %}
+    <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+      <div class="flex items-start gap-3.5">
+        <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-emerald-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+          {% call mascot::server_buddy("h-8 w-8") %}{% endcall %}
+        </div>
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 class="text-sm font-semibold text-zinc-100">Homebody Connect</h3>
+            <span class="badge-success">recommended default &middot; $0</span>
+          </div>
+          <p class="text-xs leading-relaxed text-zinc-400">
+            Instant HTTPS at <code class="text-emerald-300">https://your-node.{{ connect_domain }}</code> plus 1-click domains for every deployed app. Zero Cloudflare account, zero DNS setup, zero open router ports.
+          </p>
+          <p class="font-mono text-[11px] text-zinc-500">
+            CLI shortcut: <code class="text-zinc-300">homebody connect</code>
+          </p>
+        </div>
+      </div>
+
+      {% if is_admin %}
+        <div class="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            hx-post="/node/connect/start"
+            hx-target="#homebody_connect_card"
+            hx-swap="outerHTML"
+            hx-disabled-elt="this"
+            class="btn-primary px-4 py-2 text-xs"
+          >
+            Connect to {{ connect_domain }}
+          </button>
+        </div>
+      {% else %}
+        <span class="font-mono text-[11px] text-zinc-500">Admin role required</span>
+      {% endif %}
+    </div>
+  {% endif %}
+</div>

@@ -1,0 +1,1834 @@
+//! Homebody Connect (`*.homebody.nexus`): zero-config managed Cloudflare Tunnels.
+//!
+//! One binary supports both sides cleanly:
+//! - **Relay side** (active automatically on `homebody.nexus` when
+//!   `HOMEBODY_CONNECT_CF_API_TOKEN` is set): authenticates users, enforces node
+//!   quotas, provisions per-node Cloudflare Tunnels + proxied CNAMEs on
+//!   `*.homebody.nexus`, and returns only a scoped tunnel connector token + node
+//!   bearer token (never exposing Cloudflare credentials to client hosts).
+//! - **Host client side** (the 1-click default on every self-hosted home server):
+//!   runs a device-approval handshake against `HOMEBODY_CONNECT_URL` (default
+//!   `https://homebody.nexus`), stores encrypted node/tunnel tokens in Postgres,
+//!   launches `homebody-cloudflared`, and publishes/syncs 1-click HTTPS routes
+//!   for both the Homebody dashboard and deployed apps.
+
+use crate::domain::user::User;
+use crate::infra::cloudflare;
+use crate::infra::encryption;
+use crate::infra::node::{self, ActionInput, ActionOutcome, NodeAction};
+use crate::prelude::*;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngExt;
+use reqwest::Client;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use std::time::Duration;
+use tokio::sync::OnceCell;
+
+pub const DEFAULT_RELAY_URL: &str = "https://homebody.cloud";
+pub const DEFAULT_CONNECT_DOMAIN: &str = "homebody.nexus";
+const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
+const CHALLENGE_TTL_SECONDS: i64 = 600;
+const MAX_ROUTES_PER_NODE: usize = 50;
+
+const RESERVED_SUBDOMAINS: &[&str] = &[
+    "www",
+    "api",
+    "connect",
+    "relay",
+    "app",
+    "apps",
+    "mail",
+    "smtp",
+    "imap",
+    "pop",
+    "admin",
+    "status",
+    "docs",
+    "cdn",
+    "static",
+    "assets",
+    "auth",
+    "login",
+    "signin",
+    "signup",
+    "billing",
+    "stripe",
+    "webhooks",
+    "ns1",
+    "ns2",
+    "ftp",
+    "ssh",
+    "vpn",
+    "homebody",
+    "nexus",
+    "cloud",
+    "dashboard",
+    "portal",
+    "support",
+    "help",
+    "blog",
+    "dev",
+    "staging",
+    "prod",
+    "test",
+];
+
+const USER_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+static RELAY_CF_CACHE: OnceCell<RelayCloudflare> = OnceCell::const_new();
+
+#[derive(Debug, Clone)]
+struct RelayCloudflare {
+    api_token: String,
+    account_id: String,
+    zone_id: String,
+    domain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeRoute {
+    pub hostname: String,
+    pub local_target: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectNodeRow {
+    pub id: PrimaryKey,
+    pub user_id: PrimaryKey,
+    pub slug: String,
+    pub name: String,
+    pub tunnel_id: String,
+    pub tunnel_name: String,
+    pub dashboard_hostname: String,
+    pub routes_json: String,
+    pub local_port: i32,
+    pub last_seen_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl ConnectNodeRow {
+    pub fn routes(&self) -> Vec<NodeRoute> {
+        serde_json::from_str(&self.routes_json).unwrap_or_default()
+    }
+
+    pub fn summary(&self) -> ConnectNodeSummary {
+        let routes = self.routes();
+        ConnectNodeSummary {
+            id: self.id,
+            slug: self.slug.clone(),
+            name: self.name.clone(),
+            dashboard_url: format!("https://{}", self.dashboard_hostname),
+            dashboard_hostname: self.dashboard_hostname.clone(),
+            route_count: routes.len(),
+            routes,
+            last_seen_at: self.last_seen_at,
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectNodeSummary {
+    pub id: PrimaryKey,
+    pub slug: String,
+    pub name: String,
+    pub dashboard_url: String,
+    pub dashboard_hostname: String,
+    pub route_count: usize,
+    pub routes: Vec<NodeRoute>,
+    pub last_seen_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingChallengeInfo {
+    pub user_code: String,
+    pub node_name: String,
+    pub local_port: i32,
+    pub suggested_slug: String,
+    pub domain: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceStartResponse {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval_seconds: u64,
+    pub expires_in: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevicePollResponse {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<PrimaryKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dashboard_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedConnectRoute {
+    pub hostname: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectClientConfig {
+    pub relay_url: String,
+    pub domain: String,
+    pub node_id: PrimaryKey,
+    pub node_slug: String,
+    pub dashboard_url: String,
+    node_token: String,
+    tunnel_token: String,
+}
+
+impl ConnectClientConfig {
+    /// Suggested single-level subdomain for a deployed service on `*.homebody.nexus`
+    /// (keeps hostnames 1 level deep so Cloudflare Universal SSL is always $0).
+    pub fn default_app_subdomain(&self, service_slug: &str) -> String {
+        let base = sanitize_label_fragment(service_slug);
+        let node = sanitize_label_fragment(&self.node_slug);
+        if base.is_empty() {
+            return node;
+        }
+        let combined = format!("{base}-{node}");
+        truncate_label(&combined, 48)
+    }
+
+    /// True if `hostname` belongs to this Homebody Connect managed zone.
+    pub fn owns_zone_hostname(&self, hostname: &str) -> bool {
+        let lower = hostname.trim().to_ascii_lowercase();
+        let suffix = format!(".{}", self.domain.to_ascii_lowercase());
+        lower.ends_with(&suffix) && lower.len() > suffix.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingConnect {
+    pub relay_url: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_at: DateTime<Utc>,
+    device_code: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClientPollOutcome {
+    None,
+    Pending(PendingConnect),
+    Connected {
+        config: ConnectClientConfig,
+        tunnel_warning: Option<String>,
+    },
+    Expired,
+}
+
+/// Base URL of the Homebody Connect relay (defaults to `https://homebody.nexus`).
+pub fn relay_url() -> String {
+    env::var("HOMEBODY_CONNECT_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELAY_URL.to_string())
+}
+
+/// Public tunnel zone domain managed by the relay (defaults to `homebody.nexus`).
+pub fn relay_domain() -> String {
+    env::var("HOMEBODY_CONNECT_DOMAIN")
+        .ok()
+        .map(|v| v.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_CONNECT_DOMAIN.to_string())
+}
+
+/// True when this instance is configured to serve as the Homebody Connect relay.
+pub fn is_relay_enabled() -> bool {
+    env::var("HOMEBODY_CONNECT_CF_API_TOKEN")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Maximum number of connected home servers allowed for `user`.
+pub fn max_nodes_for_user(user: &User) -> i64 {
+    if user.is_admin() {
+        100
+    } else if user.is_pro() {
+        20
+    } else {
+        3
+    }
+}
+
+fn http_client() -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(25))
+        .user_agent("homebody-connect/0.1")
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client init failed: {e}")))
+}
+
+fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn random_token(prefix: &str) -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn generate_user_code() -> String {
+    let mut bytes = [0u8; 8];
+    rand::rng().fill(&mut bytes);
+    let chars: String = bytes
+        .iter()
+        .map(|b| USER_CODE_ALPHABET[(*b as usize) % USER_CODE_ALPHABET.len()] as char)
+        .collect();
+    format!("HB-{}-{}", &chars[..4], &chars[4..])
+}
+
+/// Normalizes a user approval code (case-insensitive, tolerates missing prefix/dashes).
+pub fn normalize_user_code(raw: &str) -> String {
+    let alnum: String = raw
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let stripped = alnum.strip_prefix("HB").unwrap_or(&alnum);
+    if stripped.len() == 8 {
+        format!("HB-{}-{}", &stripped[..4], &stripped[4..])
+    } else {
+        raw.trim().to_ascii_uppercase()
+    }
+}
+
+fn sanitize_label_fragment(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn truncate_label(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .take(max_len)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string()
+}
+
+/// Validates a single-level DNS subdomain label for `*.homebody.nexus`.
+///
+/// Single-level labels (`my-home.homebody.nexus`, `app-my-home.homebody.nexus`)
+/// are covered automatically by Cloudflare's free Universal SSL wildcard cert.
+pub fn validate_single_level_label(raw: &str) -> Result<String> {
+    let label = raw.trim().trim_matches('.').to_ascii_lowercase();
+    if label.contains('.') {
+        return Err(AppError::BadRequest(
+            "Use a single-level subdomain without dots (e.g. my-app) so automatic HTTPS works."
+                .to_string(),
+        ));
+    }
+    if label.len() < 3 || label.len() > 48 {
+        return Err(AppError::BadRequest(
+            "Subdomain must be between 3 and 48 characters.".to_string(),
+        ));
+    }
+    if label.starts_with('-')
+        || label.ends_with('-')
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(AppError::BadRequest(
+            "Subdomain may only contain lowercase letters, numbers, and hyphens.".to_string(),
+        ));
+    }
+    if RESERVED_SUBDOMAINS.contains(&label.as_str()) {
+        return Err(AppError::BadRequest(format!(
+            "`{label}` is a reserved subdomain. Pick a different name."
+        )));
+    }
+    Ok(label)
+}
+
+fn random_suffix() -> String {
+    let mut bytes = [0u8; 2];
+    rand::rng().fill(&mut bytes);
+    format!("{:02x}{:02x}", bytes[0], bytes[1])
+}
+
+/// Generates a friendly, valid default slug from a host's name.
+pub fn default_slug_from_name(node_name: &str) -> String {
+    let clean = truncate_label(&sanitize_label_fragment(node_name), 32);
+    if clean.len() >= 3 && validate_single_level_label(&clean).is_ok() {
+        clean
+    } else if !clean.is_empty() {
+        format!("{}-{}", clean, random_suffix())
+    } else {
+        format!("node-{}", random_suffix())
+    }
+}
+
+/// Detects a friendly default name for the current host machine.
+pub fn detect_host_name() -> String {
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(48).collect();
+        }
+    }
+    if let Ok(raw) = env::var("HOSTNAME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(48).collect();
+        }
+    }
+    "home-server".to_string()
+}
+
+// ============================================================================
+// Relay Cloudflare API Helpers (owned by homebody.nexus)
+// ============================================================================
+
+async fn relay_cloudflare() -> Result<&'static RelayCloudflare> {
+    RELAY_CF_CACHE
+        .get_or_try_init(|| async {
+            let api_token = env::var("HOMEBODY_CONNECT_CF_API_TOKEN")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    AppError::BadRequest(
+                        "Homebody Connect relay is not enabled on this server (missing HOMEBODY_CONNECT_CF_API_TOKEN)."
+                            .to_string(),
+                    )
+                })?;
+            let domain = relay_domain();
+            let explicit_account = env::var("HOMEBODY_CONNECT_CF_ACCOUNT_ID")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let explicit_zone = env::var("HOMEBODY_CONNECT_CF_ZONE_ID")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+
+            if let (Some(account_id), Some(zone_id)) = (explicit_account.clone(), explicit_zone.clone()) {
+                return Ok(RelayCloudflare {
+                    api_token,
+                    account_id,
+                    zone_id,
+                    domain,
+                });
+            }
+
+            let client = http_client()?;
+            let zone_path = format!(
+                "/zones?name={}&status=active",
+                url::form_urlencoded::byte_serialize(domain.as_bytes()).collect::<String>()
+            );
+            let zones_resp = cf_request(&client, &api_token, reqwest::Method::GET, &zone_path, None).await?;
+            let zone = zones_resp
+                .get("result")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .ok_or_else(|| {
+                    AppError::Internal(format!(
+                        "Cloudflare zone `{domain}` was not found on HOMEBODY_CONNECT_CF_API_TOKEN."
+                    ))
+                })?;
+
+            let zone_id = explicit_zone
+                .or_else(|| zone.get("id").and_then(|v| v.as_str()).map(String::from))
+                .ok_or_else(|| AppError::Internal("Could not resolve Cloudflare zone ID.".to_string()))?;
+            let account_id = explicit_account
+                .or_else(|| {
+                    zone.get("account")
+                        .and_then(|a| a.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                })
+                .ok_or_else(|| AppError::Internal("Could not resolve Cloudflare account ID.".to_string()))?;
+
+            Ok(RelayCloudflare {
+                api_token,
+                account_id,
+                zone_id,
+                domain,
+            })
+        })
+        .await
+}
+
+async fn cf_request(
+    client: &Client,
+    token: &str,
+    method: reqwest::Method,
+    path: &str,
+    payload: Option<&Value>,
+) -> Result<Value> {
+    let url = format!("{CF_API_BASE}{path}");
+    let mut req = client.request(method, &url).bearer_auth(token);
+    if let Some(body) = payload {
+        req = req.json(body);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("Cloudflare API request failed: {e}")))?;
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Invalid Cloudflare API response: {e}")))?;
+    if body.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        let msg = body
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|err| err.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("Cloudflare API rejected the request.");
+        return Err(AppError::BadRequest(msg.to_string()));
+    }
+    Ok(body)
+}
+
+async fn cf_push_node_ingress(
+    client: &Client,
+    cf: &RelayCloudflare,
+    tunnel_id: &str,
+    dashboard_hostname: &str,
+    local_port: i32,
+    routes: &[NodeRoute],
+) -> Result<()> {
+    let mut ingress = Vec::with_capacity(routes.len() + 2);
+    ingress.push(json!({
+        "hostname": dashboard_hostname,
+        "service": format!("http://127.0.0.1:{local_port}")
+    }));
+    for route in routes {
+        ingress.push(json!({
+            "hostname": route.hostname,
+            "service": route.local_target
+        }));
+    }
+    ingress.push(json!({ "service": "http_status:404" }));
+
+    let cfg_path = format!(
+        "/accounts/{}/cfd_tunnel/{tunnel_id}/configurations",
+        cf.account_id
+    );
+    cf_request(
+        client,
+        &cf.api_token,
+        reqwest::Method::PUT,
+        &cfg_path,
+        Some(&json!({ "config": { "ingress": ingress } })),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn cf_upsert_cname(
+    client: &Client,
+    cf: &RelayCloudflare,
+    hostname: &str,
+    tunnel_id: &str,
+) -> Result<()> {
+    let cname_target = format!("{tunnel_id}.cfargotunnel.com");
+    let lookup_path = format!(
+        "/zones/{}/dns_records?name={}",
+        cf.zone_id,
+        url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
+    );
+    let existing = cf_request(
+        client,
+        &cf.api_token,
+        reqwest::Method::GET,
+        &lookup_path,
+        None,
+    )
+    .await?;
+    let existing_id = existing
+        .get("result")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|r| r.get("id"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let payload = json!({
+        "type": "CNAME",
+        "name": hostname,
+        "content": cname_target,
+        "ttl": 1,
+        "proxied": true,
+        "comment": "Managed by Homebody Connect"
+    });
+
+    if let Some(rec_id) = existing_id {
+        let put_path = format!("/zones/{}/dns_records/{rec_id}", cf.zone_id);
+        cf_request(
+            client,
+            &cf.api_token,
+            reqwest::Method::PUT,
+            &put_path,
+            Some(&payload),
+        )
+        .await?;
+    } else {
+        let post_path = format!("/zones/{}/dns_records", cf.zone_id);
+        cf_request(
+            client,
+            &cf.api_token,
+            reqwest::Method::POST,
+            &post_path,
+            Some(&payload),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn cf_delete_cname(
+    client: &Client,
+    cf: &RelayCloudflare,
+    hostname: &str,
+    tunnel_id: &str,
+) -> Result<()> {
+    let cname_target = format!("{tunnel_id}.cfargotunnel.com");
+    let lookup_path = format!(
+        "/zones/{}/dns_records?type=CNAME&name={}",
+        cf.zone_id,
+        url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
+    );
+    let records = cf_request(
+        client,
+        &cf.api_token,
+        reqwest::Method::GET,
+        &lookup_path,
+        None,
+    )
+    .await?;
+    if let Some(arr) = records.get("result").and_then(|v| v.as_array()) {
+        for rec in arr {
+            let matches_tunnel = rec
+                .get("content")
+                .and_then(|v| v.as_str())
+                .is_some_and(|c| c.eq_ignore_ascii_case(&cname_target));
+            if matches_tunnel && let Some(rec_id) = rec.get("id").and_then(|v| v.as_str()) {
+                let del_path = format!("/zones/{}/dns_records/{rec_id}", cf.zone_id);
+                let _ = cf_request(
+                    client,
+                    &cf.api_token,
+                    reqwest::Method::DELETE,
+                    &del_path,
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cf_fetch_tunnel_token(
+    client: &Client,
+    cf: &RelayCloudflare,
+    tunnel_id: &str,
+) -> Result<String> {
+    let path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}/token", cf.account_id);
+    let resp = cf_request(client, &cf.api_token, reqwest::Method::GET, &path, None).await?;
+    let token = resp
+        .get("result")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::Internal("Cloudflare did not return a tunnel connector token.".to_string())
+        })?;
+    Ok(token.to_string())
+}
+
+// ============================================================================
+// Relay-Side Database & Provisioning Flows
+// ============================================================================
+
+async fn is_hostname_taken(
+    db: &PgPool,
+    hostname: &str,
+    exclude_node_id: Option<PrimaryKey>,
+) -> Result<bool> {
+    let lower = hostname.to_ascii_lowercase();
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, dashboard_hostname, routes_json
+        FROM connect_nodes
+        "#
+    )
+    .fetch_all(db)
+    .await?;
+
+    for row in rows {
+        if exclude_node_id == Some(row.id) {
+            continue;
+        }
+        if row.dashboard_hostname.eq_ignore_ascii_case(&lower) {
+            return Ok(true);
+        }
+        let routes: Vec<NodeRoute> = serde_json::from_str(&row.routes_json).unwrap_or_default();
+        if routes
+            .iter()
+            .any(|r| r.hostname.eq_ignore_ascii_case(&lower))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn suggest_available_slug(db: &PgPool, node_name: &str, domain: &str) -> Result<String> {
+    let base = default_slug_from_name(node_name);
+    let candidate_host = format!("{base}.{domain}");
+    if !is_hostname_taken(db, &candidate_host, None).await? {
+        return Ok(base);
+    }
+    for _ in 0..8 {
+        let candidate = truncate_label(&format!("{base}-{}", random_suffix()), 48);
+        let host = format!("{candidate}.{domain}");
+        if validate_single_level_label(&candidate).is_ok()
+            && !is_hostname_taken(db, &host, None).await?
+        {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("node-{}{}", random_suffix(), random_suffix()))
+}
+
+pub async fn relay_start_device_challenge(
+    db: &PgPool,
+    node_name: &str,
+    local_port: i32,
+    relay_origin: &str,
+) -> Result<DeviceStartResponse> {
+    if !is_relay_enabled() {
+        return Err(AppError::NotFound(
+            "Homebody Connect relay is not enabled on this server.".to_string(),
+        ));
+    }
+    if !(1..=65535).contains(&local_port) {
+        return Err(AppError::BadRequest("Invalid local port.".to_string()));
+    }
+
+    // Best-effort sweep of expired challenges so the table stays compact.
+    let _ = sqlx::query!("DELETE FROM connect_device_challenges WHERE expires_at < NOW()")
+        .execute(db)
+        .await;
+
+    let clean_name: String = node_name.trim().chars().take(64).collect();
+    let final_name = if clean_name.is_empty() {
+        "home-server".to_string()
+    } else {
+        clean_name
+    };
+
+    let device_code = random_token("hbd_");
+    let device_code_hash = sha256_hex(&device_code);
+    let user_code = generate_user_code();
+    let expires_at = Utc::now() + chrono::Duration::seconds(CHALLENGE_TTL_SECONDS);
+
+    sqlx::query!(
+        r#"
+        INSERT INTO connect_device_challenges (
+            device_code_hash, user_code, node_name, local_port, status, expires_at
+        )
+        VALUES ($1, $2, $3, $4, 'pending', $5)
+        "#,
+        device_code_hash,
+        user_code,
+        final_name,
+        local_port,
+        expires_at,
+    )
+    .execute(db)
+    .await?;
+
+    let origin = relay_origin.trim_end_matches('/');
+    let verification_url = format!("{origin}/connect/approve?code={user_code}");
+    Ok(DeviceStartResponse {
+        device_code,
+        user_code,
+        verification_url,
+        interval_seconds: 2,
+        expires_in: CHALLENGE_TTL_SECONDS,
+    })
+}
+
+pub async fn relay_lookup_pending_challenge(
+    db: &PgPool,
+    raw_user_code: &str,
+) -> Result<Option<PendingChallengeInfo>> {
+    let normalized = normalize_user_code(raw_user_code);
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    let row = sqlx::query!(
+        r#"
+        SELECT user_code, node_name, local_port, expires_at
+        FROM connect_device_challenges
+        WHERE user_code = $1 AND status = 'pending' AND expires_at > NOW()
+        "#,
+        normalized
+    )
+    .fetch_optional(db)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let domain = relay_domain();
+    let suggested_slug = suggest_available_slug(db, &r.node_name, &domain).await?;
+    Ok(Some(PendingChallengeInfo {
+        user_code: r.user_code,
+        node_name: r.node_name,
+        local_port: r.local_port,
+        suggested_slug,
+        domain,
+        expires_at: r.expires_at,
+    }))
+}
+
+pub async fn relay_approve_challenge(
+    db: &PgPool,
+    user: &User,
+    raw_user_code: &str,
+    desired_slug: &str,
+) -> Result<ConnectNodeSummary> {
+    let cf = relay_cloudflare().await?;
+    let normalized = normalize_user_code(raw_user_code);
+
+    let challenge = sqlx::query!(
+        r#"
+        SELECT id, node_name, local_port
+        FROM connect_device_challenges
+        WHERE user_code = $1 AND status = 'pending' AND expires_at > NOW()
+        "#,
+        normalized
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| {
+        AppError::BadRequest(
+            "This connect code is invalid or expired. Click Connect again on your home server."
+                .to_string(),
+        )
+    })?;
+
+    let existing_count = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM connect_nodes WHERE user_id = $1",
+        user.id
+    )
+    .fetch_one(db)
+    .await?
+    .unwrap_or(0);
+
+    let quota = max_nodes_for_user(user);
+    if existing_count >= quota {
+        return Err(AppError::BadRequest(format!(
+            "You have reached your limit of {quota} connected nodes. Disconnect an old node on /connect first."
+        )));
+    }
+
+    let slug = if desired_slug.trim().is_empty() {
+        suggest_available_slug(db, &challenge.node_name, &cf.domain).await?
+    } else {
+        validate_single_level_label(desired_slug)?
+    };
+    let dashboard_hostname = format!("{slug}.{}", cf.domain);
+
+    if is_hostname_taken(db, &dashboard_hostname, None).await? {
+        return Err(AppError::BadRequest(format!(
+            "`{dashboard_hostname}` is already taken. Pick a different subdomain."
+        )));
+    }
+
+    // 1. Provision Cloudflare Tunnel + ingress + proxied CNAME on homebody.nexus
+    let client = http_client()?;
+    let tunnel_name = format!("hb-{slug}");
+    let create_path = format!("/accounts/{}/cfd_tunnel", cf.account_id);
+    let created = cf_request(
+        &client,
+        &cf.api_token,
+        reqwest::Method::POST,
+        &create_path,
+        Some(&json!({
+            "name": tunnel_name,
+            "config_src": "cloudflare"
+        })),
+    )
+    .await?;
+
+    let tunnel_id = created
+        .get("result")
+        .and_then(|r| r.get("id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Internal("Cloudflare did not return a tunnel ID.".to_string()))?
+        .to_string();
+
+    if let Err(err) = cf_push_node_ingress(
+        &client,
+        cf,
+        &tunnel_id,
+        &dashboard_hostname,
+        challenge.local_port,
+        &[],
+    )
+    .await
+    {
+        let del_path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}", cf.account_id);
+        let _ = cf_request(
+            &client,
+            &cf.api_token,
+            reqwest::Method::DELETE,
+            &del_path,
+            None,
+        )
+        .await;
+        return Err(err);
+    }
+
+    if let Err(err) = cf_upsert_cname(&client, cf, &dashboard_hostname, &tunnel_id).await {
+        let del_path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}", cf.account_id);
+        let _ = cf_request(
+            &client,
+            &cf.api_token,
+            reqwest::Method::DELETE,
+            &del_path,
+            None,
+        )
+        .await;
+        return Err(err);
+    }
+
+    // 2. Persist node + encrypted one-time bearer token for the polling host
+    let node_token = random_token("hbn_");
+    let token_hash = sha256_hex(&node_token);
+    let token_encrypted = encryption::encrypt(&node_token)?;
+
+    let row = sqlx::query_as!(
+        ConnectNodeRow,
+        r#"
+        INSERT INTO connect_nodes (
+            user_id, slug, name, tunnel_id, tunnel_name,
+            dashboard_hostname, token_hash, routes_json, local_port
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, '[]', $8)
+        RETURNING
+            id, user_id, slug, name, tunnel_id, tunnel_name,
+            dashboard_hostname, routes_json, local_port, last_seen_at, created_at
+        "#,
+        user.id,
+        slug,
+        challenge.node_name,
+        tunnel_id,
+        tunnel_name,
+        dashboard_hostname,
+        token_hash,
+        challenge.local_port,
+    )
+    .fetch_one(db)
+    .await?;
+
+    let updated = sqlx::query!(
+        r#"
+        UPDATE connect_device_challenges
+        SET status = 'approved',
+            approved_by_user_id = $1,
+            node_id = $2,
+            issued_node_token_encrypted = $3
+        WHERE id = $4 AND status = 'pending'
+        "#,
+        user.id,
+        row.id,
+        token_encrypted,
+        challenge.id,
+    )
+    .execute(db)
+    .await?;
+
+    if updated.rows_affected() == 0 {
+        let _ = relay_teardown_node(db, &row).await;
+        return Err(AppError::BadRequest(
+            "This connect code was already used.".to_string(),
+        ));
+    }
+
+    info!(
+        user_id = user.id,
+        node_id = row.id,
+        "approved Homebody Connect node"
+    );
+    Ok(row.summary())
+}
+
+pub async fn relay_poll_device_challenge(
+    db: &PgPool,
+    device_code: &str,
+) -> Result<DevicePollResponse> {
+    if !is_relay_enabled() {
+        return Err(AppError::NotFound(
+            "Homebody Connect relay is not enabled on this server.".to_string(),
+        ));
+    }
+    let hash = sha256_hex(device_code.trim());
+    let row = sqlx::query!(
+        r#"
+        SELECT id, status, node_id, issued_node_token_encrypted, expires_at
+        FROM connect_device_challenges
+        WHERE device_code_hash = $1
+        "#,
+        hash
+    )
+    .fetch_optional(db)
+    .await?;
+
+    let Some(ch) = row else {
+        return Ok(DevicePollResponse {
+            status: "expired".to_string(),
+            node_id: None,
+            node_slug: None,
+            domain: None,
+            dashboard_url: None,
+            node_token: None,
+            tunnel_token: None,
+        });
+    };
+
+    if ch.expires_at <= Utc::now() {
+        return Ok(DevicePollResponse {
+            status: "expired".to_string(),
+            node_id: None,
+            node_slug: None,
+            domain: None,
+            dashboard_url: None,
+            node_token: None,
+            tunnel_token: None,
+        });
+    }
+
+    if ch.status == "pending" {
+        return Ok(DevicePollResponse {
+            status: "pending".to_string(),
+            node_id: None,
+            node_slug: None,
+            domain: None,
+            dashboard_url: None,
+            node_token: None,
+            tunnel_token: None,
+        });
+    }
+
+    if ch.status != "approved" {
+        return Ok(DevicePollResponse {
+            status: "expired".to_string(),
+            node_id: None,
+            node_slug: None,
+            domain: None,
+            dashboard_url: None,
+            node_token: None,
+            tunnel_token: None,
+        });
+    }
+
+    // Consume atomically so the one-time node token is delivered exactly once.
+    let consumed = sqlx::query!(
+        r#"
+        UPDATE connect_device_challenges
+        SET status = 'consumed', issued_node_token_encrypted = ''
+        WHERE id = $1 AND status = 'approved'
+        "#,
+        ch.id
+    )
+    .execute(db)
+    .await?;
+
+    if consumed.rows_affected() == 0 {
+        return Ok(DevicePollResponse {
+            status: "expired".to_string(),
+            node_id: None,
+            node_slug: None,
+            domain: None,
+            dashboard_url: None,
+            node_token: None,
+            tunnel_token: None,
+        });
+    }
+
+    let node_id = ch
+        .node_id
+        .ok_or_else(|| AppError::Internal("Approved challenge is missing node_id.".to_string()))?;
+    let node_token = encryption::decrypt(&ch.issued_node_token_encrypted)?;
+    let node = relay_find_node_by_id(db, node_id).await?;
+    let cf = relay_cloudflare().await?;
+    let client = http_client()?;
+    let tunnel_token = cf_fetch_tunnel_token(&client, cf, &node.tunnel_id).await?;
+
+    Ok(DevicePollResponse {
+        status: "approved".to_string(),
+        node_id: Some(node.id),
+        node_slug: Some(node.slug),
+        domain: Some(cf.domain.clone()),
+        dashboard_url: Some(format!("https://{}", node.dashboard_hostname)),
+        node_token: Some(node_token),
+        tunnel_token: Some(tunnel_token),
+    })
+}
+
+pub async fn relay_authenticate_node(db: &PgPool, raw_token: &str) -> Result<ConnectNodeRow> {
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Unauthorized);
+    }
+    let hash = sha256_hex(trimmed);
+    let node = sqlx::query_as!(
+        ConnectNodeRow,
+        r#"
+        UPDATE connect_nodes
+        SET last_seen_at = NOW()
+        WHERE token_hash = $1
+        RETURNING
+            id, user_id, slug, name, tunnel_id, tunnel_name,
+            dashboard_hostname, routes_json, local_port, last_seen_at, created_at
+        "#,
+        hash
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or(AppError::Unauthorized)?;
+
+    Ok(node)
+}
+
+pub async fn relay_find_node_by_id(db: &PgPool, id: PrimaryKey) -> Result<ConnectNodeRow> {
+    sqlx::query_as!(
+        ConnectNodeRow,
+        r#"
+        SELECT
+            id, user_id, slug, name, tunnel_id, tunnel_name,
+            dashboard_hostname, routes_json, local_port, last_seen_at, created_at
+        FROM connect_nodes
+        WHERE id = $1
+        "#,
+        id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))
+}
+
+pub async fn relay_list_user_nodes(
+    db: &PgPool,
+    user_id: PrimaryKey,
+) -> Result<Vec<ConnectNodeSummary>> {
+    let rows = sqlx::query_as!(
+        ConnectNodeRow,
+        r#"
+        SELECT
+            id, user_id, slug, name, tunnel_id, tunnel_name,
+            dashboard_hostname, routes_json, local_port, last_seen_at, created_at
+        FROM connect_nodes
+        WHERE user_id = $1
+        ORDER BY created_at DESC
+        "#,
+        user_id
+    )
+    .fetch_all(db)
+    .await?;
+
+    Ok(rows.into_iter().map(|r| r.summary()).collect())
+}
+
+pub async fn relay_upsert_node_route(
+    db: &PgPool,
+    node: &ConnectNodeRow,
+    subdomain: &str,
+    local_target: &str,
+) -> Result<PublishedConnectRoute> {
+    if !local_target.starts_with("http://127.0.0.1:") {
+        return Err(AppError::BadRequest(
+            "Route target must be a loopback URL (http://127.0.0.1:<port>).".to_string(),
+        ));
+    }
+    let cf = relay_cloudflare().await?;
+    let label = validate_single_level_label(subdomain)?;
+    let hostname = format!("{label}.{}", cf.domain);
+
+    if hostname.eq_ignore_ascii_case(&node.dashboard_hostname) {
+        return Err(AppError::BadRequest(format!(
+            "`{hostname}` is already reserved for your Homebody dashboard."
+        )));
+    }
+    if is_hostname_taken(db, &hostname, Some(node.id)).await? {
+        return Err(AppError::BadRequest(format!(
+            "`{hostname}` is already in use. Pick a different subdomain."
+        )));
+    }
+
+    let mut routes = node.routes();
+    let existing = routes
+        .iter_mut()
+        .find(|r| r.hostname.eq_ignore_ascii_case(&hostname));
+    if let Some(route) = existing {
+        route.local_target = local_target.to_string();
+    } else {
+        if routes.len() >= MAX_ROUTES_PER_NODE {
+            return Err(AppError::BadRequest(format!(
+                "Maximum of {MAX_ROUTES_PER_NODE} published app domains per node reached."
+            )));
+        }
+        routes.push(NodeRoute {
+            hostname: hostname.clone(),
+            local_target: local_target.to_string(),
+        });
+    }
+
+    let client = http_client()?;
+    cf_push_node_ingress(
+        &client,
+        cf,
+        &node.tunnel_id,
+        &node.dashboard_hostname,
+        node.local_port,
+        &routes,
+    )
+    .await?;
+    cf_upsert_cname(&client, cf, &hostname, &node.tunnel_id).await?;
+
+    let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query!(
+        "UPDATE connect_nodes SET routes_json = $1, updated_at = NOW(), last_seen_at = NOW() WHERE id = $2",
+        routes_json,
+        node.id,
+    )
+    .execute(db)
+    .await?;
+
+    Ok(PublishedConnectRoute {
+        url: format!("https://{hostname}"),
+        hostname,
+    })
+}
+
+pub async fn relay_sync_node_route(
+    db: &PgPool,
+    node: &ConnectNodeRow,
+    hostname: &str,
+    local_target: &str,
+) -> Result<bool> {
+    if !local_target.starts_with("http://127.0.0.1:") {
+        return Ok(false);
+    }
+    let mut routes = node.routes();
+    let Some(route) = routes
+        .iter_mut()
+        .find(|r| r.hostname.eq_ignore_ascii_case(hostname))
+    else {
+        return Ok(false);
+    };
+    route.local_target = local_target.to_string();
+
+    let cf = relay_cloudflare().await?;
+    let client = http_client()?;
+    cf_push_node_ingress(
+        &client,
+        cf,
+        &node.tunnel_id,
+        &node.dashboard_hostname,
+        node.local_port,
+        &routes,
+    )
+    .await?;
+
+    let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query!(
+        "UPDATE connect_nodes SET routes_json = $1, updated_at = NOW(), last_seen_at = NOW() WHERE id = $2",
+        routes_json,
+        node.id,
+    )
+    .execute(db)
+    .await?;
+    Ok(true)
+}
+
+pub async fn relay_remove_node_route(
+    db: &PgPool,
+    node: &ConnectNodeRow,
+    hostname: &str,
+) -> Result<()> {
+    let mut routes = node.routes();
+    let before = routes.len();
+    routes.retain(|r| !r.hostname.eq_ignore_ascii_case(hostname));
+    if routes.len() == before {
+        return Ok(());
+    }
+
+    let cf = relay_cloudflare().await?;
+    let client = http_client()?;
+    cf_push_node_ingress(
+        &client,
+        cf,
+        &node.tunnel_id,
+        &node.dashboard_hostname,
+        node.local_port,
+        &routes,
+    )
+    .await?;
+    let _ = cf_delete_cname(&client, cf, hostname, &node.tunnel_id).await;
+
+    let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query!(
+        "UPDATE connect_nodes SET routes_json = $1, updated_at = NOW(), last_seen_at = NOW() WHERE id = $2",
+        routes_json,
+        node.id,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn relay_teardown_node(db: &PgPool, node: &ConnectNodeRow) -> Result<()> {
+    if let Ok(cf) = relay_cloudflare().await
+        && let Ok(client) = http_client()
+    {
+        // Delete CNAME records BEFORE tunnel connections and the tunnel itself.
+        let _ = cf_delete_cname(&client, cf, &node.dashboard_hostname, &node.tunnel_id).await;
+        for route in node.routes() {
+            let _ = cf_delete_cname(&client, cf, &route.hostname, &node.tunnel_id).await;
+        }
+        let conn_path = format!(
+            "/accounts/{}/cfd_tunnel/{}/connections",
+            cf.account_id, node.tunnel_id
+        );
+        let _ = cf_request(
+            &client,
+            &cf.api_token,
+            reqwest::Method::DELETE,
+            &conn_path,
+            None,
+        )
+        .await;
+        let del_path = format!("/accounts/{}/cfd_tunnel/{}", cf.account_id, node.tunnel_id);
+        let _ = cf_request(
+            &client,
+            &cf.api_token,
+            reqwest::Method::DELETE,
+            &del_path,
+            None,
+        )
+        .await;
+    }
+
+    sqlx::query!("DELETE FROM connect_nodes WHERE id = $1", node.id)
+        .execute(db)
+        .await?;
+    info!(
+        user_id = node.user_id,
+        node_id = node.id,
+        "disconnected Homebody Connect node"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// Host Client-Side Flows (runs on user's home server)
+// ============================================================================
+
+pub async fn load_client(db: &PgPool) -> Result<Option<ConnectClientConfig>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT relay_url, domain, node_id, node_slug, dashboard_url,
+               node_token_encrypted, tunnel_token_encrypted
+        FROM homebody_connect_client
+        WHERE id = 1
+        "#
+    )
+    .fetch_optional(db)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let node_token = encryption::decrypt(&r.node_token_encrypted)?;
+    let tunnel_token = encryption::decrypt(&r.tunnel_token_encrypted)?;
+    Ok(Some(ConnectClientConfig {
+        relay_url: r.relay_url,
+        domain: r.domain,
+        node_id: r.node_id,
+        node_slug: r.node_slug,
+        dashboard_url: r.dashboard_url,
+        node_token,
+        tunnel_token,
+    }))
+}
+
+pub async fn load_pending(db: &PgPool) -> Result<Option<PendingConnect>> {
+    let row = sqlx::query!(
+        r#"
+        SELECT relay_url, device_code_encrypted, user_code, verification_url, expires_at
+        FROM homebody_connect_pending
+        WHERE id = 1
+        "#
+    )
+    .fetch_optional(db)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    if r.expires_at <= Utc::now() {
+        let _ = cancel_pending(db).await;
+        return Ok(None);
+    }
+    let device_code = encryption::decrypt(&r.device_code_encrypted)?;
+    Ok(Some(PendingConnect {
+        relay_url: r.relay_url,
+        user_code: r.user_code,
+        verification_url: r.verification_url,
+        expires_at: r.expires_at,
+        device_code,
+    }))
+}
+
+pub async fn cancel_pending(db: &PgPool) -> Result<()> {
+    sqlx::query!("DELETE FROM homebody_connect_pending WHERE id = 1")
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+fn parse_relay_error(status: reqwest::StatusCode, body: &str, fallback: &str) -> AppError {
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(msg) = v
+            .get("error")
+            .or_else(|| v.get("message"))
+            .and_then(|m| m.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        return AppError::BadRequest(msg.to_string());
+    }
+    AppError::BadRequest(format!("{fallback} (HTTP {})", status.as_u16()))
+}
+
+pub async fn start_client_connect(
+    db: &PgPool,
+    relay_override: Option<&str>,
+    node_name: Option<&str>,
+    local_port: Option<u16>,
+) -> Result<PendingConnect> {
+    let relay = relay_override
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(relay_url);
+    let name = node_name
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(detect_host_name);
+    let port =
+        local_port.unwrap_or_else(|| node::configured_port().parse::<u16>().unwrap_or(8080)) as i32;
+
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{relay}/api/connect/device/start"))
+        .json(&json!({
+            "node_name": name,
+            "local_port": port,
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::BadRequest(format!("Could not reach Homebody Connect at {relay}: {e}"))
+        })?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Failed to start Homebody Connect",
+        ));
+    }
+
+    let started: DeviceStartResponse = serde_json::from_str(&text)
+        .map_err(|e| AppError::BadRequest(format!("Invalid relay response: {e}")))?;
+    let expires_at = Utc::now() + chrono::Duration::seconds(started.expires_in);
+    let encrypted_code = encryption::encrypt(&started.device_code)?;
+
+    sqlx::query!(
+        r#"
+        INSERT INTO homebody_connect_pending (
+            id, relay_url, device_code_encrypted, user_code, verification_url, expires_at
+        )
+        VALUES (1, $1, $2, $3, $4, $5)
+        ON CONFLICT (id) DO UPDATE SET
+            relay_url = EXCLUDED.relay_url,
+            device_code_encrypted = EXCLUDED.device_code_encrypted,
+            user_code = EXCLUDED.user_code,
+            verification_url = EXCLUDED.verification_url,
+            expires_at = EXCLUDED.expires_at,
+            created_at = NOW()
+        "#,
+        relay,
+        encrypted_code,
+        started.user_code,
+        started.verification_url,
+        expires_at,
+    )
+    .execute(db)
+    .await?;
+
+    Ok(PendingConnect {
+        relay_url: relay,
+        user_code: started.user_code,
+        verification_url: started.verification_url,
+        expires_at,
+        device_code: started.device_code,
+    })
+}
+
+pub async fn poll_client_connect(db: &PgPool) -> Result<ClientPollOutcome> {
+    let Some(pending) = load_pending(db).await? else {
+        return Ok(ClientPollOutcome::None);
+    };
+
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{}/api/connect/device/poll", pending.relay_url))
+        .json(&json!({ "device_code": pending.device_code }))
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Could not poll Homebody Connect: {e}")))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Homebody Connect poll failed",
+        ));
+    }
+
+    let polled: DevicePollResponse = serde_json::from_str(&text)
+        .map_err(|e| AppError::BadRequest(format!("Invalid relay poll response: {e}")))?;
+
+    match polled.status.as_str() {
+        "pending" => Ok(ClientPollOutcome::Pending(pending)),
+        "approved" => {
+            let node_id = polled
+                .node_id
+                .ok_or_else(|| AppError::BadRequest("Relay response missing node_id.".into()))?;
+            let node_slug = polled
+                .node_slug
+                .ok_or_else(|| AppError::BadRequest("Relay response missing node_slug.".into()))?;
+            let domain = polled
+                .domain
+                .unwrap_or_else(|| DEFAULT_CONNECT_DOMAIN.to_string());
+            let dashboard_url = polled.dashboard_url.ok_or_else(|| {
+                AppError::BadRequest("Relay response missing dashboard_url.".into())
+            })?;
+            let node_token = polled
+                .node_token
+                .ok_or_else(|| AppError::BadRequest("Relay response missing node_token.".into()))?;
+            let tunnel_token = polled.tunnel_token.ok_or_else(|| {
+                AppError::BadRequest("Relay response missing tunnel_token.".into())
+            })?;
+
+            let node_token_enc = encryption::encrypt(&node_token)?;
+            let tunnel_token_enc = encryption::encrypt(&tunnel_token)?;
+
+            sqlx::query!(
+                r#"
+                INSERT INTO homebody_connect_client (
+                    id, relay_url, domain, node_id, node_slug, dashboard_url,
+                    node_token_encrypted, tunnel_token_encrypted, updated_at
+                )
+                VALUES (1, $1, $2, $3, $4, $5, $6, $7, NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    relay_url = EXCLUDED.relay_url,
+                    domain = EXCLUDED.domain,
+                    node_id = EXCLUDED.node_id,
+                    node_slug = EXCLUDED.node_slug,
+                    dashboard_url = EXCLUDED.dashboard_url,
+                    node_token_encrypted = EXCLUDED.node_token_encrypted,
+                    tunnel_token_encrypted = EXCLUDED.tunnel_token_encrypted,
+                    updated_at = NOW()
+                "#,
+                pending.relay_url,
+                domain,
+                node_id,
+                node_slug,
+                dashboard_url,
+                node_token_enc,
+                tunnel_token_enc,
+            )
+            .execute(db)
+            .await?;
+
+            cancel_pending(db).await?;
+
+            let tunnel_warning = match node::execute_action(
+                NodeAction::StartCloudflareTunnel,
+                ActionInput {
+                    sudo_password: None,
+                    tunnel_token: Some(&tunnel_token),
+                    wg_host: None,
+                },
+            )
+            .await
+            {
+                ActionOutcome::Succeeded(_) => None,
+                ActionOutcome::Failed(msg) => Some(msg),
+                ActionOutcome::NeedsPassword => {
+                    Some("Docker needs permission to start homebody-cloudflared — click Fix Docker on /node, then Restart Tunnel.".to_string())
+                }
+                ActionOutcome::OpenLoginUrl { .. } => None,
+            };
+
+            Ok(ClientPollOutcome::Connected {
+                config: ConnectClientConfig {
+                    relay_url: pending.relay_url,
+                    domain,
+                    node_id,
+                    node_slug,
+                    dashboard_url,
+                    node_token,
+                    tunnel_token,
+                },
+                tunnel_warning,
+            })
+        }
+        _ => {
+            cancel_pending(db).await?;
+            Ok(ClientPollOutcome::Expired)
+        }
+    }
+}
+
+pub async fn restart_client_tunnel(db: &PgPool) -> Result<()> {
+    let config = load_client(db)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Homebody Connect is not connected yet.".into()))?;
+    match node::execute_action(
+        NodeAction::StartCloudflareTunnel,
+        ActionInput {
+            sudo_password: None,
+            tunnel_token: Some(&config.tunnel_token),
+            wg_host: None,
+        },
+    )
+    .await
+    {
+        ActionOutcome::Succeeded(_) => Ok(()),
+        ActionOutcome::Failed(msg) => Err(AppError::BadRequest(msg)),
+        ActionOutcome::NeedsPassword => Err(AppError::BadRequest(
+            "Docker permission required to launch homebody-cloudflared. Click Fix Docker first."
+                .to_string(),
+        )),
+        ActionOutcome::OpenLoginUrl { .. } => Ok(()),
+    }
+}
+
+pub async fn publish_app_route(db: &PgPool, subdomain: &str, local_target: &str) -> Result<String> {
+    let config = load_client(db)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Connect to homebody.nexus first.".into()))?;
+    if !local_target.starts_with("http://127.0.0.1:") {
+        return Err(AppError::BadRequest(
+            "Deploy this service first so it has a running local port to route to.".to_string(),
+        ));
+    }
+
+    let client = http_client()?;
+    let resp = client
+        .put(format!("{}/api/connect/node/routes", config.relay_url))
+        .bearer_auth(&config.node_token)
+        .json(&json!({
+            "subdomain": subdomain.trim(),
+            "local_target": local_target,
+        }))
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Homebody Connect request failed: {e}")))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Could not publish app domain",
+        ));
+    }
+    let published: PublishedConnectRoute = serde_json::from_str(&text)
+        .map_err(|e| AppError::BadRequest(format!("Invalid relay response: {e}")))?;
+    Ok(published.url)
+}
+
+pub async fn sync_app_route(
+    db: &PgPool,
+    public_domain: &str,
+    new_local_target: &str,
+) -> Result<bool> {
+    if !public_domain.starts_with("https://") || !new_local_target.starts_with("http://127.0.0.1:")
+    {
+        return Ok(false);
+    }
+    let Some(hostname) = cloudflare::hostname_from_url(public_domain) else {
+        return Ok(false);
+    };
+    let Some(config) = load_client(db).await? else {
+        return Ok(false);
+    };
+    if !config.owns_zone_hostname(&hostname) {
+        return Ok(false);
+    }
+
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{}/api/connect/node/routes/sync", config.relay_url))
+        .bearer_auth(&config.node_token)
+        .json(&json!({
+            "hostname": hostname,
+            "local_target": new_local_target,
+        }))
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Homebody Connect sync failed: {e}")))?;
+
+    Ok(resp.status().is_success())
+}
+
+pub async fn remove_app_route(db: &PgPool, hostname: &str) -> Result<()> {
+    let Some(config) = load_client(db).await? else {
+        return Ok(());
+    };
+    if !config.owns_zone_hostname(hostname) {
+        return Ok(());
+    }
+    let client = http_client()?;
+    let resp = client
+        .delete(format!("{}/api/connect/node/routes", config.relay_url))
+        .bearer_auth(&config.node_token)
+        .json(&json!({ "hostname": hostname }))
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Homebody Connect request failed: {e}")))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Could not remove app domain",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn disconnect_client(db: &PgPool) -> Result<()> {
+    if let Some(config) = load_client(db).await?
+        && let Ok(client) = http_client()
+    {
+        let _ = client
+            .delete(format!("{}/api/connect/node", config.relay_url))
+            .bearer_auth(&config.node_token)
+            .send()
+            .await;
+    }
+
+    let _ = node::execute_action(
+        NodeAction::StopCloudflareTunnel,
+        ActionInput {
+            sudo_password: None,
+            tunnel_token: None,
+            wg_host: None,
+        },
+    )
+    .await;
+
+    sqlx::query!("DELETE FROM homebody_connect_client WHERE id = 1")
+        .execute(db)
+        .await?;
+    cancel_pending(db).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_single_level_labels_and_blocks_reserved() {
+        assert_eq!(validate_single_level_label("My-Home").unwrap(), "my-home");
+        assert!(validate_single_level_label("a.b").is_err());
+        assert!(validate_single_level_label("www").is_err());
+        assert!(validate_single_level_label("connect").is_err());
+        assert!(validate_single_level_label("ab").is_err());
+        assert!(validate_single_level_label("-bad").is_err());
+    }
+
+    #[test]
+    fn normalizes_user_codes() {
+        assert_eq!(normalize_user_code("hb-7k4m-9p2q"), "HB-7K4M-9P2Q");
+        assert_eq!(normalize_user_code("7k4m9p2q"), "HB-7K4M-9P2Q");
+        assert_eq!(normalize_user_code("  HB 7K4M 9P2Q "), "HB-7K4M-9P2Q");
+    }
+
+    #[test]
+    fn builds_single_level_app_subdomains() {
+        let cfg = ConnectClientConfig {
+            relay_url: DEFAULT_RELAY_URL.to_string(),
+            domain: DEFAULT_CONNECT_DOMAIN.to_string(),
+            node_id: 1,
+            node_slug: "marcello".to_string(),
+            dashboard_url: "https://marcello.homebody.nexus".to_string(),
+            node_token: String::new(),
+            tunnel_token: String::new(),
+        };
+        assert_eq!(cfg.default_app_subdomain("api"), "api-marcello");
+        assert!(cfg.owns_zone_hostname("api-marcello.homebody.nexus"));
+        assert!(!cfg.owns_zone_hostname("api.example.com"));
+    }
+}

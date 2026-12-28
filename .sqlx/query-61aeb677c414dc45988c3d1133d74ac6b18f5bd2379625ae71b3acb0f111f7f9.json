@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT id, node_name, local_port\n        FROM connect_device_challenges\n        WHERE user_code = $1 AND status = 'pending' AND expires_at > NOW()\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "connect_device_challenges",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "node_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connect_device_challenges",
+            "name": "node_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "local_port",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "connect_device_challenges",
+            "name": "local_port"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "61aeb677c414dc45988c3d1133d74ac6b18f5bd2379625ae71b3acb0f111f7f9"
+}

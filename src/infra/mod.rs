@@ -3,6 +3,7 @@ pub mod assets;
 pub mod auth;
 pub mod bytebury;
 pub mod cloudflare;
+pub mod connect;
 pub mod csrf;
 pub mod db;
 pub mod email;

@@ -1,0 +1,126 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/mascot.html" as mascot %}
+
+{% block content %}
+<div class="mx-auto max-w-4xl space-y-6">
+  <div class="page-header">
+    <div>
+      <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Homebody Connect</div>
+      <h1 class="page-title">Connected Home Servers</h1>
+      <p class="page-subtitle">
+        Zero-config HTTPS tunnels on <code class="text-zinc-200">*.{{ domain }}</code> &mdash; no Cloudflare account or open router ports required.
+      </p>
+    </div>
+    <a href="/node" class="btn-secondary">Local Node Setup</a>
+  </div>
+
+  {% if !relay_enabled %}
+    <section class="card space-y-3 p-6">
+      <h2 class="text-sm font-semibold text-zinc-100">Relay Mode Is Off on This Host</h2>
+      <p class="text-xs leading-relaxed text-zinc-400">
+        This Homebody instance is running as a home server node. To connect this machine to <code class="text-emerald-300">homebody.nexus</code> in one click, open <a href="/node" class="text-emerald-400 underline">/node</a> or run <code class="text-zinc-200">homebody connect</code>.
+      </p>
+      <p class="font-mono text-[11px] text-zinc-500">
+        Hosting the relay yourself? Set <code>HOMEBODY_CONNECT_CF_API_TOKEN</code> (with Tunnel Edit + DNS Edit + Zone Read for <code>{{ domain }}</code>).
+      </p>
+    </section>
+  {% else %}
+    {% match shared.user %}
+      {% when Some with (_u) %}
+        <section class="card p-5">
+          <form method="get" action="/connect/approve" class="flex flex-col gap-3 sm:flex-row sm:items-end">
+            <label class="block flex-1">
+              <span class="label">Approve a Home Server Code</span>
+              <input
+                type="text"
+                name="code"
+                placeholder="HB-7K4M-9P2Q"
+                autocomplete="off"
+                class="input mt-1.5 font-mono text-sm uppercase tracking-wider"
+                required
+              />
+            </label>
+            <button type="submit" class="btn-primary shrink-0">Review &amp; Approve</button>
+          </form>
+        </section>
+
+        <section class="space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold text-zinc-100">Your Nodes ({{ nodes.len() }}/{{ max_nodes }})</h2>
+            <span class="font-mono text-[11px] text-zinc-500">automatic HTTPS via *.{{ domain }}</span>
+          </div>
+
+          {% if nodes.is_empty() %}
+            <div class="card flex flex-col items-center gap-3 p-8 text-center">
+              {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
+              <div class="space-y-1">
+                <h3 class="text-sm font-semibold text-zinc-100">No home servers connected yet</h3>
+                <p class="max-w-md text-xs text-zinc-400">
+                  On your home server, click <strong>Connect to {{ domain }}</strong> on <code class="text-zinc-200">/node</code> or run <code class="text-emerald-300">homebody connect</code>.
+                </p>
+              </div>
+            </div>
+          {% else %}
+            <div class="grid gap-4">
+              {% for node in nodes %}
+                <article class="card space-y-3 p-5">
+                  <div class="flex flex-wrap items-start justify-between gap-3">
+                    <div class="min-w-0 space-y-1">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="led led-running" aria-hidden="true"></span>
+                        <h3 class="text-sm font-semibold text-zinc-100">{{ node.name }}</h3>
+                        <span class="badge-success">{{ node.route_count }} app routes</span>
+                      </div>
+                      <a href="{{ node.dashboard_url }}" target="_blank" rel="noopener noreferrer" class="block truncate font-mono text-xs text-emerald-400 hover:underline">
+                        {{ node.dashboard_url }} &nearr;
+                      </a>
+                      <div class="font-mono text-[11px] text-zinc-500">
+                        Last active <time data-utc="{{ node.last_seen_at }}"></time>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      hx-post="/connect/nodes/{{ node.id }}/disconnect"
+                      hx-swap="none"
+                      hx-confirm="Disconnect {{ node.name }} and delete {{ node.dashboard_hostname }} plus its {{ node.route_count }} app routes?"
+                      class="btn-danger px-3 py-1.5 text-xs"
+                    >
+                      Disconnect
+                    </button>
+                  </div>
+
+                  {% if !node.routes.is_empty() %}
+                    <div class="flex flex-wrap gap-1.5 border-t border-zinc-800/80 pt-3">
+                      {% for route in node.routes %}
+                        <a
+                          href="https://{{ route.hostname }}"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="border border-zinc-800 bg-[#0d0d11] px-2.5 py-1 font-mono text-[11px] text-zinc-300 hover:border-emerald-500/40 hover:text-emerald-300"
+                        >
+                          {{ route.hostname }} &nearr;
+                        </a>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                </article>
+              {% endfor %}
+            </div>
+          {% endif %}
+        </section>
+      {% when None %}
+        <section class="card flex flex-col items-center gap-4 p-8 text-center">
+          {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
+          <div class="space-y-1">
+            <h2 class="text-base font-semibold text-zinc-100">Sign in to manage your Homebody nodes</h2>
+            <p class="max-w-md text-xs text-zinc-400">
+              Approve your home servers in one click to get instant HTTPS on <code class="text-zinc-200">*.{{ domain }}</code> for your dashboard and deployed apps.
+            </p>
+          </div>
+          <a href="/sign-in" class="btn-primary">Sign in</a>
+        </section>
+    {% endmatch %}
+  {% endif %}
+</div>
+{% endblock %}

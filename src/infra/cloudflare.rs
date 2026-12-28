@@ -171,6 +171,24 @@ pub async fn load_config(db: &PgPool) -> Result<Option<CloudflareConfig>> {
     .await?;
 
     let Some(r) = row else {
+        // When this server itself runs with `HOMEBODY_CONNECT_CF_API_TOKEN`,
+        // auto-bootstrap 1-click domain publishing immediately — no manual token
+        // paste or device-approval dance needed!
+        if let Ok(token) = std::env::var("HOMEBODY_CONNECT_CF_API_TOKEN")
+            && !token.trim().is_empty()
+            && let Ok(mut cfg) = connect_with_api_token(db, &token).await
+        {
+            if cfg.dashboard_url.is_empty() {
+                let url = std::env::var("HOMEBODY_CONNECT_URL")
+                    .ok()
+                    .map(|v| v.trim().trim_end_matches('/').to_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "https://homebody.cloud".to_string());
+                let _ = save_dashboard_url(db, &url).await;
+                cfg.dashboard_url = url;
+            }
+            return Ok(Some(cfg));
+        }
         return Ok(None);
     };
     let api_token = encryption::decrypt(&r.api_token_encrypted)?;
@@ -573,6 +591,12 @@ pub async fn sync_hostname_target(
     if !public_domain.starts_with("https://") || !new_local_target.starts_with("http://127.0.0.1:")
     {
         return Ok(false);
+    }
+    if crate::infra::connect::sync_app_route(db, public_domain, new_local_target)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(true);
     }
     let Some(hostname) = hostname_from_url(public_domain) else {
         return Ok(false);

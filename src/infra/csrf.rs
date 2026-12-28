@@ -107,7 +107,7 @@ pub async fn protect(request: Request, next: Next) -> Response {
 }
 
 fn is_exempt_path(path: &str) -> bool {
-    path == "/stripe" || path.starts_with("/auth/test/")
+    path == "/stripe" || path.starts_with("/auth/test/") || path.starts_with("/api/connect/")
 }
 
 fn generate_token() -> String {

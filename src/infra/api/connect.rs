@@ -1,0 +1,395 @@
+//! HTTP routes for the Homebody Connect relay (`homebody.nexus`):
+//! - `/api/connect/*`: JSON endpoints called by self-hosted Homebody nodes
+//!   (device code handshake + bearer-authenticated tunnel route management).
+//! - `/connect` & `/connect/approve`: browser pages where signed-in users
+//!   approve home servers in one click and manage their connected `*.homebody.nexus` nodes.
+
+use crate::infra::api::SharedContext;
+use crate::infra::api::auth_test;
+use crate::infra::api::extract::current_user::CurrentUser;
+use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
+use crate::infra::api::extract::validated_form::ValidatedForm;
+use crate::infra::connect::{self, ConnectNodeSummary, PendingChallengeInfo};
+use crate::infra::origin;
+use crate::infra::rate_limit;
+use crate::infra::seo::PageMeta;
+use crate::prelude::*;
+use axum::Json;
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use serde_json::json;
+
+pub fn routes() -> Router<SharedState> {
+    let mut start_route = Router::new().route("/api/connect/device/start", post(api_device_start));
+    if !auth_test::is_enabled() {
+        start_route = start_route.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
+    }
+
+    Router::new()
+        .merge(start_route)
+        .route("/api/connect/device/poll", post(api_device_poll))
+        .route("/api/connect/node/routes", put(api_upsert_route))
+        .route("/api/connect/node/routes/sync", post(api_sync_route))
+        .route("/api/connect/node/routes", delete(api_remove_route))
+        .route("/api/connect/node", delete(api_disconnect_node))
+        .route("/connect", get(connect_dashboard))
+        .route("/connect/approve", get(approve_page).post(approve_submit))
+        .route(
+            "/connect/nodes/{id}/disconnect",
+            post(disconnect_node_from_web),
+        )
+}
+
+fn json_err(err: AppError) -> Response {
+    let status = match &err {
+        AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        AppError::Unauthorized => StatusCode::UNAUTHORIZED,
+        AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+        AppError::NotFound(_) => StatusCode::NOT_FOUND,
+        AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Result<&str> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    raw.strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or(AppError::Unauthorized)
+}
+
+// ============================================================================
+// Relay JSON API (/api/connect/*)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct DeviceStartRequest {
+    #[serde(default)]
+    node_name: String,
+    #[serde(default = "default_local_port")]
+    local_port: i32,
+}
+
+fn default_local_port() -> i32 {
+    8080
+}
+
+async fn api_device_start(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(payload): Json<DeviceStartRequest>,
+) -> Response {
+    let relay_origin = origin::resolve(Some(&headers));
+    match connect::relay_start_device_challenge(
+        state.db.as_ref(),
+        &payload.node_name,
+        payload.local_port,
+        &relay_origin,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct DevicePollRequest {
+    device_code: String,
+}
+
+async fn api_device_poll(
+    State(state): State<SharedState>,
+    Json(payload): Json<DevicePollRequest>,
+) -> Response {
+    match connect::relay_poll_device_challenge(state.db.as_ref(), &payload.device_code).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpsertRouteRequest {
+    subdomain: String,
+    local_target: String,
+}
+
+async fn api_upsert_route(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpsertRouteRequest>,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_upsert_node_route(
+        state.db.as_ref(),
+        &node,
+        &payload.subdomain,
+        &payload.local_target,
+    )
+    .await
+    {
+        Ok(route) => (StatusCode::OK, Json(route)).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncRouteRequest {
+    hostname: String,
+    local_target: String,
+}
+
+async fn api_sync_route(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(payload): Json<SyncRouteRequest>,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_sync_node_route(
+        state.db.as_ref(),
+        &node,
+        &payload.hostname,
+        &payload.local_target,
+    )
+    .await
+    {
+        Ok(synced) => (StatusCode::OK, Json(json!({ "synced": synced }))).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct RemoveRouteRequest {
+    hostname: String,
+}
+
+async fn api_remove_route(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(payload): Json<RemoveRouteRequest>,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_remove_node_route(state.db.as_ref(), &node, &payload.hostname).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "removed": true }))).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+async fn api_disconnect_node(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_teardown_node(state.db.as_ref(), &node).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "disconnected": true }))).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+// ============================================================================
+// Relay Browser UI (/connect & /connect/approve)
+// ============================================================================
+
+#[derive(Template, WebTemplate)]
+#[template(path = "connect/index.html")]
+struct ConnectDashboardTemplate {
+    shared: SharedContext,
+    relay_enabled: bool,
+    domain: String,
+    nodes: Vec<ConnectNodeSummary>,
+    max_nodes: i64,
+}
+
+async fn connect_dashboard(
+    MaybeCurrentUser(user): MaybeCurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    let relay_enabled = connect::is_relay_enabled();
+    let domain = connect::relay_domain();
+    let (nodes, max_nodes) = match &user {
+        Some(u) => (
+            connect::relay_list_user_nodes(state.db.as_ref(), u.id).await?,
+            connect::max_nodes_for_user(u),
+        ),
+        None => (Vec::new(), 3),
+    };
+
+    Ok(ConnectDashboardTemplate {
+        shared: SharedContext::new(&state)
+            .await
+            .with_user(user)
+            .with_canonical_path("/connect")
+            .with_meta(PageMeta::private("Homebody Connect")),
+        relay_enabled,
+        domain,
+        nodes,
+        max_nodes,
+    })
+}
+
+#[derive(Deserialize)]
+struct ApproveQuery {
+    #[serde(default)]
+    code: String,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "connect/approve.html")]
+struct ConnectApproveTemplate {
+    shared: SharedContext,
+    relay_enabled: bool,
+    domain: String,
+    code_input: String,
+    challenge: Option<PendingChallengeInfo>,
+    approved_node: Option<ConnectNodeSummary>,
+    error: Option<String>,
+}
+
+async fn approve_page(
+    MaybeCurrentUser(user): MaybeCurrentUser,
+    State(state): State<SharedState>,
+    Query(query): Query<ApproveQuery>,
+) -> Result<impl IntoResponse> {
+    let relay_enabled = connect::is_relay_enabled();
+    let domain = connect::relay_domain();
+    let code_input = connect::normalize_user_code(&query.code);
+    let challenge = if relay_enabled && !code_input.is_empty() {
+        connect::relay_lookup_pending_challenge(state.db.as_ref(), &code_input).await?
+    } else {
+        None
+    };
+    let error = if relay_enabled && !code_input.is_empty() && challenge.is_none() {
+        Some(
+            "That connect code is invalid or expired. Click Connect again on your home server."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    Ok(ConnectApproveTemplate {
+        shared: SharedContext::new(&state)
+            .await
+            .with_user(user)
+            .with_canonical_path("/connect/approve")
+            .with_meta(PageMeta::private("Approve Home Server")),
+        relay_enabled,
+        domain,
+        code_input,
+        challenge,
+        approved_node: None,
+        error,
+    })
+}
+
+#[derive(Deserialize)]
+struct ApproveForm {
+    code: String,
+    #[serde(default)]
+    slug: String,
+}
+
+impl Validate for ApproveForm {
+    fn validate(&self) -> Result<()> {
+        if self.code.trim().is_empty() {
+            return Err(AppError::BadRequest("Connect code is required.".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn approve_submit(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    ValidatedForm(form): ValidatedForm<ApproveForm>,
+) -> Result<impl IntoResponse> {
+    let relay_enabled = connect::is_relay_enabled();
+    let domain = connect::relay_domain();
+    let code_input = connect::normalize_user_code(&form.code);
+
+    match connect::relay_approve_challenge(state.db.as_ref(), &user, &code_input, &form.slug).await
+    {
+        Ok(node) => Ok(ConnectApproveTemplate {
+            shared: SharedContext::new(&state)
+                .await
+                .with_user(Some(user))
+                .with_canonical_path("/connect/approve")
+                .with_meta(PageMeta::private("Home Server Connected")),
+            relay_enabled,
+            domain,
+            code_input,
+            challenge: None,
+            approved_node: Some(node),
+            error: None,
+        }),
+        Err(err) => {
+            let challenge = connect::relay_lookup_pending_challenge(state.db.as_ref(), &code_input)
+                .await
+                .ok()
+                .flatten();
+            Ok(ConnectApproveTemplate {
+                shared: SharedContext::new(&state)
+                    .await
+                    .with_user(Some(user))
+                    .with_canonical_path("/connect/approve")
+                    .with_meta(PageMeta::private("Approve Home Server")),
+                relay_enabled,
+                domain,
+                code_input,
+                challenge,
+                approved_node: None,
+                error: Some(err.to_string()),
+            })
+        }
+    }
+}
+
+async fn disconnect_node_from_web(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let node = connect::relay_find_node_by_id(state.db.as_ref(), id).await?;
+    if node.user_id != user.id && !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "You do not have permission to disconnect this node.".to_string(),
+        ));
+    }
+    connect::relay_teardown_node(state.db.as_ref(), &node).await?;
+    Ok(refresh!(&headers))
+}

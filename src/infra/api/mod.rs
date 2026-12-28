@@ -93,6 +93,7 @@ pub mod announcements;
 pub mod auth;
 pub mod auth_test;
 pub mod avatars;
+pub mod connect;
 pub mod core;
 pub mod countries;
 pub mod extract;
@@ -122,7 +123,8 @@ pub fn routes() -> Router<SharedState> {
         .merge(projects::routes())
         .merge(providers::routes())
         .merge(plugins::routes())
-        .merge(node::routes());
+        .merge(node::routes())
+        .merge(connect::routes());
 
     if auth_test::is_enabled() {
         tracing::warn!("Test auth shim is enabled. Never enable this in production.");

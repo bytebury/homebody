@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE connect_device_challenges\n        SET status = 'consumed', issued_node_token_encrypted = ''\n        WHERE id = $1 AND status = 'approved'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e8fdb5ca059a3468264fc1437fbf77f31c6425addce18d6ef805c2658d2ce2f"
+}

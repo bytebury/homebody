@@ -5,6 +5,7 @@ use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::cloudflare::{self, CloudflareConfig};
+use crate::infra::connect::{self, ClientPollOutcome, ConnectClientConfig, PendingConnect};
 use crate::infra::log_format::{self, FormattedLogLine};
 use crate::infra::node::{
     self, ActionInput, ActionOutcome, NodeAction, NodePosture, NodeSectionDetails,
@@ -22,6 +23,11 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/node", get(node_page))
         .route("/node/inspect/{section}", get(inspect_section_modal))
+        .route("/node/connect/start", post(start_node_connect))
+        .route("/node/connect/poll", get(poll_node_connect))
+        .route("/node/connect/cancel", post(cancel_node_connect))
+        .route("/node/connect/restart", post(restart_node_connect))
+        .route("/node/connect/disconnect", post(disconnect_node_connect))
         .route("/node/cloudflare/connect", post(connect_node_cloudflare))
         .route(
             "/node/cloudflare/disconnect",
@@ -53,7 +59,23 @@ struct NodeIndexTemplate {
     shared: SharedContext,
     posture: Option<NodePosture>,
     cloudflare: Option<CloudflareConfig>,
+    connect_client: Option<ConnectClientConfig>,
+    connect_pending: Option<PendingConnect>,
+    connect_domain: String,
+    connect_error: Option<String>,
+    cloudflared_running: bool,
     port: String,
+    is_admin: bool,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_connect_card.html")]
+struct ConnectCardTemplate {
+    connect_client: Option<ConnectClientConfig>,
+    connect_pending: Option<PendingConnect>,
+    connect_domain: String,
+    connect_error: Option<String>,
+    cloudflared_running: bool,
     is_admin: bool,
 }
 
@@ -63,10 +85,19 @@ async fn node_page(
 ) -> Result<impl IntoResponse> {
     let port = node::configured_port();
     let is_admin = user.as_ref().is_some_and(|u| u.is_admin());
-    let (posture, cloudflare, meta) = match &user {
+    let connect_domain = connect::relay_domain();
+    let (posture, cloudflare, connect_client, connect_pending, meta) = match &user {
         Some(_) => (
             Some(node::inspect_node().await),
             cloudflare::load_config(state.db.as_ref())
+                .await
+                .ok()
+                .flatten(),
+            connect::load_client(state.db.as_ref())
+                .await
+                .ok()
+                .flatten(),
+            connect::load_pending(state.db.as_ref())
                 .await
                 .ok()
                 .flatten(),
@@ -75,11 +106,14 @@ async fn node_page(
         None => (
             None,
             None,
+            None,
+            None,
             PageMeta::new().title("Home Server Setup & Security").description(
-                "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and $0 pluggable remote access (WireGuard QR, Cloudflare Tunnel, or Tailscale).",
+                "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and $0 pluggable remote access (Homebody Connect, WireGuard QR, Cloudflare Tunnel, or Tailscale).",
             ),
         ),
     };
+    let cloudflared_running = posture.as_ref().is_some_and(|p| p.cloudflared.running);
 
     Ok(NodeIndexTemplate {
         shared: SharedContext::new(&state)
@@ -89,9 +123,128 @@ async fn node_page(
             .with_meta(meta),
         posture,
         cloudflare,
+        connect_client,
+        connect_pending,
+        connect_domain,
+        connect_error: None,
+        cloudflared_running,
         port,
         is_admin,
     })
+}
+
+async fn build_connect_card(
+    state: &SharedState,
+    is_admin: bool,
+    error: Option<String>,
+) -> ConnectCardTemplate {
+    let posture = node::inspect_node().await;
+    ConnectCardTemplate {
+        connect_client: connect::load_client(state.db.as_ref()).await.ok().flatten(),
+        connect_pending: connect::load_pending(state.db.as_ref())
+            .await
+            .ok()
+            .flatten(),
+        connect_domain: connect::relay_domain(),
+        connect_error: error,
+        cloudflared_running: posture.cloudflared.running,
+        is_admin,
+    }
+}
+
+async fn start_node_connect(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to connect this home server.".into(),
+        ));
+    }
+    let err = match connect::start_client_connect(state.db.as_ref(), None, None, None).await {
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    Ok(build_connect_card(&state, true, err).await)
+}
+
+async fn poll_node_connect(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to poll Homebody Connect.".into(),
+        ));
+    }
+    match connect::poll_client_connect(state.db.as_ref()).await {
+        Ok(ClientPollOutcome::Connected {
+            tunnel_warning: None,
+            ..
+        }) => Ok(refresh!(&headers)),
+        Ok(ClientPollOutcome::Connected { tunnel_warning, .. }) => {
+            Ok(build_connect_card(&state, true, tunnel_warning)
+                .await
+                .into_response())
+        }
+        Ok(ClientPollOutcome::Pending(_)) | Ok(ClientPollOutcome::None) => {
+            Ok(build_connect_card(&state, true, None).await.into_response())
+        }
+        Ok(ClientPollOutcome::Expired) => Ok(build_connect_card(
+            &state,
+            true,
+            Some("Connect code expired. Click Connect again for a fresh code.".to_string()),
+        )
+        .await
+        .into_response()),
+        Err(e) => Ok(build_connect_card(&state, true, Some(e.to_string()))
+            .await
+            .into_response()),
+    }
+}
+
+async fn cancel_node_connect(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to cancel Homebody Connect.".into(),
+        ));
+    }
+    let _ = connect::cancel_pending(state.db.as_ref()).await;
+    Ok(build_connect_card(&state, true, None).await)
+}
+
+async fn restart_node_connect(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to restart the Homebody Connect tunnel.".into(),
+        ));
+    }
+    let err = match connect::restart_client_tunnel(state.db.as_ref()).await {
+        Ok(()) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    Ok(build_connect_card(&state, true, err).await)
+}
+
+async fn disconnect_node_connect(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to disconnect Homebody Connect.".into(),
+        ));
+    }
+    connect::disconnect_client(state.db.as_ref()).await?;
+    Ok(refresh!(&headers))
 }
 
 #[derive(Template, WebTemplate)]

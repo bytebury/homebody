@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO connect_device_challenges (\n            device_code_hash, user_code, node_name, local_port, status, expires_at\n        )\n        VALUES ($1, $2, $3, $4, 'pending', $5)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "db63bf5af4cf0a76b6d6c119fad228abdc36a1874dd88e79d7427f3aebbad837"
+}
