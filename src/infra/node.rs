@@ -17,14 +17,24 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Returns the configured bind host for Homebody's HTTP listener.
 ///
-/// Smart security default: `127.0.0.1` (loopback only) so Homebody is NEVER
-/// accidentally exposed to the public internet or untrusted LAN devices.
+/// Smart security default: `127.0.0.1` (loopback only) on self-hosted home
+/// servers so Homebody is NEVER accidentally exposed to the public internet.
+/// On managed PaaS environments like Railway (`RAILWAY_ENVIRONMENT` /
+/// `RAILWAY_PUBLIC_DOMAIN`), automatically binds `0.0.0.0` so the platform
+/// proxy can route traffic to the container.
 pub fn configured_bind_host() -> String {
-    env::var("HOMEBODY_BIND")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
+    if let Ok(v) = env::var("HOMEBODY_BIND") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if env::var_os("RAILWAY_ENVIRONMENT").is_some()
+        || env::var_os("RAILWAY_PUBLIC_DOMAIN").is_some()
+    {
+        return "0.0.0.0".to_string();
+    }
+    "127.0.0.1".to_string()
 }
 
 /// Returns the configured listening port (defaults to `8080`).
