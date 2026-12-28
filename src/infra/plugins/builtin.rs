@@ -283,6 +283,67 @@ key = "TAILSCALE_HOST"
 template = "{{TS_HOSTNAME}}.ts.net"
 description = "Private MagicDNS hostname for reaching this environment from web & mobile."
 "#,
+    r#"[plugin]
+slug = "sqlite"
+name = "SQLite"
+version = "3.47.0"
+author = "homebody"
+description = "Zero-overhead embedded SQLite database volume with WAL mode and optional Litestream continuous backups to MinIO or local storage."
+category = "database"
+icon = "database"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted", "aws", "gcp"]
+
+[runtime]
+image = "litestream/litestream:0.3"
+internal_port = 9090
+volumes = ["/data", "/backups"]
+
+[runtime.default_env]
+SQLITE_DB_PATH = "/data/{{DB_FILENAME}}"
+SQLITE_JOURNAL_MODE = "{{JOURNAL_MODE}}"
+LITESTREAM_REPLICA_URL = "{{BACKUP_URL}}"
+
+[[config]]
+key = "DB_FILENAME"
+label = "Database Filename"
+field_type = "string"
+default = "app.db"
+required = true
+description = "SQLite file created inside the persistent /data volume."
+
+[[config]]
+key = "JOURNAL_MODE"
+label = "Journal Mode"
+field_type = "string"
+default = "WAL"
+required = true
+description = "WAL enables concurrent reads alongside writes with crash-safe recovery."
+
+[[config]]
+key = "BACKUP_URL"
+label = "Continuous Backup Target"
+field_type = "string"
+default = "file:///backups/app.db"
+required = false
+description = "Local path or MinIO/S3 URL for continuous Litestream WAL replication."
+
+[[exports]]
+key = "DATABASE_URL"
+template = "sqlite:///data/{{DB_FILENAME}}?mode=rwc"
+description = "SQLite connection URI wired into sibling services sharing the volume."
+
+[[exports]]
+key = "SQLITE_PATH"
+template = "/data/{{DB_FILENAME}}"
+description = "Mounted filesystem path to the SQLite database file."
+
+[[hooks]]
+event = "pre_deploy"
+runtime = "wasm"
+target = "oci://ghcr.io/homebody-sh/hooks/sqlite-wal-checkpoint:0.1.0"
+timeout_secs = 15
+"#,
 ];
 
 pub fn catalog() -> Vec<UpsertPlugin> {
@@ -316,8 +377,9 @@ mod tests {
     #[test]
     fn all_builtin_plugins_parse_cleanly() {
         let items = catalog();
-        assert_eq!(items.len(), 7);
+        assert_eq!(items.len(), 8);
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres"));
+        assert!(items.iter().any(|p| p.slug.as_str() == "sqlite"));
         assert!(items.iter().any(|p| p.slug.as_str() == "caddy-proxy"));
         assert!(items.iter().any(|p| p.slug.as_str() == "oci-registry"));
         assert!(items.iter().any(|p| p.slug.as_str() == "tailscale"));
