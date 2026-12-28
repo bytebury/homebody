@@ -425,6 +425,25 @@ impl Service {
         slugs
     }
 
+    /// Encodes linked sibling variables for canvas arrow labels:
+    /// `source-slug:VAR1,VAR2;other-slug:VAR3`.
+    pub fn linked_summary_pairs(&self) -> String {
+        let mut by_source: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (target_key, val) in &self.env_vars {
+            for (source_slug, _) in Self::extract_references(val) {
+                let entry = by_source.entry(source_slug).or_default();
+                if !entry.contains(target_key) {
+                    entry.push(target_key.clone());
+                }
+            }
+        }
+        by_source
+            .into_iter()
+            .map(|(slug, vars)| format!("{slug}:{}", vars.join(",")))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
     /// Resolves all `${{sibling_slug.VAR_KEY}}` references against sibling
     /// services in the same environment without mutating stored references.
     pub fn resolve_env_vars(&self, siblings: &[Service]) -> ResolvedEnv {

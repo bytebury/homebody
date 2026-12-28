@@ -581,7 +581,11 @@ async fn link_service_env(
 
     let modal = load_inspect_modal(&state, project, service.id).await?;
     Ok((
-        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
         modal,
     ))
 }
@@ -618,7 +622,11 @@ async fn unlink_service_env(
         .await?;
     let modal = load_inspect_modal(&state, project, service.id).await?;
     Ok((
-        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
         modal,
     ))
 }

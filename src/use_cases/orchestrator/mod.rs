@@ -459,6 +459,17 @@ impl OrchestratorUseCases {
             None => None,
         };
 
+        // Immediately mark service as deploying so the canvas & mobile PWA show
+        // a live `deploying` status badge while cloning, building, and starting.
+        let _ = Service::update_runtime_state(
+            self.db.as_ref(),
+            service.id,
+            ServiceStatus::Deploying,
+            &service.runtime_id,
+            false,
+        )
+        .await;
+
         let mut logs = String::new();
         if let Some(manifest) = &plugin_manifest {
             let pre = self

@@ -1,11 +1,11 @@
 {% import "_macros/buttons.html" as ui %}
-<div class="space-y-5">
+<div class="space-y-5" data-service-id="{{ service.id }}">
   <div class="flex items-start justify-between gap-4 border-b border-zinc-800 pb-3">
     <div>
       <div class="flex items-center gap-2">
-        <span class="led led-{{ service.status }}" aria-hidden="true"></span>
+        <span class="led led-{{ service.status }}" data-service-led aria-hidden="true"></span>
         <h2 class="text-base font-semibold text-zinc-100">{{ service.name }}</h2>
-        <span class="{{ service.status.badge_class() }}">{{ service.status }}</span>
+        <span class="{{ service.status.badge_class() }}" data-service-badge>{{ service.status }}</span>
       </div>
       <div class="mt-1 font-mono text-xs text-zinc-500">
         {{ service.internal_hostname() }}:{{ service.internal_port }} &middot; {{ service.source_summary() }}
