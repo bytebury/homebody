@@ -108,9 +108,11 @@
           <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="led {% if w.is_online %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+                <span class="led {% if w.is_busy %}led-building{% else if w.is_online %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
                 <span class="truncate text-xs font-medium text-zinc-100">{{ w.name }}</span>
-                {% if w.is_online %}
+                {% if w.is_busy %}
+                  <span class="badge-warning text-[10px]">building</span>
+                {% else if w.is_online %}
                   <span class="badge-success text-[10px]">online</span>
                 {% else %}
                   <span class="badge-neutral text-[10px]">offline</span>

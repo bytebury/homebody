@@ -50,6 +50,7 @@ pub struct BuildWorkerInfo {
     pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub is_online: bool,
+    pub is_busy: bool,
 }
 
 impl BuildWorkerInfo {
@@ -178,10 +179,17 @@ pub async fn create_worker_pairing(
 pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
     let Ok(rows) = sqlx::query!(
         r#"
-        SELECT id, name, token_prefix, hostname, arch, cpu_cores, ram_mib,
-               docker_version, last_seen_at, created_at
-          FROM homebody_build_workers
-         ORDER BY last_seen_at DESC NULLS LAST, id DESC
+        SELECT w.id, w.name, w.token_prefix, w.hostname, w.arch, w.cpu_cores, w.ram_mib,
+               w.docker_version, w.last_seen_at, w.created_at,
+               EXISTS (
+                   SELECT 1
+                     FROM homebody_build_jobs j
+                    WHERE j.worker_id = w.id
+                      AND j.status IN ('building', 'uploading', 'loading')
+                      AND j.updated_at > NOW() - INTERVAL '10 minutes'
+               ) AS "is_busy!"
+          FROM homebody_build_workers w
+         ORDER BY w.last_seen_at DESC NULLS LAST, w.id DESC
         "#
     )
     .fetch_all(db)
@@ -193,9 +201,10 @@ pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
     let now = Utc::now();
     rows.into_iter()
         .map(|r| {
-            let is_online = r
-                .last_seen_at
-                .is_some_and(|ts| (now - ts).num_seconds() <= WORKER_ONLINE_WINDOW_SECS);
+            let is_busy = r.is_busy;
+            let is_online = is_busy
+                || r.last_seen_at
+                    .is_some_and(|ts| (now - ts).num_seconds() <= WORKER_ONLINE_WINDOW_SECS);
             BuildWorkerInfo {
                 id: r.id,
                 name: r.name,
@@ -208,6 +217,7 @@ pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
                 last_seen_at: r.last_seen_at,
                 created_at: r.created_at,
                 is_online,
+                is_busy,
             }
         })
         .collect()
@@ -321,7 +331,21 @@ pub async fn append_job_logs(
     job_id: PrimaryKey,
     chunk: &str,
 ) -> Result<()> {
+    let _ = sqlx::query!(
+        "UPDATE homebody_build_workers SET last_seen_at = NOW() WHERE id = $1",
+        worker_id
+    )
+    .execute(db)
+    .await;
+
     if chunk.is_empty() {
+        let _ = sqlx::query!(
+            "UPDATE homebody_build_jobs SET updated_at = NOW() WHERE id = $1 AND worker_id = $2",
+            job_id,
+            worker_id
+        )
+        .execute(db)
+        .await;
         return Ok(());
     }
     let clipped: String = chunk.chars().take(32_768).collect();
@@ -396,6 +420,13 @@ pub async fn write_job_artifact_chunk(
         .await
         .map_err(|e| AppError::Internal(format!("Failed to flush build artifact: {e}")))?;
 
+    let _ = sqlx::query!(
+        "UPDATE homebody_build_workers SET last_seen_at = NOW() WHERE id = $1",
+        worker_id
+    )
+    .execute(db)
+    .await;
+
     sqlx::query!(
         "UPDATE homebody_build_jobs SET status = 'uploading', updated_at = NOW() WHERE id = $1 AND worker_id = $2",
         job_id,
@@ -413,6 +444,12 @@ pub async fn complete_job(
     succeeded: bool,
     error_message: &str,
 ) -> Result<()> {
+    let _ = sqlx::query!(
+        "UPDATE homebody_build_workers SET last_seen_at = NOW() WHERE id = $1",
+        worker_id
+    )
+    .execute(db)
+    .await;
     let row = sqlx::query!(
         "SELECT id, image_tag FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2",
         job_id,
@@ -947,6 +984,7 @@ async fn execute_worker_job(
     let flusher = tokio::spawn(async move {
         let mut buf = String::new();
         let mut tick = tokio::time::interval(Duration::from_millis(1200));
+        let mut silent_ticks: u32 = 0;
         loop {
             tokio::select! {
                 maybe = log_rx.recv() => {
@@ -956,6 +994,7 @@ async fn execute_worker_job(
                             if buf.len() >= 4096 {
                                 let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": buf })).send().await;
                                 buf.clear();
+                                silent_ticks = 0;
                             }
                         }
                         None => {
@@ -970,6 +1009,13 @@ async fn execute_worker_job(
                     if !buf.is_empty() {
                         let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": buf })).send().await;
                         buf.clear();
+                        silent_ticks = 0;
+                    } else {
+                        silent_ticks += 1;
+                        if silent_ticks >= 12 {
+                            let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": "" })).send().await;
+                            silent_ticks = 0;
+                        }
                     }
                 }
             }
@@ -1293,6 +1339,7 @@ mod tests {
             last_seen_at: Some(Utc::now()),
             created_at: Utc::now(),
             is_online: true,
+            is_busy: false,
         };
         assert_eq!(w.specs_summary(), "16 cores · 32.0 GB RAM · x86_64");
     }
