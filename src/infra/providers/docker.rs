@@ -1262,6 +1262,9 @@ async fn resolve_github_token(
     {
         return Some(tok);
     }
+    if let Some(tok) = crate::infra::source_picker::cached_github_token() {
+        return Some(tok);
+    }
     if let Ok(out) = tokio::time::timeout(
         Duration::from_secs(2),
         Command::new("gh").args(["auth", "token"]).output(),

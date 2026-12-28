@@ -38,6 +38,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/projects/pick-local-folder", post(pick_local_folder))
         .route("/projects/github/repos", get(github_repos_partial))
         .route("/projects/github/login", post(github_login_partial))
+        .route("/projects/github/logout", post(github_logout_partial))
         .route("/projects/{id}", get(show_project).delete(delete_project))
         .route(
             "/projects/{id}/settings",
@@ -902,13 +903,16 @@ struct GitHubPickerPartial {
     gh: GitHubReposState,
 }
 
-async fn github_repos_partial(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+async fn github_repos_partial(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
     if !user.is_admin() {
         return Err(AppError::Forbidden(
             "Admin privileges are required to access host GitHub sign-in.".to_string(),
         ));
     }
-    let gh = source_picker::fetch_github_repos().await;
+    let gh = source_picker::fetch_github_repos(state.db.as_ref()).await;
     Ok(GitHubPickerPartial { gh })
 }
 
@@ -918,14 +922,31 @@ struct GitHubLoginPartial {
     challenge: GitHubLoginChallenge,
 }
 
-async fn github_login_partial(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+async fn github_login_partial(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
     if !user.is_admin() {
         return Err(AppError::Forbidden(
             "Admin privileges are required to connect host GitHub CLI.".to_string(),
         ));
     }
-    let challenge = source_picker::start_github_device_login().await?;
+    let challenge = source_picker::start_github_device_login(state.db.as_ref().clone()).await?;
     Ok(GitHubLoginPartial { challenge })
+}
+
+async fn github_logout_partial(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to disconnect GitHub.".to_string(),
+        ));
+    }
+    source_picker::disconnect_github(state.db.as_ref()).await?;
+    let gh = source_picker::fetch_github_repos(state.db.as_ref()).await;
+    Ok(GitHubPickerPartial { gh })
 }
 
 #[derive(Deserialize)]

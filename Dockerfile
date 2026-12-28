@@ -55,12 +55,13 @@ FROM docker:27-cli AS docker-cli
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    gh \
     git \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
 RUN useradd --system --uid 10001 --create-home --home-dir /home/app --shell /usr/sbin/nologin app \
-    && mkdir -p /home/app/.docker \
+    && mkdir -p /home/app/.docker /home/app/.config/gh \
     && chown -R app:app /home/app
 ENV HOME=/home/app
 ENV DOCKER_CONFIG=/home/app/.docker

@@ -5,13 +5,113 @@
 //!
 //! All host-filesystem and `gh` CLI endpoints must be gated to authenticated admins.
 
+use crate::infra::encryption;
 use crate::prelude::*;
+use sqlx::PgPool;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+static GITHUB_TOKEN_CACHE: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
+
+/// Hydrates the in-memory decrypted GitHub OAuth token from Postgres on startup
+/// so private-repo deploys and the repo picker stay authenticated across
+/// container restarts and upgrades.
+pub async fn init_github_auth(db: &PgPool) {
+    if let Some((_, token)) = load_github_auth(db).await {
+        *GITHUB_TOKEN_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(token);
+    }
+}
+
+/// Returns the decrypted persisted GitHub OAuth token if connected.
+pub fn cached_github_token() -> Option<String> {
+    GITHUB_TOKEN_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+async fn load_github_auth(db: &PgPool) -> Option<(String, String)> {
+    let row = sqlx::query!("SELECT account, token_encrypted FROM github_auth WHERE id = 1")
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()?;
+    let token = encryption::decrypt(&row.token_encrypted).ok()?;
+    if token.trim().is_empty() {
+        return None;
+    }
+    Some((row.account, token))
+}
+
+async fn save_github_auth(db: &PgPool, account: &str, token: &str) {
+    let clean = token.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let Ok(encrypted) = encryption::encrypt(clean) else {
+        return;
+    };
+    let _ = sqlx::query!(
+        r#"
+        INSERT INTO github_auth (id, account, token_encrypted, updated_at)
+        VALUES (1, $1, $2, NOW())
+        ON CONFLICT (id) DO UPDATE SET
+            account = EXCLUDED.account,
+            token_encrypted = EXCLUDED.token_encrypted,
+            updated_at = NOW()
+        "#,
+        account.trim(),
+        encrypted,
+    )
+    .execute(db)
+    .await;
+    *GITHUB_TOKEN_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(clean.to_string());
+}
+
+/// Signs out of GitHub by clearing the persisted encrypted token and best-effort
+/// logging out of host `gh` CLI.
+pub async fn disconnect_github(db: &PgPool) -> Result<()> {
+    sqlx::query!("DELETE FROM github_auth WHERE id = 1")
+        .execute(db)
+        .await?;
+    *GITHUB_TOKEN_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("gh")
+            .args(["auth", "logout", "--hostname", "github.com"])
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await;
+    Ok(())
+}
+
+async fn read_gh_cli_token() -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new("gh").args(["auth", "token"]).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!tok.is_empty()).then_some(tok)
+}
 
 #[derive(Debug, Clone)]
 pub struct DirEntryItem {
@@ -283,8 +383,9 @@ pub async fn pick_native_folder(start_dir: Option<&str>) -> NativePickOutcome {
     NativePickOutcome::Unavailable
 }
 
-/// Checks host `gh` CLI authentication and lists the user's GitHub repositories.
-pub async fn fetch_github_repos() -> GitHubReposState {
+/// Checks host `gh` CLI or persisted Postgres GitHub OAuth authentication and
+/// lists the user's GitHub repositories.
+pub async fn fetch_github_repos(db: &PgPool) -> GitHubReposState {
     let mut state = GitHubReposState::default();
 
     let status_out = match tokio::time::timeout(
@@ -303,27 +404,39 @@ pub async fn fetch_github_repos() -> GitHubReposState {
         String::from_utf8_lossy(&status_out.stdout),
         String::from_utf8_lossy(&status_out.stderr)
     );
-    if !status_out.status.success() {
+
+    let mut persisted_token: Option<String> = None;
+    if status_out.status.success() {
+        state.authenticated = true;
+        state.account = parse_gh_active_account(&combined);
+        if let Some(tok) = read_gh_cli_token().await {
+            save_github_auth(db, state.account.as_deref().unwrap_or_default(), &tok).await;
+            persisted_token = Some(tok);
+        }
+    } else if let Some((acct, tok)) = load_github_auth(db).await {
+        state.authenticated = true;
+        state.account = (!acct.trim().is_empty()).then_some(acct);
+        *GITHUB_TOKEN_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
+        persisted_token = Some(tok);
+    } else {
         return state;
     }
 
-    state.authenticated = true;
-    state.account = parse_gh_active_account(&combined);
-
-    let list_out = tokio::time::timeout(
-        Duration::from_secs(10),
-        Command::new("gh")
-            .args([
-                "repo",
-                "list",
-                "--limit",
-                "50",
-                "--json",
-                "name,nameWithOwner,url,defaultBranchRef,isPrivate,description",
-            ])
-            .output(),
-    )
-    .await;
+    let mut list_cmd = Command::new("gh");
+    list_cmd.args([
+        "repo",
+        "list",
+        "--limit",
+        "50",
+        "--json",
+        "name,nameWithOwner,url,defaultBranchRef,isPrivate,description",
+    ]);
+    if let Some(ref tok) = persisted_token {
+        list_cmd.env("GH_TOKEN", tok);
+    }
+    let list_out = tokio::time::timeout(Duration::from_secs(10), list_cmd.output()).await;
 
     match list_out {
         Ok(Ok(out)) if out.status.success() => {
@@ -390,7 +503,11 @@ fn parse_gh_active_account(output: &str) -> Option<String> {
     let mut current: Option<String> = None;
     for line in output.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.split("account ").nth(1) {
+        let rest = trimmed
+            .split("account ")
+            .nth(1)
+            .or_else(|| trimmed.split("Logged in to github.com as ").nth(1));
+        if let Some(rest) = rest {
             let acct = rest
                 .split_whitespace()
                 .next()
@@ -410,8 +527,9 @@ fn parse_gh_active_account(output: &str) -> Option<String> {
 
 /// Starts a GitHub OAuth device-code login via `gh auth login --web` without
 /// opening a terminal, returning the one-time code and verification URL while
-/// keeping `gh` running in the background until login completes.
-pub async fn start_github_device_login() -> Result<GitHubLoginChallenge> {
+/// keeping `gh` running in the background until login completes and persisting
+/// the encrypted OAuth token into Postgres.
+pub async fn start_github_device_login(db: PgPool) -> Result<GitHubLoginChallenge> {
     let mut child = Command::new("gh")
         .args([
             "auth",
@@ -476,9 +594,31 @@ pub async fn start_github_device_login() -> Result<GitHubLoginChallenge> {
         ));
     }
 
-    // Keep `gh auth login` alive in the background (max 5 minutes) until the user finishes browser auth.
+    // Keep `gh auth login` alive in the background (max 5 minutes) until the user
+    // finishes browser auth, then persist the encrypted token into Postgres.
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(300), child.wait()).await;
+        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(300), child.wait()).await
+            && status.success()
+            && let Some(tok) = read_gh_cli_token().await
+        {
+            let account = match tokio::time::timeout(
+                Duration::from_secs(4),
+                Command::new("gh").args(["auth", "status"]).output(),
+            )
+            .await
+            {
+                Ok(Ok(out)) => {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    parse_gh_active_account(&combined).unwrap_or_default()
+                }
+                _ => String::new(),
+            };
+            save_github_auth(&db, &account, &tok).await;
+        }
     });
 
     Ok(GitHubLoginChallenge {
@@ -530,6 +670,16 @@ github.com
   - Active account: true
 ";
         assert_eq!(parse_gh_active_account(sample), Some("rustpls".to_string()));
+
+        let legacy_gh_223 = "\
+github.com
+  ✓ Logged in to github.com as marchsabino (/home/app/.config/gh/hosts.yml)
+  ✓ Git operations for github.com configured to use https protocol.
+";
+        assert_eq!(
+            parse_gh_active_account(legacy_gh_223),
+            Some("marchsabino".to_string())
+        );
     }
 
     #[test]
