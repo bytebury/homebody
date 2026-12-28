@@ -85,6 +85,52 @@ pub fn emit_for_user(
     });
 }
 
+/// Emits a sign-in alert in the background, enriching the IP address with
+/// City / Region / Country via Bytebury Geo whenever configured and resolvable.
+pub fn emit_sign_in_for_user(
+    db: SharedDatabase,
+    user_id: PrimaryKey,
+    method: impl Into<String>,
+    ip: impl Into<String>,
+    dedupe_tag: impl Into<String>,
+) {
+    let method = method.into();
+    let ip = ip.into();
+    let dedupe_tag = dedupe_tag.into();
+    tokio::spawn(async move {
+        let location = if let Ok(addr) = ip.trim().parse::<std::net::IpAddr>() {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::infra::geolocation::LocationDetails::lookup(addr),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .and_then(|loc| loc.display_label())
+        } else {
+            None
+        };
+        let body = format_sign_in_alert_body(&method, &ip, location.as_deref());
+        let _ = emit_for_user_now(
+            db.as_ref(),
+            user_id,
+            AlertEvent::SignIn,
+            "New sign-in to Homebody",
+            &body,
+            "/settings?tab=history",
+            &dedupe_tag,
+        )
+        .await;
+    });
+}
+
+fn format_sign_in_alert_body(method: &str, ip: &str, location: Option<&str>) -> String {
+    match location.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(loc) => format!("Signed in {method} from {ip} · {loc}"),
+        None => format!("Signed in {method} from {ip}"),
+    }
+}
+
 /// Evaluates user subscription & cooldown, stores the alert in
 /// `notification_events`, and sends Web Push notifications if subscribed.
 /// Returns `Ok(true)` if the alert fired, or `Ok(false)` if suppressed.
@@ -812,5 +858,18 @@ mod tests {
         let sig = sign_webhook_payload("whsec_test_123", b"{\"hello\":\"world\"}");
         assert!(sig.starts_with("sha256="));
         assert_eq!(sig.len(), 7 + 64);
+
+        assert_eq!(
+            format_sign_in_alert_body(
+                "with Google",
+                "68.227.205.231",
+                Some("Austin, Texas, United States")
+            ),
+            "Signed in with Google from 68.227.205.231 · Austin, Texas, United States"
+        );
+        assert_eq!(
+            format_sign_in_alert_body("with Google", "127.0.0.1", None),
+            "Signed in with Google from 127.0.0.1"
+        );
     }
 }

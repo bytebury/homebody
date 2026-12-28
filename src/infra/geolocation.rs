@@ -32,6 +32,39 @@ pub struct LocationDetails {
 }
 
 impl LocationDetails {
+    /// Formats a human-readable `"City, Region, Country"` string, or `None`
+    /// when geolocation is unavailable or unknown (e.g., loopback/private IPs).
+    pub fn display_label(&self) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::with_capacity(3);
+        if let Some(city) = self
+            .city
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(city);
+        }
+        if let Some(region) = self
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(s)))
+        {
+            parts.push(region);
+        }
+        let country = self.country.name.trim();
+        if !country.is_empty()
+            && !country.eq_ignore_ascii_case("unknown")
+            && !self.country.code.eq_ignore_ascii_case("unknown")
+        {
+            parts.push(country);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    }
     /// Resolve an IP with Bytebury Geo. Returns `Default` (Unknown) when
     /// `BYTEBURY_API_KEY` is unset or nobody knows the address (a private
     /// one), and `Err` when the lookup fails, so callers can
