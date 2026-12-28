@@ -7,6 +7,7 @@ use crate::infra::api::auth_test;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::real_ip::RealIp;
+use crate::infra::auth::github;
 use crate::infra::auth::google;
 use crate::infra::auth::jwt::{Jwt, SESSION_DAYS, UserClaims};
 use crate::infra::auth::local_auth;
@@ -34,6 +35,8 @@ const OAUTH_COOKIE_MINUTES: i64 = 15;
 #[template(path = "finish_sign_in.html")]
 struct FinishSignInTemplate {
     shared: SharedContext,
+    provider_url: &'static str,
+    provider_label: &'static str,
 }
 
 #[derive(Template, WebTemplate)]
@@ -187,6 +190,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/sign-up", get(sign_up_page))
         .route("/auth/google", get(sign_in_with_google))
         .route("/auth/google/callback", get(sign_in_with_google_callback))
+        .route("/auth/github", get(sign_in_with_github))
+        .route("/auth/github/callback", get(sign_in_with_github_callback))
         .route("/auth/cloud-sso/start", get(start_cloud_sso))
         .route("/auth/cloud-sso", get(complete_cloud_sso))
         .route("/auth/pair", get(complete_device_pair))
@@ -424,12 +429,14 @@ async fn complete_cloud_sso(
     let payload = connect::verify_client_sso_token(state.db.as_ref(), &query.token).await?;
     let db = state.db.as_ref();
     let email = Email::parse(&payload.email)?;
-    let is_google = payload.auth_provider.eq_ignore_ascii_case("google");
-    let auth_provider = if is_google {
+    let auth_provider = if payload.auth_provider.eq_ignore_ascii_case("google") {
         AuthProvider::Google
+    } else if payload.auth_provider.eq_ignore_ascii_case("github") {
+        AuthProvider::Github
     } else {
         AuthProvider::Email
     };
+    let is_oauth = auth_provider.is_oauth();
     let synced_image_url = if payload.image_url.trim().is_empty() {
         avatar::random()
     } else {
@@ -454,8 +461,8 @@ async fn complete_cloud_sso(
 
     let user = match User::find_by_email(db, email.as_str()).await {
         Ok(u) => {
-            if is_google {
-                User::convert_to_google(db, u.id, &profile_snapshot).await?;
+            if is_oauth {
+                User::convert_to_oauth(db, u.id, &profile_snapshot).await?;
                 User::find_by_id(db, u.id).await?
             } else {
                 if !u.verified {
@@ -926,6 +933,8 @@ async fn sign_in_with_google_callback(
                 .await
                 .with_canonical_path("/auth/google")
                 .with_meta(PageMeta::private("Finish signing in")),
+            provider_url: "/auth/google",
+            provider_label: "Continue with Google",
         }
         .into_response());
     };
@@ -995,6 +1004,143 @@ async fn sign_in_with_google_callback(
         format!("Signed in with Google from {}", user.last_known_ip),
         "/settings#recent-alerts",
         "sign-in-google",
+    );
+
+    Ok((cookies, redirect!(&next, &headers)).into_response())
+}
+
+async fn sign_in_with_github(headers: HeaderMap, cookies: CookieJar) -> Result<impl IntoResponse> {
+    ensure_cloud_hub()?;
+    github::ensure_configured()?;
+    let origin = origin::resolve(Some(&headers));
+    let nonce = OAuthState::new_nonce();
+    let (url, pkce_verifier) = github::auth_url(&origin, &nonce)?;
+
+    let secure = origin::is_https(Some(&headers));
+    let max_age = ::cookie::time::Duration::minutes(OAUTH_COOKIE_MINUTES);
+    let nonce_cookie = Cookie::build((OAUTH_NONCE_COOKIE, nonce))
+        .path("/")
+        .max_age(max_age)
+        .http_only(true)
+        .same_site(cookie::SameSite::Lax)
+        .secure(secure);
+    let pkce_cookie = Cookie::build((OAUTH_PKCE_COOKIE, pkce_verifier))
+        .path("/")
+        .max_age(max_age)
+        .http_only(true)
+        .same_site(cookie::SameSite::Lax)
+        .secure(secure);
+    let cookies = cookies.add(nonce_cookie).add(pkce_cookie);
+
+    Ok((cookies, redirect!(url.as_str(), &headers)))
+}
+
+async fn sign_in_with_github_callback(
+    State(state): State<SharedState>,
+    Query(params): Query<AuthRequest>,
+    RealIp(ip_addr): RealIp,
+    headers: HeaderMap,
+    cookies: CookieJar,
+) -> Result<impl IntoResponse> {
+    ensure_cloud_hub()?;
+    github::ensure_configured()?;
+    let oauth_state = OAuthState::verify(&params.state)
+        .map_err(|_| AppError::BadRequest("Invalid or expired OAuth state.".to_string()))?;
+
+    let our_origin = origin::resolve(Some(&headers));
+
+    if oauth_state.target != our_origin {
+        if !is_allowed_target(&oauth_state.target) {
+            return Err(AppError::Forbidden("OAuth target not allowed.".to_string()));
+        }
+        let mut relay = url::Url::parse(&oauth_state.target)
+            .and_then(|origin| origin.join("/auth/github/callback"))
+            .map_err(|_| AppError::Forbidden("OAuth target not allowed.".to_string()))?;
+        relay
+            .query_pairs_mut()
+            .append_pair("code", &params.code)
+            .append_pair("state", &params.state);
+        return Ok(redirect!(relay.as_str(), &headers).into_response());
+    }
+
+    let nonce_matches = cookies
+        .get(OAUTH_NONCE_COOKIE)
+        .map(|c| c.value() == oauth_state.nonce)
+        .unwrap_or(false);
+    let pkce_verifier = cookies
+        .get(OAUTH_PKCE_COOKIE)
+        .map(|c| c.value().to_string());
+    let Some(pkce_verifier) = pkce_verifier.filter(|_| nonce_matches) else {
+        return Ok(FinishSignInTemplate {
+            shared: SharedContext::new(&state)
+                .await
+                .with_canonical_path("/auth/github")
+                .with_meta(PageMeta::private("Finish signing in")),
+            provider_url: "/auth/github",
+            provider_label: "Continue with GitHub",
+        }
+        .into_response());
+    };
+
+    let secure = origin::is_https(Some(&headers));
+    let clear_oauth_cookies = |jar: CookieJar| {
+        jar.remove(
+            Cookie::build(OAUTH_NONCE_COOKIE)
+                .path("/")
+                .http_only(true)
+                .same_site(cookie::SameSite::Lax)
+                .secure(secure),
+        )
+        .remove(
+            Cookie::build(OAUTH_PKCE_COOKIE)
+                .path("/")
+                .http_only(true)
+                .same_site(cookie::SameSite::Lax)
+                .secure(secure),
+        )
+    };
+
+    let mut create_user = github::exchange_code(&params.code, &pkce_verifier).await?;
+    create_user.last_known_ip = ip_addr;
+
+    if !create_user.verified || create_user.email.is_empty() {
+        return Ok((
+            clear_oauth_cookies(cookies),
+            redirect!("/sign-in", &headers),
+        )
+            .into_response());
+    }
+
+    if state
+        .user_use_cases
+        .register
+        .blocks_new_account(&create_user.email, &create_user.last_known_ip)
+        .await?
+    {
+        return Ok((clear_oauth_cookies(cookies), redirect!("/", &headers)).into_response());
+    }
+
+    let user = state
+        .user_use_cases
+        .register
+        .execute(&mut create_user)
+        .await?;
+
+    if user.locked || !user.verified {
+        let target = if user.locked { "/" } else { "/sign-in" };
+        return Ok((clear_oauth_cookies(cookies), redirect!(target, &headers)).into_response());
+    }
+
+    let (cookies, next) = consume_sign_in_next(clear_oauth_cookies(cookies), &headers);
+    let cookies = cookies.add(auth_cookie(&user)?);
+    crate::infra::alerts::emit_for_user(
+        state.db.clone(),
+        user.id,
+        crate::domain::notification_event::AlertEvent::SignIn,
+        "New sign-in to Homebody",
+        format!("Signed in with GitHub from {}", user.last_known_ip),
+        "/settings#recent-alerts",
+        "sign-in-github",
     );
 
     Ok((cookies, redirect!(&next, &headers)).into_response())

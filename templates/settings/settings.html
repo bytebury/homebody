@@ -121,7 +121,7 @@
               <input type="email" value="{{ user.email }}" class="input mt-1 opacity-70" disabled />
               <span class="mt-1 block text-xs text-zinc-500">
                 {% if !user.signs_in_with_email() %}
-                  Your name and profile photo are managed by Google.
+                  Your name and profile photo are managed by {{ user.auth_provider.display_name() }}.
                 {% else %}
                   Your profile is synced from your <a href="https://homebody.cloud/settings" target="_blank" rel="noopener noreferrer" class="underline hover:text-zinc-300">homebody.cloud</a> account.
                 {% endif %}

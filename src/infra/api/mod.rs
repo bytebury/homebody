@@ -340,6 +340,16 @@ impl SharedContext {
         crate::infra::auth::google::is_configured()
     }
 
+    /// Whether GitHub OAuth sign-in is configured.
+    pub fn github_enabled(&self) -> bool {
+        crate::infra::auth::github::is_configured()
+    }
+
+    /// Whether at least one OAuth provider (Google or GitHub) is configured.
+    pub fn any_oauth_enabled(&self) -> bool {
+        self.google_enabled() || self.github_enabled()
+    }
+
     pub fn with_user(self, user: Option<User>) -> Self {
         Self { user, ..self }
     }

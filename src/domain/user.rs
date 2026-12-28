@@ -807,9 +807,10 @@ impl User {
         Ok(())
     }
 
-    /// Turns an email sign-up into a Google account once Google has proven
-    /// who owns the address: it is verified and takes Google's name and photo.
-    pub async fn convert_to_google<'e, E>(
+    /// Turns an email sign-up into an OAuth (`google` or `github`) account once
+    /// the provider has proven who owns the address: it is verified and takes
+    /// the provider's name and photo.
+    pub async fn convert_to_oauth<'e, E>(
         exec: E,
         id: PrimaryKey,
         request: &CreateUser,
@@ -817,6 +818,7 @@ impl User {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
+        let provider = request.auth_provider.to_string();
         let full_name = (!request.full_name.is_empty())
             .then(|| encryption::encrypt(&request.full_name))
             .transpose()?;
@@ -833,15 +835,16 @@ impl User {
         sqlx::query!(
             r#"
             UPDATE users
-               SET auth_provider = 'google',
+               SET auth_provider = $1,
                    verified = TRUE,
-                   full_name = COALESCE($1, full_name),
-                   first_name = COALESCE($2, first_name),
-                   last_name = COALESCE($3, last_name),
-                   image_url = COALESCE($4, image_url),
-                   image_url_hash = COALESCE($5, image_url_hash)
-             WHERE id = $6
+                   full_name = COALESCE($2, full_name),
+                   first_name = COALESCE($3, first_name),
+                   last_name = COALESCE($4, last_name),
+                   image_url = COALESCE($5, image_url),
+                   image_url_hash = COALESCE($6, image_url_hash)
+             WHERE id = $7
             "#,
+            provider,
             full_name,
             first_name,
             last_name,
@@ -1039,16 +1042,33 @@ pub enum AuthProvider {
     /// Created through Google OAuth. May also sign in with an emailed code.
     #[default]
     Google,
-    /// Created through the sign-up form and never signed in with Google. Signs
-    /// in with an emailed code; a verified Google sign-in converts it to
-    /// `Google`.
+    /// Created through GitHub OAuth. May also sign in with an emailed code.
+    Github,
+    /// Created through the sign-up form and never signed in with OAuth. Signs
+    /// in with an emailed code; a verified OAuth sign-in converts it to that
+    /// OAuth provider.
     Email,
+}
+
+impl AuthProvider {
+    pub fn is_oauth(&self) -> bool {
+        matches!(self, AuthProvider::Google | AuthProvider::Github)
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            AuthProvider::Google => "Google",
+            AuthProvider::Github => "GitHub",
+            AuthProvider::Email => "Email",
+        }
+    }
 }
 
 impl Display for AuthProvider {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             AuthProvider::Google => write!(f, "google"),
+            AuthProvider::Github => write!(f, "github"),
             AuthProvider::Email => write!(f, "email"),
         }
     }

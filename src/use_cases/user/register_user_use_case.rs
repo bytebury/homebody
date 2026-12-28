@@ -3,7 +3,7 @@ use crate::domain::city::City;
 use crate::domain::country::Country;
 use crate::domain::region::Region;
 use crate::domain::sign_in::SignIn;
-use crate::domain::user::{AuthProvider, CreateUser, User};
+use crate::domain::user::{CreateUser, User};
 use crate::domain::value_objects::admin_emails::AdminEmails;
 use crate::infra::db::SharedDatabase;
 use crate::infra::geolocation::LocationDetails;
@@ -42,10 +42,10 @@ impl RegisterUserUseCase {
     /// creates it), saving the lookup.
     pub async fn sign_in(&self, existing: Option<User>, request: &mut CreateUser) -> Result<User> {
         self.resolve_location(request).await?;
-        // A verified Google sign-in for an address listed in `ADMIN_EMAILS` is
-        // about to be promoted to admin; admins are never auto-locked.
+        // A verified OAuth sign-in (Google or GitHub) for an address listed in
+        // `ADMIN_EMAILS` is about to be promoted to admin; admins are never auto-locked.
         let grants_admin = request.verified
-            && request.auth_provider == AuthProvider::Google
+            && request.auth_provider.is_oauth()
             && self.admins.contains(&request.email);
         if grants_admin {
             request.locked = false;
@@ -150,23 +150,23 @@ impl RegisterUserUseCase {
     async fn update_audit_fields(&self, user: User, request: &CreateUser) -> Result<User> {
         let user_id = user.id;
 
-        // Google has just proven who owns the address, so an email sign-up
-        // (verified or not) becomes a Google account and an unverified one is
-        // verified. A code sign-in echoes the stored provider and skips this.
+        // The OAuth provider (Google or GitHub) has just proven who owns the
+        // address, so an email sign-up (verified or not) becomes an OAuth
+        // account and an unverified one is verified.
         if request.verified
-            && request.auth_provider == AuthProvider::Google
+            && request.auth_provider.is_oauth()
             && (user.signs_in_with_email() || !user.verified)
         {
-            User::convert_to_google(self.db.as_ref(), user_id, request).await?;
-            // Google's photo replaces one they uploaded (when Google has one).
+            User::convert_to_oauth(self.db.as_ref(), user_id, request).await?;
+            // Provider's photo replaces one they uploaded (when it has one).
             if let (Some(photo), false) = (
                 avatar::uploaded_id(&user.image_url),
                 request.image_url.is_empty(),
             ) {
                 self.images.delete_or_log(photo).await;
             }
-        } else if request.verified && request.auth_provider == AuthProvider::Google {
-            // Already a Google account: pick up the latest profile photo.
+        } else if request.verified && request.auth_provider.is_oauth() {
+            // Already an OAuth account: pick up the latest profile photo.
             User::refresh_image_url(self.db.as_ref(), user_id, &request.image_url).await?;
         }
 

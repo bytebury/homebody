@@ -193,6 +193,7 @@ const CONFIG: &[(&str, &str, bool)] = &[
         false,
     ),
     ("GOOGLE_CLIENT_ID", "Google sign-in (optional)", false),
+    ("GITHUB_CLIENT_ID", "GitHub sign-in (optional)", false),
     ("GOOGLE_CLIENT_SECRET", "Google sign-in (optional)", false),
     ("GOOGLE_CALLBACK_URL", "Google sign-in (optional)", false),
     ("STRIPE_SECRET_KEY", "Billing (optional)", false),
