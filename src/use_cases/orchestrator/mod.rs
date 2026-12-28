@@ -420,7 +420,28 @@ impl OrchestratorUseCases {
             None => (String::new(), 8080, String::new()),
         };
 
-        let config_json = serde_json::to_string(config_overrides).unwrap_or_else(|_| "{}".into());
+        let config_json = if plugin.slug.as_str() == "telemetry" {
+            // If caller passed an explicit target service ID, attach only that one;
+            // otherwise attach any already-published services in this environment as
+            // a smart default (users can attach/detach individual services anytime).
+            if let Some(target_id) = config_overrides
+                .get("attach_service_id")
+                .and_then(|v| v.trim().parse::<PrimaryKey>().ok())
+            {
+                Service::encode_telemetry_attached_ids(&[target_id])
+            } else {
+                let existing =
+                    Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+                let initial_ids: Vec<PrimaryKey> = existing
+                    .into_iter()
+                    .filter(|s| s.public_domain.starts_with("https://") && !s.is_telemetry_plugin())
+                    .map(|s| s.id)
+                    .collect();
+                Service::encode_telemetry_attached_ids(&initial_ids)
+            }
+        } else {
+            serde_json::to_string(config_overrides).unwrap_or_else(|_| "{}".into())
+        };
 
         let service = Service::create(
             self.db.as_ref(),
@@ -769,7 +790,7 @@ impl OrchestratorUseCases {
                 let _ = Service::update_local_url(db.as_ref(), service.id, url).await;
                 if service.public_domain.starts_with("https://") {
                     let telemetry_active =
-                        Service::environment_has_active_telemetry(db.as_ref(), env.id)
+                        Service::is_service_telemetry_attached(db.as_ref(), env.id, service.id)
                             .await
                             .unwrap_or(false);
                     let tunnel_target = if telemetry_active {
@@ -1294,8 +1315,89 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+        } else if let Ok(Some(tel)) =
+            Service::find_telemetry_for_environment(self.db.as_ref(), service.environment_id).await
+        {
+            let mut ids = tel.telemetry_attached_ids();
+            let before = ids.len();
+            ids.retain(|&id| id != service.id);
+            if ids.len() != before {
+                let json = Service::encode_telemetry_attached_ids(&ids);
+                let _ = Service::update_plugin_config_json(self.db.as_ref(), tel.id, &json).await;
+            }
         }
         Ok(project.id)
+    }
+
+    /// Attaches or detaches a specific service to/from the environment's
+    /// Telemetry plugin, immediately updating proxy routing & tunnel ingress.
+    pub async fn set_telemetry_attachment(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        environment_id: PrimaryKey,
+        target_service_id: PrimaryKey,
+        attach: bool,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
+        if target.project_id != project.id || target.environment_id != environment_id {
+            return Err(AppError::NotFound("Target service not found.".into()));
+        }
+        if target.is_telemetry_plugin() {
+            return Err(AppError::BadRequest(
+                "Telemetry cannot attach to itself.".into(),
+            ));
+        }
+
+        let tel = match Service::find_telemetry_for_environment(self.db.as_ref(), environment_id)
+            .await?
+        {
+            Some(existing) => existing,
+            None => {
+                if !attach {
+                    return Ok(());
+                }
+                let mut overrides = BTreeMap::new();
+                overrides.insert("attach_service_id".to_string(), target.id.to_string());
+                return self
+                    .install_plugin(
+                        user,
+                        "telemetry",
+                        project.id,
+                        Some(environment_id),
+                        None,
+                        &overrides,
+                    )
+                    .await
+                    .map(|_| ());
+            }
+        };
+
+        let mut ids = tel.telemetry_attached_ids();
+        if attach {
+            if !ids.contains(&target.id) {
+                ids.push(target.id);
+            }
+            if tel.status != ServiceStatus::Running {
+                Service::update_runtime_state(
+                    self.db.as_ref(),
+                    tel.id,
+                    ServiceStatus::Running,
+                    "builtin:telemetry",
+                    true,
+                )
+                .await?;
+            }
+        } else {
+            ids.retain(|&id| id != target.id);
+        }
+
+        let json = Service::encode_telemetry_attached_ids(&ids);
+        Service::update_plugin_config_json(self.db.as_ref(), tel.id, &json).await?;
+        crate::infra::app_proxy::sync_environment_telemetry(self.db.as_ref(), environment_id).await;
+        Ok(())
     }
 
     pub async fn register_community_plugin(

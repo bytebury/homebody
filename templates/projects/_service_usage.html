@@ -59,11 +59,21 @@
         {% if usage.telemetry_enabled %}
           <span class="text-amber-400">p95 {{ usage.p95_display() }}</span>
         {% else %}
-          <span class="text-zinc-500">telemetry off</span>
+          <span class="text-zinc-500">detached</span>
         {% endif %}
       </div>
       {% if usage.telemetry_enabled %}
-        <div class="font-mono text-base font-semibold text-zinc-100">{{ usage.latency_display() }}</div>
+        <div class="flex items-center justify-between gap-2">
+          <div class="font-mono text-base font-semibold text-zinc-100">{{ usage.latency_display() }}</div>
+          {% if !service.is_telemetry_plugin() %}
+            <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/telemetry" hx-target="#modal" hx-swap="innerHTML">
+              <input type="hidden" name="target_service_id" value="{{ service.id }}" />
+              <input type="hidden" name="attached" value="0" />
+              <input type="hidden" name="return_tab" value="usage" />
+              <button type="submit" class="btn-ghost border border-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400 hover:text-rose-300">Detach</button>
+            </form>
+          {% endif %}
+        </div>
         {% if !usage.latency_sparkline.is_empty() %}
           <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
             <polyline fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.latency_sparkline }}" />
@@ -71,8 +81,16 @@
         {% else %}
           <div class="font-mono text-[10px] text-zinc-500">waiting for user requests</div>
         {% endif %}
+      {% else if !service.is_telemetry_plugin() %}
+        <div class="font-mono text-[11px] text-zinc-400">Attach Telemetry to track real API &amp; page latency for this service.</div>
+        <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/telemetry" hx-target="#modal" hx-swap="innerHTML" class="pt-1">
+          <input type="hidden" name="target_service_id" value="{{ service.id }}" />
+          <input type="hidden" name="attached" value="1" />
+          <input type="hidden" name="return_tab" value="usage" />
+          <button type="submit" class="btn-mint px-2.5 py-1 text-[11px]">Attach Telemetry</button>
+        </form>
       {% else %}
-        <div class="font-mono text-[11px] text-zinc-400">Install the Telemetry plugin to measure real API &amp; page latency.</div>
+        <div class="font-mono text-[11px] text-emerald-400">Built-in HTTP telemetry proxy active</div>
       {% endif %}
     </div>
   </div>

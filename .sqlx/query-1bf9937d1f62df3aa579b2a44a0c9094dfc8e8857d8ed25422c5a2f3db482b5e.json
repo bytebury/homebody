@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT s.id, s.project_id, s.environment_id, s.public_domain, s.local_url\n              FROM services s\n             WHERE s.public_domain LIKE 'https://%'\n               AND s.local_url LIKE 'http://127.0.0.1:%'\n               AND EXISTS (\n                   SELECT 1\n                     FROM services t\n                     JOIN plugins p ON p.id = t.plugin_id\n                    WHERE t.environment_id = s.environment_id\n                      AND p.slug = 'telemetry'\n                      AND t.status = 'running'\n               )\n            ",
+  "query": "\n            SELECT s.id, s.project_id, s.environment_id, s.public_domain, s.local_url,\n                   t.plugin_config_json as telemetry_config_json\n              FROM services s\n              JOIN services t ON t.environment_id = s.environment_id\n              JOIN plugins p ON p.id = t.plugin_id\n             WHERE s.public_domain LIKE 'https://%'\n               AND s.local_url LIKE 'http://127.0.0.1:%'\n               AND p.slug = 'telemetry'\n               AND t.status = 'running'\n               AND s.id <> t.id\n            ",
   "describe": {
     "columns": [
       {
@@ -57,6 +57,17 @@
             "name": "local_url"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "telemetry_config_json",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "plugin_config_json"
+          }
+        }
       }
     ],
     "parameters": {
@@ -67,8 +78,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "8f0498b6898cf7ded8129f032d17dbf9d2abcc93273a635421add66867957941"
+  "hash": "1bf9937d1f62df3aa579b2a44a0c9094dfc8e8857d8ed25422c5a2f3db482b5e"
 }

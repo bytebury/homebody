@@ -143,12 +143,14 @@ pub async fn init_from_db(db: &PgPool) {
 }
 
 /// Reconciles proxy routes and Cloudflare Tunnel ingress targets for every
-/// published service in `environment_id` whenever the `telemetry` plugin is
-/// installed, started, stopped, or deleted.
+/// published service in `environment_id` based on which specific services are
+/// attached to the active `telemetry` plugin.
 pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey) {
-    let active = Service::environment_has_active_telemetry(db, environment_id)
-        .await
-        .unwrap_or(false);
+    let attached: std::collections::HashSet<PrimaryKey> =
+        match Service::find_active_telemetry_for_environment(db, environment_id).await {
+            Ok(Some(tel)) => tel.telemetry_attached_ids().into_iter().collect(),
+            _ => std::collections::HashSet::new(),
+        };
     let Ok(services) = Service::list_for_environment(db, environment_id).await else {
         return;
     };
@@ -160,7 +162,7 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
         {
             continue;
         }
-        if active {
+        if attached.contains(&svc.id) {
             register_route(
                 &svc.public_domain,
                 svc.id,

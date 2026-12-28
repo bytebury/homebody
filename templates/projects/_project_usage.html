@@ -95,6 +95,8 @@
           <span>Latency</span>
           {% if usage.telemetry_enabled %}
             <span class="text-amber-400">p95 {{ usage.p95_display() }}</span>
+          {% else if usage.has_telemetry_plugin %}
+            <span class="text-zinc-400">0 attached</span>
           {% else %}
             <span class="text-zinc-500">plugin</span>
           {% endif %}
@@ -108,11 +110,21 @@
           {% endif %}
           <div class="font-mono text-[10px] text-zinc-500">
             {% if usage.total_requests == 0 %}
-              waiting for user traffic
+              waiting for user traffic ({{ usage.telemetry_attached_count }} attached)
             {% else %}
               {{ usage.requests_per_min }} req/m &middot; {{ usage.total_requests }} total{% if usage.errors_5xx > 0 %} &middot; <span class="text-rose-400">{{ usage.errors_5xx }} 5xx</span>{% endif %}
             {% endif %}
           </div>
+        {% else if let Some(tel_id) = usage.telemetry_service_id %}
+          <div class="font-mono text-xs text-zinc-400">Pick services to monitor</div>
+          <button
+            type="button"
+            hx-get="/projects/{{ project.id }}/services/{{ tel_id }}"
+            hx-target="#modal"
+            class="btn-secondary mt-1 w-full py-1 text-[11px]"
+          >
+            Attach Services
+          </button>
         {% else %}
           <div class="font-mono text-xs text-zinc-400">Real user latency &amp; req/m</div>
           <form hx-post="/plugins/telemetry/install" hx-swap="none" class="pt-1">

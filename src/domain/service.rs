@@ -160,6 +160,39 @@ impl Service {
         self.public_domain.starts_with("https://")
     }
 
+    pub fn is_telemetry_plugin(&self) -> bool {
+        self.runtime_id == "builtin:telemetry"
+            || (self.source_kind == ServiceSourceKind::Plugin
+                && self.image.trim().is_empty()
+                && self.slug.as_str().contains("telemetry"))
+    }
+
+    /// Returns the list of sibling service IDs explicitly attached to this
+    /// Telemetry plugin service (stored in `plugin_config_json`).
+    pub fn telemetry_attached_ids(&self) -> Vec<PrimaryKey> {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&self.plugin_config_json) else {
+            return Vec::new();
+        };
+        let Some(arr) = val.get("attached_service_ids").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<PrimaryKey> = arr
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .filter_map(|n| PrimaryKey::try_from(n).ok())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    pub fn encode_telemetry_attached_ids(ids: &[PrimaryKey]) -> String {
+        let mut clean: Vec<PrimaryKey> = ids.to_vec();
+        clean.sort_unstable();
+        clean.dedup();
+        serde_json::json!({ "attached_service_ids": clean }).to_string()
+    }
+
     /// Infers a known project/plugin logo slug (for `logos::plugin_logo`) from
     /// this service's image or slug so service cards are recognizable at a glance.
     /// Returns `""` when no built-in project logo applies.
@@ -367,33 +400,114 @@ impl Service {
         rows.into_iter().map(ServiceRow::decrypt).collect()
     }
 
-    /// True if `environment_id` has an active (`running`) `telemetry` plugin service.
-    pub async fn environment_has_active_telemetry<'e, E>(
+    /// Finds the active (`running`) `telemetry` plugin service in `environment_id`,
+    /// if installed and running.
+    pub async fn find_active_telemetry_for_environment<'e, E>(
         exec: E,
         environment_id: PrimaryKey,
+    ) -> Result<Option<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+                   s.plugin_version,
+                   s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   s.name, s.slug as "slug: Slug",
+                   s.source_kind as "source_kind: ServiceSourceKind",
+                   s.image, s.git_repo, s.git_branch, s.start_command,
+                   s.internal_port, s.public_domain, s.local_url, s.replicas,
+                   s.status as "status: ServiceStatus",
+                   s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.created_at, s.updated_at
+              FROM services s
+              JOIN plugins p ON p.id = s.plugin_id
+             WHERE s.environment_id = $1
+               AND p.slug = 'telemetry'
+               AND s.status = 'running'
+             ORDER BY s.id ASC
+             LIMIT 1
+            "#,
+            environment_id
+        )
+        .fetch_optional(exec)
+        .await?;
+        row.map(ServiceRow::decrypt).transpose()
+    }
+
+    /// Finds any `telemetry` plugin service in `environment_id` (running or stopped).
+    pub async fn find_telemetry_for_environment<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<Option<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+                   s.plugin_version,
+                   s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   s.name, s.slug as "slug: Slug",
+                   s.source_kind as "source_kind: ServiceSourceKind",
+                   s.image, s.git_repo, s.git_branch, s.start_command,
+                   s.internal_port, s.public_domain, s.local_url, s.replicas,
+                   s.status as "status: ServiceStatus",
+                   s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.created_at, s.updated_at
+              FROM services s
+              JOIN plugins p ON p.id = s.plugin_id
+             WHERE s.environment_id = $1
+               AND p.slug = 'telemetry'
+             ORDER BY s.id ASC
+             LIMIT 1
+            "#,
+            environment_id
+        )
+        .fetch_optional(exec)
+        .await?;
+        row.map(ServiceRow::decrypt).transpose()
+    }
+
+    /// True if `service_id` is explicitly attached to an active (`running`)
+    /// Telemetry plugin in `environment_id`.
+    pub async fn is_service_telemetry_attached<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+        service_id: PrimaryKey,
     ) -> Result<bool>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
-        let exists = sqlx::query_scalar!(
-            r#"
-            SELECT EXISTS(
-                SELECT 1
-                  FROM services s
-                  JOIN plugins p ON p.id = s.plugin_id
-                 WHERE s.environment_id = $1
-                   AND p.slug = 'telemetry'
-                   AND s.status = 'running'
-            ) as "exists!"
-            "#,
-            environment_id
-        )
-        .fetch_one(exec)
-        .await?;
-        Ok(exists)
+        let Some(tel) = Self::find_active_telemetry_for_environment(exec, environment_id).await?
+        else {
+            return Ok(false);
+        };
+        Ok(tel.telemetry_attached_ids().contains(&service_id))
     }
 
-    /// Returns all published services in environments that have an active
+    pub async fn update_plugin_config_json<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        plugin_config_json: &str,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            "UPDATE services SET plugin_config_json = $1 WHERE id = $2",
+            plugin_config_json,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns all published services explicitly attached to an active
     /// `telemetry` plugin so the built-in telemetry proxy hydrates on startup.
     pub async fn list_published_for_telemetry_proxy<'e, E>(
         exec: E,
@@ -403,34 +517,46 @@ impl Service {
     {
         let rows = sqlx::query!(
             r#"
-            SELECT s.id, s.project_id, s.environment_id, s.public_domain, s.local_url
+            SELECT s.id, s.project_id, s.environment_id, s.public_domain, s.local_url,
+                   t.plugin_config_json as telemetry_config_json
               FROM services s
+              JOIN services t ON t.environment_id = s.environment_id
+              JOIN plugins p ON p.id = t.plugin_id
              WHERE s.public_domain LIKE 'https://%'
                AND s.local_url LIKE 'http://127.0.0.1:%'
-               AND EXISTS (
-                   SELECT 1
-                     FROM services t
-                     JOIN plugins p ON p.id = t.plugin_id
-                    WHERE t.environment_id = s.environment_id
-                      AND p.slug = 'telemetry'
-                      AND t.status = 'running'
-               )
+               AND p.slug = 'telemetry'
+               AND t.status = 'running'
+               AND s.id <> t.id
             "#
         )
         .fetch_all(exec)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                (
+
+        let mut out = Vec::new();
+        for r in rows {
+            let attached = serde_json::from_str::<serde_json::Value>(&r.telemetry_config_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("attached_service_ids")
+                        .and_then(|a| a.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|n| n.as_i64())
+                                .any(|id| id == i64::from(r.id))
+                        })
+                })
+                .unwrap_or(false);
+            if attached {
+                out.push((
                     r.id,
                     r.project_id,
                     r.environment_id,
                     r.public_domain,
                     r.local_url,
-                )
-            })
-            .collect())
+                ));
+            }
+        }
+        Ok(out)
     }
 
     pub async fn count_for_project<'e, E>(exec: E, project_id: PrimaryKey) -> Result<i64>

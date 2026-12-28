@@ -310,6 +310,9 @@ impl ServiceUsageRow {
 #[derive(Debug, Clone)]
 pub struct ProjectUsageSnapshot {
     pub sampled_at: DateTime<Utc>,
+    pub has_telemetry_plugin: bool,
+    pub telemetry_service_id: Option<PrimaryKey>,
+    pub telemetry_attached_count: usize,
     pub telemetry_enabled: bool,
     pub running_count: usize,
     pub total_services: usize,
@@ -443,8 +446,12 @@ pub async fn collect_project_usage(
     environment_id: PrimaryKey,
     provider: Option<&ComputeProvider>,
     services: &[Service],
-    telemetry_enabled: bool,
+    telemetry_service_id: Option<PrimaryKey>,
+    attached_service_ids: &std::collections::HashSet<PrimaryKey>,
 ) -> ProjectUsageSnapshot {
+    let has_telemetry_plugin = telemetry_service_id.is_some();
+    let telemetry_attached_count = attached_service_ids.len();
+    let telemetry_enabled = has_telemetry_plugin && telemetry_attached_count > 0;
     let container_refs: Vec<String> = services
         .iter()
         .filter(|s| {
@@ -557,6 +564,7 @@ pub async fn collect_project_usage(
         );
         let traffic = read_service_traffic(svc.id);
 
+        let svc_telemetry = attached_service_ids.contains(&svc.id);
         rows.push(ServiceUsageRow {
             service_id: svc.id,
             name: svc.name.clone(),
@@ -564,7 +572,7 @@ pub async fn collect_project_usage(
             status: svc.status,
             running,
             is_builtin_plugin,
-            telemetry_enabled,
+            telemetry_enabled: svc_telemetry,
             cpu_pct,
             mem_used_bytes,
             mem_limit_bytes: svc_mem_limit,
@@ -609,6 +617,9 @@ pub async fn collect_project_usage(
 
     ProjectUsageSnapshot {
         sampled_at: Utc::now(),
+        has_telemetry_plugin,
+        telemetry_service_id,
+        telemetry_attached_count,
         telemetry_enabled,
         running_count,
         total_services: services.len(),
@@ -641,14 +652,20 @@ pub async fn collect_project_usage(
 pub async fn collect_service_usage(
     provider: Option<&ComputeProvider>,
     service: &Service,
-    telemetry_enabled: bool,
+    telemetry_service_id: Option<PrimaryKey>,
+    is_attached: bool,
 ) -> (ServiceUsageRow, Option<HostDiskStats>) {
+    let mut attached = std::collections::HashSet::new();
+    if is_attached {
+        attached.insert(service.id);
+    }
     let snap = collect_project_usage(
         service.project_id,
         service.environment_id,
         provider,
         std::slice::from_ref(service),
-        telemetry_enabled,
+        telemetry_service_id,
+        &attached,
     )
     .await;
     let row = snap.services.into_iter().next().unwrap_or(ServiceUsageRow {
@@ -658,7 +675,7 @@ pub async fn collect_service_usage(
         status: service.status,
         running: false,
         is_builtin_plugin: false,
-        telemetry_enabled,
+        telemetry_enabled: is_attached,
         cpu_pct: 0.0,
         mem_used_bytes: 0,
         mem_limit_bytes: 0,

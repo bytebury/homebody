@@ -64,6 +64,10 @@ pub fn routes() -> Router<SharedState> {
             post(update_service_auto_upgrade),
         )
         .route(
+            "/projects/{id}/services/{service_id}/telemetry",
+            post(toggle_service_telemetry),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/stop",
             post(stop_service),
         )
@@ -251,13 +255,21 @@ async fn show_project(
     let raw_services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
     let any_deploying = raw_services.iter().any(|s| s.status.is_in_progress());
     let plugins = Plugin::list_enabled(state.db.as_ref()).await?;
-    let active_telemetry: Option<(PrimaryKey, String)> = raw_services
-        .iter()
-        .find(|s| {
-            s.runtime_id == "builtin:telemetry"
-                && s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
-        })
-        .map(|s| (s.id, s.slug.to_string()));
+    let active_telemetry: Option<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
+        raw_services
+            .iter()
+            .find(|s| {
+                s.is_telemetry_plugin()
+                    && s.status
+                        == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+            })
+            .map(|s| {
+                (
+                    s.id,
+                    s.slug.to_string(),
+                    s.telemetry_attached_ids().into_iter().collect(),
+                )
+            });
 
     let services: Vec<CanvasServiceCard> = raw_services
         .into_iter()
@@ -268,8 +280,9 @@ async fn show_project(
                 .and_then(|plugin| service.update_notice(plugin));
             let mut link_labels = service.linked_summary_pairs();
             let mut linked_slugs = service.linked_service_slugs();
-            if let Some((tel_id, ref tel_slug)) = active_telemetry
+            if let Some((tel_id, ref tel_slug, ref attached_ids)) = active_telemetry
                 && service.id != tel_id
+                && attached_ids.contains(&service.id)
                 && service.public_domain.starts_with("https://")
             {
                 let pair = format!("{tel_slug}:HTTP telemetry");
@@ -349,10 +362,16 @@ async fn project_usage_partial(
     };
 
     let services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
-    let telemetry_enabled =
-        Service::environment_has_active_telemetry(state.db.as_ref(), active_env.id)
+    let active_tel =
+        Service::find_active_telemetry_for_environment(state.db.as_ref(), active_env.id)
             .await
-            .unwrap_or(false);
+            .ok()
+            .flatten();
+    let telemetry_service_id = active_tel.as_ref().map(|t| t.id);
+    let attached_ids: std::collections::HashSet<PrimaryKey> = active_tel
+        .as_ref()
+        .map(|t| t.telemetry_attached_ids().into_iter().collect())
+        .unwrap_or_default();
     let provider = match project.default_provider_id {
         Some(pid) => ComputeProvider::find_by_id(state.db.as_ref(), pid)
             .await
@@ -364,7 +383,8 @@ async fn project_usage_partial(
         active_env.id,
         provider.as_ref(),
         &services,
-        telemetry_enabled,
+        telemetry_service_id,
+        &attached_ids,
     )
     .await;
 
@@ -401,13 +421,22 @@ async fn service_usage_partial(
             .ok(),
         None => None,
     };
-    let telemetry_enabled =
-        Service::environment_has_active_telemetry(state.db.as_ref(), service.environment_id)
+    let active_tel =
+        Service::find_active_telemetry_for_environment(state.db.as_ref(), service.environment_id)
             .await
-            .unwrap_or(false);
-    let (usage, host_disk) =
-        project_metrics::collect_service_usage(provider.as_ref(), &service, telemetry_enabled)
-            .await;
+            .ok()
+            .flatten();
+    let telemetry_service_id = active_tel.as_ref().map(|t| t.id);
+    let is_attached = active_tel
+        .as_ref()
+        .is_some_and(|t| t.telemetry_attached_ids().contains(&service.id));
+    let (usage, host_disk) = project_metrics::collect_service_usage(
+        provider.as_ref(),
+        &service,
+        telemetry_service_id,
+        is_attached,
+    )
+    .await;
     Ok(ServiceUsagePartial {
         project,
         service,
@@ -650,6 +679,13 @@ fn format_deployments(deployments: Vec<Deployment>) -> Vec<FormattedDeployment> 
         .collect()
 }
 
+struct TelemetryTargetOption {
+    service_id: PrimaryKey,
+    name: String,
+    public_domain: String,
+    is_attached: bool,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_inspect_service.html")]
 struct InspectServiceModal {
@@ -657,6 +693,7 @@ struct InspectServiceModal {
     service: Service,
     update_notice: Option<PluginUpdateNotice>,
     auto_upgrade_policies: &'static [AutoUpgradePolicy],
+    telemetry_targets: Vec<TelemetryTargetOption>,
     deployments: Vec<FormattedDeployment>,
     runtime_log_lines: Vec<FormattedLogLine>,
     env_text: String,
@@ -726,12 +763,29 @@ async fn load_inspect_modal(
             .and_then(|plugin| service.update_notice(&plugin)),
         None => None,
     };
+    let telemetry_targets: Vec<TelemetryTargetOption> = if service.is_telemetry_plugin() {
+        let attached_set: std::collections::HashSet<PrimaryKey> =
+            service.telemetry_attached_ids().into_iter().collect();
+        siblings
+            .iter()
+            .filter(|s| s.id != service.id && !s.is_telemetry_plugin())
+            .map(|s| TelemetryTargetOption {
+                service_id: s.id,
+                name: s.name.clone(),
+                public_domain: s.public_domain.clone(),
+                is_attached: attached_set.contains(&s.id),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let env_text = service.env_vars_text();
     Ok(InspectServiceModal {
         project,
         service,
         update_notice,
         auto_upgrade_policies: AutoUpgradePolicy::ALL,
+        telemetry_targets,
         deployments,
         runtime_log_lines,
         env_text,
@@ -883,6 +937,66 @@ async fn update_service_auto_upgrade(
         .set_service_auto_upgrade(&user, service.id, policy)
         .await?;
     let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ToggleTelemetryForm {
+    target_service_id: PrimaryKey,
+    #[serde(default)]
+    attached: String,
+    #[serde(default)]
+    return_tab: String,
+}
+
+impl Validate for ToggleTelemetryForm {
+    fn validate(&self) -> Result<()> {
+        if self.target_service_id <= 0 {
+            return Err(AppError::BadRequest("Invalid target service.".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn toggle_service_telemetry(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let attach = matches!(
+        form.attached.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    state
+        .orchestrator
+        .set_telemetry_attachment(
+            &user,
+            project.id,
+            service.environment_id,
+            form.target_service_id,
+            attach,
+        )
+        .await?;
+    let tab = if form.return_tab == "usage" {
+        "usage"
+    } else {
+        "logs"
+    };
+    let modal = load_inspect_modal(&state, &user, project, service.id, tab, None).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),
@@ -1302,10 +1416,13 @@ async fn publish_service_domain(
     }
 
     let allowed_domain = connect::relay_domain();
-    let telemetry_active =
-        Service::environment_has_active_telemetry(state.db.as_ref(), service.environment_id)
-            .await
-            .unwrap_or(false);
+    let telemetry_active = Service::is_service_telemetry_attached(
+        state.db.as_ref(),
+        service.environment_id,
+        service.id,
+    )
+    .await
+    .unwrap_or(false);
     let tunnel_target =
         if telemetry_active && cloudflare::is_valid_loopback_target(&service.local_url) {
             crate::infra::app_proxy::proxy_target_url()
