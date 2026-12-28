@@ -286,6 +286,7 @@ const DOCKER_COMPOSE_TEMPLATE: &str = r#"services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    oom_score_adj: -500
     security_opt:
       - no-new-privileges:true
     environment:
@@ -303,6 +304,7 @@ const DOCKER_COMPOSE_TEMPLATE: &str = r#"services:
   homebody:
     image: ${HOMEBODY_IMAGE:-ghcr.io/bytebury/homebody:latest}
     restart: unless-stopped
+    oom_score_adj: -500
     security_opt:
       - no-new-privileges:true
     depends_on:
@@ -441,6 +443,26 @@ JSON
     _w=$((_w + 1))
     sleep 1
   done
+fi
+
+# 2.5 Auto-configure a 2GB swapfile on low-RAM Linux servers (<2GB RAM, 0 swap)
+#     so Docker image builds never OOM-kill Homebody or the tunnel on small VPSes.
+if [ "$OS" = "Linux" ] && [ -r /proc/meminfo ] && [ ! -f /swapfile ]; then
+  _mem_kb="$(awk '/^MemTotal:/ {{print $2}}' /proc/meminfo 2>/dev/null || echo 0)"
+  _swap_kb="$(awk '/^SwapTotal:/ {{print $2}}' /proc/meminfo 2>/dev/null || echo 0)"
+  _avail_kb="$(df -k / 2>/dev/null | awk 'NR==2 {{print $4}}' || echo 0)"
+  if [ "$_mem_kb" -gt 0 ] && [ "$_mem_kb" -lt 2097152 ] && [ "$_swap_kb" -eq 0 ] && [ "$_avail_kb" -gt 3145728 ]; then
+    echo "Low-RAM server detected (<2GB RAM, 0 swap) — creating 2GB swapfile for reliable builds..."
+    if run_as_root fallocate -l 2G /swapfile 2>/dev/null || run_as_root dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none 2>/dev/null; then
+      run_as_root chmod 600 /swapfile
+      run_as_root mkswap /swapfile >/dev/null 2>&1 || true
+      run_as_root swapon /swapfile >/dev/null 2>&1 || true
+      if ! grep -q '^/swapfile ' /etc/fstab 2>/dev/null; then
+        printf '/swapfile none swap sw 0 0\n' | run_as_root tee -a /etc/fstab >/dev/null
+      fi
+      run_as_root sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true
+    fi
+  fi
 fi
 
 # 3. Configure non-root user & 'docker' group access (Linux)

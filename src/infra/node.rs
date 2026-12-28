@@ -1218,6 +1218,7 @@ docker rm -f homebody-cloudflared >/dev/null 2>&1 || true
 docker run -d \
   --name homebody-cloudflared \
   --restart unless-stopped \
+  --oom-score-adj -500 \
   --security-opt no-new-privileges:true \
   --network host \
   -e "TUNNEL_TOKEN=$1" \
@@ -1530,6 +1531,8 @@ async fn try_docker_start_cloudflared(token: &str) -> Option<ActionOutcome> {
                 "homebody-cloudflared",
                 "--restart",
                 "unless-stopped",
+                "--oom-score-adj",
+                "-500",
                 "--security-opt",
                 "no-new-privileges:true",
                 "--network",
