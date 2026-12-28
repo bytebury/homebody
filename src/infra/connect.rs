@@ -27,7 +27,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
-pub const DEFAULT_RELAY_URL: &str = "https://homebody.cloud";
+pub const DEFAULT_RELAY_URL: &str = "https://homebody.nexus";
 pub const DEFAULT_CONNECT_DOMAIN: &str = "homebody.nexus";
 const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 const CHALLENGE_TTL_SECONDS: i64 = 600;

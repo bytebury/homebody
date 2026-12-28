@@ -183,7 +183,7 @@ pub async fn load_config(db: &PgPool) -> Result<Option<CloudflareConfig>> {
                     .ok()
                     .map(|v| v.trim().trim_end_matches('/').to_string())
                     .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| "https://homebody.cloud".to_string());
+                    .unwrap_or_else(|| "https://homebody.nexus".to_string());
                 let _ = save_dashboard_url(db, &url).await;
                 cfg.dashboard_url = url;
             }
