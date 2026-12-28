@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT s.id, s.project_id, s.environment_id, s.public_domain, s.local_url\n              FROM services s\n             WHERE s.public_domain LIKE 'https://%'\n               AND s.local_url LIKE 'http://127.0.0.1:%'\n               AND EXISTS (\n                   SELECT 1\n                     FROM services t\n                     JOIN plugins p ON p.id = t.plugin_id\n                    WHERE t.environment_id = s.environment_id\n                      AND p.slug = 'telemetry'\n                      AND t.status = 'running'\n               )\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project_id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "environment_id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "environment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "public_domain",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "public_domain"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "local_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "local_url"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "8f0498b6898cf7ded8129f032d17dbf9d2abcc93273a635421add66867957941"
+}

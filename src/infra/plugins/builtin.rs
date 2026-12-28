@@ -5,6 +5,29 @@ use crate::domain::value_objects::slug::Slug;
 
 const BUILTIN_MANIFESTS: &[&str] = &[
     r#"[plugin]
+slug = "telemetry"
+name = "Traffic & Latency Telemetry"
+version = "1.0.0"
+author = "homebody"
+description = "Attach real-time HTTP latency (avg & p95), requests/min, and 2xx/4xx/5xx error tracking to your published services with zero synthetic polling."
+category = "observability"
+icon = "activity"
+repository = "https://github.com/bytebury/homebody"
+supports_providers = ["self_hosted", "digitalocean", "aws", "gcp"]
+
+[[hooks]]
+event = "on_provision"
+runtime = "wasm"
+target = "builtin://homebody/telemetry-proxy"
+timeout_secs = 5
+
+[[hooks]]
+event = "on_teardown"
+runtime = "wasm"
+target = "builtin://homebody/telemetry-proxy"
+timeout_secs = 5
+"#,
+    r#"[plugin]
 slug = "postgres"
 name = "PostgreSQL 17"
 version = "17.2.0"
@@ -452,7 +475,8 @@ mod tests {
     #[test]
     fn all_builtin_plugins_parse_cleanly() {
         let items = catalog();
-        assert_eq!(items.len(), 10);
+        assert_eq!(items.len(), 11);
+        assert!(items.iter().any(|p| p.slug.as_str() == "telemetry"));
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres"));
         assert!(items.iter().any(|p| p.slug.as_str() == "sqlite"));
         assert!(items.iter().any(|p| p.slug.as_str() == "caddy-proxy"));

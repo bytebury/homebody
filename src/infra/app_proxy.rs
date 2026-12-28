@@ -1,0 +1,390 @@
+//! Built-in transparent Host-based HTTP reverse proxy for deployed services.
+//!
+//! Routing published app domains (`*.homebody.nexus` / BYO Cloudflare) through
+//! Homebody's own loopback port before forwarding to each container's ephemeral
+//! `127.0.0.1:<port>` gives us two major wins with zero extra containers:
+//!
+//! 1. **Real user telemetry (zero synthetic polling)**: Every actual user HTTP
+//!    and API call records exact end-to-end latency (ms), request count, and
+//!    status class (`2xx`/`4xx`/`5xx`) into [`crate::infra::project_metrics`].
+//! 2. **Instant zero-downtime port swaps on redeploy**: Cloudflare Tunnel keeps
+//!    pointing at Homebody's stable loopback port while Homebody swaps the
+//!    in-memory container upstream port immediately on deploy.
+//!
+//! The middleware is mounted *outside* Homebody's CSRF, CSP, auth, and
+//! compression layers so proxied apps keep their own cookies, headers,
+//! compression, and `Cache-Control` / `CDN-Cache-Control` untouched.
+
+use crate::domain::service::Service;
+use crate::infra::{cloudflare, node, project_metrics};
+use crate::prelude::*;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::header::{self, HeaderName};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant};
+
+const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+const LOOP_GUARD_HEADER: &str = "x-homebody-proxy";
+
+#[derive(Debug, Clone)]
+pub struct ProxyTarget {
+    pub service_id: PrimaryKey,
+    pub project_id: PrimaryKey,
+    pub environment_id: PrimaryKey,
+    pub upstream_url: String,
+}
+
+static ROUTES: LazyLock<RwLock<HashMap<String, ProxyTarget>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+static PROXY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(UPSTREAM_TIMEOUT)
+        .pool_max_idle_per_host(16)
+        .build()
+        .expect("build reqwest client for app proxy")
+});
+
+/// Homebody's own loopback proxy target (`http://127.0.0.1:<PORT>`), which
+/// Cloudflare Tunnel routes published service hostnames to.
+pub fn proxy_target_url() -> String {
+    format!("http://127.0.0.1:{}", node::configured_port())
+}
+
+/// Registers or updates a published service route in memory.
+pub fn register_route(
+    public_domain: &str,
+    service_id: PrimaryKey,
+    project_id: PrimaryKey,
+    environment_id: PrimaryKey,
+    upstream_url: &str,
+) {
+    let Some(host) = cloudflare::hostname_from_url(public_domain) else {
+        return;
+    };
+    if !cloudflare::is_valid_loopback_target(upstream_url) {
+        return;
+    }
+    let clean_upstream = upstream_url.trim().trim_end_matches('/').to_string();
+    // Guard against accidentally proxying Homebody to itself.
+    if clean_upstream == proxy_target_url() {
+        return;
+    }
+    let mut map = ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        host,
+        ProxyTarget {
+            service_id,
+            project_id,
+            environment_id,
+            upstream_url: clean_upstream,
+        },
+    );
+}
+
+/// Removes a published service route from memory.
+pub fn remove_route(public_domain: &str) {
+    let Some(host) = cloudflare::hostname_from_url(public_domain) else {
+        return;
+    };
+    let mut map = ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    map.remove(&host);
+}
+
+/// Removes all routes under a disconnected zone (e.g. `homebody.nexus`).
+pub fn clear_zone(zone_domain: &str) {
+    let suffix = format!(
+        ".{}",
+        zone_domain.trim().trim_matches('.').to_ascii_lowercase()
+    );
+    if suffix.len() <= 1 {
+        return;
+    }
+    let mut map = ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    map.retain(|host, _| !host.ends_with(&suffix));
+}
+
+/// Hydrates the in-memory proxy route table from Postgres on startup for
+/// environments that have the `telemetry` plugin active, and ensures tunnel
+/// ingress rules route through Homebody's proxy.
+pub async fn init_from_db(db: &PgPool) {
+    let Ok(rows) = Service::list_published_for_telemetry_proxy(db).await else {
+        return;
+    };
+    let mut domains = Vec::with_capacity(rows.len());
+    for (service_id, project_id, environment_id, public_domain, local_url) in rows {
+        register_route(
+            &public_domain,
+            service_id,
+            project_id,
+            environment_id,
+            &local_url,
+        );
+        domains.push(public_domain);
+    }
+
+    if !domains.is_empty() && !crate::infra::connect::is_relay_enabled() {
+        let db = db.clone();
+        let target = proxy_target_url();
+        tokio::spawn(async move {
+            for domain in domains {
+                let _ = cloudflare::sync_hostname_target(&db, &domain, &target).await;
+            }
+        });
+    }
+}
+
+/// Reconciles proxy routes and Cloudflare Tunnel ingress targets for every
+/// published service in `environment_id` whenever the `telemetry` plugin is
+/// installed, started, stopped, or deleted.
+pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey) {
+    let active = Service::environment_has_active_telemetry(db, environment_id)
+        .await
+        .unwrap_or(false);
+    let Ok(services) = Service::list_for_environment(db, environment_id).await else {
+        return;
+    };
+    let proxy_target = proxy_target_url();
+
+    for svc in services {
+        if !svc.public_domain.starts_with("https://")
+            || !cloudflare::is_valid_loopback_target(&svc.local_url)
+        {
+            continue;
+        }
+        if active {
+            register_route(
+                &svc.public_domain,
+                svc.id,
+                svc.project_id,
+                svc.environment_id,
+                &svc.local_url,
+            );
+            let _ = cloudflare::sync_hostname_target(db, &svc.public_domain, &proxy_target).await;
+        } else {
+            remove_route(&svc.public_domain);
+            let _ = cloudflare::sync_hostname_target(db, &svc.public_domain, &svc.local_url).await;
+        }
+    }
+}
+
+fn lookup_target(host: &str) -> Option<ProxyTarget> {
+    let map = ROUTES.read().unwrap_or_else(|e| e.into_inner());
+    map.get(host).cloned()
+}
+
+fn extract_request_host(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+        })?;
+    let host = raw
+        .split(',')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_end_matches('.');
+    // Strip optional :port (safe for hostnames; IPv6 brackets ignored since registered
+    // routes are always DNS hostnames).
+    let host_no_port = if host.starts_with('[') {
+        host
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    let lower = host_no_port.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower == "127.0.0.1"
+        || lower == "[::1]"
+        || lower == "homebody.cloud"
+    {
+        return None;
+    }
+    Some(lower)
+}
+
+fn is_hop_by_hop(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+/// Outermost Axum middleware: transparently proxies requests whose `Host`
+/// matches a published Homebody service and records real user latency & traffic.
+pub async fn middleware(request: Request, next: Next) -> Response {
+    if request.headers().contains_key(LOOP_GUARD_HEADER) {
+        return next.run(request).await;
+    }
+
+    let Some(host) = extract_request_host(request.headers()) else {
+        return next.run(request).await;
+    };
+    let Some(target) = lookup_target(&host) else {
+        return next.run(request).await;
+    };
+
+    forward_request(request, host, target).await
+}
+
+async fn forward_request(request: Request, host: String, target: ProxyTarget) -> Response {
+    let started = Instant::now();
+    let (parts, body) = request.into_parts();
+
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let upstream_uri = format!("{}{}", target.upstream_url, path_and_query);
+
+    let req_method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    };
+
+    let body_bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+
+    let mut req_builder = PROXY_CLIENT.request(req_method, &upstream_uri);
+
+    for (name, value) in &parts.headers {
+        if is_hop_by_hop(name) || name == header::CONTENT_LENGTH {
+            continue;
+        }
+        req_builder = req_builder.header(name.as_str(), value.as_bytes());
+    }
+    req_builder = req_builder
+        .header(LOOP_GUARD_HEADER, "1")
+        .header("x-forwarded-host", &host);
+    if !parts.headers.contains_key("x-forwarded-proto") {
+        req_builder = req_builder.header("x-forwarded-proto", "https");
+    }
+
+    if !body_bytes.is_empty() {
+        req_builder = req_builder.body(body_bytes);
+    }
+
+    let upstream_resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            project_metrics::record_user_request(
+                target.project_id,
+                target.environment_id,
+                target.service_id,
+                StatusCode::BAD_GATEWAY.as_u16(),
+                latency_ms,
+            );
+            warn!(
+                service_id = target.service_id,
+                host = %host,
+                error = %err.without_url(),
+                "upstream app proxy request failed"
+            );
+            return (
+                StatusCode::BAD_GATEWAY,
+                "Service is temporarily unreachable. Check its logs in Homebody.",
+            )
+                .into_response();
+        }
+    };
+
+    let status_u16 = upstream_resp.status().as_u16();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    project_metrics::record_user_request(
+        target.project_id,
+        target.environment_id,
+        target.service_id,
+        status_u16,
+        latency_ms,
+    );
+
+    let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder().status(status);
+    for (name, value) in upstream_resp.headers() {
+        if is_hop_by_hop(name) {
+            continue;
+        }
+        if let (Ok(hname), Ok(hval)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            axum::http::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            builder = builder.header(hname, hval);
+        }
+    }
+
+    let stream = upstream_resp.bytes_stream();
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_host_and_skips_reserved_hosts() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "bytebury.homebody.nexus".parse().unwrap());
+        assert_eq!(
+            extract_request_host(&h).as_deref(),
+            Some("bytebury.homebody.nexus")
+        );
+
+        h.insert(header::HOST, "bytebury.homebody.nexus:443".parse().unwrap());
+        assert_eq!(
+            extract_request_host(&h).as_deref(),
+            Some("bytebury.homebody.nexus")
+        );
+
+        h.insert(header::HOST, "localhost:9090".parse().unwrap());
+        assert_eq!(extract_request_host(&h), None);
+
+        h.insert(header::HOST, "127.0.0.1:9090".parse().unwrap());
+        assert_eq!(extract_request_host(&h), None);
+
+        h.insert(header::HOST, "homebody.cloud".parse().unwrap());
+        assert_eq!(extract_request_host(&h), None);
+    }
+
+    #[test]
+    fn registers_and_clears_proxy_routes() {
+        register_route(
+            "https://demo-proxy-test.homebody.nexus",
+            42,
+            1,
+            2,
+            "http://127.0.0.1:39999",
+        );
+        let found = lookup_target("demo-proxy-test.homebody.nexus").unwrap();
+        assert_eq!(found.service_id, 42);
+        assert_eq!(found.upstream_url, "http://127.0.0.1:39999");
+
+        remove_route("https://demo-proxy-test.homebody.nexus");
+        assert!(lookup_target("demo-proxy-test.homebody.nexus").is_none());
+    }
+}

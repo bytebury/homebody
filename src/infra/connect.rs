@@ -2500,6 +2500,7 @@ pub async fn sync_client_link_status(db: &PgPool) -> Result<Option<String>> {
             .execute(db)
             .await;
         let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
+        crate::infra::app_proxy::clear_zone(&config.domain);
         return Ok(None);
     }
     if !resp.status().is_success() {
@@ -2635,6 +2636,7 @@ pub async fn disconnect_client(db: &PgPool) -> Result<()> {
     cancel_pending(db).await?;
     if let Some(config) = existing {
         let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
+        crate::infra::app_proxy::clear_zone(&config.domain);
     }
     Ok(())
 }

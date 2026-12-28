@@ -188,6 +188,8 @@ impl Service {
             "wireguard"
         } else if img.contains("cloudflared") || slug.contains("cloudflare") {
             "cloudflare-tunnel"
+        } else if slug.contains("telemetry") || self.runtime_id == "builtin:telemetry" {
+            "telemetry"
         } else {
             ""
         }
@@ -363,6 +365,72 @@ impl Service {
         .fetch_all(exec)
         .await?;
         rows.into_iter().map(ServiceRow::decrypt).collect()
+    }
+
+    /// True if `environment_id` has an active (`running`) `telemetry` plugin service.
+    pub async fn environment_has_active_telemetry<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<bool>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let exists = sqlx::query_scalar!(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                  FROM services s
+                  JOIN plugins p ON p.id = s.plugin_id
+                 WHERE s.environment_id = $1
+                   AND p.slug = 'telemetry'
+                   AND s.status = 'running'
+            ) as "exists!"
+            "#,
+            environment_id
+        )
+        .fetch_one(exec)
+        .await?;
+        Ok(exists)
+    }
+
+    /// Returns all published services in environments that have an active
+    /// `telemetry` plugin so the built-in telemetry proxy hydrates on startup.
+    pub async fn list_published_for_telemetry_proxy<'e, E>(
+        exec: E,
+    ) -> Result<Vec<(PrimaryKey, PrimaryKey, PrimaryKey, String, String)>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT s.id, s.project_id, s.environment_id, s.public_domain, s.local_url
+              FROM services s
+             WHERE s.public_domain LIKE 'https://%'
+               AND s.local_url LIKE 'http://127.0.0.1:%'
+               AND EXISTS (
+                   SELECT 1
+                     FROM services t
+                     JOIN plugins p ON p.id = t.plugin_id
+                    WHERE t.environment_id = s.environment_id
+                      AND p.slug = 'telemetry'
+                      AND t.status = 'running'
+               )
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.id,
+                    r.project_id,
+                    r.environment_id,
+                    r.public_domain,
+                    r.local_url,
+                )
+            })
+            .collect())
     }
 
     pub async fn count_for_project<'e, E>(exec: E, project_id: PrimaryKey) -> Result<i64>

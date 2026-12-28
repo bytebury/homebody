@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1\n                  FROM services s\n                  JOIN plugins p ON p.id = s.plugin_id\n                 WHERE s.environment_id = $1\n                   AND p.slug = 'telemetry'\n                   AND s.status = 'running'\n            ) as \"exists!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "dcaec6996ffc6737e681de0aa6822c5444d911bf16cdc95fac0d62a5039a9bbb"
+}

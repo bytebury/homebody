@@ -55,19 +55,35 @@
 
     <div class="space-y-1.5 border border-zinc-800 bg-[#0d0d11] p-3">
       <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-        <span>Latency</span>
-        <span class="text-amber-400">{{ usage.probe_kind }}</span>
+        <span>User Latency</span>
+        {% if usage.telemetry_enabled %}
+          <span class="text-amber-400">p95 {{ usage.p95_display() }}</span>
+        {% else %}
+          <span class="text-zinc-500">telemetry off</span>
+        {% endif %}
       </div>
-      <div class="font-mono text-base font-semibold text-zinc-100">{{ usage.latency_display() }}</div>
-      {% if !usage.latency_sparkline.is_empty() %}
-        <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
-          <polyline fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.latency_sparkline }}" />
-        </svg>
+      {% if usage.telemetry_enabled %}
+        <div class="font-mono text-base font-semibold text-zinc-100">{{ usage.latency_display() }}</div>
+        {% if !usage.latency_sparkline.is_empty() %}
+          <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
+            <polyline fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.latency_sparkline }}" />
+          </svg>
+        {% else %}
+          <div class="font-mono text-[10px] text-zinc-500">waiting for user requests</div>
+        {% endif %}
+      {% else %}
+        <div class="font-mono text-[11px] text-zinc-400">Install the Telemetry plugin to measure real API &amp; page latency.</div>
       {% endif %}
     </div>
   </div>
 
   <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11] font-mono text-xs">
+    {% if usage.telemetry_enabled %}
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+        <span class="text-[11px] text-zinc-500">HTTP Traffic (1m / Total / 5xx)</span>
+        <span class="text-zinc-200">{{ usage.requests_per_min }} req/m &middot; {{ usage.total_requests }} total{% if usage.errors_5xx > 0 %} &middot; <span class="text-rose-400">{{ usage.errors_5xx }} 5xx</span>{% endif %}</span>
+      </div>
+    {% endif %}
     <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
       <span class="text-[11px] text-zinc-500">Disk Space (Container RW / Total)</span>
       <span class="text-zinc-200">{{ usage.disk_writable_human() }} / {{ usage.disk_virtual_human() }}</span>

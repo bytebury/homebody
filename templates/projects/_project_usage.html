@@ -12,7 +12,7 @@
       <div>
         <h2 class="card-title">Monitoring &amp; Usage</h2>
         <p class="card-subtitle">
-          Live CPU, RAM, disk footprint, network egress &amp; probe latency for <code class="text-zinc-300">{{ active_env.name }}</code>.
+          Live CPU, RAM, disk footprint, network egress &amp; user request latency for <code class="text-zinc-300">{{ active_env.name }}</code>.
         </p>
       </div>
     </div>
@@ -37,7 +37,7 @@
             <polyline fill="none" stroke="#34d399" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.cpu_sparkline }}" />
           </svg>
         {% endif %}
-        <div class="font-mono text-[10px] text-zinc-500">across {{ usage.running_count }} container(s)</div>
+        <div class="font-mono text-[10px] text-zinc-500">across {{ usage.running_count }} service(s)</div>
       </div>
 
       {# Memory / RAM #}
@@ -89,19 +89,38 @@
         <div class="font-mono text-[10px] text-zinc-500">RX ingress {{ usage.net_ingress_human() }}</div>
       </div>
 
-      {# Latency #}
+      {# Latency & Real User Traffic (powered by optional Telemetry plugin) #}
       <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
         <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
           <span>Latency</span>
-          <span class="text-amber-400">avg</span>
+          {% if usage.telemetry_enabled %}
+            <span class="text-amber-400">p95 {{ usage.p95_display() }}</span>
+          {% else %}
+            <span class="text-zinc-500">plugin</span>
+          {% endif %}
         </div>
-        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.avg_latency_display() }}</div>
-        {% if !usage.latency_sparkline.is_empty() %}
-          <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
-            <polyline fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.latency_sparkline }}" />
-          </svg>
+        {% if usage.telemetry_enabled %}
+          <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.avg_latency_display() }}</div>
+          {% if !usage.latency_sparkline.is_empty() %}
+            <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
+              <polyline fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.latency_sparkline }}" />
+            </svg>
+          {% endif %}
+          <div class="font-mono text-[10px] text-zinc-500">
+            {% if usage.total_requests == 0 %}
+              waiting for user traffic
+            {% else %}
+              {{ usage.requests_per_min }} req/m &middot; {{ usage.total_requests }} total{% if usage.errors_5xx > 0 %} &middot; <span class="text-rose-400">{{ usage.errors_5xx }} 5xx</span>{% endif %}
+            {% endif %}
+          </div>
+        {% else %}
+          <div class="font-mono text-xs text-zinc-400">Real user latency &amp; req/m</div>
+          <form hx-post="/plugins/telemetry/install" hx-swap="none" class="pt-1">
+            <input type="hidden" name="project_id" value="{{ project.id }}" />
+            <input type="hidden" name="environment_id" value="{{ active_env.id }}" />
+            <button type="submit" class="btn-secondary w-full py-1 text-[11px]">+ Add Telemetry Plugin</button>
+          </form>
         {% endif %}
-        <div class="font-mono text-[10px] text-zinc-500">live HTTP / TCP probe</div>
       </div>
     </div>
 
@@ -112,12 +131,12 @@
           <thead class="border-b border-zinc-800 bg-[#111116] text-[10px] uppercase tracking-wider text-zinc-500">
             <tr>
               <th class="px-3.5 py-2.5">Service</th>
-              <th class="px-3 py-2.5">CPU</th>
-              <th class="px-3 py-2.5">RAM</th>
-              <th class="px-3 py-2.5">Disk (RW / Total)</th>
-              <th class="px-3 py-2.5">Net (In / Egress)</th>
-              <th class="px-3 py-2.5">Latency</th>
-              <th class="px-3 py-2.5 text-right">Uptime</th>
+              <th class="px-3.5 py-2.5">CPU</th>
+              <th class="px-3.5 py-2.5">RAM</th>
+              <th class="px-3.5 py-2.5">Disk (RW / Total)</th>
+              <th class="px-3.5 py-2.5">Net (In / Egress)</th>
+              <th class="px-3.5 py-2.5">Latency</th>
+              <th class="px-3.5 py-2.5 text-right">Uptime</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-zinc-800/70">
@@ -136,25 +155,31 @@
                     </button>
                   </div>
                 </td>
-                <td class="px-3 py-2.5 text-zinc-200">{{ row.cpu_display() }}</td>
-                <td class="px-3 py-2.5 text-zinc-200">
+                <td class="px-3.5 py-2.5 text-zinc-200">{{ row.cpu_display() }}</td>
+                <td class="px-3.5 py-2.5 text-zinc-200">
                   {{ row.mem_used_human() }}
                   <span class="text-[10px] text-zinc-500">({{ row.mem_pct_display() }})</span>
                 </td>
-                <td class="px-3 py-2.5 text-zinc-300">
+                <td class="px-3.5 py-2.5 text-zinc-300">
                   {{ row.disk_writable_human() }}
                   <span class="text-[10px] text-zinc-500">/ {{ row.disk_virtual_human() }}</span>
                 </td>
-                <td class="px-3 py-2.5 text-zinc-300">
+                <td class="px-3.5 py-2.5 text-zinc-300">
                   {{ row.net_ingress_human() }} / <span class="text-sky-300">{{ row.net_egress_human() }}</span>
                 </td>
-                <td class="px-3 py-2.5">
-                  <span class="text-zinc-100">{{ row.latency_display() }}</span>
-                  {% if row.latency_ms.is_some() %}
-                    <span class="ml-1 text-[10px] text-zinc-500">{{ row.probe_kind }}</span>
+                <td class="px-3.5 py-2.5">
+                  {% if row.is_builtin_plugin %}
+                    <span class="text-[11px] text-emerald-400">active</span>
+                  {% else if row.telemetry_enabled %}
+                    <span class="text-zinc-100">{{ row.latency_display() }}</span>
+                    {% if row.total_requests > 0 %}
+                      <span class="ml-1 text-[10px] text-zinc-500">{{ row.requests_per_min }}/m</span>
+                    {% endif %}
+                  {% else %}
+                    <span class="text-[10px] text-zinc-600">&mdash;</span>
                   {% endif %}
                 </td>
-                <td class="px-3 py-2.5 text-right text-[11px] text-zinc-500">{{ row.uptime }}</td>
+                <td class="px-3.5 py-2.5 text-right text-[11px] text-zinc-500">{{ row.uptime }}</td>
               </tr>
             {% endfor %}
           </tbody>

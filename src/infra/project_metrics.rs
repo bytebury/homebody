@@ -1,7 +1,12 @@
 //! Live resource monitoring & usage telemetry for every Homebody project and
-//! service: CPU %, Memory / RAM, Disk Space (writable + virtual + host free),
-//! Network Egress & Ingress, Block I/O, PIDs, Uptime, and live HTTP/TCP Latency
-//! with rolling in-memory sparkline history.
+//! service:
+//! - Container resources from Docker Engine: CPU %, Memory / RAM, Disk Space
+//!   (writable + virtual + host free), Network Egress & Ingress (with throughput
+//!   rate sparklines), Block I/O, PIDs, and Uptime.
+//! - Real user request telemetry recorded passively by the optional `telemetry`
+//!   plugin (`app_proxy`): actual user HTTP/API latency (avg & p95 ms),
+//!   requests/min, total requests, and 4xx/5xx error counts — zero synthetic
+//!   polling!
 
 use crate::domain::compute_provider::ComputeProvider;
 use crate::domain::service::Service;
@@ -10,13 +15,13 @@ use crate::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::task::JoinSet;
 
 const HISTORY_CAPACITY: usize = 48;
+const TRAFFIC_WINDOW: Duration = Duration::from_secs(300);
+const TRAFFIC_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRAFFIC_SAMPLES: usize = 2000;
 const DOCKER_CMD_TIMEOUT: Duration = Duration::from_secs(6);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy)]
 struct SamplePoint {
@@ -24,13 +29,158 @@ struct SamplePoint {
     cpu_pct: f64,
     mem_bytes: u64,
     net_egress_bytes: u64,
-    latency_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RequestSample {
+    at: Instant,
+    status: u16,
+    latency_ms: u64,
+}
+
+#[derive(Default)]
+struct TrafficBucket {
+    total_lifetime: u64,
+    samples: VecDeque<RequestSample>,
+}
+
+impl TrafficBucket {
+    fn push(&mut self, sample: RequestSample) {
+        self.total_lifetime = self.total_lifetime.saturating_add(1);
+        self.prune(sample.at);
+        if self.samples.len() == MAX_TRAFFIC_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(front) = self.samples.front() {
+            if now.saturating_duration_since(front.at) > TRAFFIC_WINDOW {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn summarize(&mut self, now: Instant) -> TrafficStats {
+        self.prune(now);
+        if self.samples.is_empty() {
+            return TrafficStats {
+                total_requests: self.total_lifetime,
+                ..Default::default()
+            };
+        }
+
+        let mut latencies: Vec<u64> = Vec::with_capacity(self.samples.len());
+        let mut sum_ms = 0u64;
+        let mut reqs_1m = 0u64;
+        let mut errors_4xx = 0u64;
+        let mut errors_5xx = 0u64;
+
+        for s in &self.samples {
+            latencies.push(s.latency_ms);
+            sum_ms = sum_ms.saturating_add(s.latency_ms);
+            if now.saturating_duration_since(s.at) <= TRAFFIC_RATE_WINDOW {
+                reqs_1m += 1;
+            }
+            if (400..500).contains(&s.status) {
+                errors_4xx += 1;
+            } else if s.status >= 500 {
+                errors_5xx += 1;
+            }
+        }
+
+        // Keep chronological order for the sparkline (last 48 real requests)
+        let recent_start = latencies.len().saturating_sub(HISTORY_CAPACITY);
+        let spark_vals: Vec<f64> = latencies[recent_start..]
+            .iter()
+            .map(|&m| m as f64)
+            .collect();
+        let latency_sparkline = sparkline_points(&spark_vals, 120.0, 26.0);
+
+        let avg_latency_ms = sum_ms.checked_div(latencies.len() as u64);
+        latencies.sort_unstable();
+        let p95_idx = ((latencies.len() as f64) * 0.95).ceil() as usize;
+        let p95_latency_ms = latencies.get(p95_idx.saturating_sub(1)).copied();
+
+        TrafficStats {
+            total_requests: self.total_lifetime,
+            recent_requests: self.samples.len() as u64,
+            requests_per_min: reqs_1m,
+            avg_latency_ms,
+            p95_latency_ms,
+            errors_4xx,
+            errors_5xx,
+            latency_sparkline,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TrafficStats {
+    pub total_requests: u64,
+    pub recent_requests: u64,
+    pub requests_per_min: u64,
+    pub avg_latency_ms: Option<u64>,
+    pub p95_latency_ms: Option<u64>,
+    pub errors_4xx: u64,
+    pub errors_5xx: u64,
+    pub latency_sparkline: String,
 }
 
 static PROJECT_HISTORY: LazyLock<Mutex<HashMap<(PrimaryKey, PrimaryKey), VecDeque<SamplePoint>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static SERVICE_HISTORY: LazyLock<Mutex<HashMap<PrimaryKey, VecDeque<SamplePoint>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static PROJECT_TRAFFIC: LazyLock<Mutex<HashMap<(PrimaryKey, PrimaryKey), TrafficBucket>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SERVICE_TRAFFIC: LazyLock<Mutex<HashMap<PrimaryKey, TrafficBucket>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Records a real user HTTP/API request observed by Homebody's `telemetry`
+/// plugin proxy.
+pub fn record_user_request(
+    project_id: PrimaryKey,
+    environment_id: PrimaryKey,
+    service_id: PrimaryKey,
+    status: u16,
+    latency_ms: u64,
+) {
+    let sample = RequestSample {
+        at: Instant::now(),
+        status,
+        latency_ms,
+    };
+    {
+        let mut guard = PROJECT_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry((project_id, environment_id))
+            .or_default()
+            .push(sample);
+    }
+    {
+        let mut guard = SERVICE_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(service_id).or_default().push(sample);
+    }
+}
+
+fn read_project_traffic(project_id: PrimaryKey, environment_id: PrimaryKey) -> TrafficStats {
+    let mut guard = PROJECT_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_mut(&(project_id, environment_id))
+        .map(|b| b.summarize(Instant::now()))
+        .unwrap_or_default()
+}
+
+fn read_service_traffic(service_id: PrimaryKey) -> TrafficStats {
+    let mut guard = SERVICE_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_mut(&service_id)
+        .map(|b| b.summarize(Instant::now()))
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct HostDiskStats {
@@ -65,6 +215,8 @@ pub struct ServiceUsageRow {
     pub slug: String,
     pub status: ServiceStatus,
     pub running: bool,
+    pub is_builtin_plugin: bool,
+    pub telemetry_enabled: bool,
     pub cpu_pct: f64,
     pub mem_used_bytes: u64,
     pub mem_limit_bytes: u64,
@@ -78,7 +230,11 @@ pub struct ServiceUsageRow {
     pub pids: u32,
     pub uptime: String,
     pub latency_ms: Option<u64>,
-    pub probe_kind: String,
+    pub p95_latency_ms: Option<u64>,
+    pub requests_per_min: u64,
+    pub total_requests: u64,
+    pub errors_4xx: u64,
+    pub errors_5xx: u64,
     pub cpu_sparkline: String,
     pub mem_sparkline: String,
     pub egress_sparkline: String,
@@ -141,11 +297,20 @@ impl ServiceUsageRow {
             None => "—".to_string(),
         }
     }
+
+    pub fn p95_display(&self) -> String {
+        match self.p95_latency_ms {
+            Some(0) => "<1 ms".to_string(),
+            Some(ms) => format!("{ms} ms"),
+            None => "—".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ProjectUsageSnapshot {
     pub sampled_at: DateTime<Utc>,
+    pub telemetry_enabled: bool,
     pub running_count: usize,
     pub total_services: usize,
     pub total_cpu_pct: f64,
@@ -157,6 +322,11 @@ pub struct ProjectUsageSnapshot {
     pub total_net_ingress_bytes: u64,
     pub total_net_egress_bytes: u64,
     pub avg_latency_ms: Option<u64>,
+    pub p95_latency_ms: Option<u64>,
+    pub requests_per_min: u64,
+    pub total_requests: u64,
+    pub errors_4xx: u64,
+    pub errors_5xx: u64,
     pub host_disk: Option<HostDiskStats>,
     pub cpu_sparkline: String,
     pub mem_sparkline: String,
@@ -214,6 +384,14 @@ impl ProjectUsageSnapshot {
             None => "—".to_string(),
         }
     }
+
+    pub fn p95_display(&self) -> String {
+        match self.p95_latency_ms {
+            Some(0) => "<1 ms".to_string(),
+            Some(ms) => format!("{ms} ms"),
+            None => "—".to_string(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -257,27 +435,30 @@ fn docker_cmd(provider: Option<&ComputeProvider>) -> Command {
     cmd
 }
 
-/// Collects live CPU, RAM, Disk, Network Ingress/Egress, Block I/O, and Latency
-/// across all services in a project environment in a single batched pass.
+/// Collects live CPU, RAM, Disk, Network Ingress/Egress, Block I/O, and
+/// real user HTTP traffic/latency telemetry (when the `telemetry` plugin is
+/// installed) across all services in a project environment.
 pub async fn collect_project_usage(
     project_id: PrimaryKey,
     environment_id: PrimaryKey,
     provider: Option<&ComputeProvider>,
     services: &[Service],
+    telemetry_enabled: bool,
 ) -> ProjectUsageSnapshot {
     let container_refs: Vec<String> = services
         .iter()
         .filter(|s| {
             let rid = s.runtime_id.trim();
-            !rid.is_empty() && crate::infra::providers::docker::validate_runtime_id(rid).is_ok()
+            !rid.is_empty()
+                && !rid.starts_with("builtin:")
+                && crate::infra::providers::docker::validate_runtime_id(rid).is_ok()
         })
         .map(|s| s.runtime_id.trim().to_string())
         .collect();
 
-    let (stats_res, disk_map, ip_map, host_disk) = tokio::join!(
+    let (stats_res, disk_map, host_disk) = tokio::join!(
         fetch_docker_stats(provider, &container_refs),
         fetch_container_disk_and_uptime(provider, &container_refs),
-        fetch_container_ips(provider, &container_refs),
         fetch_host_disk_stats(),
     );
 
@@ -285,30 +466,6 @@ pub async fn collect_project_usage(
         Ok(map) => (true, map),
         Err(_) => (false, HashMap::new()),
     };
-
-    // Probe live HTTP/TCP latency concurrently for every service that has an
-    // active endpoint or running container IP.
-    let mut probe_set: JoinSet<(PrimaryKey, Option<u64>, String)> = JoinSet::new();
-    for svc in services {
-        let sid = svc.id;
-        let is_running =
-            stats_map.contains_key(svc.runtime_id.trim()) || svc.status == ServiceStatus::Running;
-        let local_url = svc.local_url.clone();
-        let container_ip = ip_map.get(svc.runtime_id.trim()).cloned();
-        let port = svc.internal_port;
-        probe_set.spawn(async move {
-            if !is_running {
-                return (sid, None, "stopped".to_string());
-            }
-            let (ms, kind) = probe_service_latency(&local_url, container_ip.as_deref(), port).await;
-            (sid, ms, kind)
-        });
-    }
-
-    let mut latency_map: HashMap<PrimaryKey, (Option<u64>, String)> = HashMap::new();
-    while let Some(Ok((sid, ms, kind))) = probe_set.join_next().await {
-        latency_map.insert(sid, (ms, kind));
-    }
 
     let mut rows = Vec::with_capacity(services.len());
     let mut running_count = 0usize;
@@ -319,19 +476,26 @@ pub async fn collect_project_usage(
     let mut total_disk_virtual_bytes = 0u64;
     let mut total_net_ingress_bytes = 0u64;
     let mut total_net_egress_bytes = 0u64;
-    let mut latency_sum = 0u64;
-    let mut latency_count = 0u64;
 
     for svc in services {
         let cname = svc.runtime_id.trim();
-        let raw = stats_map.get(cname);
-        let disk = disk_map.get(cname);
-        let (latency_ms, probe_kind) = latency_map
-            .get(&svc.id)
-            .cloned()
-            .unwrap_or((None, "—".to_string()));
+        let is_builtin_plugin = cname.starts_with("builtin:");
+        let raw = if is_builtin_plugin {
+            None
+        } else {
+            stats_map.get(cname)
+        };
+        let disk = if is_builtin_plugin {
+            None
+        } else {
+            disk_map.get(cname)
+        };
 
-        let running = raw.is_some();
+        let running = if is_builtin_plugin {
+            svc.status == ServiceStatus::Running
+        } else {
+            raw.is_some()
+        };
         if running {
             running_count += 1;
         }
@@ -360,10 +524,17 @@ pub async fn collect_project_usage(
 
         let disk_writable_bytes = disk.map(|d| d.writable_bytes).unwrap_or(0);
         let disk_virtual_bytes = disk.map(|d| d.virtual_bytes).unwrap_or(0);
-        let uptime = disk
-            .map(|d| d.uptime.clone())
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| "—".to_string());
+        let uptime = if is_builtin_plugin {
+            if running {
+                "active (built-in)".to_string()
+            } else {
+                "stopped".to_string()
+            }
+        } else {
+            disk.map(|d| d.uptime.clone())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| "—".to_string())
+        };
 
         total_cpu_pct += cpu_pct;
         total_mem_bytes = total_mem_bytes.saturating_add(mem_used_bytes);
@@ -374,21 +545,17 @@ pub async fn collect_project_usage(
         total_disk_virtual_bytes = total_disk_virtual_bytes.saturating_add(disk_virtual_bytes);
         total_net_ingress_bytes = total_net_ingress_bytes.saturating_add(net_ingress_bytes);
         total_net_egress_bytes = total_net_egress_bytes.saturating_add(net_egress_bytes);
-        if let Some(ms) = latency_ms {
-            latency_sum = latency_sum.saturating_add(ms);
-            latency_count += 1;
-        }
 
-        let (cpu_spark, mem_spark, egress_spark, lat_spark) = record_and_sparkline_service(
+        let (cpu_spark, mem_spark, egress_spark) = record_and_sparkline_service(
             svc.id,
             SamplePoint {
                 at: Instant::now(),
                 cpu_pct,
                 mem_bytes: mem_used_bytes,
                 net_egress_bytes,
-                latency_ms,
             },
         );
+        let traffic = read_service_traffic(svc.id);
 
         rows.push(ServiceUsageRow {
             service_id: svc.id,
@@ -396,6 +563,8 @@ pub async fn collect_project_usage(
             slug: svc.slug.to_string(),
             status: svc.status,
             running,
+            is_builtin_plugin,
+            telemetry_enabled,
             cpu_pct,
             mem_used_bytes,
             mem_limit_bytes: svc_mem_limit,
@@ -408,12 +577,16 @@ pub async fn collect_project_usage(
             block_write_bytes,
             pids,
             uptime,
-            latency_ms,
-            probe_kind,
+            latency_ms: traffic.avg_latency_ms,
+            p95_latency_ms: traffic.p95_latency_ms,
+            requests_per_min: traffic.requests_per_min,
+            total_requests: traffic.total_requests,
+            errors_4xx: traffic.errors_4xx,
+            errors_5xx: traffic.errors_5xx,
             cpu_sparkline: cpu_spark,
             mem_sparkline: mem_spark,
             egress_sparkline: egress_spark,
-            latency_sparkline: lat_spark,
+            latency_sparkline: traffic.latency_sparkline,
         });
     }
 
@@ -422,22 +595,21 @@ pub async fn collect_project_usage(
     } else {
         0.0
     };
-    let avg_latency_ms = latency_sum.checked_div(latency_count);
 
-    let (cpu_sparkline, mem_sparkline, egress_sparkline, latency_sparkline) =
-        record_and_sparkline_project(
-            (project_id, environment_id),
-            SamplePoint {
-                at: Instant::now(),
-                cpu_pct: total_cpu_pct,
-                mem_bytes: total_mem_bytes,
-                net_egress_bytes: total_net_egress_bytes,
-                latency_ms: avg_latency_ms,
-            },
-        );
+    let (cpu_sparkline, mem_sparkline, egress_sparkline) = record_and_sparkline_project(
+        (project_id, environment_id),
+        SamplePoint {
+            at: Instant::now(),
+            cpu_pct: total_cpu_pct,
+            mem_bytes: total_mem_bytes,
+            net_egress_bytes: total_net_egress_bytes,
+        },
+    );
+    let project_traffic = read_project_traffic(project_id, environment_id);
 
     ProjectUsageSnapshot {
         sampled_at: Utc::now(),
+        telemetry_enabled,
         running_count,
         total_services: services.len(),
         total_cpu_pct,
@@ -448,12 +620,17 @@ pub async fn collect_project_usage(
         total_disk_virtual_bytes,
         total_net_ingress_bytes,
         total_net_egress_bytes,
-        avg_latency_ms,
+        avg_latency_ms: project_traffic.avg_latency_ms,
+        p95_latency_ms: project_traffic.p95_latency_ms,
+        requests_per_min: project_traffic.requests_per_min,
+        total_requests: project_traffic.total_requests,
+        errors_4xx: project_traffic.errors_4xx,
+        errors_5xx: project_traffic.errors_5xx,
         host_disk,
         cpu_sparkline,
         mem_sparkline,
         egress_sparkline,
-        latency_sparkline,
+        latency_sparkline: project_traffic.latency_sparkline,
         services: rows,
         docker_available,
     }
@@ -464,12 +641,14 @@ pub async fn collect_project_usage(
 pub async fn collect_service_usage(
     provider: Option<&ComputeProvider>,
     service: &Service,
+    telemetry_enabled: bool,
 ) -> (ServiceUsageRow, Option<HostDiskStats>) {
     let snap = collect_project_usage(
         service.project_id,
         service.environment_id,
         provider,
         std::slice::from_ref(service),
+        telemetry_enabled,
     )
     .await;
     let row = snap.services.into_iter().next().unwrap_or(ServiceUsageRow {
@@ -478,6 +657,8 @@ pub async fn collect_service_usage(
         slug: service.slug.to_string(),
         status: service.status,
         running: false,
+        is_builtin_plugin: false,
+        telemetry_enabled,
         cpu_pct: 0.0,
         mem_used_bytes: 0,
         mem_limit_bytes: 0,
@@ -491,7 +672,11 @@ pub async fn collect_service_usage(
         pids: 0,
         uptime: "—".to_string(),
         latency_ms: None,
-        probe_kind: "—".to_string(),
+        p95_latency_ms: None,
+        requests_per_min: 0,
+        total_requests: 0,
+        errors_4xx: 0,
+        errors_5xx: 0,
         cpu_sparkline: String::new(),
         mem_sparkline: String::new(),
         egress_sparkline: String::new(),
@@ -602,49 +787,6 @@ async fn fetch_container_disk_and_uptime(
     map
 }
 
-async fn fetch_container_ips(
-    provider: Option<&ComputeProvider>,
-    containers: &[String],
-) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    if containers.is_empty() {
-        return map;
-    }
-    let mut cmd = docker_cmd(provider);
-    cmd.args([
-        "inspect",
-        "--format",
-        "{{.Id}}\t{{.Name}}\t{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
-    ]);
-    for c in containers {
-        cmd.arg(c);
-    }
-    let Ok(Ok(out)) = tokio::time::timeout(DOCKER_CMD_TIMEOUT, cmd.output()).await else {
-        return map;
-    };
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let mut parts = line.splitn(3, '\t');
-        let Some(raw_id) = parts.next() else {
-            continue;
-        };
-        let Some(raw_name) = parts.next() else {
-            continue;
-        };
-        let Some(raw_ips) = parts.next() else {
-            continue;
-        };
-        let short_id: String = raw_id.trim().chars().take(12).collect();
-        let name = raw_name.trim().trim_start_matches('/');
-        if let Some(ip) = raw_ips.split_whitespace().find(|s| !s.is_empty()) {
-            if !short_id.is_empty() {
-                map.insert(short_id, ip.to_string());
-            }
-            map.insert(name.to_string(), ip.to_string());
-        }
-    }
-    map
-}
-
 async fn fetch_host_disk_stats() -> Option<HostDiskStats> {
     let out = tokio::time::timeout(
         Duration::from_secs(2),
@@ -681,48 +823,10 @@ async fn fetch_host_disk_stats() -> Option<HostDiskStats> {
     })
 }
 
-async fn probe_service_latency(
-    local_url: &str,
-    container_ip: Option<&str>,
-    internal_port: i32,
-) -> (Option<u64>, String) {
-    let url = local_url.trim();
-    if url.starts_with("http://") || url.starts_with("https://") {
-        if let Ok(client) = reqwest::Client::builder()
-            .timeout(PROBE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
-            // Use HEAD instead of GET so polling latency never downloads response
-            // bodies or artificially inflates the container's Net Egress counter.
-            let started = Instant::now();
-            if let Ok(resp) = client.head(url).send().await {
-                let ms = started.elapsed().as_millis() as u64;
-                return (Some(ms), format!("HTTP {}", resp.status().as_u16()));
-            }
-        }
-    }
-
-    if let Some(ip) = container_ip
-        && internal_port > 0
-    {
-        let addr = format!("{ip}:{internal_port}");
-        let started = Instant::now();
-        if let Ok(Ok(_stream)) =
-            tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(&addr)).await
-        {
-            let ms = started.elapsed().as_millis() as u64;
-            return (Some(ms), format!("TCP :{internal_port}"));
-        }
-    }
-
-    (None, "—".to_string())
-}
-
 fn record_and_sparkline_project(
     key: (PrimaryKey, PrimaryKey),
     point: SamplePoint,
-) -> (String, String, String, String) {
+) -> (String, String, String) {
     let mut guard = PROJECT_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let buf = guard
         .entry(key)
@@ -731,13 +835,13 @@ fn record_and_sparkline_project(
         buf.pop_front();
     }
     buf.push_back(point);
-    build_sparklines(buf)
+    build_resource_sparklines(buf)
 }
 
 fn record_and_sparkline_service(
     service_id: PrimaryKey,
     point: SamplePoint,
-) -> (String, String, String, String) {
+) -> (String, String, String) {
     let mut guard = SERVICE_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let buf = guard
         .entry(service_id)
@@ -746,15 +850,12 @@ fn record_and_sparkline_service(
         buf.pop_front();
     }
     buf.push_back(point);
-    build_sparklines(buf)
+    build_resource_sparklines(buf)
 }
 
-fn build_sparklines(buf: &VecDeque<SamplePoint>) -> (String, String, String, String) {
+fn build_resource_sparklines(buf: &VecDeque<SamplePoint>) -> (String, String, String) {
     let cpu: Vec<f64> = buf.iter().map(|s| s.cpu_pct).collect();
     let mem: Vec<f64> = buf.iter().map(|s| s.mem_bytes as f64).collect();
-    // Plot egress throughput rate (bytes/sec delta between samples) rather than
-    // the cumulative container counter, so idle containers stay flat instead of
-    // ramping upward.
     let mut egress_rates: Vec<f64> = Vec::with_capacity(buf.len());
     let mut prev: Option<&SamplePoint> = None;
     for sample in buf {
@@ -771,15 +872,10 @@ fn build_sparklines(buf: &VecDeque<SamplePoint>) -> (String, String, String, Str
         }
         prev = Some(sample);
     }
-    let lat: Vec<f64> = buf
-        .iter()
-        .filter_map(|s| s.latency_ms.map(|m| m as f64))
-        .collect();
     (
         sparkline_points(&cpu, 120.0, 26.0),
         sparkline_points(&mem, 120.0, 26.0),
         sparkline_points(&egress_rates, 120.0, 26.0),
-        sparkline_points(&lat, 120.0, 26.0),
     )
 }
 
@@ -790,8 +886,12 @@ pub fn sparkline_points(values: &[f64], width: f64, height: f64) -> String {
         return String::new();
     }
     if values.len() == 1 {
-        let mid_y = (height * 0.5).round();
-        return format!("0,{mid_y:.1} {width:.1},{mid_y:.1}");
+        let y = if values[0] > 0.0 {
+            (height * 0.5).round()
+        } else {
+            height - 2.0
+        };
+        return format!("0,{y:.1} {width:.1},{y:.1}");
     }
     let min = values.iter().copied().fold(f64::INFINITY, f64::min);
     let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -931,7 +1031,29 @@ mod tests {
     fn builds_valid_svg_sparklines() {
         assert_eq!(sparkline_points(&[], 120.0, 26.0), "");
         assert_eq!(sparkline_points(&[5.0], 120.0, 26.0), "0,13.0 120.0,13.0");
+        assert_eq!(sparkline_points(&[0.0], 120.0, 26.0), "0,24.0 120.0,24.0");
         let pts = sparkline_points(&[0.0, 50.0, 100.0], 120.0, 26.0);
         assert_eq!(pts, "0.0,24.0 60.0,13.0 120.0,2.0");
+    }
+
+    #[test]
+    fn summarizes_real_user_request_latency_and_errors() {
+        let mut bucket = TrafficBucket::default();
+        let now = Instant::now();
+        for (status, ms) in [(200, 10), (200, 20), (404, 30), (500, 100)] {
+            bucket.push(RequestSample {
+                at: now,
+                status,
+                latency_ms: ms,
+            });
+        }
+        let stats = bucket.summarize(now);
+        assert_eq!(stats.total_requests, 4);
+        assert_eq!(stats.requests_per_min, 4);
+        assert_eq!(stats.avg_latency_ms, Some(40));
+        assert_eq!(stats.p95_latency_ms, Some(100));
+        assert_eq!(stats.errors_4xx, 1);
+        assert_eq!(stats.errors_5xx, 1);
+        assert!(!stats.latency_sparkline.is_empty());
     }
 }

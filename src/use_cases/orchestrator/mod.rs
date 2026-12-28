@@ -448,6 +448,21 @@ impl OrchestratorUseCases {
 
         Plugin::increment_installs(self.db.as_ref(), plugin.id).await?;
 
+        // Built-in host telemetry plugin runs natively inside Homebody's proxy
+        // (zero Docker container needed) — activate immediately for this environment.
+        if plugin.slug.as_str() == "telemetry" {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:telemetry",
+                true,
+            )
+            .await?;
+            crate::infra::app_proxy::sync_environment_telemetry(self.db.as_ref(), target_env.id)
+                .await;
+        }
+
         let provision_logs = self
             .hooks
             .dispatch(
@@ -507,6 +522,34 @@ impl OrchestratorUseCases {
             ));
         }
         let env = Environment::find_by_id(self.db.as_ref(), service.environment_id).await?;
+
+        // Built-in telemetry plugin activates natively inside Homebody's proxy.
+        if service.runtime_id == "builtin:telemetry"
+            || (service.source_kind == ServiceSourceKind::Plugin
+                && service.image.trim().is_empty()
+                && service.slug.as_str().contains("telemetry"))
+        {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:telemetry",
+                true,
+            )
+            .await?;
+            crate::infra::app_proxy::sync_environment_telemetry(self.db.as_ref(), env.id).await;
+            return Deployment::create(
+                self.db.as_ref(),
+                service.id,
+                Some(user.id),
+                ProviderKind::SelfHosted,
+                DeploymentStatus::Succeeded,
+                "Telemetry proxy active",
+                "[homebody:telemetry] built-in HTTP request telemetry proxy attached to published services in this environment\n",
+                "builtin:telemetry",
+            )
+            .await;
+        }
 
         let provider = match service.provider_id.or(project.default_provider_id) {
             Some(pid) => {
@@ -724,18 +767,36 @@ impl OrchestratorUseCases {
 
             if let Some(ref url) = access_url {
                 let _ = Service::update_local_url(db.as_ref(), service.id, url).await;
-                if service.public_domain.starts_with("https://")
-                    && let Ok(true) = crate::infra::cloudflare::sync_hostname_target(
+                if service.public_domain.starts_with("https://") {
+                    let telemetry_active =
+                        Service::environment_has_active_telemetry(db.as_ref(), env.id)
+                            .await
+                            .unwrap_or(false);
+                    let tunnel_target = if telemetry_active {
+                        crate::infra::app_proxy::register_route(
+                            &service.public_domain,
+                            service.id,
+                            project.id,
+                            env.id,
+                            url,
+                        );
+                        crate::infra::app_proxy::proxy_target_url()
+                    } else {
+                        crate::infra::app_proxy::remove_route(&service.public_domain);
+                        url.clone()
+                    };
+                    if let Ok(true) = crate::infra::cloudflare::sync_hostname_target(
                         db.as_ref(),
                         &service.public_domain,
-                        url,
+                        &tunnel_target,
                     )
                     .await
-                {
-                    full_logs.push_str(&format!(
-                        "[cloudflare] synced {} -> {url}\n",
-                        service.public_domain
-                    ));
+                    {
+                        full_logs.push_str(&format!(
+                            "[cloudflare] synced {} -> {tunnel_target}\n",
+                            service.public_domain
+                        ));
+                    }
                 }
             }
 
@@ -815,7 +876,9 @@ impl OrchestratorUseCases {
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         user.ensure_can_write(&project)?;
 
-        if let Some(pid) = service.provider_id.or(project.default_provider_id)
+        let is_telemetry = service.runtime_id == "builtin:telemetry";
+        if !is_telemetry
+            && let Some(pid) = service.provider_id.or(project.default_provider_id)
             && let Ok(provider) = ComputeProvider::find_by_id(self.db.as_ref(), pid).await
         {
             let _ = self
@@ -829,11 +892,24 @@ impl OrchestratorUseCases {
             self.db.as_ref(),
             service.id,
             ServiceStatus::Stopped,
-            "",
+            if is_telemetry {
+                "builtin:telemetry"
+            } else {
+                ""
+            },
             false,
         )
         .await?;
         Service::update_local_url(self.db.as_ref(), service.id, "").await?;
+        if is_telemetry {
+            crate::infra::app_proxy::sync_environment_telemetry(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
+        } else {
+            crate::infra::app_proxy::remove_route(&service.public_domain);
+        }
         Ok(())
     }
 
@@ -1138,6 +1214,7 @@ impl OrchestratorUseCases {
     ) {
         if let Some(hostname) = crate::infra::cloudflare::hostname_from_url(&service.public_domain)
         {
+            crate::infra::app_proxy::remove_route(&service.public_domain);
             if let Ok(Some(hc)) = connect::load_client(self.db.as_ref()).await
                 && hc.owns_zone_hostname(&hostname)
             {
@@ -1198,13 +1275,26 @@ impl OrchestratorUseCases {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         user.ensure_can_write(&project)?;
-        if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await {
-            self.teardown_service_runtime(&project, &env, &service)
-                .await;
-        } else {
-            let _ = self.stop_service(user, service.id).await;
+        let was_telemetry = service.runtime_id == "builtin:telemetry"
+            || (service.source_kind == ServiceSourceKind::Plugin
+                && service.slug.as_str().contains("telemetry"));
+        if !was_telemetry {
+            if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
+            {
+                self.teardown_service_runtime(&project, &env, &service)
+                    .await;
+            } else {
+                let _ = self.stop_service(user, service.id).await;
+            }
         }
         Service::delete(self.db.as_ref(), service.id).await?;
+        if was_telemetry {
+            crate::infra::app_proxy::sync_environment_telemetry(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
+        }
         Ok(project.id)
     }
 

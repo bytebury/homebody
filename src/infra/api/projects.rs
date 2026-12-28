@@ -320,6 +320,10 @@ async fn project_usage_partial(
     };
 
     let services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
+    let telemetry_enabled =
+        Service::environment_has_active_telemetry(state.db.as_ref(), active_env.id)
+            .await
+            .unwrap_or(false);
     let provider = match project.default_provider_id {
         Some(pid) => ComputeProvider::find_by_id(state.db.as_ref(), pid)
             .await
@@ -331,6 +335,7 @@ async fn project_usage_partial(
         active_env.id,
         provider.as_ref(),
         &services,
+        telemetry_enabled,
     )
     .await;
 
@@ -367,8 +372,13 @@ async fn service_usage_partial(
             .ok(),
         None => None,
     };
+    let telemetry_enabled =
+        Service::environment_has_active_telemetry(state.db.as_ref(), service.environment_id)
+            .await
+            .unwrap_or(false);
     let (usage, host_disk) =
-        project_metrics::collect_service_usage(provider.as_ref(), &service).await;
+        project_metrics::collect_service_usage(provider.as_ref(), &service, telemetry_enabled)
+            .await;
     Ok(ServiceUsagePartial {
         project,
         service,
@@ -1263,12 +1273,30 @@ async fn publish_service_domain(
     }
 
     let allowed_domain = connect::relay_domain();
-    let err = if connect::load_client(state.db.as_ref()).await?.is_some() {
-        match connect::publish_app_route(state.db.as_ref(), &form.subdomain, &service.local_url)
+    let telemetry_active =
+        Service::environment_has_active_telemetry(state.db.as_ref(), service.environment_id)
             .await
-        {
+            .unwrap_or(false);
+    let tunnel_target =
+        if telemetry_active && cloudflare::is_valid_loopback_target(&service.local_url) {
+            crate::infra::app_proxy::proxy_target_url()
+        } else {
+            service.local_url.clone()
+        };
+
+    let err = if connect::load_client(state.db.as_ref()).await?.is_some() {
+        match connect::publish_app_route(state.db.as_ref(), &form.subdomain, &tunnel_target).await {
             Ok(https_url) => {
                 Service::update_public_domain(state.db.as_ref(), service.id, &https_url).await?;
+                if telemetry_active {
+                    crate::infra::app_proxy::register_route(
+                        &https_url,
+                        service.id,
+                        project.id,
+                        service.environment_id,
+                        &service.local_url,
+                    );
+                }
                 None
             }
             Err(e) => Some(e.to_string()),
@@ -1285,13 +1313,8 @@ async fn publish_service_domain(
                 Some(zone) => match cloudflare::build_hostname(&form.subdomain, &zone.name) {
                     Err(e) => Some(e.to_string()),
                     Ok(hostname) => {
-                        match cloudflare::publish_hostname(
-                            &cf,
-                            &zone.id,
-                            &hostname,
-                            &service.local_url,
-                        )
-                        .await
+                        match cloudflare::publish_hostname(&cf, &zone.id, &hostname, &tunnel_target)
+                            .await
                         {
                             Ok(https_url) => {
                                 Service::update_public_domain(
@@ -1300,6 +1323,15 @@ async fn publish_service_domain(
                                     &https_url,
                                 )
                                 .await?;
+                                if telemetry_active {
+                                    crate::infra::app_proxy::register_route(
+                                        &https_url,
+                                        service.id,
+                                        project.id,
+                                        service.environment_id,
+                                        &service.local_url,
+                                    );
+                                }
                                 None
                             }
                             Err(e) => Some(e.to_string()),
@@ -1353,6 +1385,7 @@ async fn remove_service_domain(
         }
     }
     if err.is_none() {
+        crate::infra::app_proxy::remove_route(&service.public_domain);
         Service::update_public_domain(state.db.as_ref(), service.id, "").await?;
     }
 

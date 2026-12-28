@@ -3,7 +3,9 @@ use axum::response::IntoResponse;
 use homebody::infra::connect;
 use homebody::infra::db::Database;
 use homebody::infra::encryption::Encryption;
-use homebody::infra::{api, assets, bytebury, csrf, monitoring, node, origin, scheduler, security};
+use homebody::infra::{
+    api, app_proxy, assets, bytebury, csrf, monitoring, node, origin, scheduler, security,
+};
 use homebody::{AppError, AppState};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -230,6 +232,7 @@ async fn run_server() {
         .layer(axum::middleware::from_fn(monitoring::track_requests))
         .with_state(state)
         .layer(CompressionLayer::new())
+        .layer(axum::middleware::from_fn(app_proxy::middleware))
         .into_make_service_with_connect_info::<SocketAddr>();
 
     tracing::info!(
