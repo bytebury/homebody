@@ -127,7 +127,7 @@
     {# Per-Service Resource Breakdown Table #}
     {% if !usage.services.is_empty() %}
       <div class="overflow-x-auto border border-zinc-800 bg-[#0a0a0d]">
-        <table class="w-full text-left font-mono text-xs">
+        <table class="w-full whitespace-nowrap text-left font-mono text-xs">
           <thead class="border-b border-zinc-800 bg-[#111116] text-[10px] uppercase tracking-wider text-zinc-500">
             <tr>
               <th class="px-3.5 py-2.5">Service</th>
@@ -144,12 +144,12 @@
               <tr class="hover:bg-zinc-900/40">
                 <td class="px-3.5 py-2.5">
                   <div class="flex items-center gap-2">
-                    <span class="led led-{{ row.status }}" aria-hidden="true"></span>
+                    <span class="led led-{{ row.status }} shrink-0" aria-hidden="true"></span>
                     <button
                       type="button"
                       hx-get="/projects/{{ project.id }}/services/{{ row.service_id }}"
                       hx-target="#modal"
-                      class="font-medium text-zinc-100 hover:text-emerald-300 hover:underline"
+                      class="text-left font-medium text-zinc-100 hover:text-emerald-300 hover:underline"
                     >
                       {{ row.name }}
                     </button>
