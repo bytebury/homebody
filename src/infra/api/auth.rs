@@ -55,10 +55,13 @@ struct SignInTemplate {
     show_cloud_sso: bool,
     /// Shows local Argon2id password sign-in when configured on a self-hosted node.
     show_password_sign_in: bool,
+    /// True when accessing a self-hosted Homebody server remotely (not localhost),
+    /// hiding Google OAuth and email OTP in favor of `homebody.cloud` SSO.
+    remote_self_hosted: bool,
 }
 
 impl SignInTemplate {
-    async fn new(state: &SharedState, show_dev_sign_in: bool) -> Self {
+    async fn new(state: &SharedState, show_dev_sign_in: bool, remote_self_hosted: bool) -> Self {
         let is_cloud = connect::is_relay_enabled();
         let show_cloud_sso = if is_cloud {
             false
@@ -69,7 +72,7 @@ impl SignInTemplate {
                 .flatten()
                 .is_some_and(|c| c.is_linked_to_cloud())
         };
-        let show_password_sign_in = if is_cloud {
+        let show_password_sign_in = if is_cloud || remote_self_hosted {
             false
         } else {
             local_auth::any_local_password_configured(state.db.as_ref())
@@ -90,6 +93,7 @@ impl SignInTemplate {
             show_dev_sign_in,
             show_cloud_sso,
             show_password_sign_in,
+            remote_self_hosted,
         }
     }
 }
@@ -218,6 +222,22 @@ fn is_local_dev_sign_in_allowed(headers: &HeaderMap, peer: SocketAddr) -> bool {
     true
 }
 
+/// True when a self-hosted Homebody server is being accessed remotely (e.g.
+/// `https://my-node.homebody.nexus` from a laptop or phone) rather than locally
+/// on `localhost`/`127.0.0.1`.
+fn is_remote_self_hosted(headers: &HeaderMap) -> bool {
+    !connect::is_relay_enabled() && !origin::is_local_request(headers)
+}
+
+fn ensure_not_remote_self_hosted(headers: &HeaderMap) -> Result<()> {
+    if is_remote_self_hosted(headers) {
+        return Err(AppError::Forbidden(
+            "Remote sign-in on self-hosted servers requires Sign in with homebody.cloud.".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn sign_in_page(
     State(state): State<SharedState>,
     MaybeCurrentUser(user): MaybeCurrentUser,
@@ -227,8 +247,11 @@ async fn sign_in_page(
     if user.is_some() {
         return redirect!("/", &headers);
     }
-    let show_dev = is_local_dev_sign_in_allowed(&headers, peer);
-    SignInTemplate::new(&state, show_dev).await.into_response()
+    let remote = is_remote_self_hosted(&headers);
+    let show_dev = !remote && is_local_dev_sign_in_allowed(&headers, peer);
+    SignInTemplate::new(&state, show_dev, remote)
+        .await
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,12 +274,13 @@ async fn sign_in_with_password(
             "Local password sign-in is only enabled on self-hosted Homebody servers.".into(),
         ));
     }
+    ensure_not_remote_self_hosted(&headers)?;
 
     let db = state.db.as_ref();
     let user = match local_auth::authenticate_password(db, &form.email, &form.password).await {
         Ok(u) => u,
         Err(err) => {
-            let mut tpl = SignInTemplate::new(&state, false).await;
+            let mut tpl = SignInTemplate::new(&state, false, false).await;
             tpl.email = form.email;
             tpl.error_message = Some(err.to_string());
             return Ok(tpl.into_response());
@@ -394,6 +418,9 @@ async fn sign_up_page(
 ) -> impl IntoResponse {
     if user.is_some() {
         return redirect!("/", &headers);
+    }
+    if is_remote_self_hosted(&headers) {
+        return redirect!("/sign-in", &headers);
     }
     SignUpTemplate::new(&state).await.into_response()
 }
@@ -535,6 +562,7 @@ async fn sign_up_with_email(
     headers: HeaderMap,
     Form(form): Form<SignUpForm>,
 ) -> Result<impl IntoResponse> {
+    ensure_not_remote_self_hosted(&headers)?;
     if state
         .user_use_cases
         .register
@@ -587,11 +615,12 @@ async fn send_sign_in_code(
     cookies: CookieJar,
     Form(form): Form<SendCodeForm>,
 ) -> Result<impl IntoResponse> {
+    ensure_not_remote_self_hosted(&headers)?;
     let show_dev = is_local_dev_sign_in_allowed(&headers, peer);
     let page = SignInTemplate {
         email: form.email.trim().to_string(),
         sign_up: form.sign_up,
-        ..SignInTemplate::new(&state, show_dev).await
+        ..SignInTemplate::new(&state, show_dev, false).await
     };
 
     let email = match Email::parse(&form.email) {
@@ -641,6 +670,7 @@ async fn verify_sign_in_code(
     cookies: CookieJar,
     Form(form): Form<VerifyCodeForm>,
 ) -> Result<impl IntoResponse> {
+    ensure_not_remote_self_hosted(&headers)?;
     let verified = match Email::parse(&form.email) {
         Ok(email) => {
             state
@@ -660,7 +690,7 @@ async fn verify_sign_in_code(
                 sign_up: form.sign_up,
                 email: form.email.trim().to_string(),
                 error_message: Some(message),
-                ..SignInTemplate::new(&state, show_dev).await
+                ..SignInTemplate::new(&state, show_dev, false).await
             }
             .into_response());
         }
@@ -684,6 +714,7 @@ async fn verify_sign_in_code(
 }
 
 async fn sign_in_with_google(headers: HeaderMap, cookies: CookieJar) -> Result<impl IntoResponse> {
+    ensure_not_remote_self_hosted(&headers)?;
     google::ensure_configured()?;
     let origin = origin::resolve(Some(&headers));
     let nonce = OAuthState::new_nonce();
@@ -720,6 +751,7 @@ async fn sign_in_with_google_callback(
     headers: HeaderMap,
     cookies: CookieJar,
 ) -> Result<impl IntoResponse> {
+    ensure_not_remote_self_hosted(&headers)?;
     google::ensure_configured()?;
     let oauth_state = OAuthState::verify(&params.state)
         .map_err(|_| AppError::BadRequest("Invalid or expired OAuth state.".to_string()))?;
