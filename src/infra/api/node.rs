@@ -3,7 +3,7 @@ use crate::domain::value_objects::orchestrator::ProviderKind;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
-use crate::infra::node::{self, ActionOutcome, NodeAction, NodePosture};
+use crate::infra::node::{self, ActionInput, ActionOutcome, NodeAction, NodePosture};
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
@@ -51,7 +51,7 @@ async fn node_page(
         None => (
             None,
             PageMeta::new().title("Home Server Setup & Security").description(
-                "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and Tailscale private HTTPS for web & mobile PWA.",
+                "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and $0 pluggable remote access (WireGuard QR, Cloudflare Tunnel, or Tailscale).",
             ),
         ),
     };
@@ -75,7 +75,28 @@ struct AuthorizeActionModal {
     title: &'static str,
     description: &'static str,
     preview_command: String,
+    tunnel_token: String,
+    wg_host: String,
     error: Option<String>,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_cloudflare_tunnel.html")]
+struct CloudflareTunnelModal {
+    port: String,
+    error: Option<String>,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_wireguard_setup.html")]
+struct WireGuardSetupModal {
+    error: Option<String>,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_tailscale_login.html")]
+struct TailscaleLoginModal {
+    login_url: String,
 }
 
 async fn action_modal(
@@ -89,21 +110,27 @@ async fn action_modal(
     }
     let action = NodeAction::parse(&action_slug)
         .ok_or_else(|| AppError::NotFound("Unknown host action.".to_string()))?;
-    let os_user = node::current_os_user().await;
     let port = node::configured_port();
-    Ok(AuthorizeActionModal {
-        action_slug: action.slug(),
-        title: action.title(),
-        description: action.description(),
-        preview_command: action.preview_command(&port, &os_user),
-        error: None,
-    })
-}
 
-#[derive(Template, WebTemplate)]
-#[template(path = "node/_tailscale_login.html")]
-struct TailscaleLoginModal {
-    login_url: String,
+    match action {
+        NodeAction::StartCloudflareTunnel => {
+            Ok(CloudflareTunnelModal { port, error: None }.into_response())
+        }
+        NodeAction::StartWireGuard => Ok(WireGuardSetupModal { error: None }.into_response()),
+        _ => {
+            let os_user = node::current_os_user().await;
+            Ok(AuthorizeActionModal {
+                action_slug: action.slug(),
+                title: action.title(),
+                description: action.description(),
+                preview_command: action.preview_command(&port, &os_user),
+                tunnel_token: String::new(),
+                wg_host: String::new(),
+                error: None,
+            }
+            .into_response())
+        }
+    }
 }
 
 async fn run_node_action(
@@ -121,12 +148,46 @@ async fn run_node_action(
     let action = NodeAction::parse(&action_slug)
         .ok_or_else(|| AppError::NotFound("Unknown host action.".to_string()))?;
 
-    let pw = url::form_urlencoded::parse(body.as_bytes())
-        .find(|(k, _)| k == "sudo_password")
-        .map(|(_, v)| v.into_owned())
-        .filter(|p| !p.is_empty());
+    let mut pw = None;
+    let mut tunnel_token = None;
+    let mut wg_host = None;
+    for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+        let val = v.into_owned();
+        if val.is_empty() {
+            continue;
+        }
+        match k.as_ref() {
+            "sudo_password" => pw = Some(val),
+            "tunnel_token" => tunnel_token = Some(val),
+            "wg_host" => wg_host = Some(val),
+            _ => {}
+        }
+    }
 
-    match node::execute_action(action, pw.as_deref()).await {
+    // If user clicked the quick button for Cloudflare Tunnel without a token yet, open its config modal.
+    if action == NodeAction::StartCloudflareTunnel && tunnel_token.is_none() {
+        let modal = CloudflareTunnelModal {
+            port: node::configured_port(),
+            error: None,
+        };
+        return Ok((
+            [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+            modal,
+        )
+            .into_response());
+    }
+
+    let outcome = node::execute_action(
+        action,
+        ActionInput {
+            sudo_password: pw.as_deref(),
+            tunnel_token: tunnel_token.as_deref(),
+            wg_host: wg_host.as_deref(),
+        },
+    )
+    .await;
+
+    match outcome {
         ActionOutcome::Succeeded(_) => {
             if matches!(action, NodeAction::FixDocker | NodeAction::RunFullSetup)
                 && let Ok(providers) =
@@ -157,6 +218,8 @@ async fn run_node_action(
                 title: action.title(),
                 description: action.description(),
                 preview_command: action.preview_command(&port, &os_user),
+                tunnel_token: tunnel_token.unwrap_or_default(),
+                wg_host: wg_host.unwrap_or_default(),
                 error: None,
             };
             Ok((
@@ -174,6 +237,8 @@ async fn run_node_action(
                     title: action.title(),
                     description: action.description(),
                     preview_command: action.preview_command(&port, &os_user),
+                    tunnel_token: tunnel_token.unwrap_or_default(),
+                    wg_host: wg_host.unwrap_or_default(),
                     error: Some(message),
                 };
                 Ok((

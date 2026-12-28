@@ -27,6 +27,12 @@
   {% endif %}
 
   <form hx-post="/node/actions/{{ action_slug }}" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
+    {% if !tunnel_token.is_empty() %}
+      <input type="hidden" name="tunnel_token" value="{{ tunnel_token }}" />
+    {% endif %}
+    {% if !wg_host.is_empty() %}
+      <input type="hidden" name="wg_host" value="{{ wg_host }}" />
+    {% endif %}
     <label class="block">
       <span class="label">System password (sudo)</span>
       <input

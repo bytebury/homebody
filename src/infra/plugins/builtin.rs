@@ -344,6 +344,81 @@ runtime = "wasm"
 target = "oci://ghcr.io/homebody-sh/hooks/sqlite-wal-checkpoint:0.1.0"
 timeout_secs = 15
 "#,
+    r#"[plugin]
+slug = "wireguard"
+name = "WireGuard VPN (QR)"
+version = "14.0.0"
+author = "homebody"
+description = "100% self-hosted $0 WireGuard VPN with built-in QR code pairing for iOS, Android, and desktop—zero third-party servers."
+category = "networking"
+icon = "shield"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted", "aws", "gcp"]
+
+[runtime]
+image = "ghcr.io/wg-easy/wg-easy:14"
+internal_port = 51821
+volumes = ["/etc/wireguard"]
+
+[runtime.default_env]
+WG_HOST = "{{PUBLIC_HOST}}"
+WG_PORT = "51820"
+WG_DEFAULT_DNS = "1.1.1.1"
+PASSWORD_HASH = "{{ADMIN_PASSWORD_HASH}}"
+
+[[config]]
+key = "PUBLIC_HOST"
+label = "Public IP or DDNS Hostname"
+field_type = "string"
+default = "home.example.com"
+required = true
+description = "External hostname or IP your phone connects to over UDP 51820."
+
+[[config]]
+key = "ADMIN_PASSWORD_HASH"
+label = "Web QR UI Password Hash"
+field_type = "secret"
+default = ""
+required = false
+description = "Optional bcrypt hash to lock the local WireGuard QR management UI."
+
+[[exports]]
+key = "WIREGUARD_UI_URL"
+template = "http://{{INTERNAL_HOST}}:{{PORT}}"
+description = "Internal WireGuard QR code management URL."
+"#,
+    r#"[plugin]
+slug = "cloudflare-tunnel"
+name = "Cloudflare Tunnel"
+version = "2025.2.0"
+author = "homebody"
+description = "$0 zero-port outbound HTTPS tunnel to your home server—automatic trusted TLS for mobile PWA & Web Push behind any router or CGNAT."
+category = "networking"
+icon = "globe"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted", "aws", "gcp"]
+
+[runtime]
+image = "cloudflare/cloudflared:latest"
+internal_port = 2000
+command = ["tunnel", "--no-autoupdate", "run"]
+
+[runtime.default_env]
+TUNNEL_TOKEN = "{{TUNNEL_TOKEN}}"
+
+[[config]]
+key = "TUNNEL_TOKEN"
+label = "Cloudflare Tunnel Token"
+field_type = "secret"
+default = ""
+required = true
+description = "Free Zero Trust tunnel token from dash.teams.cloudflare.com."
+
+[[exports]]
+key = "CLOUDFLARE_TUNNEL_ENABLED"
+template = "true"
+description = "Signals sibling services that outbound Cloudflare Tunnel ingress is active."
+"#,
 ];
 
 pub fn catalog() -> Vec<UpsertPlugin> {
@@ -377,11 +452,13 @@ mod tests {
     #[test]
     fn all_builtin_plugins_parse_cleanly() {
         let items = catalog();
-        assert_eq!(items.len(), 8);
+        assert_eq!(items.len(), 10);
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres"));
         assert!(items.iter().any(|p| p.slug.as_str() == "sqlite"));
         assert!(items.iter().any(|p| p.slug.as_str() == "caddy-proxy"));
         assert!(items.iter().any(|p| p.slug.as_str() == "oci-registry"));
         assert!(items.iter().any(|p| p.slug.as_str() == "tailscale"));
+        assert!(items.iter().any(|p| p.slug.as_str() == "wireguard"));
+        assert!(items.iter().any(|p| p.slug.as_str() == "cloudflare-tunnel"));
     }
 }

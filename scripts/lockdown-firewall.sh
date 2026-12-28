@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Homebody Zero-Exposure Home Server Firewall Lockdown
 # - Blocks all unsolicited inbound traffic from the internet / WAN
-# - Allows private encrypted access strictly over Tailscale (tailscale0)
+# - Allows private encrypted VPN interfaces (WireGuard wg0 & Tailscale tailscale0)
 # - Guards Docker's DOCKER-USER chain so containers never bypass UFW
 set -euo pipefail
 
@@ -21,11 +21,14 @@ echo "[homebody] Setting UFW defaults: deny incoming, allow outgoing..."
 ufw default deny incoming
 ufw default allow outgoing
 
-# Allow all traffic strictly over the encrypted Tailscale mesh interface
+# Allow traffic strictly over private encrypted VPN interfaces (zero public TCP ports)
+ufw allow in on wg0 comment 'Homebody private WireGuard VPN'
 ufw allow in on tailscale0 comment 'Homebody private Tailscale mesh'
 
-# Allow Tailscale WireGuard UDP NAT traversal
-ufw allow 41641/udp comment 'Tailscale WireGuard direct'
+# Allow WireGuard stealth UDP port only if WireGuard is active
+if docker ps --filter 'name=^/homebody-wireguard$' --format '{{.Names}}' 2>/dev/null | grep -q homebody-wireguard || [[ -d /sys/class/net/wg0 ]]; then
+  ufw allow 51820/udp comment 'Homebody WireGuard VPN UDP'
+fi
 
 # Prevent accidental lockout when run over an active local LAN SSH session
 if [[ -n "${SSH_CONNECTION:-}" ]]; then
@@ -49,6 +52,7 @@ if [[ -f "${AFTER_RULES}" ]] && ! grep -q "HOMEBODY_FIREWALL_LOCKDOWN" "${AFTER_
 :DOCKER-USER - [0:0]
 -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -A DOCKER-USER -i lo -j RETURN
+-A DOCKER-USER -i wg0 -j RETURN
 -A DOCKER-USER -i tailscale0 -j RETURN
 -A DOCKER-USER -i docker0 -j RETURN
 -A DOCKER-USER -i br-+ -j RETURN
@@ -68,6 +72,5 @@ ufw --force enable
 ufw reload
 
 echo ""
-echo "[homebody] Firewall locked down! Zero public internet ports are open."
-echo "[homebody] Reach Homebody privately from web & mobile with:"
-echo "           tailscale serve --bg http://127.0.0.1:${HOMEBODY_PORT}"
+echo "[homebody] Firewall locked down! Zero public TCP ports are open."
+echo "[homebody] Pair your phone via WireGuard QR, Cloudflare Tunnel ($0), or Tailscale on /node."

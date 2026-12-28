@@ -119,6 +119,8 @@ pub struct PostureCheck {
 pub enum NodeAction {
     RunFullSetup,
     FixDocker,
+    StartWireGuard,
+    StartCloudflareTunnel,
     InstallTailscale,
     ConnectTailscale,
     EnableTailscaleServe,
@@ -131,6 +133,8 @@ impl NodeAction {
         match raw.trim() {
             "full-setup" => Some(Self::RunFullSetup),
             "fix-docker" => Some(Self::FixDocker),
+            "start-wireguard" => Some(Self::StartWireGuard),
+            "start-cloudflare-tunnel" => Some(Self::StartCloudflareTunnel),
             "install-tailscale" => Some(Self::InstallTailscale),
             "connect-tailscale" => Some(Self::ConnectTailscale),
             "tailscale-serve" => Some(Self::EnableTailscaleServe),
@@ -144,6 +148,8 @@ impl NodeAction {
         match self {
             Self::RunFullSetup => "full-setup",
             Self::FixDocker => "fix-docker",
+            Self::StartWireGuard => "start-wireguard",
+            Self::StartCloudflareTunnel => "start-cloudflare-tunnel",
             Self::InstallTailscale => "install-tailscale",
             Self::ConnectTailscale => "connect-tailscale",
             Self::EnableTailscaleServe => "tailscale-serve",
@@ -156,6 +162,8 @@ impl NodeAction {
         match self {
             Self::RunFullSetup => "Run Full Home Server Setup",
             Self::FixDocker => "Fix Docker Engine Access",
+            Self::StartWireGuard => "Launch WireGuard VPN + QR",
+            Self::StartCloudflareTunnel => "Connect Cloudflare Tunnel",
             Self::InstallTailscale => "Install Tailscale",
             Self::ConnectTailscale => "Sign In to Tailscale",
             Self::EnableTailscaleServe => "Enable Tailscale Private HTTPS",
@@ -167,10 +175,16 @@ impl NodeAction {
     pub fn description(self) -> &'static str {
         match self {
             Self::RunFullSetup => {
-                "One-click setup: ensures Docker is running & accessible immediately, installs Tailscale, enables auto-start on boot, and locks down the UFW + DOCKER-USER firewall."
+                "One-click setup: ensures Docker is running & accessible immediately, enables auto-start on boot, and locks down the UFW + DOCKER-USER firewall."
             }
             Self::FixDocker => {
                 "Installs (if needed), starts & enables Docker on boot, adds your user to the docker group, and grants immediate /var/run/docker.sock access without needing to log out."
+            }
+            Self::StartWireGuard => {
+                "Launches a 100% self-hosted $0 WireGuard VPN container (wg-easy) with QR code phone pairing and binds its admin UI strictly to 127.0.0.1:51821."
+            }
+            Self::StartCloudflareTunnel => {
+                "Launches a $0 outbound cloudflared container with zero open router ports for automatic trusted HTTPS on web & mobile PWA push notifications."
             }
             Self::InstallTailscale => {
                 "Installs Tailscale via the official installer, enables tailscaled on boot, and sets your user as operator for passwordless private HTTPS."
@@ -182,7 +196,7 @@ impl NodeAction {
                 "Configures Tailscale Serve to expose Homebody privately over HTTPS inside your tailnet with zero open router ports."
             }
             Self::LockdownFirewall => {
-                "Enables UFW with default-deny inbound, allows Tailscale mesh traffic, and guards Docker's DOCKER-USER iptables chain."
+                "Enables UFW with default-deny inbound, allows private VPN interfaces (WireGuard / Tailscale), and guards Docker's DOCKER-USER iptables chain."
             }
             Self::EnableBoot => {
                 "Installs Homebody's hardened systemd unit and enables both homebody.service and docker.service to start automatically after reboots."
@@ -193,11 +207,19 @@ impl NodeAction {
     pub fn preview_command(self, port: &str, user: &str) -> String {
         match self {
             Self::RunFullSetup => format!(
-                "docker + tailscale + systemd auto-boot + UFW/DOCKER-USER lockdown (user={user}, port={port})"
+                "docker + systemd auto-boot + UFW/DOCKER-USER lockdown (user={user}, port={port})"
             ),
             Self::FixDocker => format!(
                 "systemctl enable --now docker && usermod -aG docker {user} && setfacl -m u:{user}:rw /var/run/docker.sock"
             ),
+            Self::StartWireGuard => {
+                "docker run -d --restart unless-stopped --name homebody-wireguard -p 51820:51820/udp -p 127.0.0.1:51821:51821/tcp ghcr.io/wg-easy/wg-easy:14"
+                    .to_string()
+            }
+            Self::StartCloudflareTunnel => {
+                "docker run -d --restart unless-stopped --network host --name homebody-cloudflared cloudflare/cloudflared:latest tunnel --no-autoupdate run"
+                    .to_string()
+            }
             Self::InstallTailscale => format!(
                 "curl -fsSL https://tailscale.com/install.sh | sh && systemctl enable --now tailscaled && tailscale set --operator={user}"
             ),
@@ -207,7 +229,7 @@ impl NodeAction {
             }
             Self::LockdownFirewall => {
                 format!(
-                    "ufw default deny incoming + tailscale0 allow + DOCKER-USER guard (port={port})"
+                    "ufw default deny incoming + wg0/tailscale0 allow + DOCKER-USER guard (port={port})"
                 )
             }
             Self::EnableBoot => {
@@ -220,10 +242,20 @@ impl NodeAction {
     fn timeout(self) -> Duration {
         match self {
             Self::RunFullSetup => Duration::from_secs(240),
-            Self::InstallTailscale | Self::FixDocker => Duration::from_secs(180),
+            Self::InstallTailscale
+            | Self::FixDocker
+            | Self::StartWireGuard
+            | Self::StartCloudflareTunnel => Duration::from_secs(180),
             _ => ACTION_TIMEOUT,
         }
     }
+}
+
+#[derive(Debug, Default)]
+pub struct ActionInput<'a> {
+    pub sudo_password: Option<&'a str>,
+    pub tunnel_token: Option<&'a str>,
+    pub wg_host: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +264,17 @@ pub enum ActionOutcome {
     OpenLoginUrl { url: String },
     NeedsPassword,
     Failed(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WireGuardStatus {
+    pub running: bool,
+    pub qr_ui_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CloudflaredStatus {
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -251,6 +294,8 @@ pub struct NodePosture {
     pub overall_status: CheckStatus,
     pub overall_label: &'static str,
     pub checks: Vec<PostureCheck>,
+    pub wireguard: WireGuardStatus,
+    pub cloudflared: CloudflaredStatus,
     pub tailscale: TailscaleStatus,
     pub systemd_enabled: bool,
     pub firewall_active: bool,
@@ -281,11 +326,15 @@ pub async fn inspect_node() -> NodePosture {
     let port = configured_port();
 
     let (
+        wireguard,
+        cloudflared,
         tailscale,
         (firewall_active, firewall_name, docker_user_guarded),
         (systemd_enabled, docker_boot_enabled),
         (docker_ready, docker_summary),
     ) = tokio::join!(
+        inspect_wireguard(),
+        inspect_cloudflared(),
         inspect_tailscale(&port),
         inspect_firewall(),
         inspect_systemd(),
@@ -331,62 +380,42 @@ pub async fn inspect_node() -> NodePosture {
     };
     checks.push(bind_check);
 
-    // 2. Tailscale private remote access (web + mobile HTTPS)
-    let ts_check = if tailscale.running && tailscale.serve_active {
-        let url = tailscale
-            .https_url
-            .clone()
-            .unwrap_or_else(|| "your tailnet HTTPS URL".to_string());
+    // 2. Pluggable Private Remote Access (WireGuard / Cloudflare Tunnel / Tailscale)
+    let mut active_methods = Vec::new();
+    if wireguard.running {
+        active_methods.push("WireGuard VPN");
+    }
+    if cloudflared.running {
+        active_methods.push("Cloudflare Tunnel");
+    }
+    if tailscale.running && tailscale.serve_active {
+        active_methods.push("Tailscale HTTPS");
+    }
+
+    let remote_check = if !active_methods.is_empty() {
         PostureCheck {
-            id: "tailscale",
-            title: "Tailscale Private HTTPS (Web & Mobile)",
+            id: "remote_access",
+            title: "Private Remote Access (Web & Mobile)",
             status: CheckStatus::Pass,
-            summary: format!("Private HTTPS active at {url}"),
-            detail: "Reachable from your laptop and phone anywhere over WireGuard encryption with automatic TLS and zero open router ports.".to_string(),
+            summary: format!("Active via {}", active_methods.join(" + ")),
+            detail: "Your home server is privately reachable from web & mobile without exposing Homebody directly to the public internet.".to_string(),
             fix_command: None,
             action_slug: None,
             action_label: None,
         }
-    } else if tailscale.running {
-        PostureCheck {
-            id: "tailscale",
-            title: "Tailscale Private HTTPS (Web & Mobile)",
-            status: CheckStatus::Warn,
-            summary: format!(
-                "Tailscale connected ({}), serve proxy not configured yet",
-                tailscale.dns_name.as_deref().unwrap_or("tailnet active")
-            ),
-            detail: "Click once to publish Homebody privately over HTTPS inside your tailnet (enables mobile PWA push alerts).".to_string(),
-            fix_command: Some(format!("tailscale serve --bg http://127.0.0.1:{port}")),
-            action_slug: Some(NodeAction::EnableTailscaleServe.slug()),
-            action_label: Some("Enable Private HTTPS"),
-        }
-    } else if tailscale.installed {
-        PostureCheck {
-            id: "tailscale",
-            title: "Tailscale Private HTTPS (Web & Mobile)",
-            status: CheckStatus::Warn,
-            summary: "Tailscale installed but not signed in".to_string(),
-            detail: "Click once to generate your private Tailscale sign-in link so you can reach Homebody from mobile with zero port forwarding.".to_string(),
-            fix_command: Some(format!(
-                "sudo tailscale up && tailscale serve --bg http://127.0.0.1:{port}"
-            )),
-            action_slug: Some(NodeAction::ConnectTailscale.slug()),
-            action_label: Some("Sign in to Tailscale"),
-        }
     } else {
         PostureCheck {
-            id: "tailscale",
-            title: "Tailscale Private HTTPS (Web & Mobile)",
+            id: "remote_access",
+            title: "Private Remote Access (Web & Mobile)",
             status: CheckStatus::Warn,
-            summary: "Tailscale not detected on this host".to_string(),
-            detail: "Install Tailscale in one click to reach your home server from web & mobile with zero open router ports and automatic HTTPS for PWA push alerts.".to_string(),
-            fix_command: Some("curl -fsSL https://tailscale.com/install.sh | sh".to_string()),
-            action_slug: Some(NodeAction::InstallTailscale.slug()),
-            action_label: Some("Install Tailscale"),
+            summary: "No private VPN or tunnel active yet — choose any $0 option below".to_string(),
+            detail: "Pick 100% self-hosted WireGuard QR, $0 zero-port Cloudflare Tunnel (best for mobile PWA Push), or Tailscale Personal.".to_string(),
+            fix_command: None,
+            action_slug: Some(NodeAction::StartWireGuard.slug()),
+            action_label: Some("Launch WireGuard ($0)"),
         }
     };
-    checks.push(ts_check);
+    checks.push(remote_check);
 
     // 3. Host firewall + DOCKER-USER isolation
     let fw_check = if firewall_active && docker_user_guarded {
@@ -504,11 +533,73 @@ pub async fn inspect_node() -> NodePosture {
         overall_status,
         overall_label,
         checks,
+        wireguard,
+        cloudflared,
         tailscale,
         systemd_enabled,
         firewall_active,
         docker_user_guarded,
         docker_ready,
+    }
+}
+
+async fn inspect_wireguard() -> WireGuardStatus {
+    // Check either our managed `homebody-wireguard` container or a host `wg0` interface.
+    let container_running = run_cmd(
+        "docker",
+        &[
+            "ps",
+            "--filter",
+            "name=^/homebody-wireguard$",
+            "--filter",
+            "status=running",
+            "--format",
+            "{{.Names}}",
+        ],
+    )
+    .await
+    .is_some_and(|(ok, out)| ok && !out.is_empty());
+
+    if container_running {
+        return WireGuardStatus {
+            running: true,
+            qr_ui_url: Some("http://127.0.0.1:51821".to_string()),
+        };
+    }
+
+    let iface_up = Path::new("/sys/class/net/wg0").exists();
+    WireGuardStatus {
+        running: iface_up,
+        qr_ui_url: None,
+    }
+}
+
+async fn inspect_cloudflared() -> CloudflaredStatus {
+    let container_running = run_cmd(
+        "docker",
+        &[
+            "ps",
+            "--filter",
+            "name=^/homebody-cloudflared$",
+            "--filter",
+            "status=running",
+            "--format",
+            "{{.Names}}",
+        ],
+    )
+    .await
+    .is_some_and(|(ok, out)| ok && !out.is_empty());
+
+    if container_running {
+        return CloudflaredStatus { running: true };
+    }
+
+    let svc_active = run_cmd("systemctl", &["is-active", "cloudflared"])
+        .await
+        .is_some_and(|(ok, out)| ok && out == "active");
+
+    CloudflaredStatus {
+        running: svc_active,
     }
 }
 
@@ -688,13 +779,13 @@ WantedBy=multi-user.target
 
 /// Generates a safe, beginner-friendly UFW + DOCKER-USER firewall lockdown
 /// script that denies all inbound WAN traffic and allows only loopback and
-/// Tailscale (`tailscale0`) traffic.
+/// private VPN interfaces (`wg0`, `tailscale0`).
 pub fn render_firewall_script(port: &str) -> String {
     format!(
         r#"#!/usr/bin/env bash
 # Homebody Zero-Exposure Home Server Firewall Lockdown
 # - Blocks all unsolicited inbound traffic from the internet / WAN
-# - Allows private encrypted access over Tailscale (tailscale0)
+# - Allows private encrypted VPN interfaces (WireGuard wg0 & Tailscale tailscale0)
 # - Protects Docker's DOCKER-USER chain so containers never bypass UFW
 set -euo pipefail
 
@@ -712,11 +803,14 @@ echo "[homebody] Setting UFW defaults: deny incoming, allow outgoing..."
 ufw default deny incoming
 ufw default allow outgoing
 
-# Allow all traffic strictly over the encrypted Tailscale mesh interface
+# Allow traffic strictly over private encrypted VPN interfaces (zero public TCP ports)
+ufw allow in on wg0 comment 'Homebody private WireGuard VPN'
 ufw allow in on tailscale0 comment 'Homebody private Tailscale mesh'
 
-# Allow Tailscale UDP direct WireGuard traversal (optional NAT punch-through)
-ufw allow 41641/udp comment 'Tailscale WireGuard direct'
+# Allow WireGuard stealth UDP port only if WireGuard is active
+if docker ps --filter 'name=^/homebody-wireguard$' --format '{{{{.Names}}}}' 2>/dev/null | grep -q homebody-wireguard || [[ -d /sys/class/net/wg0 ]]; then
+  ufw allow 51820/udp comment 'Homebody WireGuard VPN UDP'
+fi
 
 # Prevent accidental lockout if you are currently connected over local LAN SSH
 if [[ -n "${{SSH_CONNECTION:-}}" ]]; then
@@ -741,6 +835,7 @@ if [[ -f "${{AFTER_RULES}}" ]] && ! grep -q "HOMEBODY_FIREWALL_LOCKDOWN" "${{AFT
 :DOCKER-USER - [0:0]
 -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -A DOCKER-USER -i lo -j RETURN
+-A DOCKER-USER -i wg0 -j RETURN
 -A DOCKER-USER -i tailscale0 -j RETURN
 -A DOCKER-USER -i docker0 -j RETURN
 -A DOCKER-USER -i br-+ -j RETURN
@@ -760,9 +855,8 @@ ufw --force enable
 ufw reload
 
 echo ""
-echo "[homebody] Firewall locked down! Zero public internet ports are open."
-echo "[homebody] Expose Homebody privately to your phone & laptop with:"
-echo "           tailscale serve --bg http://127.0.0.1:{port}"
+echo "[homebody] Firewall locked down! Zero public TCP ports are open."
+echo "[homebody] Pair your phone via WireGuard QR, Cloudflare Tunnel ($0), or Tailscale on /node."
 "#
     )
 }
@@ -790,14 +884,60 @@ fn is_safe_username(u: &str) -> bool {
 /// Runs one of Homebody's fixed, allow-listed host remediation actions.
 ///
 /// Never interpolates untrusted strings into shell commands and never logs or
-/// persists `sudo_password`.
-pub async fn execute_action(action: NodeAction, sudo_password: Option<&str>) -> ActionOutcome {
+/// persists `sudo_password` or `tunnel_token`.
+pub async fn execute_action(action: NodeAction, input: ActionInput<'_>) -> ActionOutcome {
     let port_num: u16 = match configured_port().parse() {
         Ok(p) if p > 0 => p,
         _ => return ActionOutcome::Failed("Invalid PORT configuration.".to_string()),
     };
     let port = port_num.to_string();
     let user = current_os_user().await;
+    let sudo_password = input.sudo_password;
+
+    // WireGuard container launch (runs directly via Docker when user already has socket access)
+    if action == NodeAction::StartWireGuard {
+        let wg_host = input
+            .wg_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("homebody.local");
+        if wg_host.len() > 253
+            || !wg_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+        {
+            return ActionOutcome::Failed(
+                "WireGuard hostname must be a valid domain or IP address.".to_string(),
+            );
+        }
+        if sudo_password.is_none()
+            && let Some(out) = try_docker_start_wireguard(wg_host).await
+        {
+            return out;
+        }
+    }
+
+    // Cloudflare Tunnel container launch (runs directly via Docker when user already has socket access)
+    if action == NodeAction::StartCloudflareTunnel {
+        let token = match input.tunnel_token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) if t.len() <= 2048 && !t.chars().any(|c| c.is_whitespace()) => t,
+            Some(_) => {
+                return ActionOutcome::Failed(
+                    "Invalid Cloudflare Tunnel token format.".to_string(),
+                );
+            }
+            None => {
+                return ActionOutcome::Failed(
+                    "Paste your free Cloudflare Tunnel token to connect.".to_string(),
+                );
+            }
+        };
+        if sudo_password.is_none()
+            && let Some(out) = try_docker_start_cloudflared(token).await
+        {
+            return out;
+        }
+    }
 
     // Tailscale serve can often succeed without root if the user is a Tailscale operator.
     if action == NodeAction::EnableTailscaleServe && sudo_password.is_none() {
@@ -833,21 +973,14 @@ if [ -S /var/run/docker.sock ]; then
   fi
 fi
 
-# 2. Tailscale private mesh
-if ! command -v tailscale >/dev/null 2>&1; then
-  curl -fsSL https://tailscale.com/install.sh | sh
-fi
-systemctl enable --now tailscaled || true
-tailscale set --operator="$1" || true
-
-# 3. Auto-start on boot (systemd)
+# 2. Auto-start on boot (systemd)
 if [ ! -f /etc/systemd/system/homebody.service ]; then
   printf '%s' "$2" > /etc/systemd/system/homebody.service
 fi
 systemctl daemon-reload
 systemctl enable docker.service homebody.service
 
-# 4. Firewall lockdown (UFW + DOCKER-USER)
+# 3. Firewall lockdown (UFW + DOCKER-USER)
 if command -v ufw >/dev/null 2>&1; then
   bash -c "$3"
 fi
@@ -857,6 +990,65 @@ fi
                     user,
                     unit,
                     fw_script,
+                ],
+            )
+        }
+        NodeAction::StartWireGuard => {
+            let wg_host = input
+                .wg_host
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("homebody.local")
+                .to_string();
+            (
+                "bash",
+                vec![
+                    "-c".to_string(),
+                    r#"set -euo pipefail
+docker rm -f homebody-wireguard >/dev/null 2>&1 || true
+docker run -d \
+  --name homebody-wireguard \
+  --restart unless-stopped \
+  -e "WG_HOST=$1" \
+  -e "WG_PORT=51820" \
+  -e "WG_DEFAULT_DNS=1.1.1.1" \
+  -v homebody-wireguard-data:/etc/wireguard \
+  -p 51820:51820/udp \
+  -p 127.0.0.1:51821:51821/tcp \
+  --cap-add NET_ADMIN \
+  --cap-add SYS_MODULE \
+  --sysctl net.ipv4.ip_forward=1 \
+  --sysctl net.ipv4.conf.all.src_valid_mark=1 \
+  ghcr.io/wg-easy/wg-easy:14
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+  ufw allow 51820/udp comment 'Homebody WireGuard VPN UDP' >/dev/null 2>&1 || true
+fi
+"#
+                    .to_string(),
+                    "--".to_string(),
+                    wg_host,
+                ],
+            )
+        }
+        NodeAction::StartCloudflareTunnel => {
+            let token = input.tunnel_token.unwrap_or_default().trim().to_string();
+            (
+                "bash",
+                vec![
+                    "-c".to_string(),
+                    r#"set -euo pipefail
+docker rm -f homebody-cloudflared >/dev/null 2>&1 || true
+docker run -d \
+  --name homebody-cloudflared \
+  --restart unless-stopped \
+  --security-opt no-new-privileges:true \
+  --network host \
+  -e "TUNNEL_TOKEN=$1" \
+  cloudflare/cloudflared:latest tunnel --no-autoupdate run
+"#
+                    .to_string(),
+                    "--".to_string(),
+                    token,
                 ],
             )
         }
@@ -976,6 +1168,123 @@ fn extract_tailscale_login_url(text: &str) -> Option<String> {
         })
 }
 
+async fn try_docker_start_wireguard(wg_host: &str) -> Option<ActionOutcome> {
+    let _ = Command::new("docker")
+        .args(["rm", "-f", "homebody-wireguard"])
+        .output()
+        .await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--name",
+                "homebody-wireguard",
+                "--restart",
+                "unless-stopped",
+                "-e",
+                &format!("WG_HOST={wg_host}"),
+                "-e",
+                "WG_PORT=51820",
+                "-e",
+                "WG_DEFAULT_DNS=1.1.1.1",
+                "-v",
+                "homebody-wireguard-data:/etc/wireguard",
+                "-p",
+                "51820:51820/udp",
+                "-p",
+                "127.0.0.1:51821:51821/tcp",
+                "--cap-add",
+                "NET_ADMIN",
+                "--cap-add",
+                "SYS_MODULE",
+                "--sysctl",
+                "net.ipv4.ip_forward=1",
+                "--sysctl",
+                "net.ipv4.conf.all.src_valid_mark=1",
+                "ghcr.io/wg-easy/wg-easy:14",
+            ])
+            .output(),
+    )
+    .await;
+
+    match output {
+        Ok(Ok(out)) if out.status.success() => Some(ActionOutcome::Succeeded(
+            "WireGuard VPN launched! Open http://127.0.0.1:51821 to scan your phone QR code."
+                .to_string(),
+        )),
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            if stderr.contains("permission denied") {
+                None
+            } else {
+                Some(ActionOutcome::Failed(
+                    String::from_utf8_lossy(&out.stderr)
+                        .lines()
+                        .next()
+                        .unwrap_or("Failed to launch WireGuard container.")
+                        .to_string(),
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn try_docker_start_cloudflared(token: &str) -> Option<ActionOutcome> {
+    let _ = Command::new("docker")
+        .args(["rm", "-f", "homebody-cloudflared"])
+        .output()
+        .await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--name",
+                "homebody-cloudflared",
+                "--restart",
+                "unless-stopped",
+                "--security-opt",
+                "no-new-privileges:true",
+                "--network",
+                "host",
+                "-e",
+                &format!("TUNNEL_TOKEN={token}"),
+                "cloudflare/cloudflared:latest",
+                "tunnel",
+                "--no-autoupdate",
+                "run",
+            ])
+            .output(),
+    )
+    .await;
+
+    match output {
+        Ok(Ok(out)) if out.status.success() => Some(ActionOutcome::Succeeded(
+            "Cloudflare Tunnel connected! Point your tunnel's public hostname to http://127.0.0.1."
+                .to_string(),
+        )),
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            if stderr.contains("permission denied") {
+                None
+            } else {
+                Some(ActionOutcome::Failed(
+                    String::from_utf8_lossy(&out.stderr)
+                        .lines()
+                        .next()
+                        .unwrap_or("Failed to launch Cloudflare Tunnel container.")
+                        .to_string(),
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
 async fn run_elevated(
     program: &str,
     args: &[String],
@@ -1081,17 +1390,25 @@ mod tests {
     }
 
     #[test]
-    fn generated_firewall_script_guards_docker_user_and_tailscale() {
+    fn generated_firewall_script_guards_docker_user_and_vpns() {
         let script = render_firewall_script("9090");
         assert!(script.contains("ufw default deny incoming"));
+        assert!(script.contains("ufw allow in on wg0"));
         assert!(script.contains("ufw allow in on tailscale0"));
         assert!(script.contains("DOCKER-USER"));
-        assert!(script.contains("tailscale serve --bg http://127.0.0.1:9090"));
     }
 
     #[test]
     fn node_action_allowlist_and_username_validation() {
         assert_eq!(NodeAction::parse("fix-docker"), Some(NodeAction::FixDocker));
+        assert_eq!(
+            NodeAction::parse("start-wireguard"),
+            Some(NodeAction::StartWireGuard)
+        );
+        assert_eq!(
+            NodeAction::parse("start-cloudflare-tunnel"),
+            Some(NodeAction::StartCloudflareTunnel)
+        );
         assert_eq!(
             NodeAction::parse("install-tailscale"),
             Some(NodeAction::InstallTailscale)

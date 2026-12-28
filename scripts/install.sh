@@ -97,25 +97,11 @@ if [[ -x "${HOMEBODY_BIN}" ]]; then
   systemctl restart homebody.service
 fi
 
-echo "==> [5/6] Setting up Tailscale private HTTPS (zero open router ports)..."
-if ! command -v tailscale >/dev/null 2>&1; then
-  echo "    Installing Tailscale..."
-  curl -fsSL https://tailscale.com/install.sh | sh
-fi
-systemctl enable --now tailscaled || true
-
-if tailscale status >/dev/null 2>&1; then
-  tailscale serve --bg "http://127.0.0.1:${HOMEBODY_PORT}" || true
-else
-  echo "    Run 'sudo tailscale up' then 'tailscale serve --bg http://127.0.0.1:${HOMEBODY_PORT}'"
-  echo "    to get your private HTTPS URL for web & mobile PWA push notifications."
-fi
-
-echo "==> [6/6] Locking down host firewall (UFW + DOCKER-USER guard)..."
+echo "==> [5/6] Locking down host firewall (UFW + DOCKER-USER guard)..."
 if [[ -f "${SCRIPT_DIR}/lockdown-firewall.sh" ]] && command -v ufw >/dev/null 2>&1; then
   PORT="${HOMEBODY_PORT}" bash "${SCRIPT_DIR}/lockdown-firewall.sh"
 else
-  echo "    UFW not installed yet — install 'ufw' and run: sudo bash scripts/lockdown-firewall.sh"
+  echo "    UFW not installed yet — install 'ufw' and click Lock Down Firewall on /node."
 fi
 
 echo ""
@@ -123,5 +109,6 @@ echo "================================================================="
 echo " Homebody is configured with zero-exposure home-server defaults!"
 echo " - Bound strictly to: http://127.0.0.1:${HOMEBODY_PORT}"
 echo " - Boot auto-start:   systemctl status homebody"
-echo " - Mobile & Web URL:  run 'tailscale serve status' for your https://*.ts.net URL"
+echo " - Remote mobile/web: open http://127.0.0.1:${HOMEBODY_PORT}/node"
+echo "                      and pick WireGuard QR ($0), Cloudflare Tunnel ($0), or Tailscale."
 echo "================================================================="

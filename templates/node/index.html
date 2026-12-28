@@ -8,7 +8,7 @@
     <div>
       <h1 class="page-title">Home Node &amp; Security</h1>
       <p class="page-subtitle">
-        Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER lockdown, systemd boot recovery, and private Tailscale HTTPS for mobile PWA.
+        Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER lockdown, systemd boot recovery, and $0 pluggable private remote access.
       </p>
     </div>
     {% match shared.user %}
@@ -47,7 +47,7 @@
               <span class="{{ p.overall_status.badge_class() }}">{{ p.passed_count() }}/{{ p.total_count() }} secured</span>
             </div>
             <p class="mt-1 font-mono text-xs text-zinc-400">
-              bind={{ p.bind_host }}:{{ p.port }} &middot; public_wan_ports=0 &middot; containers=no-new-privileges
+              bind={{ p.bind_host }}:{{ p.port }} &middot; public_tcp_ports=0 &middot; containers=no-new-privileges
             </p>
           </div>
         </div>
@@ -75,15 +75,26 @@
           {% if let Some(slug) = check.action_slug %}
             <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
               {% if is_admin %}
-                <button
-                  type="button"
-                  hx-post="/node/actions/{{ slug }}"
-                  hx-swap="none"
-                  hx-disabled-elt="this"
-                  class="btn-mint px-3 py-1.5 text-xs"
-                >
-                  {% if let Some(lbl) = check.action_label %}{{ lbl }}{% else %}Fix Now{% endif %}
-                </button>
+                {% if *slug == "start-wireguard" %}
+                  <button
+                    type="button"
+                    hx-get="/node/actions/start-wireguard/modal"
+                    hx-target="#modal"
+                    class="btn-mint px-3 py-1.5 text-xs"
+                  >
+                    {% if let Some(lbl) = check.action_label %}{{ lbl }}{% else %}Configure{% endif %}
+                  </button>
+                {% else %}
+                  <button
+                    type="button"
+                    hx-post="/node/actions/{{ slug }}"
+                    hx-swap="none"
+                    hx-disabled-elt="this"
+                    class="btn-mint px-3 py-1.5 text-xs"
+                  >
+                    {% if let Some(lbl) = check.action_label %}{{ lbl }}{% else %}Fix Now{% endif %}
+                  </button>
+                {% endif %}
               {% else %}
                 <span class="font-mono text-[11px] text-zinc-500">Admin role required for one-click fix</span>
               {% endif %}
@@ -101,87 +112,181 @@
       {% endfor %}
     </section>
 
-    {# Private Mobile & Web Access (Tailscale HTTPS + PWA) #}
-    <section class="grid gap-4 lg:grid-cols-2">
-      <div class="card">
-        <div class="card-header">
-          <div class="flex items-center gap-2.5">
-            {% call logos::plugin_logo("tailscale", "networking", "h-5 w-5") %}{% endcall %}
-            <h2 class="card-title">Private Mobile &amp; Web Access (Tailscale)</h2>
-          </div>
-          {% if p.tailscale.serve_active %}
-            <span class="badge-success">https active</span>
-          {% else if p.tailscale.running %}
-            <span class="badge-warning">ready to serve</span>
-          {% else %}
-            <span class="badge-neutral">not connected</span>
-          {% endif %}
+    {# Pluggable Private Remote Access ($0 choices — zero vendor lock-in) #}
+    <section class="space-y-3">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <div>
+          <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Pluggable Private Remote Access</div>
+          <h2 class="mt-0.5 text-base font-semibold text-zinc-100">Reach your home server from web &amp; mobile ($0)</h2>
         </div>
-        <div class="card-body space-y-3 text-xs text-zinc-400">
-          <p class="leading-relaxed">
-            Never open ports on your home router. Tailscale gives your home server a private WireGuard HTTPS domain reachable only by your own laptop and phone.
-          </p>
-          {% if let Some(url) = p.tailscale.https_url %}
-            <div class="terminal-box space-y-1 px-3.5 py-2.5 text-[11px]">
-              <div><span class="text-zinc-500">tailnet_url:</span> <span class="text-emerald-400">{{ url }}</span></div>
-              {% if let Some(ip) = p.tailscale.tailnet_ip %}
-                <div><span class="text-zinc-500">tailnet_ip:</span> <span class="text-zinc-200">{{ ip }}</span></div>
+        <span class="font-mono text-[11px] text-zinc-500">pick any one &middot; zero vendor lock-in</span>
+      </div>
+
+      <div class="grid gap-4 md:grid-cols-3">
+        {# Option 1: WireGuard VPN ($0 100% self-hosted) #}
+        <article class="card flex flex-col justify-between p-5">
+          <div class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                {% call logos::plugin_logo("wireguard", "networking", "h-6 w-6") %}{% endcall %}
+              </div>
+              {% if p.wireguard.running %}
+                <span class="badge-success">active</span>
+              {% else %}
+                <span class="badge-success">$0 self-hosted</span>
+              {% endif %}
+            </div>
+
+            <div>
+              <h3 class="text-sm font-semibold text-zinc-100">WireGuard VPN (QR)</h3>
+              <div class="mt-0.5 font-mono text-[11px] text-zinc-500">zero third parties &middot; 1 stealth UDP port</div>
+            </div>
+
+            <p class="text-xs leading-relaxed text-zinc-400">
+              100% self-hosted kernel VPN with a loopback-only QR code page so you can pair your phone in seconds using the free WireGuard app.
+            </p>
+
+            {% if let Some(url) = p.wireguard.qr_ui_url %}
+              <div class="terminal-box px-3 py-2 text-[11px] text-emerald-300">
+                QR UI: <a href="{{ url }}" target="_blank" rel="noopener noreferrer" class="underline">{{ url }}</a>
+              </div>
+            {% endif %}
+          </div>
+
+          {% if is_admin %}
+            <div class="mt-4 border-t border-zinc-800/80 pt-3">
+              <button
+                type="button"
+                hx-get="/node/actions/start-wireguard/modal"
+                hx-target="#modal"
+                class="btn-primary w-full"
+              >
+                {% if p.wireguard.running %}Reconfigure WireGuard{% else %}Launch WireGuard + QR{% endif %}
+              </button>
+            </div>
+          {% endif %}
+        </article>
+
+        {# Option 2: Cloudflare Tunnel ($0 zero open ports, best for mobile PWA Push) #}
+        <article class="card flex flex-col justify-between p-5">
+          <div class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                {% call logos::plugin_logo("cloudflare-tunnel", "networking", "h-6 w-6") %}{% endcall %}
+              </div>
+              {% if p.cloudflared.running %}
+                <span class="badge-success">active</span>
+              {% else %}
+                <span class="badge-success">$0 · pwa https</span>
+              {% endif %}
+            </div>
+
+            <div>
+              <h3 class="text-sm font-semibold text-zinc-100">Cloudflare Tunnel</h3>
+              <div class="mt-0.5 font-mono text-[11px] text-zinc-500">0 open ports &middot; works behind CGNAT</div>
+            </div>
+
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Free outbound tunnel with automatic trusted HTTPS—ideal for iOS &amp; Android PWA push alerts without installing a VPN app or opening router ports.
+            </p>
+          </div>
+
+          {% if is_admin %}
+            <div class="mt-4 border-t border-zinc-800/80 pt-3">
+              <button
+                type="button"
+                hx-get="/node/actions/start-cloudflare-tunnel/modal"
+                hx-target="#modal"
+                class="btn-primary w-full"
+              >
+                {% if p.cloudflared.running %}Reconnect Tunnel{% else %}Connect Cloudflare Tunnel{% endif %}
+              </button>
+            </div>
+          {% endif %}
+        </article>
+
+        {# Option 3: Tailscale ($0 personal, optional) #}
+        <article class="card flex flex-col justify-between p-5">
+          <div class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                {% call logos::plugin_logo("tailscale", "networking", "h-6 w-6") %}{% endcall %}
+              </div>
+              {% if p.tailscale.serve_active %}
+                <span class="badge-success">https active</span>
+              {% else if p.tailscale.running %}
+                <span class="badge-warning">ready</span>
+              {% else %}
+                <span class="badge-neutral">$0 personal</span>
+              {% endif %}
+            </div>
+
+            <div>
+              <h3 class="text-sm font-semibold text-zinc-100">Tailscale Mesh</h3>
+              <div class="mt-0.5 font-mono text-[11px] text-zinc-500">0 open ports &middot; private MagicDNS</div>
+            </div>
+
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Optional private WireGuard mesh (free personal tier up to 100 devices) with automatic MagicDNS HTTPS across your devices.
+            </p>
+
+            {% if let Some(url) = p.tailscale.https_url %}
+              <div class="terminal-box truncate px-3 py-2 text-[11px] text-emerald-300">
+                {{ url }}
+              </div>
+            {% endif %}
+          </div>
+
+          {% if is_admin %}
+            <div class="mt-4 border-t border-zinc-800/80 pt-3">
+              {% if !p.tailscale.installed %}
+                <button type="button" hx-post="/node/actions/install-tailscale" hx-swap="none" hx-disabled-elt="this" class="btn-secondary w-full">
+                  Install Tailscale
+                </button>
+              {% else if !p.tailscale.running %}
+                <button type="button" hx-post="/node/actions/connect-tailscale" hx-swap="none" hx-disabled-elt="this" class="btn-secondary w-full">
+                  Sign in to Tailscale
+                </button>
+              {% else if !p.tailscale.serve_active %}
+                <button type="button" hx-post="/node/actions/tailscale-serve" hx-swap="none" hx-disabled-elt="this" class="btn-secondary w-full">
+                  Enable Private HTTPS
+                </button>
+              {% else %}
+                <button type="button" class="btn-ghost w-full" disabled>Connected</button>
               {% endif %}
             </div>
           {% endif %}
-          <div class="space-y-2">
-            {% if is_admin %}
-              <div class="flex flex-wrap items-center gap-2 pt-1">
-                {% if !p.tailscale.installed %}
-                  <button type="button" hx-post="/node/actions/install-tailscale" hx-swap="none" hx-disabled-elt="this" class="btn-primary">
-                    Install Tailscale
-                  </button>
-                {% else if !p.tailscale.running %}
-                  <button type="button" hx-post="/node/actions/connect-tailscale" hx-swap="none" hx-disabled-elt="this" class="btn-primary">
-                    Sign in to Tailscale
-                  </button>
-                {% else if !p.tailscale.serve_active %}
-                  <button type="button" hx-post="/node/actions/tailscale-serve" hx-swap="none" hx-disabled-elt="this" class="btn-primary">
-                    Enable Private HTTPS
-                  </button>
-                {% endif %}
-              </div>
-            {% endif %}
-            <div class="font-mono text-[11px] text-zinc-300">Then open your <code class="text-zinc-200">https://*.ts.net</code> URL on your phone &rarr; <strong>Add to Home Screen</strong> &rarr; enable Push Alerts in Settings.</div>
-          </div>
-        </div>
+        </article>
       </div>
+    </section>
 
-      <div class="card">
-        <div class="card-header">
-          <h2 class="card-title">One-Click Boot &amp; Firewall Setup</h2>
-          <span class="badge-neutral">linux / systemd</span>
-        </div>
-        <div class="card-body space-y-4 text-xs text-zinc-400">
+    {# One-Click Host Boot & Firewall Card #}
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">One-Click Boot &amp; Firewall Lockdown</h2>
+        <span class="badge-neutral">linux / systemd</span>
+      </div>
+      <div class="card-body flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+        <div class="space-y-1 text-xs text-zinc-400">
           <p class="leading-relaxed">
-            Configure Docker, Tailscale, systemd boot recovery, and UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall lockdown with a single click—no terminal required.
+            Configure Docker, systemd boot recovery, and UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall isolation with one click—no terminal required.
           </p>
-          {% if is_admin %}
-            <div class="flex flex-wrap items-center gap-2">
-              <button type="button" hx-post="/node/actions/full-setup" hx-swap="none" hx-disabled-elt="this" class="btn-primary">
-                Run Full One-Click Setup
-              </button>
-              <button type="button" hx-post="/node/actions/enable-boot" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
-                Enable Auto-Start
-              </button>
-              <button type="button" hx-post="/node/actions/lockdown-firewall" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
-                Lock Down Firewall
-              </button>
-            </div>
-          {% else %}
-            <p class="font-mono text-[11px] text-zinc-500">Sign in as an Admin to run one-click host setup actions.</p>
-          {% endif %}
-          <div class="flex flex-wrap items-center gap-3 border-t border-zinc-800/80 pt-3 font-mono text-[11px] text-zinc-500">
+          <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-zinc-500">
             <span>Export configs:</span>
             <a href="/node/download/homebody.service" class="btn-link">homebody.service</a>
             <a href="/node/download/lockdown-firewall.sh" class="btn-link">lockdown-firewall.sh</a>
           </div>
         </div>
+        {% if is_admin %}
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <button type="button" hx-post="/node/actions/enable-boot" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
+              Enable Auto-Start
+            </button>
+            <button type="button" hx-post="/node/actions/lockdown-firewall" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
+              Lock Down Firewall
+            </button>
+          </div>
+        {% endif %}
       </div>
     </section>
   {% else %}
@@ -194,18 +299,18 @@
         </div>
         <h2 class="text-sm font-semibold text-zinc-100">Zero Internet Exposure</h2>
         <p class="text-xs leading-relaxed text-zinc-400">
-          Homebody binds strictly to loopback by default, runs containers with <code class="text-zinc-200">no-new-privileges</code>, and ships a one-command UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall lockdown script.
+          Homebody binds strictly to loopback by default, runs containers with <code class="text-zinc-200">no-new-privileges</code>, and locks down UFW + <code class="text-zinc-200">DOCKER-USER</code> in one click.
         </p>
       </article>
 
       <article class="card space-y-3 p-5">
         <div class="flex items-center justify-between gap-2">
-          <span class="badge-success">zero open ports</span>
-          {% call logos::plugin_logo("tailscale", "networking", "h-5 w-5") %}{% endcall %}
+          <span class="badge-success">$0 pluggable</span>
+          {% call logos::plugin_logo("wireguard", "networking", "h-5 w-5") %}{% endcall %}
         </div>
         <h2 class="text-sm font-semibold text-zinc-100">Private Web &amp; Mobile Access</h2>
         <p class="text-xs leading-relaxed text-zinc-400">
-          Pair with Tailscale Serve in one command to access your home server from your browser or phone PWA over encrypted MagicDNS HTTPS—without touching your home router.
+          Choose 100% self-hosted WireGuard QR, $0 zero-port Cloudflare Tunnel (instant mobile PWA HTTPS), or Tailscale Personal—zero vendor lock-in.
         </p>
       </article>
 
@@ -226,9 +331,9 @@
         <div class="flex items-center gap-4">
           {% call mascot::server_buddy("h-10 w-10") %}{% endcall %}
           <div>
-            <h2 class="text-sm font-semibold text-zinc-100">Inspect this host's live security posture</h2>
+            <h2 class="text-sm font-semibold text-zinc-100">Inspect &amp; configure this host in one click</h2>
             <p class="mt-0.5 text-xs text-zinc-400">
-              Sign in to verify bind isolation, UFW/DOCKER-USER rules, Tailscale HTTPS status, and download ready-to-run systemd &amp; firewall scripts.
+              Sign in to verify bind isolation, lock down your firewall, enable boot auto-start, and pair your phone via WireGuard QR, Cloudflare Tunnel, or Tailscale.
             </p>
           </div>
         </div>

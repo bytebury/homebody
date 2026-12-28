@@ -37,11 +37,11 @@
               Send test push
             </button>
           {% endif %}
-          <a href="/node" class="btn-ghost">Tailscale HTTPS guide &rarr;</a>
+          <a href="/node" class="btn-ghost">Remote HTTPS setup &rarr;</a>
         </div>
 
         <div class="terminal-box px-3.5 py-2.5 text-[11px] leading-relaxed text-zinc-400">
-          <span class="text-emerald-400">mobile tip:</span> Open your private Tailscale HTTPS URL on iOS or Android, tap <strong>Add to Home Screen</strong>, then launch Homebody from your home screen and enable alerts above.
+          <span class="text-emerald-400">mobile tip:</span> Open Homebody over your private HTTPS URL (Cloudflare Tunnel, WireGuard, or Tailscale) on iOS or Android, tap <strong>Add to Home Screen</strong>, then launch it from your home screen and enable alerts above.
         </div>
 
         {% if !push_subscriptions.is_empty() %}
