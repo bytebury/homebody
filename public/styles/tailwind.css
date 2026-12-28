@@ -307,6 +307,48 @@
         50%, 100% { fill: #fde047; }
     }
 
+    /* Animated Telemetry pixel oscilloscope ECG sweep */
+    .telemetry-wave-1 {
+        animation: telemetry-wave-1 1.6s steps(1, end) infinite;
+    }
+    .telemetry-wave-2 {
+        animation: telemetry-wave-2 1.6s steps(1, end) infinite;
+    }
+    .telemetry-wave-3 {
+        animation: telemetry-wave-3 1.6s steps(1, end) infinite;
+    }
+    .telemetry-wave-4 {
+        animation: telemetry-wave-4 1.6s steps(1, end) infinite;
+    }
+    .telemetry-led {
+        animation: telemetry-led 1.6s steps(1, end) infinite;
+    }
+    @keyframes telemetry-wave-1 {
+        0%, 15%   { opacity: 1; }
+        30%, 85%  { opacity: 0.45; }
+        100%      { opacity: 1; }
+    }
+    @keyframes telemetry-wave-2 {
+        0%, 12%   { opacity: 0.35; transform: translateY(0); }
+        20%, 45%  { opacity: 1; transform: translateY(-0.5px); }
+        55%, 100% { opacity: 0.35; transform: translateY(0); }
+    }
+    @keyframes telemetry-wave-3 {
+        0%, 30%   { opacity: 0.35; }
+        40%, 65%  { opacity: 1; }
+        75%, 100% { opacity: 0.35; }
+    }
+    @keyframes telemetry-wave-4 {
+        0%, 50%   { opacity: 0.35; }
+        60%, 85%  { opacity: 1; }
+        95%, 100% { opacity: 0.35; }
+    }
+    @keyframes telemetry-led {
+        0%, 19%   { opacity: 0.3; fill: #f59e0b; }
+        20%, 55%  { opacity: 1; fill: #fde047; }
+        56%, 100% { opacity: 0.3; fill: #f59e0b; }
+    }
+
     /* Excited jump + happy smile on hover */
     a:hover .buddy-body,
     .buddy-stage:hover .buddy-body {
