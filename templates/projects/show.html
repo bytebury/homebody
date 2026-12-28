@@ -124,15 +124,16 @@
                     <span>{{ linked_slugs.join(", ") }}</span>
                   </div>
                 {% endif %}
-                {% if !svc.public_domain.is_empty() && svc.status.as_str() == "running" %}
+                {% let card_url = svc.primary_url() %}
+                {% if !card_url.is_empty() && svc.status.as_str() == "running" %}
                   <div class="mt-1.5 border-t border-zinc-800/80 pt-1.5 text-[10px]">
                     <a
-                      href="{{ svc.public_domain }}"
+                      href="{{ card_url }}"
                       target="_blank"
                       rel="noopener noreferrer"
                       class="inline-flex items-center gap-1 text-emerald-400 hover:underline"
                     >
-                      <span>{{ svc.public_domain }}</span>
+                      <span class="truncate">{{ card_url }}</span>
                       <span aria-hidden="true">&nearr;</span>
                     </a>
                   </div>

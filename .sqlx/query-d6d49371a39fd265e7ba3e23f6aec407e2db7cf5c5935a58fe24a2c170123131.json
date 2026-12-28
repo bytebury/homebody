@@ -1,0 +1,122 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT api_token_encrypted, account_id, account_name, tunnel_id, tunnel_name,\n               default_zone_id, default_zone_name, zones_json, dashboard_url\n        FROM cloudflare_config\n        WHERE id = 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "api_token_encrypted",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_config",
+            "name": "api_token_encrypted"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "account_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_config",
+            "name": "account_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "account_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_config",
+            "name": "account_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "tunnel_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_config",
+            "name": "tunnel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "tunnel_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_config",
+            "name": "tunnel_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "default_zone_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_config",
+            "name": "default_zone_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "default_zone_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_config",
+            "name": "default_zone_name"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "zones_json",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_config",
+            "name": "zones_json"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "dashboard_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "cloudflare_config",
+            "name": "dashboard_url"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d6d49371a39fd265e7ba3e23f6aec407e2db7cf5c5935a58fe24a2c170123131"
+}

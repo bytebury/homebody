@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, project_id, environment_id, provider_id, plugin_id,\n                   name, slug as \"slug: Slug\",\n                   source_kind as \"source_kind: ServiceSourceKind\",\n                   image, git_repo, git_branch, start_command,\n                   internal_port, public_domain, replicas,\n                   status as \"status: ServiceStatus\",\n                   runtime_id, env_vars_encrypted, plugin_config_json,\n                   canvas_x, canvas_y, last_deployed_at, created_at, updated_at\n              FROM services\n             WHERE environment_id = $1\n             ORDER BY created_at ASC, id ASC\n            ",
+  "query": "\n            SELECT id, project_id, environment_id, provider_id, plugin_id,\n                   name, slug as \"slug: Slug\",\n                   source_kind as \"source_kind: ServiceSourceKind\",\n                   image, git_repo, git_branch, start_command,\n                   internal_port, public_domain, local_url, replicas,\n                   status as \"status: ServiceStatus\",\n                   runtime_id, env_vars_encrypted, plugin_config_json,\n                   canvas_x, canvas_y, last_deployed_at, created_at, updated_at\n              FROM services\n             WHERE environment_id = $1\n             ORDER BY created_at ASC, id ASC\n            ",
   "describe": {
     "columns": [
       {
@@ -159,6 +159,17 @@
       },
       {
         "ordinal": 14,
+        "name": "local_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "local_url"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
         "name": "replicas",
         "type_info": "Int4",
         "origin": {
@@ -169,7 +180,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "status: ServiceStatus",
         "type_info": "Text",
         "origin": {
@@ -180,7 +191,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "runtime_id",
         "type_info": "Text",
         "origin": {
@@ -191,7 +202,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "env_vars_encrypted",
         "type_info": "Text",
         "origin": {
@@ -202,7 +213,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "plugin_config_json",
         "type_info": "Text",
         "origin": {
@@ -213,7 +224,7 @@
         }
       },
       {
-        "ordinal": 19,
+        "ordinal": 20,
         "name": "canvas_x",
         "type_info": "Int4",
         "origin": {
@@ -224,7 +235,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 21,
         "name": "canvas_y",
         "type_info": "Int4",
         "origin": {
@@ -235,7 +246,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 22,
         "name": "last_deployed_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -246,7 +257,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 23,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -257,7 +268,7 @@
         }
       },
       {
-        "ordinal": 23,
+        "ordinal": 24,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -295,10 +306,11 @@
       false,
       false,
       false,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "1ddffb5b37ce9f068d0ca1b00c6ca25d2dfe4bffe97877cbc7de9132a9a5d0e7"
+  "hash": "430ce6c8c6cda064689fdb48f17751492b22db5187ad5ee35dc44eed9254d682"
 }

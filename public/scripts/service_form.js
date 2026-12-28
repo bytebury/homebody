@@ -231,9 +231,35 @@
     activate("local");
   }
 
+  function wireInspectTabs(root) {
+    if (!root || root.dataset.tabsWired === "true") return;
+    root.dataset.tabsWired = "true";
+
+    const tabs = Array.from(root.querySelectorAll("[data-inspect-tab]"));
+    const panels = Array.from(root.querySelectorAll("[data-inspect-panel]"));
+
+    function selectTab(name) {
+      for (const tab of tabs) {
+        const active = tab.getAttribute("data-inspect-tab") === name;
+        tab.className = active ? "modal-tab modal-tab-active" : "modal-tab";
+        tab.setAttribute("aria-selected", active ? "true" : "false");
+      }
+      for (const panel of panels) {
+        panel.hidden = panel.getAttribute("data-inspect-panel") !== name;
+      }
+    }
+
+    for (const tab of tabs) {
+      tab.addEventListener("click", function () {
+        selectTab(tab.getAttribute("data-inspect-tab") || "logs");
+      });
+    }
+  }
+
   function wireAll() {
     document.querySelectorAll("[data-new-service-form]").forEach(wireServiceForm);
     document.querySelectorAll("[data-source-editor]").forEach(wireFolderBrowserScope);
+    document.querySelectorAll("[data-inspect-tabs-root]").forEach(wireInspectTabs);
   }
 
   document.addEventListener("htmx:afterSwap", wireAll);

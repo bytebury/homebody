@@ -8,6 +8,8 @@ use crate::domain::value_objects::orchestrator::ServiceSourceKind;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
+use crate::infra::cloudflare::{self, CloudflareConfig};
+use crate::infra::log_format::{self, FormattedLogLine};
 use crate::infra::seo::PageMeta;
 use crate::infra::source_picker::{self, DirListing, GitHubLoginChallenge, GitHubReposState};
 use crate::prelude::*;
@@ -69,6 +71,18 @@ pub fn routes() -> Router<SharedState> {
         .route(
             "/projects/{id}/services/{service_id}/env/unlink",
             post(unlink_service_env),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/cloudflare/connect",
+            post(connect_service_cloudflare),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/domain",
+            post(publish_service_domain),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/domain/remove",
+            post(remove_service_domain),
         )
 }
 
@@ -450,16 +464,37 @@ async fn create_service(
     Ok(redirect!(&url, &headers))
 }
 
+struct FormattedDeployment {
+    deployment: Deployment,
+    log_lines: Vec<FormattedLogLine>,
+}
+
+fn format_deployments(deployments: Vec<Deployment>) -> Vec<FormattedDeployment> {
+    deployments
+        .into_iter()
+        .map(|deployment| {
+            let log_lines = log_format::format_log_lines(&deployment.logs);
+            FormattedDeployment {
+                deployment,
+                log_lines,
+            }
+        })
+        .collect()
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_inspect_service.html")]
 struct InspectServiceModal {
     project: Project,
     service: Service,
-    deployments: Vec<Deployment>,
-    runtime_logs: Option<String>,
+    deployments: Vec<FormattedDeployment>,
+    runtime_log_lines: Vec<FormattedLogLine>,
     env_text: String,
     active_links: Vec<ActiveEnvLink>,
     sibling_groups: Vec<SiblingVarGroup>,
+    active_tab: &'static str,
+    cloudflare: Option<CloudflareConfig>,
+    domain_error: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -467,8 +502,8 @@ struct InspectServiceModal {
 struct ServiceDeploymentsPartial {
     project: Project,
     service: Service,
-    deployments: Vec<Deployment>,
-    runtime_logs: Option<String>,
+    deployments: Vec<FormattedDeployment>,
+    runtime_log_lines: Vec<FormattedLogLine>,
 }
 
 async fn load_inspect_modal(
@@ -476,6 +511,8 @@ async fn load_inspect_modal(
     user: &crate::domain::user::User,
     project: Project,
     service_id: PrimaryKey,
+    active_tab: &'static str,
+    domain_error: Option<String>,
 ) -> Result<InspectServiceModal> {
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
@@ -484,10 +521,17 @@ async fn load_inspect_modal(
     let siblings = Service::list_for_environment(state.db.as_ref(), service.environment_id).await?;
     let active_links = service.active_links(&siblings);
     let sibling_groups = service.sibling_var_groups(&siblings);
-    let deployments = Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?;
-    let runtime_logs = state
+    let deployments =
+        format_deployments(Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?);
+    let runtime_log_lines = state
         .orchestrator
         .runtime_logs(user, service.id)
+        .await
+        .ok()
+        .flatten()
+        .map(|raw| log_format::format_log_lines(&raw))
+        .unwrap_or_default();
+    let cloudflare = cloudflare::load_config(state.db.as_ref())
         .await
         .ok()
         .flatten();
@@ -496,10 +540,13 @@ async fn load_inspect_modal(
         project,
         service,
         deployments,
-        runtime_logs,
+        runtime_log_lines,
         env_text,
         active_links,
         sibling_groups,
+        active_tab,
+        cloudflare,
+        domain_error,
     })
 }
 
@@ -510,7 +557,7 @@ async fn inspect_service_modal(
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     user.ensure_can_read(&project)?;
-    load_inspect_modal(&state, &user, project, service_id).await
+    load_inspect_modal(&state, &user, project, service_id, "logs", None).await
 }
 
 async fn service_deployments_partial(
@@ -524,18 +571,21 @@ async fn service_deployments_partial(
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
-    let deployments = Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?;
-    let runtime_logs = state
+    let deployments =
+        format_deployments(Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?);
+    let runtime_log_lines = state
         .orchestrator
         .runtime_logs(&user, service.id)
         .await
         .ok()
-        .flatten();
+        .flatten()
+        .map(|raw| log_format::format_log_lines(&raw))
+        .unwrap_or_default();
     let panel = ServiceDeploymentsPartial {
         project,
         service,
         deployments,
-        runtime_logs,
+        runtime_log_lines,
     };
     Ok(([("HX-Trigger", "canvasUpdated")], panel))
 }
@@ -560,7 +610,7 @@ async fn deploy_service(
     }
     state.orchestrator.deploy_service(&user, service.id).await?;
     if query.modal == Some(1) {
-        let modal = load_inspect_modal(&state, &user, project, service.id).await?;
+        let modal = load_inspect_modal(&state, &user, project, service.id, "logs", None).await?;
         return Ok((
             [
                 ("HX-Retarget", "#modal"),
@@ -634,7 +684,7 @@ async fn rename_service(
         .orchestrator
         .rename_service(&user, service.id, &form.name)
         .await?;
-    let modal = load_inspect_modal(&state, &user, project, service.id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),
@@ -696,7 +746,7 @@ async fn update_service_source(
             port,
         )
         .await?;
-    let modal = load_inspect_modal(&state, &user, project, service.id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
     Ok((
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
@@ -707,9 +757,10 @@ async fn update_service_env(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
-    headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<UpdateEnvForm>,
 ) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project_id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -718,7 +769,15 @@ async fn update_service_env(
         .orchestrator
         .update_service_env(&user, service.id, &form.env_vars)
         .await?;
-    Ok(refresh!(&headers))
+    let modal = load_inspect_modal(&state, &user, project, service.id, "variables", None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -779,7 +838,7 @@ async fn link_service_env(
             .await?;
     }
 
-    let modal = load_inspect_modal(&state, &user, project, service.id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "variables", None).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),
@@ -820,7 +879,7 @@ async fn unlink_service_env(
         .orchestrator
         .unlink_service_env(&user, service.id, &form.target_key)
         .await?;
-    let modal = load_inspect_modal(&state, &user, project, service.id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "variables", None).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),
@@ -844,4 +903,162 @@ async fn delete_service(
     let pid = state.orchestrator.delete_service(&user, service.id).await?;
     let url = format!("/projects/{pid}");
     Ok(redirect!(&url, &headers))
+}
+
+#[derive(Deserialize)]
+struct ConnectCloudflareForm {
+    api_token: String,
+}
+
+impl Validate for ConnectCloudflareForm {
+    fn validate(&self) -> Result<()> {
+        if self.api_token.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Cloudflare API token is required.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn connect_service_cloudflare(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<ConnectCloudflareForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to connect Cloudflare.".into(),
+        ));
+    }
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let err = match cloudflare::connect_with_api_token(state.db.as_ref(), &form.api_token).await {
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    let modal = load_inspect_modal(&state, &user, project, service_id, "networking", err).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct PublishDomainForm {
+    #[serde(default)]
+    subdomain: String,
+    zone_id: String,
+}
+
+impl Validate for PublishDomainForm {
+    fn validate(&self) -> Result<()> {
+        if self.zone_id.trim().is_empty() {
+            return Err(AppError::BadRequest("Select a Cloudflare domain.".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn publish_service_domain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<PublishDomainForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to publish Cloudflare domains.".into(),
+        ));
+    }
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    let err = match cloudflare::load_config(state.db.as_ref()).await? {
+        None => Some("Connect Cloudflare first to publish custom domains.".to_string()),
+        Some(cf) => {
+            let zone_name = cf
+                .zone_for_id(form.zone_id.trim())
+                .map(|z| z.name.clone())
+                .unwrap_or_default();
+            match cloudflare::build_hostname(&form.subdomain, &zone_name) {
+                Err(e) => Some(e.to_string()),
+                Ok(hostname) => {
+                    match cloudflare::publish_hostname(
+                        &cf,
+                        form.zone_id.trim(),
+                        &hostname,
+                        &service.local_url,
+                    )
+                    .await
+                    {
+                        Ok(https_url) => {
+                            Service::update_public_domain(
+                                state.db.as_ref(),
+                                service.id,
+                                &https_url,
+                            )
+                            .await?;
+                            None
+                        }
+                        Err(e) => Some(e.to_string()),
+                    }
+                }
+            }
+        }
+    };
+
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+async fn remove_service_domain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to remove Cloudflare domains.".into(),
+        ));
+    }
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    let mut err = None;
+    if let Some(hostname) = cloudflare::hostname_from_url(&service.public_domain)
+        && let Some(cf) = cloudflare::load_config(state.db.as_ref()).await?
+        && let Err(e) = cloudflare::remove_hostname(&cf, &hostname).await
+    {
+        err = Some(e.to_string());
+    }
+    if err.is_none() {
+        Service::update_public_domain(state.db.as_ref(), service.id, "").await?;
+    }
+
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
 }

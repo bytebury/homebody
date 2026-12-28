@@ -20,6 +20,7 @@ pub struct Service {
     pub start_command: String,
     pub internal_port: i32,
     pub public_domain: String,
+    pub local_url: String,
     pub replicas: i32,
     pub status: ServiceStatus,
     pub runtime_id: String,
@@ -47,6 +48,7 @@ struct ServiceRow {
     start_command: String,
     internal_port: i32,
     public_domain: String,
+    local_url: String,
     replicas: i32,
     status: ServiceStatus,
     runtime_id: String,
@@ -82,6 +84,7 @@ impl ServiceRow {
             start_command: self.start_command,
             internal_port: self.internal_port,
             public_domain: self.public_domain,
+            local_url: self.local_url,
             replicas: self.replicas,
             status: self.status,
             runtime_id: self.runtime_id,
@@ -118,6 +121,20 @@ pub struct CreateService {
 impl Service {
     pub fn internal_hostname(&self) -> String {
         format!("{}.homebody.internal", self.slug)
+    }
+
+    /// Best clickable URL for opening this service: custom HTTPS domain if
+    /// published, otherwise the local loopback preview URL (`http://127.0.0.1:<port>`).
+    pub fn primary_url(&self) -> &str {
+        if !self.public_domain.is_empty() {
+            &self.public_domain
+        } else {
+            &self.local_url
+        }
+    }
+
+    pub fn is_custom_domain(&self) -> bool {
+        self.public_domain.starts_with("https://")
     }
 
     /// Infers a known project/plugin logo slug (for `logos::plugin_logo`) from
@@ -209,7 +226,7 @@ impl Service {
                    name, slug as "slug: Slug",
                    source_kind as "source_kind: ServiceSourceKind",
                    image, git_repo, git_branch, start_command,
-                   internal_port, public_domain, replicas,
+                   internal_port, public_domain, local_url, replicas,
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, created_at, updated_at
@@ -237,7 +254,7 @@ impl Service {
                    name, slug as "slug: Slug",
                    source_kind as "source_kind: ServiceSourceKind",
                    image, git_repo, git_branch, start_command,
-                   internal_port, public_domain, replicas,
+                   internal_port, public_domain, local_url, replicas,
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, created_at, updated_at
@@ -287,7 +304,7 @@ impl Service {
                       name, slug as "slug: Slug",
                       source_kind as "source_kind: ServiceSourceKind",
                       image, git_repo, git_branch, start_command,
-                      internal_port, public_domain, replicas,
+                      internal_port, public_domain, local_url, replicas,
                       status as "status: ServiceStatus",
                       runtime_id, env_vars_encrypted, plugin_config_json,
                       canvas_x, canvas_y, last_deployed_at, created_at, updated_at
@@ -391,6 +408,20 @@ impl Service {
         sqlx::query!(
             "UPDATE services SET public_domain = $1 WHERE id = $2",
             public_domain,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_local_url<'e, E>(exec: E, id: PrimaryKey, local_url: &str) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            "UPDATE services SET local_url = $1 WHERE id = $2",
+            local_url,
             id
         )
         .execute(exec)
@@ -764,6 +795,7 @@ mod tests {
             start_command: String::new(),
             internal_port: 5432,
             public_domain: String::new(),
+            local_url: String::new(),
             replicas: 1,
             status: ServiceStatus::Stopped,
             runtime_id: String::new(),

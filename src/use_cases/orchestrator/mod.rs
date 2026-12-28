@@ -649,11 +649,21 @@ impl OrchestratorUseCases {
             )
             .await;
 
-            if let Some(ref url) = access_url
-                && (service.public_domain.is_empty()
-                    || service.public_domain.starts_with("http://127.0.0.1:"))
-            {
-                let _ = Service::update_public_domain(db.as_ref(), service.id, url).await;
+            if let Some(ref url) = access_url {
+                let _ = Service::update_local_url(db.as_ref(), service.id, url).await;
+                if service.public_domain.starts_with("https://")
+                    && let Ok(true) = crate::infra::cloudflare::sync_hostname_target(
+                        db.as_ref(),
+                        &service.public_domain,
+                        url,
+                    )
+                    .await
+                {
+                    full_logs.push_str(&format!(
+                        "[cloudflare] synced {} -> {url}\n",
+                        service.public_domain
+                    ));
+                }
             }
 
             let _ = Deployment::finish(

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE cloudflare_config SET dashboard_url = $1, updated_at = NOW() WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "98070664fc3ffda9389bd2f120d2c56334cf2570552a89090a43c9b151ad95d7"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM cloudflare_config WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "2d65fcc5ce2a92e5165d723bc820974bdb502a60aeb20c79c2b57897d8dfec7d"
+}

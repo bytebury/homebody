@@ -799,15 +799,90 @@
         backdrop-filter: blur(2px);
     }
     .modal.wrapper > .content {
-        @apply relative z-50 my-8 w-full max-w-xl p-6;
+        @apply relative z-50 my-6 w-full max-w-2xl p-5;
         background-color: var(--hb-surface);
         color: var(--hb-text);
         border: 1px solid var(--hb-border-hi);
         border-radius: 4px;
         box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
-        max-height: calc(100dvh - 4rem);
+        max-height: calc(100dvh - 3rem);
         overflow-y: auto;
         overscroll-behavior: contain;
+    }
+
+    /* Numbered, readable terminal log viewer */
+    .log-viewer {
+        background-color: var(--hb-terminal);
+        border: 1px solid var(--hb-border);
+        border-radius: 3px;
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        line-height: 1.55;
+        overflow: auto;
+    }
+    .log-row {
+        display: grid;
+        grid-template-columns: 2.5rem minmax(0, 1fr);
+        border-bottom: 1px solid rgba(34, 34, 43, 0.45);
+        border-left: 2px solid transparent;
+    }
+    .log-row:last-child {
+        border-bottom: none;
+    }
+    .log-row:hover {
+        background-color: rgba(255, 255, 255, 0.025);
+    }
+    .log-row-info {
+        border-left-color: rgba(52, 211, 153, 0.45);
+    }
+    .log-row-warn {
+        border-left-color: rgba(245, 158, 11, 0.7);
+        background-color: rgba(245, 158, 11, 0.05);
+        color: #fcd34d;
+    }
+    .log-row-error {
+        border-left-color: rgba(244, 63, 94, 0.8);
+        background-color: rgba(244, 63, 94, 0.07);
+        color: #fda4af;
+    }
+    .log-num {
+        padding: 3px 8px 3px 4px;
+        text-align: right;
+        color: #525262;
+        border-right: 1px solid rgba(34, 34, 43, 0.75);
+        user-select: none;
+        font-variant-numeric: tabular-nums;
+    }
+    .log-text {
+        padding: 3px 10px;
+        white-space: pre-wrap;
+        word-break: break-word;
+    }
+
+    /* Modal tab strip */
+    .modal-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.25rem;
+        border-bottom: 1px solid var(--hb-border);
+    }
+    .modal-tab {
+        padding: 0.45rem 0.75rem;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--hb-text-muted);
+        border-bottom: 2px solid transparent;
+        margin-bottom: -1px;
+        cursor: pointer;
+        transition: color 120ms ease, border-color 120ms ease;
+    }
+    .modal-tab:hover {
+        color: var(--hb-text);
+    }
+    .modal-tab-active {
+        color: var(--hb-accent);
+        border-bottom-color: var(--hb-accent);
     }
     @keyframes fadeIn {
         from { opacity: 0; }

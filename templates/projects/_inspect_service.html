@@ -1,12 +1,13 @@
 {% import "_macros/buttons.html" as ui %}
 {% import "_macros/logos.html" as logos %}
-<div class="space-y-5" data-service-id="{{ service.id }}">
-  <div class="flex items-start justify-between gap-4 border-b border-zinc-800 pb-3">
-    <div class="flex min-w-0 items-start gap-3">
+<div class="space-y-4" data-service-id="{{ service.id }}" data-inspect-tabs-root data-default-tab="{{ active_tab }}">
+  {# Compact Header + Primary Actions #}
+  <div class="flex items-start justify-between gap-3">
+    <div class="flex min-w-0 items-center gap-3">
       {% let logo = service.logo_slug() %}
       {% if !logo.is_empty() %}
-        <div class="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
-          {% call logos::plugin_logo(logo, "runtime", "h-6 w-6") %}{% endcall %}
+        <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+          {% call logos::plugin_logo(logo, "runtime", "h-5 w-5") %}{% endcall %}
         </div>
       {% endif %}
       <div class="min-w-0">
@@ -15,204 +16,120 @@
           <h2 class="truncate text-base font-semibold text-zinc-100">{{ service.name }}</h2>
           <span class="{{ service.status.badge_class() }}" data-service-badge>{{ service.status }}</span>
         </div>
-        <div class="mt-1 truncate font-mono text-xs text-zinc-500">
+        <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
           {{ service.internal_hostname() }}:{{ service.internal_port }} &middot; {{ service.source_summary() }}
         </div>
       </div>
     </div>
-    <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
+    <button type="button" data-close-modal aria-label="Close" class="btn-ghost shrink-0 px-2 py-1 text-base">&times;</button>
   </div>
 
+  {# Compact Action Row #}
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-wrap items-center gap-2">
       {% if service.status.is_in_progress() %}
-        <button type="button" class="btn-mint opacity-60" disabled>Deploying...</button>
+        <button type="button" class="btn-mint py-1 px-3 text-xs opacity-60" disabled>Deploying...</button>
       {% else %}
         {% let deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
-        {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy Now", "btn-mint") %}{% endcall %}
+        {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy Now", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
       {% endif %}
 
-      {% if !service.public_domain.is_empty() && service.status.as_str() == "running" %}
-        <a href="{{ service.public_domain }}" target="_blank" rel="noopener noreferrer" class="btn-primary">
+      {% let open_url = service.primary_url() %}
+      {% if !open_url.is_empty() && service.status.as_str() == "running" %}
+        <a href="{{ open_url }}" target="_blank" rel="noopener noreferrer" class="btn-primary py-1 px-3 text-xs">
           Open App &nearr;
         </a>
       {% endif %}
 
-      {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, self.service.id) %}
-      {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary") %}{% endcall %}
+      {% if service.status.as_str() == "running" %}
+        {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, self.service.id) %}
+        {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-3 text-xs") %}{% endcall %}
+      {% endif %}
     </div>
 
-    {% let delete_url = format!("/projects/{}/services/{}", self.project.id, self.service.id) %}
-    {% call ui::spinner_button("delete", delete_url.as_str(), "Delete Service", "btn-danger", "Delete this service permanently?") %}{% endcall %}
+    {% if service.is_custom_domain() %}
+      <span class="badge-success text-[10px]">{{ service.public_domain }}</span>
+    {% endif %}
   </div>
 
-  {# Inline Rename Service (auto-updates internal hostname + linked sibling references) #}
-  <form
-    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/rename"
-    hx-target="#modal"
-    hx-swap="innerHTML"
-    class="flex flex-wrap items-center gap-2 border border-zinc-800 bg-[#0d0d11] px-3.5 py-2.5"
-  >
-    <label for="service-rename-input" class="label shrink-0">Name</label>
-    <input
-      id="service-rename-input"
-      type="text"
-      name="name"
-      maxlength="80"
-      value="{{ service.name }}"
-      class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
-      required
-    />
-    <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Rename</button>
-  </form>
+  {# Tab Strip — keeps every view focused & zero-scroll! #}
+  <div class="modal-tabs" role="tablist" aria-label="Service inspector sections">
+    <button type="button" role="tab" data-inspect-tab="logs" class="modal-tab {% if active_tab == "logs" %}modal-tab-active{% endif %}">
+      Logs &amp; Deploys
+    </button>
+    <button type="button" role="tab" data-inspect-tab="variables" class="modal-tab {% if active_tab == "variables" %}modal-tab-active{% endif %}">
+      Variables ({{ service.env_vars.len() }})
+    </button>
+    <button type="button" role="tab" data-inspect-tab="networking" class="modal-tab {% if active_tab == "networking" %}modal-tab-active{% endif %}">
+      Domains{% if service.is_custom_domain() %} &bull;{% endif %}
+    </button>
+    <button type="button" role="tab" data-inspect-tab="settings" class="modal-tab {% if active_tab == "settings" %}modal-tab-active{% endif %}">
+      Settings
+    </button>
+  </div>
 
-  {# Editable Build Source (Git URL / local Git path or Container Image) #}
-  <form
-    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/source"
-    hx-target="#modal"
-    hx-swap="innerHTML"
-    data-source-editor
-    class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5"
-  >
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <span class="label">Source (Local Folder, Git URL, or Docker Image)</span>
-      <div class="flex flex-wrap items-center gap-1.5">
-        <button type="button" data-open-native-folder class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]">
-          Choose Folder...
-        </button>
-        <button
-          type="button"
-          data-open-server-browser
-          hx-get="/projects/browse-dir"
-          hx-target="#inspect-folder-browser-slot"
-          hx-swap="innerHTML"
-          class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]"
-        >
-          Browse
-        </button>
-        <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Update Source</button>
-      </div>
-    </div>
-    <div id="inspect-folder-browser-slot" data-folder-browser-slot></div>
-    <div class="grid gap-2 sm:grid-cols-12">
-      <input
-        type="text"
-        name="git_repo"
-        value="{{ service.git_repo }}"
-        placeholder="https://github.com/org/repo or /home/user/repo"
-        aria-label="Git repository URL or local path"
-        class="input font-mono text-xs sm:col-span-6"
-      />
-      <input
-        type="text"
-        name="git_branch"
-        value="{{ service.git_branch }}"
-        placeholder="main"
-        aria-label="Git branch"
-        class="input font-mono text-xs sm:col-span-2"
-      />
-      <input
-        type="text"
-        name="image"
-        value="{{ service.image }}"
-        placeholder="or image (e.g. nginx:alpine)"
-        aria-label="Container image override"
-        class="input font-mono text-xs sm:col-span-4"
-      />
-    </div>
-    <input type="hidden" name="internal_port" value="{{ service.internal_port }}" />
-  </form>
+  {# TAB 1: Deployments & Live Numbered Logs #}
+  <div data-inspect-panel="logs" {% if active_tab != "logs" %}hidden{% endif %}>
+    {% include "projects/_service_deployments.html" %}
+  </div>
 
-  {# Active Cross-Service Linked Variables #}
-  {% if !active_links.is_empty() %}
-    <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
-      <div class="flex items-center justify-between gap-2">
-        <span class="font-mono text-[11px] font-medium uppercase tracking-wider text-emerald-400">
-          Linked Variables ({{ active_links.len() }})
-        </span>
-        <span class="font-mono text-[10px] text-zinc-500">auto-resolved on deploy</span>
-      </div>
-      <div class="space-y-1.5">
-        {% for link in active_links %}
-          <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800/80 bg-[#111116] px-2.5 py-1.5 font-mono text-[11px]">
-            <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+  {# TAB 2: Variables & One-Click Sibling Links #}
+  <div data-inspect-panel="variables" class="space-y-3" {% if active_tab != "variables" %}hidden{% endif %}>
+    {% if !active_links.is_empty() %}
+      <div class="space-y-1.5 border border-zinc-800 bg-[#0d0d11] p-3">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono text-[10px] font-medium uppercase tracking-wider text-emerald-400">
+            Linked Variables ({{ active_links.len() }})
+          </span>
+          <span class="font-mono text-[10px] text-zinc-500">auto-synced on deploy</span>
+        </div>
+        <div class="flex flex-wrap gap-1.5">
+          {% for link in active_links %}
+            <div class="inline-flex items-center gap-1.5 border border-zinc-800 bg-[#111116] px-2 py-1 font-mono text-[11px]">
               <span class="font-semibold text-zinc-100">{{ link.target_key }}</span>
               <span class="text-zinc-500">&larr;</span>
               <span class="text-emerald-400">{{ link.source_slug }}.{{ link.source_key }}</span>
-              {% if link.is_resolved %}
-                <span class="badge-success text-[10px]">live</span>
-              {% else %}
-                <span class="badge-warning text-[10px]">missing source</span>
-              {% endif %}
+              <form
+                hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/unlink"
+                hx-target="#modal"
+                hx-swap="innerHTML"
+                class="inline"
+              >
+                <input type="hidden" name="target_key" value="{{ link.target_key }}" />
+                <button type="submit" class="ml-1 text-zinc-500 hover:text-rose-300" aria-label="Unlink {{ link.target_key }}">&times;</button>
+              </form>
             </div>
-            <form
-              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/unlink"
-              hx-target="#modal"
-              hx-swap="innerHTML"
-              class="shrink-0"
-            >
-              <input type="hidden" name="target_key" value="{{ link.target_key }}" />
-              <button type="submit" class="btn-ghost px-1.5 py-0.5 text-[11px] text-zinc-400 hover:text-rose-300" aria-label="Unlink {{ link.target_key }}">
-                unlink
-              </button>
-            </form>
-          </div>
-        {% endfor %}
+          {% endfor %}
+        </div>
       </div>
-    </div>
-  {% endif %}
+    {% endif %}
 
-  {# One-Click Link from Sibling Services (Postgres, Redis, SQLite, MinIO, etc.) #}
-  {% if !sibling_groups.is_empty() %}
-    <div class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5">
-      <div>
-        <div class="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+    {% if !sibling_groups.is_empty() %}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3">
+        <div class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">
           One-Click Link from Sibling Services
         </div>
-        <p class="mt-0.5 text-[11px] text-zinc-500">
-          Click any variable to wire a live <code class="text-zinc-300">&#36;&#123;&#123;service.VAR&#125;&#125;</code> reference—secrets stay synced automatically.
-        </p>
-      </div>
-
-      <div class="space-y-2.5">
         {% for group in sibling_groups %}
-          <div class="border border-zinc-800/80 bg-[#111116] p-2.5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2">
-                <span class="text-xs font-medium text-zinc-100">{{ group.service_name }}</span>
-                <span class="font-mono text-[10px] text-zinc-500">{{ group.service_slug }}</span>
-              </div>
+          <div class="space-y-1.5 border border-zinc-800/80 bg-[#111116] p-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-medium text-zinc-100">{{ group.service_name }} <span class="font-mono text-[10px] text-zinc-500">{{ group.service_slug }}</span></span>
               {% if group.has_unlinked_primary %}
-                <form
-                  hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/link"
-                  hx-target="#modal"
-                  hx-swap="innerHTML"
-                >
+                <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/link" hx-target="#modal" hx-swap="innerHTML">
                   <input type="hidden" name="source_service_id" value="{{ group.service_id }}" />
                   <input type="hidden" name="mode" value="all" />
-                  <button type="submit" class="btn-mint px-2 py-0.5 text-[10px]">
-                    + Link all primary
-                  </button>
+                  <button type="submit" class="btn-mint px-2 py-0.5 text-[10px]">+ Link all primary</button>
                 </form>
               {% endif %}
             </div>
-
-            <div class="mt-2 flex flex-wrap gap-1.5">
+            <div class="flex flex-wrap gap-1.5">
               {% for var in group.vars %}
                 {% if var.is_linked %}
                   <span class="badge-success text-[10px]">&#10003; {{ var.key }}</span>
                 {% else %}
-                  <form
-                    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/link"
-                    hx-target="#modal"
-                    hx-swap="innerHTML"
-                  >
+                  <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/link" hx-target="#modal" hx-swap="innerHTML">
                     <input type="hidden" name="source_service_id" value="{{ group.service_id }}" />
                     <input type="hidden" name="source_key" value="{{ var.key }}" />
-                    <button
-                      type="submit"
-                      class="{% if var.is_primary %}btn-secondary{% else %}btn-ghost border border-zinc-800{% endif %} px-2 py-0.5 text-[11px]"
-                    >
+                    <button type="submit" class="{% if var.is_primary %}btn-secondary{% else %}btn-ghost border border-zinc-800{% endif %} px-2 py-0.5 text-[10px]">
                       + {{ var.key }}
                     </button>
                   </form>
@@ -222,19 +139,214 @@
           </div>
         {% endfor %}
       </div>
-    </div>
-  {% endif %}
+    {% endif %}
 
-  <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env" hx-swap="none" class="space-y-2.5">
-    <div class="flex items-center justify-between">
-      <span class="label">Environment Variables (AES-256-GCM encrypted)</span>
-      <button type="submit" class="btn-primary px-3 py-1 text-xs">Save Env</button>
-    </div>
-    <textarea name="env_vars" rows="5" class="input font-mono-dev text-xs" placeholder="DATABASE_URL=&#36;&#123;&#123;postgres.DATABASE_URL&#125;&#125;">{{ env_text }}</textarea>
-    <p class="font-mono text-[10px] text-zinc-500">
-      Reference syntax: <code class="text-zinc-300">KEY=&#36;&#123;&#123;service-slug.VAR_NAME&#125;&#125;</code> (resolved securely when deploying).
-    </p>
-  </form>
+    <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env" hx-target="#modal" hx-swap="innerHTML" class="space-y-2">
+      <div class="flex items-center justify-between">
+        <label for="service-env-vars" class="label">Environment Variables (AES-256-GCM encrypted)</label>
+        <button type="submit" class="btn-primary py-1 px-3 text-xs">Save Env</button>
+      </div>
+      <textarea
+        id="service-env-vars"
+        name="env_vars"
+        rows="5"
+        class="input font-mono-dev text-xs"
+        placeholder="KEY=value"
+      >{{ env_text }}</textarea>
+    </form>
+  </div>
 
-  {% include "projects/_service_deployments.html" %}
+  {# TAB 3: Networking & One-Click Cloudflare Domain #}
+  <div data-inspect-panel="networking" class="space-y-4" {% if active_tab != "networking" %}hidden{% endif %}>
+    {# Local & Internal Addresses #}
+    <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11] font-mono text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+        <span class="text-[11px] text-zinc-500">Internal (Private Docker)</span>
+        <span class="text-zinc-200">{{ service.internal_hostname() }}:{{ service.internal_port }}</span>
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+        <span class="text-[11px] text-zinc-500">Local Preview (Loopback)</span>
+        {% if !service.local_url.is_empty() %}
+          <a href="{{ service.local_url }}" target="_blank" rel="noopener noreferrer" class="text-emerald-400 hover:underline">
+            {{ service.local_url }} &nearr;
+          </a>
+        {% else %}
+          <span class="text-zinc-500">Deploy this service to assign a loopback port</span>
+        {% endif %}
+      </div>
+    </div>
+
+    {# One-Click Cloudflare Custom HTTPS Domain #}
+    <div class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-4">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          {% call logos::plugin_logo("cloudflare-tunnel", "networking", "h-5 w-5") %}{% endcall %}
+          <h3 class="text-sm font-semibold text-zinc-100">One-Click Cloudflare Domain</h3>
+        </div>
+        {% if cloudflare.is_some() %}
+          <span class="badge-success">$0 · auto https</span>
+        {% else %}
+          <span class="badge-neutral">1-time connect</span>
+        {% endif %}
+      </div>
+
+      {% if let Some(err) = domain_error %}
+        <div class="border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-300">
+          {{ err }}
+        </div>
+      {% endif %}
+
+      {% if service.is_custom_domain() %}
+        <div class="flex flex-wrap items-center justify-between gap-3 border border-emerald-500/30 bg-emerald-500/5 px-3.5 py-2.5">
+          <div class="min-w-0">
+            <div class="font-mono text-[10px] uppercase tracking-wider text-emerald-400">Published HTTPS Domain</div>
+            <a href="{{ service.public_domain }}" target="_blank" rel="noopener noreferrer" class="mt-0.5 block truncate font-mono text-sm font-medium text-zinc-100 hover:underline">
+              {{ service.public_domain }} &nearr;
+            </a>
+          </div>
+          <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove" hx-target="#modal" hx-swap="innerHTML">
+            <button type="submit" class="btn-danger py-1 px-2.5 text-xs" hx-confirm="Remove {{ service.public_domain }} from Cloudflare Tunnel & DNS?">
+              Remove Domain
+            </button>
+          </form>
+        </div>
+      {% endif %}
+
+      {% if let Some(cf) = cloudflare %}
+        <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
+          <p class="text-xs text-zinc-400">
+            Creates the Cloudflare Tunnel route (<code class="text-zinc-200">{{ cf.tunnel_name }}</code>) + proxied HTTPS DNS record automatically—and keeps it synced across redeploys.
+          </p>
+          <div class="grid gap-2 sm:grid-cols-12">
+            <label class="block sm:col-span-5">
+              <span class="label">Subdomain</span>
+              <input name="subdomain" type="text" value="{{ service.slug }}" placeholder="app (or @ for root)" class="input mt-1 font-mono text-xs" />
+            </label>
+            <label class="block sm:col-span-7">
+              <span class="label">Cloudflare Domain</span>
+              <select name="zone_id" class="input mt-1 font-mono text-xs">
+                {% for z in cf.zones %}
+                  <option value="{{ z.id }}">.{{ z.name }}</option>
+                {% endfor %}
+              </select>
+            </label>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-mono text-[10px] text-zinc-500">Zero open ports &middot; Cloudflare SSL included</span>
+            <button type="submit" class="btn-primary px-3 py-1.5 text-xs" {% if service.local_url.is_empty() %}disabled{% endif %}>
+              {% if service.local_url.is_empty() %}Deploy First{% else %}Publish Domain{% endif %}
+            </button>
+          </div>
+        </form>
+      {% else %}
+        <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/connect" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
+          <p class="text-xs leading-relaxed text-zinc-400">
+            Connect your Cloudflare account once so Homebody can publish custom HTTPS domains for any app in 1 click.
+            <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" class="btn-link">
+              Create API Token &nearr;
+            </a>
+            with <strong>Account &rarr; Cloudflare Tunnel: Edit</strong> + <strong>Zone &rarr; DNS: Edit</strong> + <strong>Zone: Read</strong>.
+          </p>
+          <div class="flex flex-wrap gap-2">
+            <input
+              name="api_token"
+              type="password"
+              required
+              autocomplete="off"
+              placeholder="Paste Cloudflare API Token..."
+              class="input min-w-0 flex-1 font-mono text-xs"
+            />
+            <button type="submit" class="btn-primary shrink-0 px-3 py-1.5 text-xs">Connect Cloudflare</button>
+          </div>
+        </form>
+      {% endif %}
+    </div>
+  </div>
+
+  {# TAB 4: Settings (Rename, Source Picker, Delete) #}
+  <div data-inspect-panel="settings" class="space-y-3" {% if active_tab != "settings" %}hidden{% endif %}>
+    <form
+      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/rename"
+      hx-target="#modal"
+      hx-swap="innerHTML"
+      class="flex flex-wrap items-center gap-2 border border-zinc-800 bg-[#0d0d11] px-3.5 py-2.5"
+    >
+      <label for="service-rename-input" class="label shrink-0">Name</label>
+      <input
+        id="service-rename-input"
+        type="text"
+        name="name"
+        maxlength="80"
+        value="{{ service.name }}"
+        class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
+        required
+      />
+      <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Rename</button>
+    </form>
+
+    <form
+      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/source"
+      hx-target="#modal"
+      hx-swap="innerHTML"
+      data-source-editor
+      class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="label">Source (Local Folder, Git URL, or Docker Image)</span>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button type="button" data-open-native-folder class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]">
+            Choose Folder...
+          </button>
+          <button
+            type="button"
+            data-open-server-browser
+            hx-get="/projects/browse-dir"
+            hx-target="#inspect-folder-browser-slot"
+            hx-swap="innerHTML"
+            class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]"
+          >
+            Browse
+          </button>
+          <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Update Source</button>
+        </div>
+      </div>
+      <div id="inspect-folder-browser-slot" data-folder-browser-slot></div>
+      <div class="grid gap-2 sm:grid-cols-12">
+        <input
+          type="text"
+          name="git_repo"
+          value="{{ service.git_repo }}"
+          placeholder="https://github.com/org/repo or /home/user/repo"
+          aria-label="Git repository URL or local path"
+          class="input font-mono text-xs sm:col-span-6"
+        />
+        <input
+          type="text"
+          name="git_branch"
+          value="{{ service.git_branch }}"
+          placeholder="main"
+          aria-label="Git branch"
+          class="input font-mono text-xs sm:col-span-2"
+        />
+        <input
+          type="text"
+          name="image"
+          value="{{ service.image }}"
+          placeholder="or image (e.g. nginx:alpine)"
+          aria-label="Container image override"
+          class="input font-mono text-xs sm:col-span-4"
+        />
+      </div>
+      <input type="hidden" name="internal_port" value="{{ service.internal_port }}" />
+    </form>
+
+    <div class="flex items-center justify-between gap-3 border border-rose-500/20 bg-rose-500/5 px-3.5 py-3">
+      <div>
+        <div class="font-mono text-xs font-medium text-rose-300">Danger Zone</div>
+        <p class="text-[11px] text-zinc-400">Stops the container and deletes this service from {{ project.name }}.</p>
+      </div>
+      {% let delete_url = format!("/projects/{}/services/{}", self.project.id, self.service.id) %}
+      {% call ui::spinner_button("delete", delete_url.as_str(), "Delete Service", "btn-danger py-1 px-3 text-xs", "Delete this service permanently?") %}{% endcall %}
+    </div>
+  </div>
 </div>

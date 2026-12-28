@@ -21,8 +21,8 @@
     {% endfor %}
   </dl>
 
-  {# Live logs / rules / unit preview #}
-  {% if let Some(preview) = details.preview_text %}
+  {# Live logs / rules / unit preview (numbered & ANSI-cleaned) #}
+  {% if !preview_lines.is_empty() %}
     <div class="space-y-1.5">
       <div class="flex items-center justify-between gap-2">
         <span class="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-500">
@@ -38,7 +38,14 @@
           refresh
         </button>
       </div>
-      <pre class="terminal-box max-h-60 overflow-auto whitespace-pre-wrap break-words p-3 text-[11px] leading-relaxed text-zinc-200">{{ preview }}</pre>
+      <div class="log-viewer max-h-56" role="log">
+        {% for line in preview_lines %}
+          <div class="{{ line.row_class() }}">
+            <span class="log-num">{{ line.num }}</span>
+            <span class="log-text">{{ line.text }}</span>
+          </div>
+        {% endfor %}
+      </div>
     </div>
   {% endif %}
 

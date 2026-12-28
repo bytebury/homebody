@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO cloudflare_config (\n            id, api_token_encrypted, account_id, account_name,\n            tunnel_id, tunnel_name, default_zone_id, default_zone_name, zones_json, updated_at\n        )\n        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, NOW())\n        ON CONFLICT (id) DO UPDATE SET\n            api_token_encrypted = EXCLUDED.api_token_encrypted,\n            account_id = EXCLUDED.account_id,\n            account_name = EXCLUDED.account_name,\n            tunnel_id = EXCLUDED.tunnel_id,\n            tunnel_name = EXCLUDED.tunnel_name,\n            default_zone_id = EXCLUDED.default_zone_id,\n            default_zone_name = EXCLUDED.default_zone_name,\n            zones_json = EXCLUDED.zones_json,\n            updated_at = NOW()\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "adebb3416c8907b4278cf489abf7f2566fcab0a0d4af096c14bf616623e8dcaf"
+}

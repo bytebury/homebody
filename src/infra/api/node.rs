@@ -3,6 +3,9 @@ use crate::domain::value_objects::orchestrator::ProviderKind;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
+use crate::infra::api::extract::validated_form::ValidatedForm;
+use crate::infra::cloudflare::{self, CloudflareConfig};
+use crate::infra::log_format::{self, FormattedLogLine};
 use crate::infra::node::{
     self, ActionInput, ActionOutcome, NodeAction, NodePosture, NodeSectionDetails,
 };
@@ -19,6 +22,19 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/node", get(node_page))
         .route("/node/inspect/{section}", get(inspect_section_modal))
+        .route("/node/cloudflare/connect", post(connect_node_cloudflare))
+        .route(
+            "/node/cloudflare/disconnect",
+            post(disconnect_node_cloudflare),
+        )
+        .route(
+            "/node/cloudflare/dashboard-domain",
+            post(publish_dashboard_domain),
+        )
+        .route(
+            "/node/cloudflare/dashboard-domain/remove",
+            post(remove_dashboard_domain),
+        )
         .route("/node/actions/{action}", post(run_node_action))
         .route("/node/actions/{action}/modal", get(action_modal))
         .route(
@@ -36,6 +52,7 @@ pub fn routes() -> Router<SharedState> {
 struct NodeIndexTemplate {
     shared: SharedContext,
     posture: Option<NodePosture>,
+    cloudflare: Option<CloudflareConfig>,
     port: String,
     is_admin: bool,
 }
@@ -46,12 +63,17 @@ async fn node_page(
 ) -> Result<impl IntoResponse> {
     let port = node::configured_port();
     let is_admin = user.as_ref().is_some_and(|u| u.is_admin());
-    let (posture, meta) = match &user {
+    let (posture, cloudflare, meta) = match &user {
         Some(_) => (
             Some(node::inspect_node().await),
+            cloudflare::load_config(state.db.as_ref())
+                .await
+                .ok()
+                .flatten(),
             PageMeta::private("Node & Security"),
         ),
         None => (
+            None,
             None,
             PageMeta::new().title("Home Server Setup & Security").description(
                 "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and $0 pluggable remote access (WireGuard QR, Cloudflare Tunnel, or Tailscale).",
@@ -66,6 +88,7 @@ async fn node_page(
             .with_canonical_path("/node")
             .with_meta(meta),
         posture,
+        cloudflare,
         port,
         is_admin,
     })
@@ -106,6 +129,7 @@ struct TailscaleLoginModal {
 #[template(path = "node/_inspect_section.html")]
 struct InspectSectionModal {
     details: NodeSectionDetails,
+    preview_lines: Vec<FormattedLogLine>,
     is_admin: bool,
 }
 
@@ -116,10 +140,122 @@ async fn inspect_section_modal(
     let details = node::inspect_section(&section)
         .await
         .ok_or_else(|| AppError::NotFound("Unknown node section.".to_string()))?;
+    let preview_lines = details
+        .preview_text
+        .as_deref()
+        .map(log_format::format_log_lines)
+        .unwrap_or_default();
     Ok(InspectSectionModal {
         details,
+        preview_lines,
         is_admin: user.is_admin(),
     })
+}
+
+#[derive(Deserialize)]
+struct NodeCloudflareConnectForm {
+    api_token: String,
+}
+
+impl Validate for NodeCloudflareConnectForm {
+    fn validate(&self) -> Result<()> {
+        if self.api_token.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Cloudflare API token is required.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn connect_node_cloudflare(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<NodeCloudflareConnectForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to connect Cloudflare.".into(),
+        ));
+    }
+    cloudflare::connect_with_api_token(state.db.as_ref(), &form.api_token).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn disconnect_node_cloudflare(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to disconnect Cloudflare.".into(),
+        ));
+    }
+    cloudflare::disconnect_config(state.db.as_ref()).await?;
+    Ok(refresh!(&headers))
+}
+
+#[derive(Deserialize)]
+struct DashboardDomainForm {
+    #[serde(default)]
+    subdomain: String,
+    zone_id: String,
+}
+
+impl Validate for DashboardDomainForm {
+    fn validate(&self) -> Result<()> {
+        if self.zone_id.trim().is_empty() {
+            return Err(AppError::BadRequest("Select a Cloudflare domain.".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn publish_dashboard_domain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<DashboardDomainForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to publish the Homebody dashboard domain.".into(),
+        ));
+    }
+    let cf = cloudflare::load_config(state.db.as_ref())
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Connect Cloudflare first.".into()))?;
+    let zone_name = cf
+        .zone_for_id(form.zone_id.trim())
+        .map(|z| z.name.clone())
+        .unwrap_or_default();
+    let hostname = cloudflare::build_hostname(&form.subdomain, &zone_name)?;
+    let local_target = format!("http://127.0.0.1:{}", node::configured_port());
+    let https_url =
+        cloudflare::publish_hostname(&cf, form.zone_id.trim(), &hostname, &local_target).await?;
+    cloudflare::save_dashboard_url(state.db.as_ref(), &https_url).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn remove_dashboard_domain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to remove the Homebody dashboard domain.".into(),
+        ));
+    }
+    if let Some(cf) = cloudflare::load_config(state.db.as_ref()).await?
+        && let Some(hostname) = cloudflare::hostname_from_url(&cf.dashboard_url)
+    {
+        let _ = cloudflare::remove_hostname(&cf, &hostname).await;
+    }
+    cloudflare::save_dashboard_url(state.db.as_ref(), "").await?;
+    Ok(refresh!(&headers))
 }
 
 async fn action_modal(

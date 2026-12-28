@@ -179,7 +179,7 @@
           {% endif %}
         </article>
 
-        {# Option 2: Cloudflare Tunnel ($0 zero open ports, best for mobile PWA Push) #}
+        {# Option 2: Cloudflare Tunnel ($0 zero open ports, best for mobile PWA Push + 1-click domains) #}
         <article class="card flex flex-col justify-between p-5">
           <div class="space-y-3">
             <div class="flex items-center justify-between gap-2">
@@ -194,13 +194,61 @@
             </div>
 
             <div>
-              <h3 class="text-sm font-semibold text-zinc-100">Cloudflare Tunnel</h3>
-              <div class="mt-0.5 font-mono text-[11px] text-zinc-500">0 open ports &middot; works behind CGNAT</div>
+              <h3 class="text-sm font-semibold text-zinc-100">Cloudflare Tunnel &amp; Domains</h3>
+              <div class="mt-0.5 font-mono text-[11px] text-zinc-500">0 open ports &middot; 1-click HTTPS for apps &amp; phone</div>
             </div>
 
             <p class="text-xs leading-relaxed text-zinc-400">
-              Free outbound tunnel with automatic trusted HTTPS—ideal for iOS &amp; Android PWA push alerts without installing a VPN app or opening router ports.
+              Free outbound tunnel with automatic HTTPS—connect your API token once to get 1-click custom domains for Homebody and every deployed app.
             </p>
+
+            {% if let Some(cf) = cloudflare %}
+              {% if !cf.dashboard_url.is_empty() %}
+                <div class="space-y-1.5 border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-mono text-[10px] uppercase tracking-wider text-emerald-400">Open on Phone / Laptop</span>
+                    {% if is_admin %}
+                      <button
+                        type="button"
+                        hx-post="/node/cloudflare/dashboard-domain/remove"
+                        hx-swap="none"
+                        hx-confirm="Remove {{ cf.dashboard_url }}?"
+                        class="font-mono text-[10px] text-zinc-500 hover:text-rose-300"
+                      >
+                        remove
+                      </button>
+                    {% endif %}
+                  </div>
+                  <a href="{{ cf.dashboard_url }}" target="_blank" rel="noopener noreferrer" class="block truncate font-mono text-xs font-medium text-zinc-100 hover:underline">
+                    {{ cf.dashboard_url }} &nearr;
+                  </a>
+                </div>
+              {% else if is_admin %}
+                <form hx-post="/node/cloudflare/dashboard-domain" hx-swap="none" class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-2.5">
+                  <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">1-Click Dashboard URL (for phone &amp; other computers)</div>
+                  <div class="flex gap-1.5">
+                    <input name="subdomain" type="text" value="homebody" placeholder="homebody" class="input w-24 py-1 font-mono text-[11px]" />
+                    <select name="zone_id" class="input min-w-0 flex-1 py-1 font-mono text-[11px]">
+                      {% for z in cf.zones %}
+                        <option value="{{ z.id }}">.{{ z.name }}</option>
+                      {% endfor %}
+                    </select>
+                  </div>
+                  <button type="submit" class="btn-mint w-full py-1 text-xs">Publish Homebody URL</button>
+                </form>
+              {% endif %}
+            {% else if is_admin %}
+              <form hx-post="/node/cloudflare/connect" hx-swap="none" class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-2.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">Enable 1-Click Domains</span>
+                  <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" class="btn-link text-[10px]">
+                    get token &nearr;
+                  </a>
+                </div>
+                <input name="api_token" type="password" required autocomplete="off" placeholder="Cloudflare API Token (Tunnel + DNS Edit)" class="input py-1 font-mono text-[11px]" />
+                <button type="submit" class="btn-mint w-full py-1 text-xs">Connect for 1-Click Domains</button>
+              </form>
+            {% endif %}
           </div>
 
           {% if is_admin %}
@@ -211,7 +259,7 @@
                 hx-target="#modal"
                 class="{% if p.cloudflared.running %}btn-secondary{% else %}btn-primary{% endif %} flex-1"
               >
-                {% if p.cloudflared.running %}Change Token{% else %}Connect Cloudflare Tunnel{% endif %}
+                {% if p.cloudflared.running %}Tunnel Token{% else %}Connect Tunnel{% endif %}
               </button>
               <button
                 type="button"
