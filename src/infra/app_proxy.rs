@@ -755,6 +755,7 @@ fn branded_502_response(host: &str, accept: Option<&str>) -> Response {
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-store"),
+                (HeaderName::from_static("x-homebody-branded"), "1"),
             ],
             branded_502_html(host),
         )
@@ -765,6 +766,7 @@ fn branded_502_response(host: &str, accept: Option<&str>) -> Response {
             [
                 (header::CONTENT_TYPE, "application/json; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-store"),
+                (HeaderName::from_static("x-homebody-branded"), "1"),
             ],
             serde_json::json!({
                 "error": "Service is temporarily unreachable. Check its logs in Homebody.",
@@ -831,6 +833,7 @@ fn branded_waking_response(host: &str, accept: Option<&str>) -> Response {
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-store"),
                 (header::RETRY_AFTER, "2"),
+                (HeaderName::from_static("x-homebody-branded"), "1"),
             ],
             branded_waking_html(host),
         )
@@ -842,6 +845,7 @@ fn branded_waking_response(host: &str, accept: Option<&str>) -> Response {
                 (header::CONTENT_TYPE, "application/json; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-store"),
                 (header::RETRY_AFTER, "2"),
+                (HeaderName::from_static("x-homebody-branded"), "1"),
             ],
             serde_json::json!({
                 "status": 503,

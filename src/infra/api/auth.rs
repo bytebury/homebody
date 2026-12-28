@@ -475,9 +475,17 @@ async fn complete_cloud_sso(
         Err(err) => return Err(err),
     };
 
-    // The verified linked owner of this home server gets local admin access.
+    // The verified linked owner or shared team member gets local admin access.
     if !user.is_admin() {
         User::set_role(db, user.id, &Role::Admin).await?;
+    }
+    // Mirror the user's homebody.cloud teams & members onto this self-hosted node
+    // so local projects and teammates share the exact same teams.
+    if !payload.teams.is_empty()
+        && let Err(err) =
+            crate::domain::team::Team::sync_from_cloud(db, &user, &payload.teams).await
+    {
+        warn!(user_id = user.id, %err, "failed to sync homebody.cloud teams during SSO");
     }
     let sign_in = CreateUser::from_existing(&user, ip);
     let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;

@@ -3,6 +3,7 @@ use crate::domain::team::{Team, TeamMember, TeamSummary};
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
+use crate::infra::connect;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
@@ -49,12 +50,29 @@ struct TeamsIndexTemplate {
     shared: SharedContext,
     teams: Vec<TeamSummary>,
     can_create_teams: bool,
+    cloud_synced: bool,
+    shared_team_name: Option<String>,
+    cloud_hub_url: String,
 }
 
 async fn list_teams(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
+    let mut cloud_synced = false;
+    let mut shared_team_name = None;
+    let mut cloud_hub_url = connect::DEFAULT_RELAY_URL.to_string();
+
+    if !connect::is_relay_enabled()
+        && let Ok(Some(cfg)) = connect::load_client(state.db.as_ref()).await
+    {
+        cloud_synced = true;
+        cloud_hub_url = cfg.relay_url.trim_end_matches('/').to_string();
+        if let Some(resp) = connect::sync_client_teams(state.db.as_ref(), &user).await {
+            shared_team_name = resp.shared_team_name;
+        }
+    }
+
     let teams = Team::list_summaries_for_user(state.db.as_ref(), &user).await?;
     let can_create_teams = user.can_create_teams();
 
@@ -66,6 +84,9 @@ async fn list_teams(
             .with_meta(PageMeta::private("Teams")),
         teams,
         can_create_teams,
+        cloud_synced,
+        shared_team_name,
+        cloud_hub_url,
     })
 }
 

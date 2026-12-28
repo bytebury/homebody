@@ -288,6 +288,7 @@ async fn run_server() {
     let state = Arc::new(AppState::new(db).await);
     scheduler::start(state.clone());
     app_proxy::start_tunnel_watchdog(state.db.clone());
+    connect::spawn_edge_error_worker_sync();
     alerts::start_performance_monitor(state.db.clone());
     self_update::start_checker();
 

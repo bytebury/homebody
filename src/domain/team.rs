@@ -53,6 +53,22 @@ pub struct TeamSummary {
     pub my_role: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncedCloudTeamMember {
+    pub email: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncedCloudTeam {
+    pub cloud_id: PrimaryKey,
+    pub name: String,
+    pub slug: String,
+    pub logo: String,
+    #[serde(default)]
+    pub members: Vec<SyncedCloudTeamMember>,
+}
+
 fn random_slug_suffix() -> String {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::rng();
@@ -362,6 +378,176 @@ impl Team {
         .fetch_all(db)
         .await?;
         Ok(rows)
+    }
+
+    /// Packages all teams `user` owns or belongs to (with member lists) so
+    /// `homebody.cloud` can mirror them automatically onto linked self-hosted nodes.
+    pub async fn build_cloud_sync_payload(
+        db: &PgPool,
+        user: &User,
+    ) -> Result<Vec<SyncedCloudTeam>> {
+        let teams = Self::list_for_user(db, user).await?;
+        Self::build_sync_payload_for_teams(db, teams).await
+    }
+
+    pub async fn build_sync_payload_for_teams(
+        db: &PgPool,
+        teams: Vec<Team>,
+    ) -> Result<Vec<SyncedCloudTeam>> {
+        let mut out = Vec::with_capacity(teams.len());
+        for team in teams {
+            let members = Self::list_members(db, team.id).await?;
+            let logo = if team.is_custom_logo() {
+                "bolt".to_string()
+            } else {
+                team.logo.clone()
+            };
+            out.push(SyncedCloudTeam {
+                cloud_id: team.id,
+                name: team.name,
+                slug: team.slug.to_string(),
+                logo,
+                members: members
+                    .into_iter()
+                    .map(|m| SyncedCloudTeamMember {
+                        email: m.email.trim().to_ascii_lowercase(),
+                        role: m.role,
+                    })
+                    .collect(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upserts `homebody.cloud` teams & memberships into a self-hosted Homebody
+    /// database so local projects and teammates share the exact same teams.
+    pub async fn sync_from_cloud(
+        db: &PgPool,
+        acting_user: &User,
+        cloud_teams: &[SyncedCloudTeam],
+    ) -> Result<()> {
+        for ct in cloud_teams {
+            let name = ct.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let safe_logo = normalize_logo(&ct.logo, "bolt");
+
+            // Match by cloud_team_id first, then fall back to adopting an existing
+            // local team with the exact same slug.
+            let existing_id: Option<PrimaryKey> =
+                sqlx::query_scalar!("SELECT id FROM teams WHERE cloud_team_id = $1", ct.cloud_id)
+                    .fetch_optional(db)
+                    .await?;
+
+            let existing_id = match existing_id {
+                Some(id) => Some(id),
+                None => {
+                    sqlx::query_scalar!(
+                        "SELECT id FROM teams WHERE slug = $1 AND cloud_team_id IS NULL",
+                        ct.slug
+                    )
+                    .fetch_optional(db)
+                    .await?
+                }
+            };
+
+            let local_team_id = if let Some(tid) = existing_id {
+                sqlx::query!(
+                    r#"
+                    UPDATE teams
+                       SET name = $1,
+                           logo = CASE WHEN logo LIKE 'custom:%' THEN logo ELSE $2 END,
+                           cloud_team_id = $3,
+                           updated_at = NOW()
+                     WHERE id = $4
+                    "#,
+                    name,
+                    safe_logo,
+                    ct.cloud_id,
+                    tid,
+                )
+                .execute(db)
+                .await?;
+                tid
+            } else {
+                let desired_slug = Slug::parse(&ct.slug)
+                    .or_else(|_| Slug::from_name(name))
+                    .unwrap_or_else(|_| Slug::parse("team").expect("valid slug"));
+                let slug_taken = sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM teams WHERE slug = $1)",
+                    desired_slug.as_str()
+                )
+                .fetch_one(db)
+                .await?
+                .unwrap_or(false);
+                let final_slug = if slug_taken {
+                    format!("{}-{}", desired_slug.as_str(), random_slug_suffix())
+                } else {
+                    desired_slug.to_string()
+                };
+
+                sqlx::query_scalar!(
+                    r#"
+                    INSERT INTO teams (owner_user_id, name, slug, logo, cloud_team_id)
+                    VALUES ($1, $2, $3, $4, $5)
+                    RETURNING id
+                    "#,
+                    acting_user.id,
+                    name,
+                    final_slug,
+                    safe_logo,
+                    ct.cloud_id,
+                )
+                .fetch_one(db)
+                .await?
+            };
+
+            // Reconcile team members from homebody.cloud.
+            let mut active_emails: Vec<String> = Vec::with_capacity(ct.members.len());
+            for m in &ct.members {
+                let email = m.email.trim().to_ascii_lowercase();
+                if email.is_empty() {
+                    continue;
+                }
+                let role = match m.role.as_str() {
+                    "owner" | "admin" | "member" => m.role.as_str(),
+                    _ => "member",
+                };
+                let matched_uid = User::find_by_email(db, &email).await.ok().map(|u| u.id);
+                sqlx::query!(
+                    r#"
+                    INSERT INTO team_members (team_id, user_id, email, role)
+                    VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (team_id, email) DO UPDATE SET
+                        user_id = COALESCE(EXCLUDED.user_id, team_members.user_id),
+                        role = EXCLUDED.role
+                    "#,
+                    local_team_id,
+                    matched_uid,
+                    email,
+                    role,
+                )
+                .execute(db)
+                .await?;
+                active_emails.push(email);
+            }
+
+            if !active_emails.is_empty() {
+                let _ = sqlx::query!(
+                    r#"
+                    DELETE FROM team_members
+                     WHERE team_id = $1
+                       AND LOWER(email) <> ALL($2)
+                    "#,
+                    local_team_id,
+                    &active_emails,
+                )
+                .execute(db)
+                .await;
+            }
+        }
+        Ok(())
     }
 
     pub async fn role_for_user(db: &PgPool, team: &Team, user: &User) -> Result<Option<String>> {

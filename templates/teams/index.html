@@ -10,15 +10,41 @@
       <p class="page-subtitle">Share projects, environments, and deployment settings with teammates.</p>
     </div>
     <div class="flex flex-wrap items-center gap-2">
-      {% if can_create_teams %}
+      {% if cloud_synced %}
+        <a href="{{ cloud_hub_url }}/teams" target="_blank" rel="noopener noreferrer" class="btn-secondary text-xs">
+          Manage on homebody.cloud &nearr;
+        </a>
+      {% endif %}
+      {% if can_create_teams && !cloud_synced %}
         <button type="button" hx-get="/teams/new" hx-target="#modal" class="btn-primary">
           + New Team
         </button>
-      {% else if shared.payments_enabled() %}
+      {% else if !can_create_teams && shared.payments_enabled() %}
         <a href="/upgrade" class="btn-mint">Upgrade to Pro &rarr;</a>
       {% endif %}
     </div>
   </div>
+
+  {% if cloud_synced %}
+    <section class="card border-emerald-500/30 p-4">
+      <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="badge-success text-[10px]">Synced with homebody.cloud</span>
+            {% if let Some(shared_name) = shared_team_name %}
+              <span class="badge-info text-[10px]">Server shared with {{ shared_name }}</span>
+            {% endif %}
+          </div>
+          <p class="max-w-2xl text-xs leading-relaxed text-zinc-400">
+            Teams and memberships automatically sync from your <code class="text-zinc-200">homebody.cloud</code> account. Share this server with a team on <a href="{{ cloud_hub_url }}/connect" target="_blank" rel="noopener noreferrer" class="text-emerald-400 underline">homebody.cloud/connect</a> so teammates get instant 1-click SSO access here.
+          </p>
+        </div>
+        <a href="{{ cloud_hub_url }}/connect" target="_blank" rel="noopener noreferrer" class="btn-mint shrink-0 text-xs">
+          Share Server &nearr;
+        </a>
+      </div>
+    </section>
+  {% endif %}
 
   {% if !can_create_teams %}
     <section class="card border-emerald-500/30 p-5">

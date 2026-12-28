@@ -12,6 +12,7 @@
 //!   launches `homebody-cloudflared`, and publishes/syncs 1-click HTTPS routes
 //!   for both the Homebody dashboard and deployed apps.
 
+use crate::domain::team::{SyncedCloudTeam, Team};
 use crate::domain::user::User;
 use crate::infra::cloudflare;
 use crate::infra::encryption;
@@ -32,6 +33,8 @@ pub const DEFAULT_CONNECT_DOMAIN: &str = "homebody.nexus";
 const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 const CHALLENGE_TTL_SECONDS: i64 = 600;
 const MAX_ROUTES_PER_NODE: usize = 50;
+const EDGE_ERROR_WORKER_NAME: &str = "homebody-edge-errors";
+const EDGE_ERROR_WORKER_SCRIPT: &str = include_str!("../../cloudflare/edge-error-worker.js");
 
 const RESERVED_SUBDOMAINS: &[&str] = &[
     "www",
@@ -98,6 +101,7 @@ pub struct NodeRoute {
 pub struct ConnectNodeRow {
     pub id: PrimaryKey,
     pub user_id: Option<PrimaryKey>,
+    pub team_id: Option<PrimaryKey>,
     pub slug: String,
     pub name: String,
     pub tunnel_id: String,
@@ -115,6 +119,10 @@ impl ConnectNodeRow {
     }
 
     pub fn summary(&self) -> ConnectNodeSummary {
+        self.summary_for(true, None)
+    }
+
+    pub fn summary_for(&self, is_owner: bool, team_name: Option<String>) -> ConnectNodeSummary {
         let routes = self.routes();
         ConnectNodeSummary {
             id: self.id,
@@ -124,6 +132,9 @@ impl ConnectNodeRow {
             dashboard_hostname: self.dashboard_hostname.clone(),
             route_count: routes.len(),
             routes,
+            team_id: self.team_id,
+            team_name,
+            is_owner,
             last_seen_at: self.last_seen_at,
             created_at: self.created_at,
         }
@@ -139,8 +150,20 @@ pub struct ConnectNodeSummary {
     pub dashboard_hostname: String,
     pub route_count: usize,
     pub routes: Vec<NodeRoute>,
+    #[serde(default)]
+    pub team_id: Option<PrimaryKey>,
+    #[serde(default)]
+    pub team_name: Option<String>,
+    #[serde(default)]
+    pub is_owner: bool,
     pub last_seen_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+}
+
+impl ConnectNodeSummary {
+    pub fn is_shared_with(&self, team_id: &PrimaryKey) -> bool {
+        self.team_id == Some(*team_id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +241,18 @@ pub struct SsoUserPayload {
     pub image_url: String,
     #[serde(default)]
     pub auth_provider: String,
+    #[serde(default)]
+    pub teams: Vec<SyncedCloudTeam>,
+    #[serde(default)]
+    pub shared_team_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NodeTeamsResponse {
+    #[serde(default)]
+    pub shared_team_name: Option<String>,
+    #[serde(default)]
+    pub teams: Vec<SyncedCloudTeam>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1008,7 +1043,7 @@ pub async fn relay_approve_challenge(
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, '[]', $8)
         RETURNING
-            id, user_id, slug, name, tunnel_id, tunnel_name,
+            id, user_id, team_id, slug, name, tunnel_id, tunnel_name,
             dashboard_hostname, routes_json, local_port, last_seen_at, created_at
         "#,
         user.id,
@@ -1178,7 +1213,7 @@ pub async fn relay_register_anonymous_node(
         )
         VALUES (NULL, $1, $2, $3, $4, $5, $6, '[]', $7)
         RETURNING
-            id, user_id, slug, name, tunnel_id, tunnel_name,
+            id, user_id, team_id, slug, name, tunnel_id, tunnel_name,
             dashboard_hostname, routes_json, local_port, last_seen_at, created_at
         "#,
         slug,
@@ -1409,7 +1444,7 @@ pub async fn relay_authenticate_node(db: &PgPool, raw_token: &str) -> Result<Con
         SET last_seen_at = NOW()
         WHERE token_hash = $1
         RETURNING
-            id, user_id, slug, name, tunnel_id, tunnel_name,
+            id, user_id, team_id, slug, name, tunnel_id, tunnel_name,
             dashboard_hostname, routes_json, local_port, last_seen_at, created_at
         "#,
         hash
@@ -1426,7 +1461,7 @@ pub async fn relay_find_node_by_id(db: &PgPool, id: PrimaryKey) -> Result<Connec
         ConnectNodeRow,
         r#"
         SELECT
-            id, user_id, slug, name, tunnel_id, tunnel_name,
+            id, user_id, team_id, slug, name, tunnel_id, tunnel_name,
             dashboard_hostname, routes_json, local_port, last_seen_at, created_at
         FROM connect_nodes
         WHERE id = $1
@@ -1438,26 +1473,111 @@ pub async fn relay_find_node_by_id(db: &PgPool, id: PrimaryKey) -> Result<Connec
     .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))
 }
 
-pub async fn relay_list_user_nodes(
+pub async fn relay_user_can_access_node(
     db: &PgPool,
-    user_id: PrimaryKey,
-) -> Result<Vec<ConnectNodeSummary>> {
+    user: &User,
+    node: &ConnectNodeRow,
+) -> Result<bool> {
+    if node.user_id == Some(user.id) {
+        return Ok(true);
+    }
+    if let Some(team_id) = node.team_id {
+        return Team::is_member(db, team_id, user).await;
+    }
+    Ok(false)
+}
+
+pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<ConnectNodeSummary>> {
+    let email = user.email.trim().to_ascii_lowercase();
     let rows = sqlx::query_as!(
         ConnectNodeRow,
         r#"
-        SELECT
-            id, user_id, slug, name, tunnel_id, tunnel_name,
-            dashboard_hostname, routes_json, local_port, last_seen_at, created_at
-        FROM connect_nodes
-        WHERE user_id = $1
-        ORDER BY created_at DESC
+        SELECT DISTINCT
+            n.id, n.user_id, n.team_id, n.slug, n.name, n.tunnel_id, n.tunnel_name,
+            n.dashboard_hostname, n.routes_json, n.local_port, n.last_seen_at, n.created_at
+        FROM connect_nodes n
+        LEFT JOIN teams t ON t.id = n.team_id
+        LEFT JOIN team_members m ON m.team_id = n.team_id
+        WHERE n.user_id = $1
+           OR t.owner_user_id = $1
+           OR m.user_id = $1
+           OR LOWER(m.email) = $2
+        ORDER BY n.created_at DESC
         "#,
-        user_id
+        user.id,
+        email,
     )
     .fetch_all(db)
     .await?;
 
-    Ok(rows.into_iter().map(|r| r.summary()).collect())
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let team_name = match row.team_id {
+            Some(tid) => Team::find_by_id(db, tid).await.ok().map(|t| t.name),
+            None => None,
+        };
+        let is_owner = row.user_id == Some(user.id);
+        out.push(row.summary_for(is_owner, team_name));
+    }
+    Ok(out)
+}
+
+/// Shares (or unshares) a linked home server with a `homebody.cloud` team so
+/// all teammates see it on `/connect` and get 1-click SSO access.
+pub async fn relay_share_node_with_team(
+    db: &PgPool,
+    user: &User,
+    node_id: PrimaryKey,
+    team_id: Option<PrimaryKey>,
+) -> Result<()> {
+    let node = relay_find_node_by_id(db, node_id).await?;
+    if node.user_id != Some(user.id) && !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Only the owner of this home server can change its team sharing.".into(),
+        ));
+    }
+    if let Some(tid) = team_id {
+        let is_member = Team::is_member(db, tid, user).await?;
+        if !is_member {
+            return Err(AppError::Forbidden(
+                "You can only share a server with a team you belong to.".into(),
+            ));
+        }
+    }
+    sqlx::query!(
+        "UPDATE connect_nodes SET team_id = $1, updated_at = NOW() WHERE id = $2",
+        team_id,
+        node.id,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Returns the teams visible to a linked self-hosted node (its owner's teams
+/// plus the shared team, if any) so `/teams` stays synced with `homebody.cloud`.
+pub async fn relay_node_teams(db: &PgPool, node: &ConnectNodeRow) -> Result<NodeTeamsResponse> {
+    let shared_team_name = match node.team_id {
+        Some(tid) => Team::find_by_id(db, tid).await.ok().map(|t| t.name),
+        None => None,
+    };
+    let mut teams = Vec::new();
+    if let Some(owner_id) = node.user_id
+        && let Ok(owner) = User::find_by_id(db, owner_id).await
+    {
+        teams = Team::list_for_user(db, &owner).await.unwrap_or_default();
+    }
+    if let Some(tid) = node.team_id
+        && !teams.iter().any(|t| t.id == tid)
+        && let Ok(team) = Team::find_by_id(db, tid).await
+    {
+        teams.push(team);
+    }
+    let synced = Team::build_sync_payload_for_teams(db, teams).await?;
+    Ok(NodeTeamsResponse {
+        shared_team_name,
+        teams: synced,
+    })
 }
 
 /// Starts an optional 10-minute claim so an already-connected home server can
@@ -1586,7 +1706,7 @@ pub async fn relay_complete_node_claim(
         SET user_id = $1, updated_at = NOW(), last_seen_at = NOW()
         WHERE id = $2
         RETURNING
-            id, user_id, slug, name, tunnel_id, tunnel_name,
+            id, user_id, team_id, slug, name, tunnel_id, tunnel_name,
             dashboard_hostname, routes_json, local_port, last_seen_at, created_at
         "#,
         user.id,
@@ -1660,9 +1780,10 @@ pub async fn relay_create_sso_handoff(
     local_return: Option<LocalReturnTarget>,
 ) -> Result<String> {
     let node = relay_find_node_by_id(db, node_id).await?;
-    if node.user_id != Some(user.id) {
+    if !relay_user_can_access_node(db, user, &node).await? {
         return Err(AppError::Forbidden(
-            "Only the linked owner of this home server can open it via homebody.cloud.".into(),
+            "Only the linked owner or a member of its shared team can open this home server via homebody.cloud."
+                .into(),
         ));
     }
 
@@ -1730,19 +1851,26 @@ pub async fn relay_verify_sso_token(
     .await?
     .ok_or(AppError::Unauthorized)?;
 
-    if node.user_id != Some(row.user_id) {
+    let user = User::find_by_id(db, row.user_id).await?;
+    if !relay_user_can_access_node(db, &user, node).await? {
         return Err(AppError::Forbidden(
-            "This home server is no longer linked to that homebody.cloud account.".into(),
+            "You no longer have access to this home server on homebody.cloud.".into(),
         ));
     }
 
-    let user = User::find_by_id(db, row.user_id).await?;
-    let auth_provider = if user.signs_in_with_email() {
-        "email"
-    } else {
-        "google"
+    let auth_provider = match user.auth_provider {
+        crate::domain::user::AuthProvider::Google => "google",
+        crate::domain::user::AuthProvider::Github => "github",
+        crate::domain::user::AuthProvider::Email => "email",
     }
     .to_string();
+    let teams = Team::build_cloud_sync_payload(db, &user)
+        .await
+        .unwrap_or_default();
+    let shared_team_name = match node.team_id {
+        Some(tid) => Team::find_by_id(db, tid).await.ok().map(|t| t.name),
+        None => None,
+    };
     Ok(SsoUserPayload {
         email: user.email,
         first_name: user.first_name,
@@ -1750,6 +1878,8 @@ pub async fn relay_verify_sso_token(
         full_name: user.full_name,
         image_url: user.image_url,
         auth_provider,
+        teams,
+        shared_team_name,
     })
 }
 
@@ -2682,6 +2812,179 @@ pub async fn disconnect_client(db: &PgPool) -> Result<()> {
         crate::infra::app_proxy::clear_zone(&config.domain);
     }
     Ok(())
+}
+
+/// Pulls the latest `homebody.cloud` teams and server-sharing status for this
+/// connected self-hosted node and mirrors them into local Postgres.
+pub async fn sync_client_teams(db: &PgPool, user: &User) -> Option<NodeTeamsResponse> {
+    if is_relay_enabled() {
+        return None;
+    }
+    let config = load_client(db).await.ok().flatten()?;
+    if config.node_token.trim().is_empty() {
+        return None;
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_secs(4))
+        .user_agent("homebody/0.1")
+        .build()
+        .ok()?;
+
+    let resp = client
+        .get(format!("{}/api/connect/node/teams", config.relay_url))
+        .bearer_auth(&config.node_token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let payload: NodeTeamsResponse = resp.json().await.ok()?;
+    if !payload.teams.is_empty() {
+        let _ = Team::sync_from_cloud(db, user, &payload.teams).await;
+    }
+    Some(payload)
+}
+
+/// Deploys (or updates) the Cloudflare Edge Error Worker on `*.homebody.nexus/*`
+/// so Cloudflare Tunnel offline errors (`Error 1033` / HTTP 530) and origin
+/// unreachable errors (`502`/`52x`) render Homebody's dark branded page right at
+/// Cloudflare's edge — even when the home server is completely powered off.
+pub async fn ensure_edge_error_worker() {
+    if !is_relay_enabled() {
+        return;
+    }
+    let cf = match relay_cloudflare().await {
+        Ok(cf) => cf,
+        Err(err) => {
+            warn!(%err, "skipping Cloudflare edge error worker sync");
+            return;
+        }
+    };
+    let Ok(client) = http_client() else {
+        return;
+    };
+
+    let boundary = "----HomebodyEdgeWorkerBoundary7MA4YWxkTrZu0gW";
+    let metadata = json!({
+        "main_module": "worker.js",
+        "compatibility_date": "2026-01-01"
+    });
+    let multipart_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"metadata\"; filename=\"metadata.json\"\r\n\
+         Content-Type: application/json\r\n\r\n\
+         {metadata}\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"worker.js\"; filename=\"worker.js\"\r\n\
+         Content-Type: application/javascript+module\r\n\r\n\
+         {EDGE_ERROR_WORKER_SCRIPT}\r\n\
+         --{boundary}--\r\n"
+    );
+
+    let upload_url = format!(
+        "{CF_API_BASE}/accounts/{}/workers/scripts/{EDGE_ERROR_WORKER_NAME}",
+        cf.account_id
+    );
+    match client
+        .put(&upload_url)
+        .bearer_auth(&cf.api_token)
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_body)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            warn!(
+                %status,
+                body = %text,
+                "could not auto-deploy Homebody edge error worker (add Account: Workers Scripts: Edit + Zone: Workers Routes: Edit to HOMEBODY_CONNECT_CF_API_TOKEN to enable automatic Error 1033 branding)"
+            );
+            return;
+        }
+        Err(err) => {
+            warn!(%err, "failed contacting Cloudflare Workers API");
+            return;
+        }
+    }
+
+    let route_pattern = format!("*.{}/*", cf.domain);
+    let routes_path = format!("/zones/{}/workers/routes", cf.zone_id);
+    let existing = cf_request(
+        &client,
+        &cf.api_token,
+        reqwest::Method::GET,
+        &routes_path,
+        None,
+    )
+    .await;
+    let already_bound = existing
+        .ok()
+        .and_then(|v| v.get("result").and_then(|r| r.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .any(|r| {
+            r.get("pattern")
+                .and_then(|p| p.as_str())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&route_pattern))
+                && r.get("script")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s == EDGE_ERROR_WORKER_NAME)
+        });
+
+    if !already_bound {
+        let payload = json!({
+            "pattern": route_pattern,
+            "script": EDGE_ERROR_WORKER_NAME,
+        });
+        match cf_request(
+            &client,
+            &cf.api_token,
+            reqwest::Method::POST,
+            &routes_path,
+            Some(&payload),
+        )
+        .await
+        {
+            Ok(_) => {
+                info!(
+                    pattern = %route_pattern,
+                    worker = EDGE_ERROR_WORKER_NAME,
+                    "bound Homebody branded edge error worker to wildcard zone route"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    pattern = %route_pattern,
+                    "uploaded Homebody edge error worker but could not bind zone route (needs Zone: Workers Routes: Edit)"
+                );
+            }
+        }
+    } else {
+        info!(
+            pattern = %route_pattern,
+            worker = EDGE_ERROR_WORKER_NAME,
+            "updated Homebody branded edge error worker"
+        );
+    }
+}
+
+/// Non-blocking startup hook on `homebody.cloud` to keep the Cloudflare Edge
+/// Error Worker deployed on `*.homebody.nexus/*`.
+pub fn spawn_edge_error_worker_sync() {
+    if !is_relay_enabled() {
+        return;
+    }
+    tokio::spawn(async {
+        ensure_edge_error_worker().await;
+    });
 }
 
 #[cfg(test)]

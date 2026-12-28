@@ -4,6 +4,7 @@
 //! - `/connect` & `/connect/approve`: browser pages where signed-in users
 //!   approve home servers in one click and manage their connected `*.homebody.nexus` nodes.
 
+use crate::domain::team::Team;
 use crate::infra::api::SharedContext;
 use crate::infra::api::auth_test;
 use crate::infra::api::extract::current_user::CurrentUser;
@@ -42,6 +43,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/subdomain", put(api_rename_node))
         .route("/api/connect/node/claim/start", post(api_start_claim))
         .route("/api/connect/node/status", get(api_node_status))
+        .route("/api/connect/node/teams", get(api_node_teams))
         .route("/api/connect/node/unlink", post(api_unlink_node))
         .route("/api/connect/node", delete(api_disconnect_node))
         .route("/connect", get(connect_dashboard))
@@ -49,6 +51,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/connect/claim", get(claim_page))
         .route("/link", get(claim_page))
         .route("/connect/nodes/{id}/open", get(open_node_sso))
+        .route("/connect/nodes/{id}/team", post(update_node_team))
         .route("/connect/nodes/{id}/unlink", post(unlink_node_from_web))
         .route(
             "/connect/nodes/{id}/disconnect",
@@ -293,6 +296,21 @@ async fn api_node_status(State(state): State<SharedState>, headers: HeaderMap) -
     }
 }
 
+async fn api_node_teams(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_node_teams(state.db.as_ref(), &node).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
 async fn api_unlink_node(State(state): State<SharedState>, headers: HeaderMap) -> Response {
     let token = match extract_bearer(&headers) {
         Ok(t) => t,
@@ -358,6 +376,7 @@ struct ConnectDashboardTemplate {
     relay_enabled: bool,
     domain: String,
     nodes: Vec<ConnectNodeSummary>,
+    user_teams: Vec<Team>,
     max_nodes: i64,
 }
 
@@ -367,12 +386,15 @@ async fn connect_dashboard(
 ) -> Result<impl IntoResponse> {
     let relay_enabled = connect::is_relay_enabled();
     let domain = connect::relay_domain();
-    let (nodes, max_nodes) = match &user {
+    let (nodes, user_teams, max_nodes) = match &user {
         Some(u) => (
-            connect::relay_list_user_nodes(state.db.as_ref(), u.id).await?,
+            connect::relay_list_user_nodes(state.db.as_ref(), u).await?,
+            Team::list_for_user(state.db.as_ref(), u)
+                .await
+                .unwrap_or_default(),
             connect::max_nodes_for_user(u),
         ),
-        None => (Vec::new(), 3),
+        None => (Vec::new(), Vec::new(), 3),
     };
 
     let meta = if user.is_some() {
@@ -394,6 +416,7 @@ async fn connect_dashboard(
         relay_enabled,
         domain,
         nodes,
+        user_teams,
         max_nodes,
     })
 }
@@ -697,6 +720,24 @@ async fn open_node_sso(
     };
     let url = connect::relay_create_sso_handoff(state.db.as_ref(), &user, id, local_return).await?;
     Ok(axum::response::Redirect::temporary(&url).into_response())
+}
+
+#[derive(Deserialize)]
+struct ShareNodeTeamForm {
+    #[serde(default)]
+    team_id: String,
+}
+
+async fn update_node_team(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<ShareNodeTeamForm>,
+) -> Result<impl IntoResponse> {
+    let team_id = form.team_id.trim().parse::<PrimaryKey>().ok();
+    connect::relay_share_node_with_team(state.db.as_ref(), &user, id, team_id).await?;
+    Ok(refresh!(&headers))
 }
 
 async fn unlink_node_from_web(
