@@ -164,8 +164,13 @@ async fn run_connect(
             );
         } else if let Ok(claim) = connect::start_client_link(&db).await {
             println!();
-            println!("  Link & Sign In (open on your phone or computer):");
-            println!("  {}", claim.claim_url);
+            println!("  Link & Sign In (valid 10m):");
+            println!(
+                "    Open:  {}/link",
+                existing.relay_url.trim_end_matches('/')
+            );
+            println!("    Code:  {}", claim.claim_code);
+            println!("    URL:   {}", claim.claim_url);
         }
         return Ok(());
     }
@@ -187,8 +192,10 @@ async fn run_connect(
     match connect::start_client_link(&db).await {
         Ok(claim) => {
             println!();
-            println!("  Link & Sign In (open on your phone or computer):");
-            println!("  {}", claim.claim_url);
+            println!("  Link & Sign In (valid 10m):");
+            println!("    Open:  {}/link", config.relay_url.trim_end_matches('/'));
+            println!("    Code:  {}", claim.claim_code);
+            println!("    URL:   {}", claim.claim_url);
         }
         Err(err) => {
             eprintln!("  Note: could not generate link URL ({err})");
@@ -206,8 +213,10 @@ async fn run_link() -> Result<(), AppError> {
     };
     let claim = connect::start_client_link(&db).await?;
     println!("Dashboard: {}", cfg.dashboard_url);
-    println!("Link & Sign In (valid 10m, open on your phone or computer):");
-    println!("  {}", claim.claim_url);
+    println!("Link & Sign In (valid 10m):");
+    println!("  Open:  {}/link", cfg.relay_url.trim_end_matches('/'));
+    println!("  Code:  {}", claim.claim_code);
+    println!("  URL:   {}", claim.claim_url);
     Ok(())
 }
 

@@ -47,6 +47,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/connect", get(connect_dashboard))
         .route("/connect/approve", get(approve_page))
         .route("/connect/claim", get(claim_page))
+        .route("/link", get(claim_page))
         .route("/connect/nodes/{id}/open", get(open_node_sso))
         .route("/connect/nodes/{id}/unlink", post(unlink_node_from_web))
         .route(
@@ -580,6 +581,13 @@ async fn claim_page(
         Some((node, _)) => (Some(node.name), Some(node.dashboard_hostname)),
         None => (None, None),
     };
+    let error = if relay_enabled && !code_input.is_empty() && dashboard_hostname.is_none() {
+        Some(format!(
+            "Code \"{code_input}\" was not found or expired. Check for typos (wrapped terminal URLs can clip the code) and enter the full HB-XXXX-XXXX code below."
+        ))
+    } else {
+        None
+    };
 
     Ok(ConnectClaimTemplate {
         shared: SharedContext::new(&state)
@@ -594,7 +602,7 @@ async fn claim_page(
         node_name,
         dashboard_hostname,
         claimed_node: None,
-        error: None,
+        error,
     })
 }
 

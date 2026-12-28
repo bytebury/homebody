@@ -72,9 +72,28 @@
             </form>
           {% else %}
             <p class="text-xs leading-relaxed text-zinc-400">
-              This link code is missing or expired. Click <strong>Sign in with homebody.cloud</strong> again on your home server to generate a fresh link.
+              Enter the 8-character code printed by your Homebody installer (or run <code class="text-zinc-200">docker compose -f ~/.homebody/docker-compose.yml exec homebody ./app link</code> on your server):
             </p>
-            <a href="/connect" class="btn-secondary">Back to Self-Host Hub</a>
+            <form method="get" action="/connect/claim" class="space-y-3">
+              <label class="block">
+                <span class="label">Server Link Code</span>
+                <input
+                  type="text"
+                  name="code"
+                  value="{{ code_input }}"
+                  placeholder="HB-7K4M-9P2Q"
+                  autocomplete="off"
+                  autocapitalize="characters"
+                  spellcheck="false"
+                  class="input mt-1.5 font-mono text-base tracking-widest uppercase"
+                  required
+                />
+              </label>
+              <div class="flex items-center justify-between gap-2">
+                <a href="/connect" class="btn-ghost">Back to Self-Host Hub</a>
+                <button type="submit" class="btn-primary">Continue &rarr;</button>
+              </div>
+            </form>
           {% endif %}
         {% when None %}
           <p class="text-xs leading-relaxed text-zinc-400">
