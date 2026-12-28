@@ -43,6 +43,20 @@
       <button type="button" hx-get="{{ new_env_url }}" hx-target="#modal" class="btn-ghost text-xs">
         + Environment
       </button>
+      {% if !active_env.is_production && environments.len() > 1 %}
+        {% let delete_env_url = format!("/projects/{}/environments/{}", self.project.id, self.active_env.id) %}
+        {% let delete_env_confirm = format!("Delete '{}' and tear down all of its services, domains, and network?", self.active_env.name) %}
+        <button
+          type="button"
+          hx-delete="{{ delete_env_url }}"
+          hx-swap="none"
+          hx-disabled-elt="this"
+          hx-confirm="{{ delete_env_confirm }}"
+          class="btn-danger px-2.5 py-1 text-xs"
+        >
+          Delete {{ active_env.name }}
+        </button>
+      {% endif %}
     </div>
 
     <div class="font-mono text-xs text-zinc-500">

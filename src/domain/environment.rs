@@ -82,4 +82,14 @@ impl Environment {
         .await?;
         Ok(row)
     }
+
+    pub async fn delete<'e, E>(exec: E, id: PrimaryKey) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!("DELETE FROM environments WHERE id = $1", id)
+            .execute(exec)
+            .await?;
+        Ok(())
+    }
 }

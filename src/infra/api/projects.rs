@@ -37,6 +37,10 @@ pub fn routes() -> Router<SharedState> {
             get(new_environment_modal),
         )
         .route("/projects/{id}/environments", post(create_environment))
+        .route(
+            "/projects/{id}/environments/{env_id}",
+            axum::routing::delete(delete_environment),
+        )
         .route("/projects/{id}/services/new", get(new_service_modal))
         .route("/projects/{id}/services", post(create_service))
         .route(
@@ -487,6 +491,20 @@ async fn create_environment(
         .create_environment(&user, id, &form.name)
         .await?;
     let url = format!("/projects/{}?env={}", id, env.id);
+    Ok(redirect!(&url, &headers))
+}
+
+async fn delete_environment(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((id, env_id)): Path<(PrimaryKey, PrimaryKey)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    state
+        .orchestrator
+        .delete_environment(&user, id, env_id)
+        .await?;
+    let url = format!("/projects/{id}");
     Ok(redirect!(&url, &headers))
 }
 

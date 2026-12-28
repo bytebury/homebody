@@ -269,6 +269,66 @@ impl OrchestratorUseCases {
         Environment::create(self.db.as_ref(), project.id, name, &slug, false).await
     }
 
+    /// Deletes a non-production environment after tearing down all of its
+    /// service containers, published DNS/tunnel routes, locally built images,
+    /// and isolated Docker bridge network.
+    pub async fn delete_environment(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        environment_id: PrimaryKey,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+
+        let env = Environment::find_by_id(self.db.as_ref(), environment_id).await?;
+        if env.project_id != project.id {
+            return Err(AppError::NotFound("Environment not found.".to_string()));
+        }
+        if env.is_production {
+            return Err(AppError::BadRequest(
+                "The default Production environment cannot be deleted.".to_string(),
+            ));
+        }
+
+        let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+        if envs.len() <= 1 {
+            return Err(AppError::BadRequest(
+                "A project must keep at least one environment.".to_string(),
+            ));
+        }
+
+        let services = Service::list_for_environment(self.db.as_ref(), env.id).await?;
+        for svc in &services {
+            self.teardown_service_runtime(&project, &env, svc).await;
+        }
+
+        let fallback_provider = match project.default_provider_id {
+            Some(pid) => ComputeProvider::find_by_id(self.db.as_ref(), pid)
+                .await
+                .ok(),
+            None => ComputeProvider::list_for_user(self.db.as_ref(), project.user_id)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().next()),
+        };
+        if let Some(ref provider) = fallback_provider {
+            let _ = self
+                .drivers
+                .driver_for(provider.kind)
+                .remove_network(provider, project.slug.as_str(), env.slug.as_str())
+                .await;
+        }
+
+        Environment::delete(self.db.as_ref(), env.id).await?;
+        info!(
+            project_id = project.id,
+            environment_id = env.id,
+            "environment deleted"
+        );
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_service(
         &self,
