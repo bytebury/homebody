@@ -434,6 +434,12 @@ impl OrchestratorUseCases {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         user.ensure_can_write(&project)?;
+        if service.status.is_in_progress() {
+            return Err(AppError::BadRequest(
+                "This service is already deploying. Wait for the current build to finish."
+                    .to_string(),
+            ));
+        }
         let env = Environment::find_by_id(self.db.as_ref(), service.environment_id).await?;
 
         let provider = match service.provider_id.or(project.default_provider_id) {
@@ -459,53 +465,48 @@ impl OrchestratorUseCases {
             None => None,
         };
 
-        // Immediately mark service as deploying so the canvas & mobile PWA show
-        // a live `deploying` status badge while cloning, building, and starting.
-        let _ = Service::update_runtime_state(
+        // Resolve ${{sibling_slug.VAR_KEY}} references against sibling services in the same environment.
+        let siblings =
+            Service::list_for_environment(self.db.as_ref(), service.environment_id).await?;
+        let resolved_env = service.resolve_env_vars(&siblings);
+        let mut initial_logs = String::new();
+        if resolved_env.linked_count > 0 {
+            initial_logs.push_str(&format!(
+                "[homebody] resolved {} linked env reference(s) from sibling services\n",
+                resolved_env.linked_count
+            ));
+        }
+        if !resolved_env.unresolved.is_empty() {
+            initial_logs.push_str(&format!(
+                "[homebody] warning: unresolved env reference(s): {}\n",
+                resolved_env.unresolved.join(", ")
+            ));
+        }
+
+        // Create the in-progress deployment record & flip service status immediately
+        // so the UI disables Deploy and streams live build logs right away.
+        Service::update_runtime_state(
             self.db.as_ref(),
             service.id,
             ServiceStatus::Deploying,
             &service.runtime_id,
             false,
         )
-        .await;
+        .await?;
 
-        let mut logs = String::new();
-        if let Some(manifest) = &plugin_manifest {
-            let pre = self
-                .hooks
-                .dispatch(
-                    manifest,
-                    &HookPayload {
-                        event: HookEvent::PreDeploy,
-                        plugin_slug: manifest.plugin.slug.clone(),
-                        project_id: project.id,
-                        environment_id: env.id,
-                        service_id: service.id,
-                        service_slug: service.slug.to_string(),
-                    },
-                )
-                .await;
-            logs.push_str(&pre);
-        }
+        let deployment = Deployment::create(
+            self.db.as_ref(),
+            service.id,
+            Some(user.id),
+            provider.kind,
+            DeploymentStatus::Deploying,
+            "Building & deploying...",
+            &initial_logs,
+            "",
+        )
+        .await?;
 
-        // Resolve ${{sibling_slug.VAR_KEY}} references against sibling services in the same environment.
-        let siblings =
-            Service::list_for_environment(self.db.as_ref(), service.environment_id).await?;
-        let resolved_env = service.resolve_env_vars(&siblings);
-        if resolved_env.linked_count > 0 {
-            logs.push_str(&format!(
-                "[homebody] resolved {} linked env reference(s) from sibling services\n",
-                resolved_env.linked_count
-            ));
-        }
-        if !resolved_env.unresolved.is_empty() {
-            logs.push_str(&format!(
-                "[homebody] warning: unresolved env reference(s): {}\n",
-                resolved_env.unresolved.join(", ")
-            ));
-        }
-
+        let expose_loopback = service.source_kind != ServiceSourceKind::Plugin;
         let spec = DeploySpec {
             project_slug: project.slug.to_string(),
             environment_slug: env.slug.to_string(),
@@ -516,91 +517,214 @@ impl OrchestratorUseCases {
             start_command: service.start_command.clone(),
             internal_port: service.internal_port,
             public_domain: service.public_domain.clone(),
+            expose_loopback,
             replicas: service.replicas,
             env_vars: resolved_env.resolved,
         };
 
-        let outcome = self
-            .drivers
-            .driver_for(provider.kind)
-            .deploy(&provider, &spec)
-            .await?;
-        logs.push_str(&outcome.logs);
+        let db = self.db.clone();
+        let drivers = self.drivers.clone();
+        let hooks = self.hooks.clone();
+        let user_id = user.id;
+        let deployment_id = deployment.id;
 
-        if outcome.succeeded
-            && let Some(manifest) = &plugin_manifest
-        {
-            let post = self
-                .hooks
-                .dispatch(
-                    manifest,
-                    &HookPayload {
-                        event: HookEvent::PostDeploy,
-                        plugin_slug: manifest.plugin.slug.clone(),
-                        project_id: project.id,
-                        environment_id: env.id,
-                        service_id: service.id,
-                        service_slug: service.slug.to_string(),
-                    },
-                )
+        tokio::spawn(async move {
+            let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+            // Periodic flusher streams live build lines to Postgres every 400ms.
+            let flush_db = db.clone();
+            let flusher = tokio::spawn(async move {
+                let mut buf = String::new();
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(400));
+                loop {
+                    tokio::select! {
+                        maybe_line = log_rx.recv() => {
+                            match maybe_line {
+                                Some(line) => {
+                                    buf.push_str(&line);
+                                    if buf.len() >= 2048 {
+                                        let _ = Deployment::append_log(flush_db.as_ref(), deployment_id, &buf).await;
+                                        buf.clear();
+                                    }
+                                }
+                                None => {
+                                    if !buf.is_empty() {
+                                        let _ = Deployment::append_log(flush_db.as_ref(), deployment_id, &buf).await;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if !buf.is_empty() {
+                                let _ = Deployment::append_log(flush_db.as_ref(), deployment_id, &buf).await;
+                                buf.clear();
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut full_logs = initial_logs;
+            if let Some(manifest) = &plugin_manifest {
+                let pre = hooks
+                    .dispatch(
+                        manifest,
+                        &HookPayload {
+                            event: HookEvent::PreDeploy,
+                            plugin_slug: manifest.plugin.slug.clone(),
+                            project_id: project.id,
+                            environment_id: env.id,
+                            service_id: service.id,
+                            service_slug: service.slug.to_string(),
+                        },
+                    )
+                    .await;
+                if !pre.is_empty() {
+                    let _ = log_tx.send(pre.clone());
+                    full_logs.push_str(&pre);
+                }
+            }
+
+            let driver_res = drivers
+                .driver_for(provider.kind)
+                .deploy_with_logs(&provider, &spec, Some(log_tx.clone()))
                 .await;
-            logs.push_str(&post);
-        }
 
-        let (service_status, deploy_status) = if outcome.succeeded {
-            (ServiceStatus::Running, DeploymentStatus::Succeeded)
-        } else {
-            (ServiceStatus::Failed, DeploymentStatus::Failed)
-        };
+            let (succeeded, runtime_ref, summary, access_url) = match driver_res {
+                Ok(mut outcome) => {
+                    full_logs.push_str(&outcome.logs);
+                    if outcome.succeeded
+                        && let Some(manifest) = &plugin_manifest
+                    {
+                        let post = hooks
+                            .dispatch(
+                                manifest,
+                                &HookPayload {
+                                    event: HookEvent::PostDeploy,
+                                    plugin_slug: manifest.plugin.slug.clone(),
+                                    project_id: project.id,
+                                    environment_id: env.id,
+                                    service_id: service.id,
+                                    service_slug: service.slug.to_string(),
+                                },
+                            )
+                            .await;
+                        if !post.is_empty() {
+                            let _ = log_tx.send(post.clone());
+                            full_logs.push_str(&post);
+                        }
+                    }
+                    let url = outcome.access_url.take();
+                    (outcome.succeeded, outcome.runtime_ref, outcome.summary, url)
+                }
+                Err(err) => {
+                    let msg = format!("[homebody] deployment error: {err}\n");
+                    let _ = log_tx.send(msg.clone());
+                    full_logs.push_str(&msg);
+                    (
+                        false,
+                        String::new(),
+                        "Deployment execution failed".to_string(),
+                        None,
+                    )
+                }
+            };
 
-        Service::update_runtime_state(
-            self.db.as_ref(),
-            service.id,
-            service_status,
-            &outcome.runtime_ref,
-            true,
-        )
-        .await?;
+            drop(log_tx);
+            let _ = flusher.await;
 
-        let deployment = Deployment::create(
-            self.db.as_ref(),
-            service.id,
-            Some(user.id),
-            provider.kind,
-            deploy_status,
-            &outcome.summary,
-            &logs,
-            &outcome.runtime_ref,
-        )
-        .await?;
+            let (service_status, deploy_status) = if succeeded {
+                (ServiceStatus::Running, DeploymentStatus::Succeeded)
+            } else {
+                (ServiceStatus::Failed, DeploymentStatus::Failed)
+            };
 
-        info!(
-            service_id = service.id,
-            deployment_id = deployment.id,
-            provider_kind = %provider.kind,
-            succeeded = outcome.succeeded,
-            "service deployment finished"
-        );
-
-        let deep_link = format!("/projects/{}?env={}", project.id, env.id);
-        let push_msg = if outcome.succeeded {
-            PushMessage::info(
-                format!("Deployed {}", service.name),
-                format!("{} ({}) is up on {}", project.name, env.name, provider.name),
-                deep_link,
-                format!("deploy-{}", service.id),
+            let _ = Service::update_runtime_state(
+                db.as_ref(),
+                service.id,
+                service_status,
+                &runtime_ref,
+                true,
             )
-        } else {
-            PushMessage::alert(
-                format!("Deploy failed: {}", service.name),
-                format!("{} ({}): {}", project.name, env.name, outcome.summary),
-                deep_link,
-                format!("deploy-{}", service.id),
+            .await;
+
+            if let Some(ref url) = access_url
+                && (service.public_domain.is_empty()
+                    || service.public_domain.starts_with("http://127.0.0.1:"))
+            {
+                let _ = Service::update_public_domain(db.as_ref(), service.id, url).await;
+            }
+
+            let _ = Deployment::finish(
+                db.as_ref(),
+                deployment_id,
+                deploy_status,
+                &summary,
+                &full_logs,
+                &runtime_ref,
             )
-        };
-        push::notify_user_background(self.db.clone(), user.id, push_msg);
+            .await;
+
+            info!(
+                service_id = service.id,
+                deployment_id,
+                provider_kind = %provider.kind,
+                succeeded,
+                "service deployment finished"
+            );
+
+            let deep_link = format!("/projects/{}?env={}", project.id, env.id);
+            let push_msg = if succeeded {
+                PushMessage::info(
+                    format!("Deployed {}", service.name),
+                    format!("{} ({}) is up on {}", project.name, env.name, provider.name),
+                    deep_link,
+                    format!("deploy-{}", service.id),
+                )
+            } else {
+                PushMessage::alert(
+                    format!("Deploy failed: {}", service.name),
+                    format!("{} ({}): {}", project.name, env.name, summary),
+                    deep_link,
+                    format!("deploy-{}", service.id),
+                )
+            };
+            push::notify_user_background(db, user_id, push_msg);
+        });
 
         Ok(deployment)
+    }
+
+    /// Fetches the most recent runtime logs from a running or restarting service container.
+    pub async fn runtime_logs(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+    ) -> Result<Option<String>> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_read(&project)?;
+        if service.runtime_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let provider = match service.provider_id.or(project.default_provider_id) {
+            Some(pid) => ComputeProvider::find_by_id(self.db.as_ref(), pid)
+                .await
+                .ok(),
+            None => ComputeProvider::list_for_user(self.db.as_ref(), project.user_id)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().next()),
+        };
+        let Some(provider) = provider else {
+            return Ok(None);
+        };
+        Ok(self
+            .drivers
+            .driver_for(provider.kind)
+            .container_logs(&provider, &service.runtime_id)
+            .await)
     }
 
     pub async fn stop_service(&self, user: &User, service_id: PrimaryKey) -> Result<()> {

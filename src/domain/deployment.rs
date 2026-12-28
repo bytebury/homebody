@@ -88,4 +88,77 @@ impl Deployment {
         .await?;
         Ok(row)
     }
+
+    /// Appends live streamed build/deploy log lines to an in-progress deployment.
+    pub async fn append_log<'e, E>(exec: E, id: PrimaryKey, chunk: &str) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        sqlx::query!(
+            "UPDATE deployments SET logs = logs || $1 WHERE id = $2",
+            chunk,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
+    /// Marks an in-progress deployment finished with its final status, summary,
+    /// full logs, and runtime reference.
+    pub async fn finish<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        status: DeploymentStatus,
+        summary: &str,
+        logs: &str,
+        runtime_ref: &str,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            r#"
+            UPDATE deployments
+               SET status = $1,
+                   summary = $2,
+                   logs = $3,
+                   runtime_ref = $4,
+                   finished_at = NOW()
+             WHERE id = $5
+            "#,
+            status.as_str(),
+            summary,
+            logs,
+            runtime_ref,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
+    /// Marks any unfinished deployments left over from a previous server restart
+    /// as failed so they never appear stuck in `deploying`.
+    pub async fn fail_interrupted_on_startup<'e, E>(exec: E) -> Result<u64>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let res = sqlx::query!(
+            r#"
+            UPDATE deployments
+               SET status = 'failed',
+                   summary = 'Interrupted by server restart',
+                   logs = logs || E'\n[homebody] deployment interrupted by server restart\n',
+                   finished_at = NOW()
+             WHERE status IN ('queued', 'building', 'deploying')
+            "#
+        )
+        .execute(exec)
+        .await?;
+        Ok(res.rows_affected())
+    }
 }

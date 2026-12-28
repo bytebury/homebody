@@ -26,6 +26,7 @@ pub struct DeploySpec {
     pub start_command: String,
     pub internal_port: i32,
     pub public_domain: String,
+    pub expose_loopback: bool,
     pub replicas: i32,
     pub env_vars: BTreeMap<String, String>,
 }
@@ -36,7 +37,10 @@ pub struct DeployOutcome {
     pub runtime_ref: String,
     pub summary: String,
     pub logs: String,
+    pub access_url: Option<String>,
 }
+
+pub type LogSender = tokio::sync::mpsc::UnboundedSender<String>;
 
 /// Pluggable compute backend. Self-hosted Docker Engine, AWS, GCP, and future
 /// community provider plugins all implement this contract.
@@ -45,7 +49,28 @@ pub trait ComputeDriver: Send + Sync {
     fn kind(&self) -> ProviderKind;
     async fn health_check(&self, provider: &ComputeProvider) -> ProviderHealth;
     async fn deploy(&self, provider: &ComputeProvider, spec: &DeploySpec) -> Result<DeployOutcome>;
+    async fn deploy_with_logs(
+        &self,
+        provider: &ComputeProvider,
+        spec: &DeploySpec,
+        log_tx: Option<LogSender>,
+    ) -> Result<DeployOutcome> {
+        let outcome = self.deploy(provider, spec).await?;
+        if let Some(tx) = log_tx
+            && !outcome.logs.is_empty()
+        {
+            let _ = tx.send(outcome.logs.clone());
+        }
+        Ok(outcome)
+    }
     async fn stop(&self, provider: &ComputeProvider, runtime_id: &str) -> Result<String>;
+    async fn container_logs(
+        &self,
+        _provider: &ComputeProvider,
+        _runtime_id: &str,
+    ) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone)]

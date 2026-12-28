@@ -55,7 +55,7 @@
     id="project-canvas"
     class="pixel-canvas min-h-[24rem] p-5 sm:p-7"
     hx-get="/projects/{{ project.id }}?env={{ active_env.id }}"
-    hx-trigger="canvasUpdated from:body"
+    hx-trigger="{% if any_deploying %}canvasUpdated from:body, every 3s{% else %}canvasUpdated from:body{% endif %}"
     hx-select="#project-canvas"
     hx-target="#project-canvas"
     hx-swap="outerHTML"
@@ -120,8 +120,21 @@
                 {% let linked_slugs = svc.linked_service_slugs() %}
                 {% if !linked_slugs.is_empty() %}
                   <div class="mt-1.5 flex flex-wrap items-center gap-1 border-t border-zinc-800/80 pt-1.5 text-[10px] text-emerald-400">
-                    <span class="text-zinc-500">&larr;</span>
+                    <span class="text-zinc-500">&rarr;</span>
                     <span>{{ linked_slugs.join(", ") }}</span>
+                  </div>
+                {% endif %}
+                {% if !svc.public_domain.is_empty() && svc.status.as_str() == "running" %}
+                  <div class="mt-1.5 border-t border-zinc-800/80 pt-1.5 text-[10px]">
+                    <a
+                      href="{{ svc.public_domain }}"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="inline-flex items-center gap-1 text-emerald-400 hover:underline"
+                    >
+                      <span>{{ svc.public_domain }}</span>
+                      <span aria-hidden="true">&nearr;</span>
+                    </a>
                   </div>
                 {% endif %}
               </div>
@@ -129,8 +142,12 @@
 
             <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
               <div class="flex items-center gap-1.5">
-                {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
-                {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+                {% if svc.status.is_in_progress() %}
+                  <button type="button" class="btn-mint py-1 px-2.5 text-xs opacity-60" disabled>Deploying...</button>
+                {% else %}
+                  {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
+                  {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+                {% endif %}
 
                 {% if svc.status.as_str() == "running" %}
                   {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, svc.id) %}

@@ -1,4 +1,6 @@
+use crate::domain::deployment::Deployment;
 use crate::domain::one_time_passcode::OneTimePasscode;
+use crate::domain::service::Service;
 use crate::domain::sign_in::SignIn;
 use crate::domain::user::User;
 use crate::domain::user_note::UserNote;
@@ -70,6 +72,8 @@ impl AppState {
         plugins::seed_builtin_plugins(db.as_ref())
             .await
             .expect("Failed to seed built-in Homebody plugins");
+        let _ = Deployment::fail_interrupted_on_startup(db.as_ref()).await;
+        let _ = Service::recover_interrupted_deploys(db.as_ref()).await;
         let bytebury = bytebury::init();
         let app_name = seo::app_name_from_env();
         let seo = SeoConfig::from_env(&app_name);

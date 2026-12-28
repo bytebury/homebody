@@ -256,6 +256,10 @@ impl ServiceStatus {
             Self::Stopped => "badge-neutral",
         }
     }
+
+    pub fn is_in_progress(self) -> bool {
+        matches!(self, Self::Building | Self::Deploying)
+    }
 }
 
 impl Display for ServiceStatus {

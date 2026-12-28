@@ -1,0 +1,71 @@
+{% import "_macros/buttons.html" as ui %}
+<div
+  id="service-deployments-panel"
+  class="space-y-4"
+  {% if service.status.is_in_progress() %}
+    hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+    hx-trigger="every 2s"
+    hx-swap="outerHTML"
+    hx-disinherit="*"
+  {% endif %}
+>
+  {% if let Some(rlogs) = runtime_logs %}
+    <div class="space-y-2">
+      <div class="flex items-center justify-between">
+        <h3 class="font-mono text-[11px] font-medium uppercase tracking-wider text-emerald-400">
+          Live Container Logs (tail 50)
+        </h3>
+        <button
+          type="button"
+          hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+          hx-target="#service-deployments-panel"
+          hx-swap="outerHTML"
+          class="btn-link text-[11px]"
+        >
+          refresh logs
+        </button>
+      </div>
+      <pre class="terminal-box max-h-52 overflow-auto whitespace-pre-wrap break-words p-3 text-[11px] leading-relaxed text-zinc-200">{{ rlogs }}</pre>
+    </div>
+  {% endif %}
+
+  <div class="space-y-2.5">
+    <div class="flex items-center justify-between">
+      <h3 class="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+        Recent Deployments
+      </h3>
+      {% if service.status.is_in_progress() %}
+        <span class="badge-warning">streaming live...</span>
+      {% endif %}
+    </div>
+
+    {% if deployments.is_empty() %}
+      <div class="terminal-box flex flex-col items-center gap-3 px-4 py-6 text-center text-xs text-zinc-500">
+        <span>No deployments yet. Launch this service to build and start its container.</span>
+        {% if !service.status.is_in_progress() %}
+          {% let empty_deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
+          {% call ui::spinner_button("post", empty_deploy_url.as_str(), "Deploy Now", "btn-mint") %}{% endcall %}
+        {% endif %}
+      </div>
+    {% else %}
+      <div class="space-y-3">
+        {% for dep in deployments %}
+          <div class="rounded-xs border border-zinc-800 bg-zinc-950/60 p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div class="flex items-center gap-2">
+                <span class="{{ dep.status.badge_class() }}">{{ dep.status }}</span>
+                <span class="font-medium text-zinc-200">{{ dep.summary }}</span>
+              </div>
+              <span class="font-mono text-[11px] text-zinc-500">
+                {{ dep.provider_kind.short_label() }} &middot; <time data-utc="{{ dep.created_at }}"></time>
+              </span>
+            </div>
+            {% if !dep.logs.is_empty() %}
+              <pre class="terminal-box mt-2.5 max-h-56 overflow-auto whitespace-pre-wrap break-words p-3 text-[11px] leading-relaxed">{{ dep.logs }}</pre>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </div>
+</div>

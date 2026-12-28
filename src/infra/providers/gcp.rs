@@ -66,6 +66,7 @@ impl ComputeDriver for GcpDriver {
                 runtime_ref: String::new(),
                 summary: "GCP provider not configured".to_string(),
                 logs: format!("[gcp] preflight failed: {}\n", health.message),
+                access_url: None,
             });
         }
 
@@ -102,6 +103,7 @@ impl ComputeDriver for GcpDriver {
             runtime_ref: revision,
             summary: format!("Planned GCP Cloud Run deployment in {}", provider.region),
             logs,
+            access_url: None,
         })
     }
 

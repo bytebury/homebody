@@ -1,10 +1,14 @@
 use crate::domain::compute_provider::ComputeProvider;
 use crate::domain::value_objects::orchestrator::{ProviderKind, ProviderStatus};
-use crate::infra::providers::{ComputeDriver, DeployOutcome, DeploySpec, ProviderHealth};
+use crate::infra::providers::{
+    ComputeDriver, DeployOutcome, DeploySpec, LogSender, ProviderHealth,
+};
 use crate::prelude::*;
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -35,6 +39,21 @@ impl Drop for TempBuildDir {
     }
 }
 
+fn emit(logs: &mut String, log_tx: &Option<LogSender>, line: &str) {
+    logs.push_str(line);
+    if !line.ends_with('\n') {
+        logs.push('\n');
+    }
+    if let Some(tx) = log_tx {
+        let msg = if line.ends_with('\n') {
+            line.to_string()
+        } else {
+            format!("{line}\n")
+        };
+        let _ = tx.send(msg);
+    }
+}
+
 impl DockerDriver {
     fn command(provider: &ComputeProvider) -> Command {
         let mut cmd = Command::new("docker");
@@ -60,6 +79,7 @@ impl DockerDriver {
         provider: &ComputeProvider,
         spec: &DeploySpec,
         logs: &mut String,
+        log_tx: &Option<LogSender>,
     ) -> std::result::Result<String, String> {
         let repo = spec.git_repo.trim();
         let branch = if spec.git_branch.trim().is_empty() {
@@ -75,7 +95,11 @@ impl DockerDriver {
         let is_local_dir = repo.starts_with('/') && Path::new(repo).is_dir();
         let (context_dir, short_sha) = if is_local_dir {
             let local_path = PathBuf::from(repo);
-            logs.push_str(&format!("[local] building directly from {repo}\n"));
+            emit(
+                logs,
+                log_tx,
+                &format!("[local] building directly from {repo}"),
+            );
             let sha = match Command::new("git")
                 .args(["rev-parse", "--short", "HEAD"])
                 .current_dir(&local_path)
@@ -91,14 +115,15 @@ impl DockerDriver {
             (local_path, sha)
         } else {
             let safe_repo = scrub_git_url(repo);
-            logs.push_str(&format!(
-                "[git] cloning {safe_repo} (branch '{branch}')...\n"
-            ));
+            emit(
+                logs,
+                log_tx,
+                &format!("[git] cloning {safe_repo} (branch '{branch}')..."),
+            );
 
             let mut git_cmd = Command::new("git");
             git_cmd.env("GIT_TERMINAL_PROMPT", "0");
 
-            // Auto-authenticate private GitHub HTTPS repos using service GITHUB_TOKEN or host `gh` CLI.
             if repo.starts_with("https://github.com/")
                 && !repo.contains('@')
                 && let Some(token) = resolve_github_token(&spec.env_vars).await
@@ -109,7 +134,7 @@ impl DockerDriver {
                 git_cmd.arg("-c").arg(format!(
                     "http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"
                 ));
-                logs.push_str("[git] using authenticated GitHub credentials\n");
+                emit(logs, log_tx, "[git] using authenticated GitHub credentials");
             }
 
             let clone_fut = git_cmd
@@ -129,24 +154,36 @@ impl DockerDriver {
             let clone_out = match tokio::time::timeout(GIT_CLONE_TIMEOUT, clone_fut).await {
                 Ok(Ok(out)) => out,
                 Ok(Err(err)) => {
-                    logs.push_str(&format!("[git] failed to invoke git CLI: {err}\n"));
+                    emit(
+                        logs,
+                        log_tx,
+                        &format!("[git] failed to invoke git CLI: {err}"),
+                    );
                     return Err("Git CLI unavailable on host".to_string());
                 }
                 Err(_) => {
-                    logs.push_str("[git] clone timed out after 90s\n");
+                    emit(logs, log_tx, "[git] clone timed out after 90s");
                     return Err("Git clone timed out".to_string());
                 }
             };
 
             if !clone_out.status.success() {
                 let stderr = scrub_git_output(&String::from_utf8_lossy(&clone_out.stderr));
-                logs.push_str(&format!("[git] clone failed:\n{}\n", stderr.trim()));
+                emit(
+                    logs,
+                    log_tx,
+                    &format!("[git] clone failed:\n{}", stderr.trim()),
+                );
                 let lower = stderr.to_ascii_lowercase();
                 if lower.contains("could not read username")
                     || lower.contains("authentication failed")
                     || lower.contains("repository not found")
                 {
-                    logs.push_str("[git] tip: for private repos, include a read-only personal access token in the HTTPS URL (https://<token>@github.com/org/repo) or make the repo public.\n");
+                    emit(
+                        logs,
+                        log_tx,
+                        "[git] tip: for private repos, include a read-only personal access token in the HTTPS URL (https://<token>@github.com/org/repo) or make the repo public.",
+                    );
                     return Err(
                         "Git clone failed (check repo URL, branch, or access token)".to_string()
                     );
@@ -170,7 +207,7 @@ impl DockerDriver {
                 }
                 _ => "latest".to_string(),
             };
-            logs.push_str(&format!("[git] checked out commit {sha}\n"));
+            emit(logs, log_tx, &format!("[git] checked out commit {sha}"));
             (build_dir.path().to_path_buf(), sha)
         };
 
@@ -179,59 +216,362 @@ impl DockerDriver {
             spec.project_slug, spec.environment_slug, spec.service_slug, short_sha
         );
 
-        // Write any generated Dockerfile into `build_dir` so local project directories stay clean.
         let dockerfile_path =
             match detect_or_generate_dockerfile(&context_dir, build_dir.path(), spec.internal_port)
             {
                 Ok((path, strategy)) => {
-                    logs.push_str(&format!("[build] {strategy}\n"));
+                    emit(logs, log_tx, &format!("[build] {strategy}"));
                     path
                 }
                 Err(err) => {
-                    logs.push_str(&format!("[build] {err}\n"));
+                    emit(logs, log_tx, &format!("[build] {err}"));
                     return Err(err);
                 }
             };
 
-        logs.push_str(&format!("[docker] building image '{image_tag}'...\n"));
+        emit(
+            logs,
+            log_tx,
+            &format!("[docker] building image '{image_tag}'..."),
+        );
         let mut build_cmd = Self::command(provider);
         build_cmd
             .arg("build")
+            .arg("--progress=plain")
             .arg("-t")
             .arg(&image_tag)
             .arg("-f")
             .arg(&dockerfile_path)
-            .arg(&context_dir);
+            .arg(&context_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        let build_out = match tokio::time::timeout(DOCKER_BUILD_TIMEOUT, build_cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(err)) => {
-                logs.push_str(&format!("[docker] build invocation failed: {err}\n"));
-                return Err("Docker build invocation failed".to_string());
-            }
-            Err(_) => {
-                logs.push_str("[docker] build timed out after 10 minutes\n");
-                return Err("Docker build timed out".to_string());
-            }
-        };
+        let mut child = build_cmd.spawn().map_err(|err| {
+            emit(
+                logs,
+                log_tx,
+                &format!("[docker] build invocation failed: {err}"),
+            );
+            "Docker build invocation failed".to_string()
+        })?;
 
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&build_out.stdout),
-            String::from_utf8_lossy(&build_out.stderr)
-        );
-        let tail = tail_lines(&combined, MAX_BUILD_LOG_LINES);
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        if let Some(out) = stdout {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        if let Some(err) = stderr {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(err).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        drop(line_tx);
+
+        let mut build_lines = Vec::new();
+        let status_res = tokio::time::timeout(DOCKER_BUILD_TIMEOUT, async {
+            while let Some(line) = line_rx.recv().await {
+                if !line.trim().is_empty() {
+                    if let Some(tx) = log_tx {
+                        let _ = tx.send(format!("{line}\n"));
+                    }
+                    build_lines.push(line);
+                }
+            }
+            child.wait().await
+        })
+        .await;
+
+        let tail = tail_lines(&build_lines.join("\n"), MAX_BUILD_LOG_LINES);
         if !tail.is_empty() {
             logs.push_str(&tail);
             logs.push('\n');
         }
 
-        if !build_out.status.success() {
-            return Err("Docker image build failed (see build logs)".to_string());
+        match status_res {
+            Ok(Ok(status)) if status.success() => {
+                emit(logs, log_tx, &format!("[build] image ready: {image_tag}"));
+                Ok(image_tag)
+            }
+            Ok(Ok(_)) => Err("Docker image build failed (see build logs)".to_string()),
+            Ok(Err(err)) => {
+                emit(logs, log_tx, &format!("[docker] wait error: {err}"));
+                Err("Docker build error".to_string())
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                emit(logs, log_tx, "[docker] build timed out after 10 minutes");
+                Err("Docker build timed out".to_string())
+            }
+        }
+    }
+
+    async fn resolve_loopback_url(
+        provider: &ComputeProvider,
+        container: &str,
+        internal_port: i32,
+    ) -> Option<String> {
+        let port_spec = format!("{internal_port}/tcp");
+        let out = tokio::time::timeout(
+            Duration::from_secs(3),
+            Self::command(provider)
+                .args(["port", container, &port_spec])
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let binding = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()?
+            .trim()
+            .to_string();
+        if binding.starts_with("127.0.0.1:") {
+            Some(format!("http://{binding}"))
+        } else {
+            None
+        }
+    }
+
+    async fn run_deploy(
+        &self,
+        provider: &ComputeProvider,
+        spec: &DeploySpec,
+        log_tx: Option<LogSender>,
+    ) -> Result<DeployOutcome> {
+        let container = Self::container_name(spec);
+        let network = Self::network_name(spec);
+        let mut logs = String::new();
+        emit(
+            &mut logs,
+            &log_tx,
+            &format!(
+                "[homebody] target=self_hosted endpoint={}",
+                if provider.endpoint.is_empty() {
+                    "unix:///var/run/docker.sock"
+                } else {
+                    provider.endpoint.as_str()
+                }
+            ),
+        );
+
+        let image_to_run = if !spec.image.trim().is_empty() {
+            spec.image.trim().to_string()
+        } else if !spec.git_repo.trim().is_empty() {
+            match Self::build_from_git(provider, spec, &mut logs, &log_tx).await {
+                Ok(built_tag) => built_tag,
+                Err(summary) => {
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary,
+                        logs,
+                        access_url: None,
+                    });
+                }
+            }
+        } else {
+            emit(
+                &mut logs,
+                &log_tx,
+                "[homebody] neither a container image nor a Git repository URL is configured.",
+            );
+            return Ok(DeployOutcome {
+                succeeded: false,
+                runtime_ref: String::new(),
+                summary: "No container image or Git repo configured".to_string(),
+                logs,
+                access_url: None,
+            });
+        };
+
+        let net_out = Self::command(provider)
+            .args(["network", "create", "--driver", "bridge", &network])
+            .output()
+            .await;
+        match net_out {
+            Ok(out) if out.status.success() => {
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!("[docker] created bridge network '{network}'"),
+                );
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if stderr.contains("already exists") {
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!("[docker] using bridge network '{network}'"),
+                    );
+                } else {
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!("[docker] network check failed: {}", stderr.trim()),
+                    );
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary: "Docker daemon unreachable".to_string(),
+                        logs,
+                        access_url: None,
+                    });
+                }
+            }
+            Err(err) => {
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!("[docker] failed to invoke docker: {err}"),
+                );
+                return Ok(DeployOutcome {
+                    succeeded: false,
+                    runtime_ref: String::new(),
+                    summary: "Docker CLI unavailable".to_string(),
+                    logs,
+                    access_url: None,
+                });
+            }
         }
 
-        logs.push_str(&format!("[build] image ready: {image_tag}\n"));
-        Ok(image_tag)
+        let _ = Self::command(provider)
+            .args(["rm", "-f", &container])
+            .output()
+            .await;
+
+        // Security-first container defaults:
+        // - NEVER publish on 0.0.0.0 (zero public internet or LAN exposure)
+        // - For app services (`expose_loopback`), publish ONLY on 127.0.0.1::<port> so
+        //   the owner can open the app locally in their browser without exposing it
+        // - Isolated per-environment bridge network + no-new-privileges + auto-restart
+        let mut run = Self::command(provider);
+        run.args([
+            "run",
+            "-d",
+            "--restart",
+            "unless-stopped",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--name",
+            &container,
+            "--network",
+            &network,
+            "--network-alias",
+            &format!("{}.homebody.internal", spec.service_slug),
+            "--label",
+            "managed-by=homebody",
+            "--label",
+            &format!("homebody.project={}", spec.project_slug),
+            "--label",
+            &format!("homebody.environment={}", spec.environment_slug),
+            "--label",
+            &format!("homebody.service={}", spec.service_slug),
+        ]);
+
+        if spec.expose_loopback {
+            run.arg("-p")
+                .arg(format!("127.0.0.1::{}", spec.internal_port));
+        }
+
+        for (k, v) in &spec.env_vars {
+            run.arg("-e").arg(format!("{k}={v}"));
+        }
+
+        run.arg(&image_to_run);
+        if !spec.start_command.trim().is_empty() {
+            for part in spec.start_command.split_whitespace() {
+                run.arg(part);
+            }
+        }
+
+        emit(
+            &mut logs,
+            &log_tx,
+            &format!(
+                "[docker] launching '{}' from image '{}' on internal port {}",
+                container, image_to_run, spec.internal_port
+            ),
+        );
+
+        match run.output().await {
+            Ok(out) if out.status.success() => {
+                let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let short_id = id.chars().take(12).collect::<String>();
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!("[docker] container running: {short_id}"),
+                );
+
+                let access_url = if spec.expose_loopback {
+                    let url =
+                        Self::resolve_loopback_url(provider, &container, spec.internal_port).await;
+                    if let Some(ref u) = url {
+                        emit(
+                            &mut logs,
+                            &log_tx,
+                            &format!("[homebody] local loopback URL: {u}"),
+                        );
+                    }
+                    url
+                } else {
+                    None
+                };
+
+                Ok(DeployOutcome {
+                    succeeded: true,
+                    runtime_ref: short_id,
+                    summary: format!("Deployed {image_to_run} on Docker Engine"),
+                    logs,
+                    access_url,
+                })
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!("[docker] run failed:\n{stderr}"),
+                );
+                Ok(DeployOutcome {
+                    succeeded: false,
+                    runtime_ref: String::new(),
+                    summary: "Docker container failed to start".to_string(),
+                    logs,
+                    access_url: None,
+                })
+            }
+            Err(err) => {
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!("[docker] execution error: {err}"),
+                );
+                Ok(DeployOutcome {
+                    succeeded: false,
+                    runtime_ref: String::new(),
+                    summary: "Docker execution error".to_string(),
+                    logs,
+                    access_url: None,
+                })
+            }
+        }
     }
 }
 
@@ -292,165 +632,16 @@ impl ComputeDriver for DockerDriver {
     }
 
     async fn deploy(&self, provider: &ComputeProvider, spec: &DeploySpec) -> Result<DeployOutcome> {
-        let container = Self::container_name(spec);
-        let network = Self::network_name(spec);
-        let mut logs = String::new();
-        logs.push_str(&format!(
-            "[homebody] target=self_hosted endpoint={}\n",
-            if provider.endpoint.is_empty() {
-                "unix:///var/run/docker.sock"
-            } else {
-                provider.endpoint.as_str()
-            }
-        ));
+        self.run_deploy(provider, spec, None).await
+    }
 
-        let image_to_run = if !spec.image.trim().is_empty() {
-            spec.image.trim().to_string()
-        } else if !spec.git_repo.trim().is_empty() {
-            match Self::build_from_git(provider, spec, &mut logs).await {
-                Ok(built_tag) => built_tag,
-                Err(summary) => {
-                    return Ok(DeployOutcome {
-                        succeeded: false,
-                        runtime_ref: String::new(),
-                        summary,
-                        logs,
-                    });
-                }
-            }
-        } else {
-            logs.push_str(
-                "[homebody] neither a container image nor a Git repository URL is configured.\n",
-            );
-            return Ok(DeployOutcome {
-                succeeded: false,
-                runtime_ref: String::new(),
-                summary: "No container image or Git repo configured".to_string(),
-                logs,
-            });
-        };
-
-        // Ensure isolated per-environment bridge network exists so sibling services
-        // can reach each other by `<slug>.homebody.internal` alias.
-        let net_out = Self::command(provider)
-            .args(["network", "create", "--driver", "bridge", &network])
-            .output()
-            .await;
-        match net_out {
-            Ok(out) if out.status.success() => {
-                logs.push_str(&format!("[docker] created bridge network '{network}'\n"));
-            }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if stderr.contains("already exists") {
-                    logs.push_str(&format!("[docker] using bridge network '{network}'\n"));
-                } else {
-                    logs.push_str(&format!(
-                        "[docker] network check failed: {}\n",
-                        stderr.trim()
-                    ));
-                    return Ok(DeployOutcome {
-                        succeeded: false,
-                        runtime_ref: String::new(),
-                        summary: "Docker daemon unreachable".to_string(),
-                        logs,
-                    });
-                }
-            }
-            Err(err) => {
-                logs.push_str(&format!("[docker] failed to invoke docker: {err}\n"));
-                return Ok(DeployOutcome {
-                    succeeded: false,
-                    runtime_ref: String::new(),
-                    summary: "Docker CLI unavailable".to_string(),
-                    logs,
-                });
-            }
-        }
-
-        // Remove previous container instance if present.
-        let _ = Self::command(provider)
-            .args(["rm", "-f", &container])
-            .output()
-            .await;
-
-        // Security-first container defaults:
-        // - Never publish host `-p` ports (zero accidental WAN exposure via Docker's iptables rules)
-        // - Always attach to an isolated per-environment bridge network
-        // - Prevent privilege escalation inside containers
-        // - Auto-restart across host reboots / power outages
-        let mut run = Self::command(provider);
-        run.args([
-            "run",
-            "-d",
-            "--restart",
-            "unless-stopped",
-            "--security-opt",
-            "no-new-privileges:true",
-            "--name",
-            &container,
-            "--network",
-            &network,
-            "--network-alias",
-            &format!("{}.homebody.internal", spec.service_slug),
-            "--label",
-            "managed-by=homebody",
-            "--label",
-            &format!("homebody.project={}", spec.project_slug),
-            "--label",
-            &format!("homebody.environment={}", spec.environment_slug),
-            "--label",
-            &format!("homebody.service={}", spec.service_slug),
-        ]);
-
-        for (k, v) in &spec.env_vars {
-            run.arg("-e").arg(format!("{k}={v}"));
-        }
-
-        run.arg(&image_to_run);
-        if !spec.start_command.trim().is_empty() {
-            for part in spec.start_command.split_whitespace() {
-                run.arg(part);
-            }
-        }
-
-        logs.push_str(&format!(
-            "[docker] launching '{}' from image '{}' on internal port {}\n",
-            container, image_to_run, spec.internal_port
-        ));
-
-        match run.output().await {
-            Ok(out) if out.status.success() => {
-                let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let short_id = id.chars().take(12).collect::<String>();
-                logs.push_str(&format!("[docker] container running: {short_id}\n"));
-                Ok(DeployOutcome {
-                    succeeded: true,
-                    runtime_ref: short_id,
-                    summary: format!("Deployed {image_to_run} on Docker Engine"),
-                    logs,
-                })
-            }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                logs.push_str(&format!("[docker] run failed:\n{stderr}\n"));
-                Ok(DeployOutcome {
-                    succeeded: false,
-                    runtime_ref: String::new(),
-                    summary: "Docker container failed to start".to_string(),
-                    logs,
-                })
-            }
-            Err(err) => {
-                logs.push_str(&format!("[docker] execution error: {err}\n"));
-                Ok(DeployOutcome {
-                    succeeded: false,
-                    runtime_ref: String::new(),
-                    summary: "Docker execution error".to_string(),
-                    logs,
-                })
-            }
-        }
+    async fn deploy_with_logs(
+        &self,
+        provider: &ComputeProvider,
+        spec: &DeploySpec,
+        log_tx: Option<LogSender>,
+    ) -> Result<DeployOutcome> {
+        self.run_deploy(provider, spec, log_tx).await
     }
 
     async fn stop(&self, provider: &ComputeProvider, runtime_id: &str) -> Result<String> {
@@ -470,6 +661,32 @@ impl ComputeDriver for DockerDriver {
                 String::from_utf8_lossy(&res.stderr).trim()
             )),
             Err(err) => Ok(format!("Docker CLI unavailable while stopping: {err}")),
+        }
+    }
+
+    async fn container_logs(&self, provider: &ComputeProvider, runtime_id: &str) -> Option<String> {
+        if runtime_id.trim().is_empty() {
+            return None;
+        }
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            Self::command(provider)
+                .args(["logs", "--tail", "50", runtime_id])
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let trimmed = combined.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
         }
     }
 }

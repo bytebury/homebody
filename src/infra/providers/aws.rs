@@ -68,6 +68,7 @@ impl ComputeDriver for AwsDriver {
                 runtime_ref: String::new(),
                 summary: "AWS provider not configured".to_string(),
                 logs: format!("[aws] preflight failed: {}\n", health.message),
+                access_url: None,
             });
         }
 
@@ -106,6 +107,7 @@ impl ComputeDriver for AwsDriver {
             runtime_ref: revision,
             summary: format!("Planned AWS ECS deployment in {}", provider.region),
             logs,
+            access_url: None,
         })
     }
 

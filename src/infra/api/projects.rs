@@ -33,6 +33,10 @@ pub fn routes() -> Router<SharedState> {
             get(inspect_service_modal).delete(delete_service),
         )
         .route(
+            "/projects/{id}/services/{service_id}/deployments",
+            get(service_deployments_partial),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/deploy",
             post(deploy_service),
         )
@@ -169,6 +173,7 @@ struct ProjectShowTemplate {
     active_env: Environment,
     services: Vec<Service>,
     plugins: Vec<Plugin>,
+    any_deploying: bool,
 }
 
 async fn show_project(
@@ -194,6 +199,7 @@ async fn show_project(
     };
 
     let services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
+    let any_deploying = services.iter().any(|s| s.status.is_in_progress());
     let plugins = Plugin::list_enabled(state.db.as_ref()).await?;
 
     let title = format!("{} — Canvas", project.name);
@@ -208,6 +214,7 @@ async fn show_project(
         active_env,
         services,
         plugins,
+        any_deploying,
     })
 }
 
@@ -369,13 +376,24 @@ struct InspectServiceModal {
     project: Project,
     service: Service,
     deployments: Vec<Deployment>,
+    runtime_logs: Option<String>,
     env_text: String,
     active_links: Vec<ActiveEnvLink>,
     sibling_groups: Vec<SiblingVarGroup>,
 }
 
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_service_deployments.html")]
+struct ServiceDeploymentsPartial {
+    project: Project,
+    service: Service,
+    deployments: Vec<Deployment>,
+    runtime_logs: Option<String>,
+}
+
 async fn load_inspect_modal(
     state: &SharedState,
+    user: &crate::domain::user::User,
     project: Project,
     service_id: PrimaryKey,
 ) -> Result<InspectServiceModal> {
@@ -387,11 +405,18 @@ async fn load_inspect_modal(
     let active_links = service.active_links(&siblings);
     let sibling_groups = service.sibling_var_groups(&siblings);
     let deployments = Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?;
+    let runtime_logs = state
+        .orchestrator
+        .runtime_logs(user, service.id)
+        .await
+        .ok()
+        .flatten();
     let env_text = service.env_vars_text();
     Ok(InspectServiceModal {
         project,
         service,
         deployments,
+        runtime_logs,
         env_text,
         active_links,
         sibling_groups,
@@ -405,21 +430,68 @@ async fn inspect_service_modal(
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     user.ensure_can_read(&project)?;
-    load_inspect_modal(&state, project, service_id).await
+    load_inspect_modal(&state, &user, project, service_id).await
+}
+
+async fn service_deployments_partial(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_read(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let deployments = Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?;
+    let runtime_logs = state
+        .orchestrator
+        .runtime_logs(&user, service.id)
+        .await
+        .ok()
+        .flatten();
+    let panel = ServiceDeploymentsPartial {
+        project,
+        service,
+        deployments,
+        runtime_logs,
+    };
+    Ok(([("HX-Trigger", "canvasUpdated")], panel))
+}
+
+#[derive(Deserialize, Default)]
+struct DeployQuery {
+    modal: Option<u8>,
 }
 
 async fn deploy_service(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    Query(query): Query<DeployQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project_id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
     state.orchestrator.deploy_service(&user, service.id).await?;
-    Ok(refresh!(&headers))
+    if query.modal == Some(1) {
+        let modal = load_inspect_modal(&state, &user, project, service.id).await?;
+        return Ok((
+            [
+                ("HX-Retarget", "#modal"),
+                ("HX-Reswap", "innerHTML"),
+                ("HX-Trigger", "canvasUpdated"),
+            ],
+            modal,
+        )
+            .into_response());
+    }
+    Ok(refresh!(&headers).into_response())
 }
 
 async fn stop_service(
@@ -482,7 +554,7 @@ async fn rename_service(
         .orchestrator
         .rename_service(&user, service.id, &form.name)
         .await?;
-    let modal = load_inspect_modal(&state, project, service.id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),
@@ -544,7 +616,7 @@ async fn update_service_source(
             port,
         )
         .await?;
-    let modal = load_inspect_modal(&state, project, service.id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id).await?;
     Ok((
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
@@ -627,7 +699,7 @@ async fn link_service_env(
             .await?;
     }
 
-    let modal = load_inspect_modal(&state, project, service.id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),
@@ -668,7 +740,7 @@ async fn unlink_service_env(
         .orchestrator
         .unlink_service_env(&user, service.id, &form.target_key)
         .await?;
-    let modal = load_inspect_modal(&state, project, service.id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),

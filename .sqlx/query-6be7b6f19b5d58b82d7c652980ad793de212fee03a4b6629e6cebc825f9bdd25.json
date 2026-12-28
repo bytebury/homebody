@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE deployments\n               SET status = $1,\n                   summary = $2,\n                   logs = $3,\n                   runtime_ref = $4,\n                   finished_at = NOW()\n             WHERE id = $5\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6be7b6f19b5d58b82d7c652980ad793de212fee03a4b6629e6cebc825f9bdd25"
+}

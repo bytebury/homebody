@@ -380,6 +380,24 @@ impl Service {
         Ok(())
     }
 
+    pub async fn update_public_domain<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        public_domain: &str,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            "UPDATE services SET public_domain = $1 WHERE id = $2",
+            public_domain,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
     pub async fn update_runtime_state<'e, E>(
         exec: E,
         id: PrimaryKey,
@@ -431,6 +449,23 @@ impl Service {
             .execute(exec)
             .await?;
         Ok(())
+    }
+
+    /// Resets any services left stuck in `building`/`deploying` after a server restart.
+    pub async fn recover_interrupted_deploys<'e, E>(exec: E) -> Result<u64>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let res = sqlx::query!(
+            r#"
+            UPDATE services
+               SET status = 'failed'
+             WHERE status IN ('building', 'deploying')
+            "#
+        )
+        .execute(exec)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     /// Formats a symbolic cross-service variable reference (`${{slug.KEY}}`).
