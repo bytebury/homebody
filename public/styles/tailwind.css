@@ -640,7 +640,12 @@
         color: var(--hb-text-muted);
     }
 
-    /* Badges — understated mono tags */
+    /* Badges — understated mono tags (never wrap mid-word) */
+    :where(.badge, .badge-neutral, .badge-success, .badge-warning, .badge-danger, .badge-info, .badge-indigo) {
+        white-space: nowrap;
+        overflow-wrap: normal;
+        flex-shrink: 0;
+    }
     .badge,
     .badge-neutral {
         @apply inline-flex items-center gap-1.5 px-2 py-0.5 font-mono text-[11px] font-medium;
