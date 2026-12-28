@@ -1,0 +1,197 @@
+{% import "_macros/logos.html" as logos_macro %}
+<div class="space-y-5">
+  <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
+    <div class="flex min-w-0 items-center gap-3">
+      <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+        {% call logos_macro::project_logo(project.logo.as_str(), "h-5 w-5") %}{% endcall %}
+      </div>
+      <div class="min-w-0">
+        <h2 class="truncate text-base font-semibold text-zinc-100">Project Settings</h2>
+        <p class="truncate font-mono text-[11px] text-zinc-500">{{ project.slug }}</p>
+      </div>
+    </div>
+    <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
+  </div>
+
+  <form hx-post="/projects/{{ project.id }}/settings" hx-swap="none" hx-disabled-elt="find button" class="space-y-5">
+    {# Project Logo Picker #}
+    <div class="space-y-2">
+      <span class="label">Project Logo</span>
+      <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Project logo">
+        {% for choice in logos %}
+          <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+            <input
+              type="radio"
+              name="logo"
+              value="{{ choice.slug }}"
+              class="sr-only"
+              {% if project.logo == choice.slug %}checked{% endif %}
+            />
+            {% call logos_macro::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
+            <span class="font-mono text-[10px] text-zinc-400">{{ choice.label }}</span>
+          </label>
+        {% endfor %}
+      </div>
+    </div>
+
+    {# Name & Description #}
+    <div class="space-y-3">
+      <label class="block">
+        <span class="label">Project Name</span>
+        <input name="name" type="text" maxlength="80" value="{{ project.name }}" class="input mt-1.5" required />
+      </label>
+
+      <label class="block">
+        <span class="label">Description</span>
+        <textarea name="description" rows="2" placeholder="API, worker, and Postgres stack" class="input mt-1.5">{{ project.description }}</textarea>
+      </label>
+    </div>
+
+    {# Default Compute Provider Radio Tiles #}
+    {% if !providers.is_empty() %}
+      <div class="space-y-2">
+        <span class="label">Default Compute Provider</span>
+        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3" role="radiogroup" aria-label="Default compute provider">
+          {% for provider in providers %}
+            <label class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+              <input
+                type="radio"
+                name="default_provider_id"
+                value="{{ provider.id }}"
+                class="sr-only"
+                {% if project.has_default_provider(provider.id) || (project.default_provider_id.is_none() && loop.first) %}checked{% endif %}
+              />
+              <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+                {% call logos_macro::provider_logo(provider.kind.as_str(), "h-5 w-5") %}{% endcall %}
+              </div>
+              <div class="w-full min-w-0">
+                <div class="truncate font-mono text-xs font-semibold text-zinc-100">{{ provider.name }}</div>
+                <div class="truncate font-mono text-[10px] text-zinc-400">{{ provider.region }}</div>
+              </div>
+            </label>
+          {% endfor %}
+        </div>
+      </div>
+    {% endif %}
+
+    {# Team Assignment #}
+    <div class="space-y-1.5">
+      <div class="flex items-center justify-between gap-2">
+        <span class="label">Team</span>
+        <a href="/teams" class="font-mono text-[11px] text-emerald-400 hover:underline">Manage Teams &rarr;</a>
+      </div>
+      {% if teams.is_empty() %}
+        <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-2 font-mono text-[11px] text-zinc-500">
+          Personal project. {% if can_create_teams %}Create a team in <a href="/teams" class="text-zinc-300 underline">Teams</a> to collaborate.{% else %}Upgrade to <a href="/upgrade" class="text-emerald-400 underline">Professional</a> to create teams.{% endif %}
+        </div>
+      {% else %}
+        <select name="team_id" class="input font-mono text-xs">
+          <option value="">Personal (no team)</option>
+          {% for team in teams %}
+            <option value="{{ team.id }}" {% if project.has_team(team.id) %}selected{% endif %}>{{ team.name }}</option>
+          {% endfor %}
+        </select>
+      {% endif %}
+    </div>
+
+    {# Deployments & Edge Toggles #}
+    <div class="space-y-2">
+      <span class="label">Deployments &amp; Edge</span>
+      <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+        <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+          <div class="min-w-0 space-y-0.5">
+            <div class="text-xs font-medium text-zinc-100">Automatic Deployments</div>
+            <p class="text-[11px] leading-relaxed text-zinc-400">
+              Automatically redeploy matching Git services whenever commits are pushed to their tracked branch.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            name="auto_deploy"
+            value="true"
+            class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+            {% if project.auto_deploy %}checked{% endif %}
+          />
+        </label>
+
+        <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+          <div class="min-w-0 space-y-0.5">
+            <div class="text-xs font-medium text-zinc-100">PR Preview Environments</div>
+            <p class="text-[11px] leading-relaxed text-zinc-400">
+              Automatically spin up an isolated <code class="text-zinc-200">pr-&lt;number&gt;</code> environment when a GitHub PR opens and tear it down on merge or close.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            name="pr_environments"
+            value="true"
+            class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+            {% if project.pr_environments %}checked{% endif %}
+          />
+        </label>
+
+        <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+          <div class="min-w-0 space-y-0.5">
+            <div class="text-xs font-medium text-zinc-100">CDN &amp; Edge Caching</div>
+            <p class="text-[11px] leading-relaxed text-zinc-400">
+              Serve edge-cacheable <code class="text-zinc-200">Cache-Control</code> &amp; <code class="text-zinc-200">CDN-Cache-Control</code> headers on static sites and proxied apps. Turn off for strict <code class="text-zinc-200">no-store</code>.
+            </p>
+          </div>
+          <input
+            type="checkbox"
+            name="cdn_caching"
+            value="true"
+            class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+            {% if project.cdn_caching %}checked{% endif %}
+          />
+        </label>
+      </div>
+    </div>
+
+    <div class="flex justify-end gap-2 border-t border-zinc-800 pt-3">
+      <button type="button" data-close-modal class="btn-ghost">Cancel</button>
+      <button type="submit" class="btn-primary">Save Settings</button>
+    </div>
+  </form>
+
+  {# GitHub Webhook Integration (for Auto-Deploy & PR Previews) #}
+  <details class="border border-zinc-800 bg-[#0d0d11]">
+    <summary class="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 font-mono text-xs text-zinc-300 hover:text-zinc-100 [&::-webkit-details-marker]:hidden">
+      <span>GitHub Webhook (Auto-Deploy &amp; PR Previews)</span>
+      <span class="text-[10px] text-emerald-400">HMAC-SHA256</span>
+    </summary>
+    <div class="space-y-3 border-t border-zinc-800 p-3.5 text-xs">
+      <p class="text-[11px] leading-relaxed text-zinc-400">
+        Add this webhook in GitHub &rarr; Repo Settings &rarr; Webhooks with content type <code class="text-zinc-200">application/json</code> and select <strong>Pushes</strong> &amp; <strong>Pull requests</strong>.
+      </p>
+
+      <div class="space-y-1">
+        <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Payload URL</div>
+        <div class="terminal-box flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]">
+          <code class="min-w-0 truncate text-emerald-300">{{ webhook_url }}</code>
+          <button type="button" data-copy-text="{{ webhook_url }}" class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]">Copy</button>
+        </div>
+      </div>
+
+      <div class="space-y-1">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Webhook Secret</span>
+          <button
+            type="button"
+            hx-post="/projects/{{ project.id }}/webhook/rotate"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+            hx-confirm="Rotate webhook secret? You'll need to update it in GitHub."
+            class="font-mono text-[10px] text-zinc-400 underline hover:text-zinc-200"
+          >
+            Rotate secret
+          </button>
+        </div>
+        <div class="terminal-box flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]">
+          <code class="min-w-0 truncate text-zinc-200">{{ webhook_secret }}</code>
+          <button type="button" data-copy-text="{{ webhook_secret }}" class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]">Copy</button>
+        </div>
+      </div>
+    </div>
+  </details>
+</div>

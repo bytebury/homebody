@@ -1,0 +1,178 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/logos.html" as logos_macro %}
+{% import "_macros/buttons.html" as ui %}
+
+{% block content %}
+<div class="mx-auto max-w-4xl space-y-6">
+  <div class="page-header">
+    <div class="flex min-w-0 items-center gap-3.5">
+      <div class="flex h-12 w-12 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+        {% call logos_macro::project_logo(team.logo.as_str(), "h-7 w-7") %}{% endcall %}
+      </div>
+      <div class="min-w-0">
+        <div class="flex items-center gap-2 font-mono text-xs text-zinc-500">
+          <a href="/teams" class="hover:text-zinc-200">teams</a>
+          <span>/</span>
+          <span class="truncate">{{ team.slug }}</span>
+        </div>
+        <h1 class="page-title mt-0.5 truncate">{{ team.name }}</h1>
+      </div>
+    </div>
+
+    {% if is_owner %}
+      {% let delete_url = format!("/teams/{}", self.team.id) %}
+      {% call ui::spinner_button("delete", delete_url.as_str(), "Delete Team", "btn-danger", "Delete this team? Assigned projects will stay intact as personal projects.") %}{% endcall %}
+    {% endif %}
+  </div>
+
+  {# Team Members #}
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Members ({{ members.len() }})</h2>
+        <p class="card-subtitle">Team members get shared access to every project assigned to {{ team.name }}.</p>
+      </div>
+    </div>
+    <div class="card-body space-y-4">
+      {% if can_manage %}
+        <form hx-post="/teams/{{ team.id }}/members" hx-swap="none" hx-disabled-elt="find button" class="flex flex-col gap-2 sm:flex-row">
+          <input
+            type="email"
+            name="email"
+            placeholder="teammate@example.com"
+            autocomplete="off"
+            class="input min-w-0 flex-1 font-mono text-xs"
+            required
+          />
+          <select name="role" class="input sm:w-32 font-mono text-xs" aria-label="Member role">
+            <option value="member">Member</option>
+            <option value="admin">Admin</option>
+          </select>
+          <button type="submit" class="btn-primary shrink-0">Add Member</button>
+        </form>
+      {% endif %}
+
+      <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+        {% for member in members %}
+          {% let is_self = member.is_user(self.current_user_id, self.current_user_email.as_str()) %}
+          <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="truncate font-mono text-xs text-zinc-100">{{ member.email }}</span>
+                {% if member.is_owner() %}
+                  <span class="badge-success text-[10px]">owner</span>
+                {% else if member.is_admin() %}
+                  <span class="badge-warning text-[10px]">admin</span>
+                {% else %}
+                  <span class="badge-neutral text-[10px]">member</span>
+                {% endif %}
+                {% if member.user_id.is_none() %}
+                  <span class="font-mono text-[10px] text-zinc-500">pending sign-in</span>
+                {% endif %}
+              </div>
+            </div>
+
+            <div class="flex shrink-0 items-center gap-2">
+              {% if can_manage && !member.is_owner() %}
+                <form hx-post="/teams/{{ team.id }}/members/{{ member.id }}/role" hx-swap="none" class="inline-flex items-center gap-1.5">
+                  <input type="hidden" name="role" value="{% if member.is_admin() %}member{% else %}admin{% endif %}" />
+                  <button type="submit" class="btn-ghost px-2 py-1 font-mono text-[11px]">
+                    {% if member.is_admin() %}Make Member{% else %}Make Admin{% endif %}
+                  </button>
+                </form>
+              {% endif %}
+
+              {% if !member.is_owner() && (can_manage || is_self) %}
+                <button
+                  type="button"
+                  hx-delete="/teams/{{ team.id }}/members/{{ member.id }}"
+                  hx-swap="none"
+                  hx-confirm="{% if is_self %}Leave {{ team.name }}?{% else %}Remove {{ member.email }} from {{ team.name }}?{% endif %}"
+                  class="btn-danger px-2.5 py-1 text-xs"
+                >
+                  {% if is_self %}Leave{% else %}Remove{% endif %}
+                </button>
+              {% endif %}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    </div>
+  </section>
+
+  {# Team Projects #}
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Team Projects ({{ projects.len() }})</h2>
+        <p class="card-subtitle">Assign projects to this team from any project's Settings modal.</p>
+      </div>
+      {% if shared.can_manage_local_host() %}
+        <a href="/projects" class="btn-link">All Projects &rarr;</a>
+      {% endif %}
+    </div>
+    <div class="card-body">
+      {% if projects.is_empty() %}
+        <p class="font-mono text-xs text-zinc-500">No projects assigned to {{ team.name }} yet.</p>
+      {% else %}
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {% for proj in projects %}
+            <a href="/projects/{{ proj.id }}" class="flex min-w-0 items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] p-3.5 transition-colors hover:border-zinc-600">
+              <div class="flex min-w-0 items-center gap-3">
+                <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+                  {% call logos_macro::project_logo(proj.logo.as_str(), "h-5 w-5") %}{% endcall %}
+                </div>
+                <div class="min-w-0">
+                  <div class="truncate text-sm font-medium text-zinc-100">{{ proj.name }}</div>
+                  <div class="truncate font-mono text-[11px] text-zinc-500">{{ proj.slug }}</div>
+                </div>
+              </div>
+              <span class="font-mono text-xs text-zinc-500">&rarr;</span>
+            </a>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </div>
+  </section>
+
+  {# Team Settings (Owners & Admins) #}
+  {% if can_manage %}
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">Team Settings</h2>
+      </div>
+      <div class="card-body">
+        <form hx-post="/teams/{{ team.id }}" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
+          <label class="block">
+            <span class="label">Team Name</span>
+            <input name="name" type="text" maxlength="80" value="{{ team.name }}" class="input mt-1.5" required />
+          </label>
+
+          <div class="space-y-2">
+            <span class="label">Team Logo</span>
+            <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Team logo">
+              {% for choice in logos %}
+                <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+                  <input
+                    type="radio"
+                    name="logo"
+                    value="{{ choice.slug }}"
+                    class="sr-only"
+                    {% if team.logo == choice.slug %}checked{% endif %}
+                  />
+                  {% call logos_macro::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
+                  <span class="font-mono text-[10px] text-zinc-400">{{ choice.label }}</span>
+                </label>
+              {% endfor %}
+            </div>
+          </div>
+
+          <div class="flex justify-end">
+            <button type="submit" class="btn-primary">Save Team</button>
+          </div>
+        </form>
+      </div>
+    </section>
+  {% endif %}
+</div>
+{% endblock %}

@@ -12,11 +12,13 @@
         {% when Some with (user) %}
           {% if shared.can_manage_local_host() %}
             <a href="/projects" class="navbar-link hidden md:inline-block">Projects</a>
+            <a href="/teams" class="navbar-link hidden md:inline-block">Teams</a>
             <a href="/plugins" class="navbar-link hidden md:inline-block">Plugins</a>
             <a href="/providers" class="navbar-link hidden md:inline-block">Providers</a>
             <a href="/node" class="navbar-link hidden md:inline-block">Node</a>
           {% else %}
             <a href="/connect" class="navbar-link hidden md:inline-block">Self-Host</a>
+            <a href="/teams" class="navbar-link hidden md:inline-block">Teams</a>
             <a href="/plugins" class="navbar-link hidden md:inline-block">Plugins</a>
           {% endif %}
           <a href="/releases" class="navbar-link hidden lg:inline-block">Releases</a>
@@ -62,11 +64,13 @@
               <div class="flex flex-col gap-0.5 border-b border-zinc-800 py-1 md:hidden">
                 {% if shared.can_manage_local_host() %}
                   <a href="/projects" class="navbar-link flex items-center gap-2">Projects</a>
+                  <a href="/teams" class="navbar-link flex items-center gap-2">Teams</a>
                   <a href="/plugins" class="navbar-link flex items-center gap-2">Plugins</a>
                   <a href="/providers" class="navbar-link flex items-center gap-2">Providers</a>
                   <a href="/node" class="navbar-link flex items-center gap-2">Node &amp; Security</a>
                 {% else %}
                   <a href="/connect" class="navbar-link flex items-center gap-2">Self-Host</a>
+                  <a href="/teams" class="navbar-link flex items-center gap-2">Teams</a>
                   <a href="/plugins" class="navbar-link flex items-center gap-2">Plugins</a>
                 {% endif %}
                 <a href="/releases" class="navbar-link flex items-center gap-2">Releases</a>

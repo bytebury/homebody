@@ -2,8 +2,9 @@ use crate::domain::compute_provider::{ComputeProvider, CreateComputeProvider};
 use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::{Plugin, RegistryPluginEntry, UpdateOfficialPlugin, UpsertPlugin};
-use crate::domain::project::{CreateProject, Project};
+use crate::domain::project::{CreateProject, Project, UpdateProject, normalize_logo};
 use crate::domain::service::{CreateService, Service};
+use crate::domain::team::Team;
 use crate::domain::user::User;
 use crate::domain::value_objects::orchestrator::{
     AutoUpgradePolicy, DeploymentStatus, PluginSourceKind, ProviderKind, ServiceSourceKind,
@@ -176,10 +177,38 @@ impl OrchestratorUseCases {
         description: &str,
         default_provider_id: Option<PrimaryKey>,
     ) -> Result<Project> {
+        self.create_project_with_options(
+            user,
+            name,
+            description,
+            "rocket",
+            None,
+            default_provider_id,
+        )
+        .await
+    }
+
+    pub async fn create_project_with_options(
+        &self,
+        user: &User,
+        name: &str,
+        description: &str,
+        logo: &str,
+        team_id: Option<PrimaryKey>,
+        default_provider_id: Option<PrimaryKey>,
+    ) -> Result<Project> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
             return Err(AppError::BadRequest(
                 "Project name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+
+        if let Some(tid) = team_id
+            && !Team::is_member(self.db.as_ref(), tid, user).await?
+        {
+            return Err(AppError::Forbidden(
+                "You do not belong to the selected team.".to_string(),
             ));
         }
 
@@ -201,10 +230,17 @@ impl OrchestratorUseCases {
                 name: name.to_string(),
                 slug,
                 description: description.trim().to_string(),
+                logo: normalize_logo(logo, "rocket").to_string(),
+                team_id,
                 default_provider_id: provider_id,
+                auto_deploy: true,
+                pr_environments: false,
+                cdn_caching: true,
             },
         )
         .await?;
+
+        crate::infra::app_proxy::set_project_cdn_caching(project.id, project.cdn_caching);
 
         let prod_slug = Slug::parse("production")?;
         Environment::create(self.db.as_ref(), project.id, "Production", &prod_slug, true).await?;
@@ -215,6 +251,221 @@ impl OrchestratorUseCases {
             "project created"
         );
         Ok(project)
+    }
+
+    pub async fn update_project(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        req: UpdateProject,
+    ) -> Result<Project> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_access(self.db.as_ref(), user, &project).await?;
+
+        let name = req.name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(AppError::BadRequest(
+                "Project name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+
+        if let Some(tid) = req.team_id
+            && !Team::is_member(self.db.as_ref(), tid, user).await?
+        {
+            return Err(AppError::Forbidden(
+                "You do not belong to the selected team.".to_string(),
+            ));
+        }
+
+        if let Some(pid) = req.default_provider_id {
+            let p = ComputeProvider::find_by_id(self.db.as_ref(), pid).await?;
+            user.ensure_can_read(&p)?;
+        }
+
+        let updated = Project::update(
+            self.db.as_ref(),
+            project.id,
+            &UpdateProject {
+                name: name.to_string(),
+                description: req.description.trim().to_string(),
+                logo: normalize_logo(&req.logo, "rocket").to_string(),
+                team_id: req.team_id,
+                default_provider_id: req.default_provider_id,
+                auto_deploy: req.auto_deploy,
+                pr_environments: req.pr_environments,
+                cdn_caching: req.cdn_caching,
+            },
+        )
+        .await?;
+
+        crate::infra::app_proxy::set_project_cdn_caching(updated.id, updated.cdn_caching);
+        Ok(updated)
+    }
+
+    /// Triggers automatic deployments for Git services in `project_id` whose
+    /// repo and branch match an incoming verified GitHub `push` webhook.
+    pub async fn handle_github_push_webhook(
+        &self,
+        project: &Project,
+        repo_urls: &[String],
+        branch: &str,
+    ) -> Result<usize> {
+        if !project.auto_deploy || branch.trim().is_empty() {
+            return Ok(0);
+        }
+        let owner = User::find_by_id(self.db.as_ref(), project.user_id).await?;
+        let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+        let mut triggered = 0usize;
+
+        for env in envs {
+            let services = Service::list_for_environment(self.db.as_ref(), env.id).await?;
+            for svc in services {
+                if svc.source_kind != ServiceSourceKind::Git {
+                    continue;
+                }
+                let svc_branch = if svc.git_branch.trim().is_empty() {
+                    "main"
+                } else {
+                    svc.git_branch.trim()
+                };
+                if svc_branch != branch.trim() {
+                    continue;
+                }
+                if !git_repo_matches(&svc.git_repo, repo_urls) {
+                    continue;
+                }
+                if let Err(err) = self.deploy_service(&owner, svc.id).await {
+                    warn!(
+                        project_id = project.id,
+                        service_id = svc.id,
+                        error = %err,
+                        "webhook auto-deploy failed for service"
+                    );
+                } else {
+                    triggered += 1;
+                }
+            }
+        }
+        Ok(triggered)
+    }
+
+    /// Creates, updates, or tears down an ephemeral `pr-<number>` preview
+    /// environment in response to a verified GitHub `pull_request` webhook.
+    pub async fn handle_github_pr_webhook(
+        &self,
+        project: &Project,
+        action: &str,
+        pr_number: u64,
+        repo_urls: &[String],
+        head_branch: &str,
+    ) -> Result<String> {
+        if !project.pr_environments {
+            return Ok("PR preview environments are disabled for this project.".to_string());
+        }
+        let owner = User::find_by_id(self.db.as_ref(), project.user_id).await?;
+        let env_slug = Slug::parse(&format!("pr-{pr_number}"))?;
+        let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+        let existing_env = envs.into_iter().find(|e| e.slug == env_slug);
+
+        if action == "closed" {
+            if let Some(env) = existing_env {
+                self.delete_environment(&owner, project.id, env.id).await?;
+                return Ok(format!("Tore down PR #{pr_number} preview environment."));
+            }
+            return Ok(format!(
+                "No active preview environment for PR #{pr_number}."
+            ));
+        }
+
+        if !matches!(action, "opened" | "reopened" | "synchronize") {
+            return Ok(format!("Ignored pull_request action '{action}'."));
+        }
+
+        let target_env = match existing_env {
+            Some(e) => e,
+            None => {
+                Environment::create(
+                    self.db.as_ref(),
+                    project.id,
+                    &format!("PR #{pr_number}"),
+                    &env_slug,
+                    false,
+                )
+                .await?
+            }
+        };
+
+        let existing_services =
+            Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+        let mut deployed = 0usize;
+
+        if existing_services.is_empty() {
+            // Clone matching Git services from Production into the PR preview env.
+            let all_envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+            if let Some(prod) = all_envs
+                .iter()
+                .find(|e| e.is_production)
+                .or_else(|| all_envs.first())
+            {
+                let prod_services =
+                    Service::list_for_environment(self.db.as_ref(), prod.id).await?;
+                for src in prod_services {
+                    if src.source_kind != ServiceSourceKind::Git
+                        || !git_repo_matches(&src.git_repo, repo_urls)
+                    {
+                        continue;
+                    }
+                    let created = Service::create(
+                        self.db.as_ref(),
+                        &CreateService {
+                            project_id: project.id,
+                            environment_id: target_env.id,
+                            provider_id: src.provider_id,
+                            plugin_id: None,
+                            plugin_version: String::new(),
+                            name: src.name.clone(),
+                            slug: src.slug.clone(),
+                            source_kind: ServiceSourceKind::Git,
+                            image: String::new(),
+                            git_repo: src.git_repo.clone(),
+                            git_branch: head_branch.trim().to_string(),
+                            start_command: src.start_command.clone(),
+                            internal_port: src.internal_port,
+                            public_domain: String::new(),
+                            env_vars: src.env_vars.clone(),
+                            plugin_config_json: "{}".to_string(),
+                            auto_upgrade: AutoUpgradePolicy::Security,
+                        },
+                    )
+                    .await?;
+                    let _ = self.deploy_service(&owner, created.id).await;
+                    deployed += 1;
+                }
+            }
+        } else {
+            for svc in existing_services {
+                if svc.source_kind != ServiceSourceKind::Git
+                    || !git_repo_matches(&svc.git_repo, repo_urls)
+                {
+                    continue;
+                }
+                let _ = Service::update_source(
+                    self.db.as_ref(),
+                    svc.id,
+                    &svc.image,
+                    &svc.git_repo,
+                    head_branch.trim(),
+                    svc.internal_port,
+                )
+                .await;
+                let _ = self.deploy_service(&owner, svc.id).await;
+                deployed += 1;
+            }
+        }
+
+        Ok(format!(
+            "PR #{pr_number} preview environment synced ({deployed} service(s) deployed)."
+        ))
     }
 
     pub async fn delete_project(&self, user: &User, project_id: PrimaryKey) -> Result<()> {
@@ -715,6 +966,7 @@ impl OrchestratorUseCases {
             public_domain: service.public_domain.clone(),
             expose_loopback,
             reuse_cached_image,
+            cdn_caching: project.cdn_caching,
             replicas: service.replicas,
             env_vars: resolved_env.resolved,
         };
@@ -1838,6 +2090,35 @@ impl OrchestratorUseCases {
     }
 }
 
+fn normalize_git_repo_key(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("git@github.com:") {
+        s = format!("github.com/{rest}");
+    } else if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    {
+        // Strip optional embedded credentials (e.g. token@github.com/org/repo)
+        let after_auth = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(rest);
+        s = after_auth.to_string();
+    }
+    s = s.trim_end_matches('/').to_string();
+    if let Some(stripped) = s.strip_suffix(".git") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+fn git_repo_matches(service_repo: &str, candidates: &[String]) -> bool {
+    let target = normalize_git_repo_key(service_repo);
+    if target.is_empty() {
+        return false;
+    }
+    candidates
+        .iter()
+        .any(|c| normalize_git_repo_key(c) == target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1845,6 +2126,105 @@ mod tests {
     use crate::infra::plugins;
     use crate::test_support::insert_user;
     use std::sync::Arc;
+
+    #[test]
+    fn matches_github_repo_urls_across_https_ssh_and_token_formats() {
+        let candidates = vec![
+            "https://github.com/bytebury/homebody.git".to_string(),
+            "https://github.com/bytebury/homebody".to_string(),
+        ];
+        assert!(git_repo_matches(
+            "https://github.com/Bytebury/Homebody",
+            &candidates
+        ));
+        assert!(git_repo_matches(
+            "git@github.com:bytebury/homebody.git",
+            &candidates
+        ));
+        assert!(git_repo_matches(
+            "https://ghp_token@github.com/bytebury/homebody.git",
+            &candidates
+        ));
+        assert!(!git_repo_matches(
+            "https://github.com/bytebury/other",
+            &candidates
+        ));
+    }
+
+    #[sqlx::test]
+    async fn project_settings_and_pro_team_gating(pool: sqlx::PgPool) {
+        let free_user = insert_user(&pool, "free@example.com", Role::Free, "127.0.0.1").await;
+        let pro_user = insert_user(&pool, "pro@example.com", Role::Professional, "127.0.0.1").await;
+        let teammate = insert_user(&pool, "teammate@example.com", Role::Free, "127.0.0.1").await;
+
+        // Free accounts cannot create teams; Professional accounts can.
+        assert!(
+            Team::create(&pool, &free_user, "Blocked Team", "bolt")
+                .await
+                .is_err()
+        );
+        let team = Team::create(&pool, &pro_user, "Core Infra", "shield")
+            .await
+            .unwrap();
+        assert_eq!(team.logo, "shield");
+        Team::add_member(&pool, team.id, &teammate.email, "member")
+            .await
+            .unwrap();
+
+        let orch = OrchestratorUseCases::new(Arc::new(pool.clone()));
+        let project = orch
+            .create_project_with_options(
+                &pro_user,
+                "My App",
+                "Initial",
+                "coffee",
+                Some(team.id),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(project.logo, "coffee");
+        assert_eq!(project.team_id, Some(team.id));
+        assert!(project.auto_deploy);
+        assert!(!project.pr_environments);
+        assert!(project.cdn_caching);
+
+        // Team member sees the team's project; unrelated free user does not.
+        let teammate_visible = Project::list_visible(&pool, &teammate).await.unwrap();
+        assert_eq!(teammate_visible.len(), 1);
+        assert_eq!(teammate_visible[0].id, project.id);
+        assert!(
+            Project::list_visible(&pool, &free_user)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Edit project settings (name, description, logo, PR envs, auto_deploy, CDN caching).
+        let updated = orch
+            .update_project(
+                &pro_user,
+                project.id,
+                UpdateProject {
+                    name: "My Renamed App".to_string(),
+                    description: "Updated desc".to_string(),
+                    logo: "gamepad".to_string(),
+                    team_id: Some(team.id),
+                    default_provider_id: project.default_provider_id,
+                    auto_deploy: false,
+                    pr_environments: true,
+                    cdn_caching: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.name, "My Renamed App");
+        assert_eq!(updated.description, "Updated desc");
+        assert_eq!(updated.logo, "gamepad");
+        assert!(!updated.auto_deploy);
+        assert!(updated.pr_environments);
+        assert!(!updated.cdn_caching);
+    }
 
     #[sqlx::test]
     async fn project_plugin_install_and_idor_protection(pool: sqlx::PgPool) {

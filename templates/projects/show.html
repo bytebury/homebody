@@ -6,16 +6,44 @@
 {% block content %}
 <div class="space-y-6">
   <div class="page-header">
-    <div>
-      <div class="flex items-center gap-2 font-mono text-xs text-zinc-500">
-        <a href="/projects" class="hover:text-zinc-200">projects</a>
-        <span>/</span>
-        <span>{{ project.slug }}</span>
+    <div class="flex min-w-0 items-start gap-3.5">
+      <button
+        type="button"
+        hx-get="/projects/{{ project.id }}/settings"
+        hx-target="#modal"
+        title="Edit project settings"
+        aria-label="Edit project logo and settings"
+        class="flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399] transition-colors hover:border-emerald-400"
+      >
+        {% call logos::project_logo(project.logo.as_str(), "h-7 w-7") %}{% endcall %}
+      </button>
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-zinc-500">
+          <a href="/projects" class="hover:text-zinc-200">projects</a>
+          <span>/</span>
+          <span class="truncate">{{ project.slug }}</span>
+          {% if let Some(team) = project_team %}
+            <a href="/teams/{{ team.id }}" class="badge-success text-[10px] hover:underline">{{ team.name }}</a>
+          {% endif %}
+        </div>
+        <h1 class="page-title mt-1 truncate">{{ project.name }}</h1>
+        {% if !project.description.is_empty() %}
+          <p class="page-subtitle">{{ project.description }}</p>
+        {% endif %}
+        <div class="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+          {% if project.auto_deploy %}
+            <span class="badge-neutral">auto-deploy</span>
+          {% endif %}
+          {% if project.pr_environments %}
+            <span class="badge-success">PR previews</span>
+          {% endif %}
+          {% if project.cdn_caching %}
+            <span class="badge-neutral">CDN cache</span>
+          {% else %}
+            <span class="badge-warning">CDN off</span>
+          {% endif %}
+        </div>
       </div>
-      <h1 class="page-title mt-1">{{ project.name }}</h1>
-      {% if !project.description.is_empty() %}
-        <p class="page-subtitle">{{ project.description }}</p>
-      {% endif %}
     </div>
 
     <div class="flex flex-wrap items-center gap-2">
@@ -24,6 +52,9 @@
         + Add Service
       </button>
       <a href="/plugins" class="btn-secondary">+ Plugin Hub</a>
+      <button type="button" hx-get="/projects/{{ project.id }}/settings" hx-target="#modal" class="btn-secondary">
+        Settings
+      </button>
       {% let delete_project_url = format!("/projects/{}", self.project.id) %}
       {% call ui::spinner_button("delete", delete_project_url.as_str(), "Delete", "btn-danger", "Delete this project and all its services?") %}{% endcall %}
     </div>

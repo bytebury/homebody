@@ -271,18 +271,21 @@ impl DockerDriver {
         );
         let latest_tag = Self::latest_image_tag(spec);
 
-        let dockerfile_path =
-            match detect_or_generate_dockerfile(&context_dir, build_dir.path(), spec.internal_port)
-            {
-                Ok((path, strategy)) => {
-                    emit(logs, log_tx, &format!("[build] {strategy}"));
-                    path
-                }
-                Err(err) => {
-                    emit(logs, log_tx, &format!("[build] {err}"));
-                    return Err(err);
-                }
-            };
+        let dockerfile_path = match detect_or_generate_dockerfile(
+            &context_dir,
+            build_dir.path(),
+            spec.internal_port,
+            spec.cdn_caching,
+        ) {
+            Ok((path, strategy)) => {
+                emit(logs, log_tx, &format!("[build] {strategy}"));
+                path
+            }
+            Err(err) => {
+                emit(logs, log_tx, &format!("[build] {err}"));
+                return Err(err);
+            }
+        };
 
         emit(
             logs,
@@ -1062,6 +1065,7 @@ fn detect_or_generate_dockerfile(
     repo_dir: &Path,
     scratch_dir: &Path,
     port: i32,
+    cdn_caching: bool,
 ) -> std::result::Result<(PathBuf, String), String> {
     for candidate in ["Dockerfile", "dockerfile", "Containerfile"] {
         let p = repo_dir.join(candidate);
@@ -1154,6 +1158,38 @@ CMD ["sh", "-c", "if [ -f app.py ]; then python app.py; elif [ -f main.py ]; the
         } else {
             format!("    listen {port};\n")
         };
+        let cache_locations = if cdn_caching {
+            r#"    # Long-lived browser + Cloudflare CDN edge cache for media & fonts
+    location ~* \.(?:png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm)$ {
+        expires 7d;
+        add_header Cache-Control "public, max-age=604800, s-maxage=2592000, stale-while-revalidate=86400" always;
+        add_header CDN-Cache-Control "public, max-age=2592000" always;
+        try_files $uri =404;
+    }
+
+    # Fast browser + Cloudflare CDN edge cache for JS/CSS/JSON/WASM
+    location ~* \.(?:css|m?js|json|xml|wasm)$ {
+        expires 1h;
+        add_header Cache-Control "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400" always;
+        add_header CDN-Cache-Control "public, max-age=86400" always;
+        try_files $uri =404;
+    }
+
+    # Short-TTL HTML with Cloudflare edge caching + stale-while-revalidate
+    location / {
+        add_header Cache-Control "public, max-age=60, s-maxage=300, stale-while-revalidate=600" always;
+        add_header CDN-Cache-Control "public, max-age=300" always;
+        try_files $uri $uri/ /index.html;
+    }"#
+        } else {
+            r#"    # CDN & browser caching disabled by project settings
+    location / {
+        expires -1;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        add_header CDN-Cache-Control "no-store" always;
+        try_files $uri $uri/ /index.html;
+    }"#
+        };
         let nginx_conf = format!(
             r#"server {{
     listen 80;
@@ -1183,34 +1219,18 @@ CMD ["sh", "-c", "if [ -f app.py ]; then python app.py; elif [ -f main.py ]; the
         application/javascript application/json application/xml
         application/wasm image/svg+xml font/woff font/woff2;
 
-    # Long-lived browser + Cloudflare CDN edge cache for media & fonts
-    location ~* \.(?:png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm)$ {{
-        expires 7d;
-        add_header Cache-Control "public, max-age=604800, s-maxage=2592000, stale-while-revalidate=86400" always;
-        add_header CDN-Cache-Control "public, max-age=2592000" always;
-        try_files $uri =404;
-    }}
-
-    # Fast browser + Cloudflare CDN edge cache for JS/CSS/JSON/WASM
-    location ~* \.(?:css|m?js|json|xml|wasm)$ {{
-        expires 1h;
-        add_header Cache-Control "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400" always;
-        add_header CDN-Cache-Control "public, max-age=86400" always;
-        try_files $uri =404;
-    }}
-
-    # Short-TTL HTML with Cloudflare edge caching + stale-while-revalidate
-    location / {{
-        add_header Cache-Control "public, max-age=60, s-maxage=300, stale-while-revalidate=600" always;
-        add_header CDN-Cache-Control "public, max-age=300" always;
-        try_files $uri $uri/ /index.html;
-    }}
+{cache_locations}
 }}
 "#
         );
         let conf_b64 = base64::engine::general_purpose::STANDARD.encode(nginx_conf.as_bytes());
+        let strategy = if cdn_caching {
+            "auto-detected Static site (index.html) — generated cached + gzipped Nginx Dockerfile"
+        } else {
+            "auto-detected Static site (index.html) — generated no-cache + gzipped Nginx Dockerfile"
+        };
         (
-            "auto-detected Static site (index.html) — generated cached + gzipped Nginx Dockerfile",
+            strategy,
             format!(
                 "FROM nginx:alpine\n\
                  RUN printf '%s' '{conf_b64}' | base64 -d > /etc/nginx/conf.d/default.conf\n\
@@ -1290,11 +1310,11 @@ mod tests {
     fn detects_existing_dockerfile_or_generates_smart_default() {
         let dir = TempBuildDir::create("test-detect").unwrap();
         let scratch = TempBuildDir::create("test-scratch").unwrap();
-        assert!(detect_or_generate_dockerfile(dir.path(), scratch.path(), 8080).is_err());
+        assert!(detect_or_generate_dockerfile(dir.path(), scratch.path(), 8080, true).is_err());
 
         std::fs::write(dir.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
         let (path, strategy) =
-            detect_or_generate_dockerfile(dir.path(), scratch.path(), 3000).unwrap();
+            detect_or_generate_dockerfile(dir.path(), scratch.path(), 3000, true).unwrap();
         assert!(strategy.contains("Node.js"));
         assert!(path.starts_with(scratch.path()));
         let df = std::fs::read_to_string(&path).unwrap();
@@ -1302,7 +1322,7 @@ mod tests {
 
         std::fs::write(dir.path().join("Dockerfile"), "FROM alpine:latest\n").unwrap();
         let (path2, strategy2) =
-            detect_or_generate_dockerfile(dir.path(), scratch.path(), 3000).unwrap();
+            detect_or_generate_dockerfile(dir.path(), scratch.path(), 3000, true).unwrap();
         assert_eq!(path2.file_name().unwrap(), "Dockerfile");
         assert!(strategy2.contains("Dockerfile"));
 
@@ -1312,7 +1332,8 @@ mod tests {
         std::fs::create_dir_all(static_dir.path().join("dist")).unwrap();
         std::fs::write(static_dir.path().join("dist/index.html"), "<h1>hello</h1>").unwrap();
         let (static_df, static_strategy) =
-            detect_or_generate_dockerfile(static_dir.path(), static_scratch.path(), 8080).unwrap();
+            detect_or_generate_dockerfile(static_dir.path(), static_scratch.path(), 8080, true)
+                .unwrap();
         assert!(static_strategy.contains("cached + gzipped Nginx"));
         let static_text = std::fs::read_to_string(&static_df).unwrap();
         assert!(static_text.contains("COPY dist /usr/share/nginx/html"));
@@ -1333,5 +1354,24 @@ mod tests {
         assert!(decoded.contains("open_file_cache"));
         assert!(decoded.contains("CDN-Cache-Control"));
         assert!(decoded.contains("gzip on;"));
+
+        // With CDN caching disabled, Nginx emits no-store headers instead.
+        let (nocache_df, nocache_strategy) =
+            detect_or_generate_dockerfile(static_dir.path(), static_scratch.path(), 8080, false)
+                .unwrap();
+        assert!(nocache_strategy.contains("no-cache"));
+        let nocache_text = std::fs::read_to_string(&nocache_df).unwrap();
+        let nocache_b64 = nocache_text
+            .split("printf '%s' '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .expect("base64 nginx conf present");
+        let nocache_decoded = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(nocache_b64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(nocache_decoded.contains("CDN-Cache-Control \"no-store\""));
     }
 }

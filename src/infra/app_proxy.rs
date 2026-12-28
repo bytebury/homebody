@@ -44,6 +44,24 @@ pub struct ProxyTarget {
 static ROUTES: LazyLock<RwLock<HashMap<String, ProxyTarget>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+static PROJECT_CDN_CACHING: LazyLock<RwLock<HashMap<PrimaryKey, bool>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Updates the in-memory CDN caching policy for `project_id`.
+pub fn set_project_cdn_caching(project_id: PrimaryKey, enabled: bool) {
+    let mut map = PROJECT_CDN_CACHING
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(project_id, enabled);
+}
+
+fn is_project_cdn_caching_enabled(project_id: PrimaryKey) -> bool {
+    let map = PROJECT_CDN_CACHING
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(&project_id).copied().unwrap_or(true)
+}
+
 static PROXY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -116,6 +134,18 @@ pub fn clear_zone(zone_domain: &str) {
 /// environments that have the `telemetry` plugin active, and ensures tunnel
 /// ingress rules route through Homebody's proxy.
 pub async fn init_from_db(db: &PgPool) {
+    if let Ok(projects) = sqlx::query!("SELECT id, cdn_caching FROM projects")
+        .fetch_all(db)
+        .await
+    {
+        let mut map = PROJECT_CDN_CACHING
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for p in projects {
+            map.insert(p.id, p.cdn_caching);
+        }
+    }
+
     let Ok(rows) = Service::list_published_for_telemetry_proxy(db).await else {
         return;
     };
@@ -325,9 +355,18 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
     );
 
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
+    let cdn_caching = is_project_cdn_caching_enabled(target.project_id);
     let mut builder = Response::builder().status(status);
     for (name, value) in upstream_resp.headers() {
         if is_hop_by_hop(name) {
+            continue;
+        }
+        if !cdn_caching
+            && matches!(
+                name.as_str().to_ascii_lowercase().as_str(),
+                "cache-control" | "cdn-cache-control" | "surrogate-control" | "expires" | "etag"
+            )
+        {
             continue;
         }
         if let (Ok(hname), Ok(hval)) = (
@@ -336,6 +375,11 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
         ) {
             builder = builder.header(hname, hval);
         }
+    }
+    if !cdn_caching {
+        builder = builder
+            .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+            .header("cdn-cache-control", "no-store");
     }
 
     let stream = upstream_resp.bytes_stream();

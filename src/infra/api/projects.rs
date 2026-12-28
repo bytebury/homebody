@@ -2,8 +2,9 @@ use crate::domain::compute_provider::ComputeProvider;
 use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::Plugin;
-use crate::domain::project::Project;
+use crate::domain::project::{LogoChoice, PROJECT_LOGOS, Project, UpdateProject};
 use crate::domain::service::{ActiveEnvLink, PluginUpdateNotice, Service, SiblingVarGroup};
+use crate::domain::team::Team;
 use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
@@ -11,16 +12,23 @@ use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::cloudflare::{self, CloudflareConfig};
 use crate::infra::connect::{self, ClientPollOutcome, ConnectClientConfig, PendingConnect};
 use crate::infra::log_format::{self, FormattedLogLine};
+use crate::infra::origin;
 use crate::infra::project_metrics::{self, HostDiskStats, ProjectUsageSnapshot, ServiceUsageRow};
 use crate::infra::seo::PageMeta;
 use crate::infra::source_picker::{self, DirListing, GitHubLoginChallenge, GitHubReposState};
 use crate::prelude::*;
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use serde_json::json;
+
+pub fn webhook_routes() -> Router<SharedState> {
+    Router::new().route("/api/webhooks/github/{id}", post(github_webhook))
+}
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
@@ -31,6 +39,14 @@ pub fn routes() -> Router<SharedState> {
         .route("/projects/github/repos", get(github_repos_partial))
         .route("/projects/github/login", post(github_login_partial))
         .route("/projects/{id}", get(show_project).delete(delete_project))
+        .route(
+            "/projects/{id}/settings",
+            get(project_settings_modal).post(update_project_settings),
+        )
+        .route(
+            "/projects/{id}/webhook/rotate",
+            post(rotate_project_webhook),
+        )
         .route("/projects/{id}/usage", get(project_usage_partial))
         .route(
             "/projects/{id}/environments/new",
@@ -121,6 +137,7 @@ struct ProjectCard {
     project: Project,
     service_count: i64,
     provider_label: String,
+    team_name: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -136,6 +153,7 @@ async fn list_projects(
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
     let providers = state.orchestrator.ensure_default_provider(&user).await?;
+    let teams = Team::list_for_user(state.db.as_ref(), &user).await?;
     let raw_projects = Project::list_visible(state.db.as_ref(), &user).await?;
     let mut projects = Vec::with_capacity(raw_projects.len());
     for project in raw_projects {
@@ -145,10 +163,15 @@ async fn list_projects(
             .and_then(|pid| providers.iter().find(|p| p.id == pid))
             .map(|p| format!("{} ({})", p.name, p.kind.short_label()))
             .unwrap_or_else(|| "In-House Docker".to_string());
+        let team_name = project
+            .team_id
+            .and_then(|tid| teams.iter().find(|t| t.id == tid))
+            .map(|t| t.name.clone());
         projects.push(ProjectCard {
             project,
             service_count,
             provider_label,
+            team_name,
         });
     }
 
@@ -167,6 +190,8 @@ async fn list_projects(
 #[template(path = "projects/_new_project.html")]
 struct NewProjectModal {
     providers: Vec<ComputeProvider>,
+    teams: Vec<Team>,
+    logos: &'static [LogoChoice],
 }
 
 async fn new_project_modal(
@@ -174,7 +199,12 @@ async fn new_project_modal(
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
     let providers = state.orchestrator.ensure_default_provider(&user).await?;
-    Ok(NewProjectModal { providers })
+    let teams = Team::list_for_user(state.db.as_ref(), &user).await?;
+    Ok(NewProjectModal {
+        providers,
+        teams,
+        logos: &PROJECT_LOGOS,
+    })
 }
 
 #[derive(Deserialize)]
@@ -182,6 +212,10 @@ struct CreateProjectForm {
     name: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    logo: String,
+    #[serde(default)]
+    team_id: String,
     #[serde(default)]
     default_provider_id: String,
 }
@@ -202,12 +236,288 @@ async fn create_project(
     ValidatedForm(form): ValidatedForm<CreateProjectForm>,
 ) -> Result<impl IntoResponse> {
     let provider_id = form.default_provider_id.trim().parse::<PrimaryKey>().ok();
+    let team_id = form.team_id.trim().parse::<PrimaryKey>().ok();
     let project = state
         .orchestrator
-        .create_project(&user, &form.name, &form.description, provider_id)
+        .create_project_with_options(
+            &user,
+            &form.name,
+            &form.description,
+            &form.logo,
+            team_id,
+            provider_id,
+        )
         .await?;
     let url = format!("/projects/{}", project.id);
     Ok(redirect!(&url, &headers))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_settings_modal.html")]
+struct ProjectSettingsModal {
+    project: Project,
+    providers: Vec<ComputeProvider>,
+    teams: Vec<Team>,
+    logos: &'static [LogoChoice],
+    can_create_teams: bool,
+    webhook_url: String,
+    webhook_secret: String,
+}
+
+async fn render_project_settings_modal(
+    state: &SharedState,
+    user: &crate::domain::user::User,
+    project: Project,
+    headers: &HeaderMap,
+) -> Result<ProjectSettingsModal> {
+    let db = state.db.as_ref();
+    let providers = state.orchestrator.ensure_default_provider(user).await?;
+    let teams = Team::list_for_user(db, user).await?;
+    let webhook_secret = Project::ensure_webhook_secret(db, &project).await?;
+    let base_url = if let Some(cfg) = connect::load_client(db).await? {
+        cfg.dashboard_url
+    } else {
+        origin::resolve(Some(headers))
+    };
+    let webhook_url = format!(
+        "{}/api/webhooks/github/{}",
+        base_url.trim_end_matches('/'),
+        project.id
+    );
+    Ok(ProjectSettingsModal {
+        project,
+        providers,
+        teams,
+        logos: &PROJECT_LOGOS,
+        can_create_teams: user.can_create_teams(),
+        webhook_url,
+        webhook_secret,
+    })
+}
+
+async fn project_settings_modal(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    Project::ensure_user_access(state.db.as_ref(), &user, &project).await?;
+    render_project_settings_modal(&state, &user, project, &headers).await
+}
+
+#[derive(Deserialize)]
+struct UpdateProjectSettingsForm {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    logo: String,
+    #[serde(default)]
+    team_id: String,
+    #[serde(default)]
+    default_provider_id: String,
+    #[serde(default)]
+    auto_deploy: Option<String>,
+    #[serde(default)]
+    pr_environments: Option<String>,
+    #[serde(default)]
+    cdn_caching: Option<String>,
+}
+
+impl Validate for UpdateProjectSettingsForm {
+    fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(AppError::BadRequest("Project name is required.".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn update_project_settings(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<UpdateProjectSettingsForm>,
+) -> Result<impl IntoResponse> {
+    let provider_id = form.default_provider_id.trim().parse::<PrimaryKey>().ok();
+    let team_id = form.team_id.trim().parse::<PrimaryKey>().ok();
+    state
+        .orchestrator
+        .update_project(
+            &user,
+            id,
+            UpdateProject {
+                name: form.name,
+                description: form.description,
+                logo: form.logo,
+                team_id,
+                default_provider_id: provider_id,
+                auto_deploy: form.auto_deploy.is_some(),
+                pr_environments: form.pr_environments.is_some(),
+                cdn_caching: form.cdn_caching.is_some(),
+            },
+        )
+        .await?;
+    Ok(refresh!(&headers))
+}
+
+async fn rotate_project_webhook(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, id).await?;
+    Project::ensure_user_access(db, &user, &project).await?;
+    let _ = Project::rotate_webhook_secret(db, project.id).await?;
+    let refreshed = Project::find_by_id(db, project.id).await?;
+    render_project_settings_modal(&state, &user, refreshed, &headers).await
+}
+
+async fn github_webhook(
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if connect::is_relay_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Webhooks are handled by self-hosted Homebody nodes." })),
+        );
+    }
+
+    let project = match Project::find_by_id(state.db.as_ref(), id).await {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Project not found." })),
+            );
+        }
+    };
+
+    let secret = project.decrypted_webhook_secret();
+    let sig = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !Project::verify_github_signature(&secret, &body, sig) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid webhook signature." })),
+        );
+    }
+
+    let event = headers
+        .get("x-github-event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if event == "ping" {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "message": "pong" })),
+        );
+    }
+
+    let payload: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Invalid JSON webhook payload." })),
+            );
+        }
+    };
+
+    let mut repo_urls = Vec::new();
+    if let Some(repo) = payload.get("repository") {
+        for field in ["clone_url", "html_url", "ssh_url"] {
+            if let Some(u) = repo.get(field).and_then(|v| v.as_str()) {
+                repo_urls.push(u.to_string());
+            }
+        }
+    }
+
+    match event {
+        "push" => {
+            let branch = payload
+                .get("ref")
+                .and_then(|v| v.as_str())
+                .and_then(|r| r.strip_prefix("refs/heads/"))
+                .unwrap_or_default()
+                .to_string();
+            let state_clone = state.clone();
+            let project_clone = project.clone();
+            tokio::spawn(async move {
+                let _ = state_clone
+                    .orchestrator
+                    .handle_github_push_webhook(&project_clone, &repo_urls, &branch)
+                    .await;
+            });
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({ "ok": true, "event": "push", "auto_deploy": project.auto_deploy })),
+            )
+        }
+        "pull_request" => {
+            let action = payload
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let pr_number = payload
+                .get("number")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    payload
+                        .get("pull_request")
+                        .and_then(|p| p.get("number"))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(0);
+            let head_branch = payload
+                .get("pull_request")
+                .and_then(|p| p.get("head"))
+                .and_then(|h| h.get("ref"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if pr_number == 0 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Missing pull request number." })),
+                );
+            }
+            let state_clone = state.clone();
+            let project_clone = project.clone();
+            tokio::spawn(async move {
+                let _ = state_clone
+                    .orchestrator
+                    .handle_github_pr_webhook(
+                        &project_clone,
+                        &action,
+                        pr_number,
+                        &repo_urls,
+                        &head_branch,
+                    )
+                    .await;
+            });
+            (
+                StatusCode::ACCEPTED,
+                Json(
+                    json!({ "ok": true, "event": "pull_request", "pr": pr_number, "pr_environments": project.pr_environments }),
+                ),
+            )
+        }
+        _ => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "ignored": event })),
+        ),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -227,6 +537,7 @@ struct CanvasServiceCard {
 struct ProjectShowTemplate {
     shared: SharedContext,
     project: Project,
+    project_team: Option<Team>,
     environments: Vec<Environment>,
     active_env: Environment,
     services: Vec<CanvasServiceCard>,
@@ -241,7 +552,11 @@ async fn show_project(
     Query(query): Query<ProjectQuery>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), id).await?;
-    user.ensure_can_read(&project)?;
+    Project::ensure_user_access(state.db.as_ref(), &user, &project).await?;
+    let project_team = match project.team_id {
+        Some(tid) => Team::find_by_id(state.db.as_ref(), tid).await.ok(),
+        None => None,
+    };
 
     let environments = Environment::list_for_project(state.db.as_ref(), project.id).await?;
     let active_env = match query.env {
@@ -317,6 +632,7 @@ async fn show_project(
             .with_canonical_path(format!("/projects/{}", project.id))
             .with_meta(PageMeta::new().title(title).robots("noindex,nofollow")),
         project,
+        project_team,
         environments,
         active_env,
         services,

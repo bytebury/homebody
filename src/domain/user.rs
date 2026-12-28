@@ -939,6 +939,11 @@ impl User {
         matches!(self.role, Role::Professional)
     }
 
+    /// Teams are a Professional-tier feature (and unlocked for Admins).
+    pub fn can_create_teams(&self) -> bool {
+        self.is_pro() || self.is_admin()
+    }
+
     pub fn plan_label(&self) -> &'static str {
         match self.role {
             Role::Admin => "Admin",

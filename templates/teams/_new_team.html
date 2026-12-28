@@ -1,0 +1,41 @@
+{% import "_macros/logos.html" as logos_macro %}
+<div class="space-y-5">
+  <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
+    <div>
+      <h2 class="text-base font-semibold text-zinc-100">New Team</h2>
+      <p class="mt-0.5 font-mono text-[11px] text-zinc-500">Organize projects and collaborate with teammates.</p>
+    </div>
+    <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
+  </div>
+
+  <form hx-post="/teams" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
+    <label class="block">
+      <span class="label">Team Name</span>
+      <input name="name" type="text" maxlength="80" placeholder="Core Engineering" class="input mt-1.5" required />
+    </label>
+
+    <div class="space-y-2">
+      <span class="label">Team Logo</span>
+      <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Team logo">
+        {% for choice in logos %}
+          <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+            <input
+              type="radio"
+              name="logo"
+              value="{{ choice.slug }}"
+              class="sr-only"
+              {% if choice.slug == "bolt" %}checked{% endif %}
+            />
+            {% call logos_macro::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
+            <span class="font-mono text-[10px] text-zinc-400">{{ choice.label }}</span>
+          </label>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="flex justify-end gap-2 pt-2">
+      <button type="button" data-close-modal class="btn-ghost">Cancel</button>
+      <button type="submit" class="btn-primary">Create Team</button>
+    </div>
+  </form>
+</div>

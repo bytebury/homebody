@@ -29,6 +29,7 @@ pub struct DeploySpec {
     pub public_domain: String,
     pub expose_loopback: bool,
     pub reuse_cached_image: bool,
+    pub cdn_caching: bool,
     pub replicas: i32,
     pub env_vars: BTreeMap<String, String>,
 }

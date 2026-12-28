@@ -1,0 +1,452 @@
+use crate::domain::project::normalize_logo;
+use crate::domain::user::User;
+use crate::domain::value_objects::email::Email;
+use crate::domain::value_objects::slug::Slug;
+use crate::prelude::*;
+use rand::RngExt;
+use sqlx::PgPool;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Team {
+    pub id: PrimaryKey,
+    pub owner_user_id: PrimaryKey,
+    pub name: String,
+    pub slug: Slug,
+    pub logo: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TeamMember {
+    pub id: PrimaryKey,
+    pub team_id: PrimaryKey,
+    pub user_id: Option<PrimaryKey>,
+    pub email: String,
+    pub role: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl TeamMember {
+    pub fn is_owner(&self) -> bool {
+        self.role == "owner"
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+
+    pub fn is_user(&self, user_id: &PrimaryKey, email: &str) -> bool {
+        self.user_id == Some(*user_id) || self.email.eq_ignore_ascii_case(email.trim())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TeamSummary {
+    pub team: Team,
+    pub member_count: i64,
+    pub project_count: i64,
+    pub my_role: String,
+}
+
+fn random_slug_suffix() -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::rng();
+    (0..4)
+        .map(|_| CHARS[rng.random_range(0..CHARS.len())] as char)
+        .collect()
+}
+
+impl Team {
+    pub async fn find_by_id<'e, E>(exec: E, id: PrimaryKey) -> Result<Self>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            Team,
+            r#"
+            SELECT id, owner_user_id, name,
+                   slug as "slug: Slug",
+                   logo, created_at, updated_at
+              FROM teams
+             WHERE id = $1
+            "#,
+            id
+        )
+        .fetch_optional(exec)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Team not found.".to_string()))?;
+        Ok(row)
+    }
+
+    /// Creates a new team owned by `owner` and inserts the owner membership row.
+    /// Requires a Professional (or Admin) account.
+    pub async fn create(db: &PgPool, owner: &User, raw_name: &str, raw_logo: &str) -> Result<Self> {
+        if !owner.can_create_teams() {
+            return Err(AppError::Forbidden(
+                "Creating teams requires a Professional plan.".to_string(),
+            ));
+        }
+        let name = raw_name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(AppError::BadRequest(
+                "Team name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+        let logo = normalize_logo(raw_logo, "bolt");
+        let base_slug = Slug::from_name(name)?;
+        let slug_exists = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM teams WHERE slug = $1)",
+            base_slug.as_str()
+        )
+        .fetch_one(db)
+        .await?
+        .unwrap_or(false);
+        let slug = if slug_exists {
+            Slug::parse(&format!("{}-{}", base_slug.as_str(), random_slug_suffix()))?
+        } else {
+            base_slug
+        };
+
+        let mut tx = db.begin().await?;
+        let team = sqlx::query_as!(
+            Team,
+            r#"
+            INSERT INTO teams (owner_user_id, name, slug, logo)
+            VALUES ($1, $2, $3, $4)
+            RETURNING id, owner_user_id, name,
+                      slug as "slug: Slug",
+                      logo, created_at, updated_at
+            "#,
+            owner.id,
+            name,
+            slug.as_str(),
+            logo,
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let owner_email = owner.email.trim().to_ascii_lowercase();
+        sqlx::query!(
+            r#"
+            INSERT INTO team_members (team_id, user_id, email, role)
+            VALUES ($1, $2, $3, 'owner')
+            ON CONFLICT (team_id, email) DO UPDATE
+               SET user_id = EXCLUDED.user_id,
+                   role = 'owner'
+            "#,
+            team.id,
+            owner.id,
+            owner_email,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(team)
+    }
+
+    pub async fn update(
+        db: &PgPool,
+        id: PrimaryKey,
+        raw_name: &str,
+        raw_logo: &str,
+    ) -> Result<Self> {
+        let name = raw_name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(AppError::BadRequest(
+                "Team name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+        let logo = normalize_logo(raw_logo, "bolt");
+        let row = sqlx::query_as!(
+            Team,
+            r#"
+            UPDATE teams
+               SET name = $1,
+                   logo = $2,
+                   updated_at = NOW()
+             WHERE id = $3
+            RETURNING id, owner_user_id, name,
+                      slug as "slug: Slug",
+                      logo, created_at, updated_at
+            "#,
+            name,
+            logo,
+            id,
+        )
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Team not found.".to_string()))?;
+        Ok(row)
+    }
+
+    pub async fn delete(db: &PgPool, id: PrimaryKey) -> Result<()> {
+        sqlx::query!("DELETE FROM teams WHERE id = $1", id)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    /// Binds any pending email invitations matching `user.email` to `user.id`,
+    /// then lists every team `user` owns or belongs to.
+    pub async fn list_for_user(db: &PgPool, user: &User) -> Result<Vec<Self>> {
+        let email = user.email.trim().to_ascii_lowercase();
+        let _ = sqlx::query!(
+            "UPDATE team_members SET user_id = $1 WHERE user_id IS NULL AND LOWER(email) = $2",
+            user.id,
+            email,
+        )
+        .execute(db)
+        .await;
+
+        let rows = sqlx::query_as!(
+            Team,
+            r#"
+            SELECT DISTINCT t.id, t.owner_user_id, t.name,
+                   t.slug as "slug: Slug",
+                   t.logo, t.created_at, t.updated_at
+              FROM teams t
+              LEFT JOIN team_members m ON m.team_id = t.id
+             WHERE t.owner_user_id = $1
+                OR m.user_id = $1
+                OR LOWER(m.email) = $2
+             ORDER BY t.updated_at DESC, t.id DESC
+            "#,
+            user.id,
+            email,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_summaries_for_user(db: &PgPool, user: &User) -> Result<Vec<TeamSummary>> {
+        let teams = Self::list_for_user(db, user).await?;
+        let mut out = Vec::with_capacity(teams.len());
+        for team in teams {
+            let member_count = sqlx::query_scalar!(
+                "SELECT COUNT(*) FROM team_members WHERE team_id = $1",
+                team.id
+            )
+            .fetch_one(db)
+            .await?
+            .unwrap_or(0);
+            let project_count =
+                sqlx::query_scalar!("SELECT COUNT(*) FROM projects WHERE team_id = $1", team.id)
+                    .fetch_one(db)
+                    .await?
+                    .unwrap_or(0);
+            let my_role = Self::role_for_user(db, &team, user)
+                .await?
+                .unwrap_or_else(|| "member".to_string());
+            out.push(TeamSummary {
+                team,
+                member_count,
+                project_count,
+                my_role,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_members(db: &PgPool, team_id: PrimaryKey) -> Result<Vec<TeamMember>> {
+        let rows = sqlx::query_as!(
+            TeamMember,
+            r#"
+            SELECT id, team_id, user_id, email, role, created_at
+              FROM team_members
+             WHERE team_id = $1
+             ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, created_at ASC
+            "#,
+            team_id,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn role_for_user(db: &PgPool, team: &Team, user: &User) -> Result<Option<String>> {
+        if team.owner_user_id == user.id {
+            return Ok(Some("owner".to_string()));
+        }
+        let email = user.email.trim().to_ascii_lowercase();
+        let role = sqlx::query_scalar!(
+            r#"
+            SELECT role
+              FROM team_members
+             WHERE team_id = $1
+               AND (user_id = $2 OR LOWER(email) = $3)
+             LIMIT 1
+            "#,
+            team.id,
+            user.id,
+            email,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(role)
+    }
+
+    pub async fn is_member(db: &PgPool, team_id: PrimaryKey, user: &User) -> Result<bool> {
+        let email = user.email.trim().to_ascii_lowercase();
+        let exists = sqlx::query_scalar!(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM teams t
+                LEFT JOIN team_members m ON m.team_id = t.id
+                WHERE t.id = $1
+                  AND (t.owner_user_id = $2 OR m.user_id = $2 OR LOWER(m.email) = $3)
+            )
+            "#,
+            team_id,
+            user.id,
+            email,
+        )
+        .fetch_one(db)
+        .await?
+        .unwrap_or(false);
+        Ok(exists)
+    }
+
+    pub async fn can_manage(db: &PgPool, team: &Team, user: &User) -> Result<bool> {
+        if team.owner_user_id == user.id {
+            return Ok(true);
+        }
+        Ok(matches!(
+            Self::role_for_user(db, team, user).await?.as_deref(),
+            Some("owner" | "admin")
+        ))
+    }
+
+    pub async fn add_member(
+        db: &PgPool,
+        team_id: PrimaryKey,
+        raw_email: &str,
+        raw_role: &str,
+    ) -> Result<TeamMember> {
+        let email = Email::parse(raw_email)?;
+        let role = match raw_role.trim().to_ascii_lowercase().as_str() {
+            "admin" => "admin",
+            _ => "member",
+        };
+        let existing_user_id = User::find_by_email(db, email.as_str())
+            .await
+            .ok()
+            .map(|u| u.id);
+
+        let existing = sqlx::query_as!(
+            TeamMember,
+            r#"
+            SELECT id, team_id, user_id, email, role, created_at
+              FROM team_members
+             WHERE team_id = $1 AND LOWER(email) = $2
+            "#,
+            team_id,
+            email.as_str(),
+        )
+        .fetch_optional(db)
+        .await?;
+        if let Some(m) = existing {
+            if m.is_owner() {
+                return Err(AppError::BadRequest(
+                    "That user is already the team owner.".to_string(),
+                ));
+            }
+            return Err(AppError::BadRequest(format!(
+                "{} is already a member of this team.",
+                email.as_str()
+            )));
+        }
+
+        let member = sqlx::query_as!(
+            TeamMember,
+            r#"
+            INSERT INTO team_members (team_id, user_id, email, role)
+            VALUES ($1, $2, $3, $4)
+            RETURNING id, team_id, user_id, email, role, created_at
+            "#,
+            team_id,
+            existing_user_id,
+            email.as_str(),
+            role,
+        )
+        .fetch_one(db)
+        .await?;
+
+        let _ = sqlx::query!("UPDATE teams SET updated_at = NOW() WHERE id = $1", team_id)
+            .execute(db)
+            .await;
+
+        Ok(member)
+    }
+
+    pub async fn update_member_role(
+        db: &PgPool,
+        team_id: PrimaryKey,
+        member_id: PrimaryKey,
+        raw_role: &str,
+    ) -> Result<()> {
+        let role = match raw_role.trim().to_ascii_lowercase().as_str() {
+            "admin" => "admin",
+            "member" => "member",
+            _ => return Err(AppError::BadRequest("Invalid member role.".to_string())),
+        };
+        let target = sqlx::query_as!(
+            TeamMember,
+            "SELECT id, team_id, user_id, email, role, created_at FROM team_members WHERE id = $1 AND team_id = $2",
+            member_id,
+            team_id,
+        )
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Team member not found.".to_string()))?;
+
+        if target.is_owner() {
+            return Err(AppError::BadRequest(
+                "Cannot change the team owner's role.".to_string(),
+            ));
+        }
+
+        sqlx::query!(
+            "UPDATE team_members SET role = $1 WHERE id = $2 AND team_id = $3",
+            role,
+            member_id,
+            team_id,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_member(
+        db: &PgPool,
+        team_id: PrimaryKey,
+        member_id: PrimaryKey,
+    ) -> Result<()> {
+        let target = sqlx::query_as!(
+            TeamMember,
+            "SELECT id, team_id, user_id, email, role, created_at FROM team_members WHERE id = $1 AND team_id = $2",
+            member_id,
+            team_id,
+        )
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Team member not found.".to_string()))?;
+
+        if target.is_owner() {
+            return Err(AppError::BadRequest(
+                "The team owner cannot be removed. Delete the team instead.".to_string(),
+            ));
+        }
+
+        sqlx::query!(
+            "DELETE FROM team_members WHERE id = $1 AND team_id = $2",
+            member_id,
+            team_id,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+}

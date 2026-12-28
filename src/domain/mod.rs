@@ -16,6 +16,7 @@ pub mod region;
 pub mod service;
 pub mod sign_in;
 pub mod system_status;
+pub mod team;
 pub mod upload;
 pub mod user;
 pub mod user_activity;
