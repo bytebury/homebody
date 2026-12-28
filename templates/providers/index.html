@@ -22,6 +22,26 @@
 
   {% match shared.user %}
     {% when Some with (_user) %}
+      {% if providers.is_empty() %}
+        <section class="card flex flex-col items-center gap-4 px-6 py-10 text-center">
+          {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
+          <div class="space-y-1">
+            <h2 class="text-sm font-semibold text-zinc-100">No compute providers connected</h2>
+            <p class="text-xs text-zinc-400">Add your local Docker Engine in one click, or connect AWS / Google Cloud.</p>
+          </div>
+          <div class="flex flex-wrap items-center justify-center gap-2.5">
+            <form hx-post="/providers" hx-swap="none">
+              <input type="hidden" name="kind" value="self_hosted" />
+              <input type="hidden" name="name" value="In-House Docker" />
+              <input type="hidden" name="region" value="local" />
+              <button type="submit" class="btn-mint">Quick-Add In-House Docker</button>
+            </form>
+            <button type="button" hx-get="/providers/new" hx-target="#modal" class="btn-primary">
+              + Connect Provider
+            </button>
+          </div>
+        </section>
+      {% else %}
       <div class="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
         {% for provider in providers %}
           <article class="card flex flex-col justify-between p-5">
@@ -85,6 +105,7 @@
           </article>
         {% endfor %}
       </div>
+      {% endif %}
     {% when None %}
       <div class="grid gap-4 md:grid-cols-3">
         <article class="card flex flex-col justify-between p-5">

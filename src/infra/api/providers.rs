@@ -33,7 +33,7 @@ async fn list_providers(
 ) -> Result<impl IntoResponse> {
     let (providers, meta) = match &user {
         Some(user) => (
-            state.orchestrator.ensure_default_provider(user).await?,
+            ComputeProvider::list_for_user(state.db.as_ref(), user.id).await?,
             PageMeta::new()
                 .title("Compute Providers")
                 .robots("noindex,nofollow"),
@@ -66,6 +66,7 @@ async fn new_provider_modal(CurrentUser(_user): CurrentUser) -> impl IntoRespons
 
 #[derive(Deserialize)]
 struct CreateProviderForm {
+    #[serde(default)]
     name: String,
     kind: String,
     #[serde(default)]
@@ -74,13 +75,16 @@ struct CreateProviderForm {
     endpoint: String,
     #[serde(default)]
     credentials_json: String,
+    #[serde(default)]
+    aws_access_key_id: String,
+    #[serde(default)]
+    aws_secret_access_key: String,
+    #[serde(default)]
+    aws_cluster: String,
 }
 
 impl Validate for CreateProviderForm {
     fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() {
-            return Err(AppError::BadRequest("Provider name is required.".into()));
-        }
         ProviderKind::parse(&self.kind)?;
         Ok(())
     }
@@ -93,15 +97,62 @@ async fn create_provider(
     ValidatedForm(form): ValidatedForm<CreateProviderForm>,
 ) -> Result<impl IntoResponse> {
     let kind = ProviderKind::parse(&form.kind)?;
+    let name = if form.name.trim().is_empty() {
+        match kind {
+            ProviderKind::SelfHosted => "In-House Docker".to_string(),
+            ProviderKind::Aws => "AWS".to_string(),
+            ProviderKind::Gcp => "Google Cloud".to_string(),
+        }
+    } else {
+        form.name.trim().to_string()
+    };
+    let region = if form.region.trim().is_empty() {
+        match kind {
+            ProviderKind::SelfHosted => "local".to_string(),
+            ProviderKind::Aws => "us-east-1".to_string(),
+            ProviderKind::Gcp => "us-central1".to_string(),
+        }
+    } else {
+        form.region.trim().to_string()
+    };
+    let credentials_json = if kind == ProviderKind::Aws
+        && form.credentials_json.trim().is_empty()
+        && (!form.aws_access_key_id.trim().is_empty()
+            || !form.aws_secret_access_key.trim().is_empty())
+    {
+        let mut obj = serde_json::Map::new();
+        if !form.aws_access_key_id.trim().is_empty() {
+            obj.insert(
+                "access_key_id".to_string(),
+                serde_json::Value::String(form.aws_access_key_id.trim().to_string()),
+            );
+        }
+        if !form.aws_secret_access_key.trim().is_empty() {
+            obj.insert(
+                "secret_access_key".to_string(),
+                serde_json::Value::String(form.aws_secret_access_key.trim().to_string()),
+            );
+        }
+        if !form.aws_cluster.trim().is_empty() {
+            obj.insert(
+                "cluster".to_string(),
+                serde_json::Value::String(form.aws_cluster.trim().to_string()),
+            );
+        }
+        serde_json::Value::Object(obj).to_string()
+    } else {
+        form.credentials_json.clone()
+    };
+
     state
         .orchestrator
         .create_provider(
             &user,
-            &form.name,
+            &name,
             kind,
-            &form.region,
+            &region,
             &form.endpoint,
-            &form.credentials_json,
+            &credentials_json,
         )
         .await?;
     Ok(redirect!("/providers", &headers))

@@ -256,10 +256,59 @@
     }
   }
 
+  function wireProviderForm(root) {
+    if (!root || root.dataset.providerWired === "true") return;
+    root.dataset.providerWired = "true";
+
+    const cards = Array.from(root.querySelectorAll("[data-provider-card]"));
+    const panels = Array.from(root.querySelectorAll("[data-provider-panel]"));
+    const nameInput = root.querySelector("input[name='name']");
+    const defaults = {
+      self_hosted: "In-House Docker",
+      aws: "AWS Production",
+      gcp: "Google Cloud",
+    };
+    const activeCls =
+      "flex cursor-pointer flex-col items-center gap-2 border border-emerald-400 bg-emerald-500/10 p-3.5 text-center shadow-[2px_2px_0_#34d399] transition-colors";
+    const idleCls =
+      "flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3.5 text-center transition-colors hover:border-zinc-600";
+
+    function selectKind(kind) {
+      for (const card of cards) {
+        const isSelected = card.getAttribute("data-provider-card") === kind;
+        card.className = isSelected ? activeCls : idleCls;
+        const radio = card.querySelector("input[type='radio']");
+        if (radio) radio.checked = isSelected;
+      }
+      for (const panel of panels) {
+        const show = panel.getAttribute("data-provider-panel") === kind;
+        panel.hidden = !show;
+        panel.querySelectorAll("input, textarea, select").forEach(function (el) {
+          el.disabled = !show;
+        });
+      }
+      if (nameInput) {
+        const cur = nameInput.value.trim();
+        if (!cur || Object.values(defaults).includes(cur)) {
+          nameInput.value = defaults[kind] || "In-House Docker";
+        }
+        nameInput.placeholder = defaults[kind] || "My Compute Provider";
+      }
+    }
+
+    for (const card of cards) {
+      card.addEventListener("click", function () {
+        selectKind(card.getAttribute("data-provider-card") || "self_hosted");
+      });
+    }
+    selectKind("self_hosted");
+  }
+
   function wireAll() {
     document.querySelectorAll("[data-new-service-form]").forEach(wireServiceForm);
     document.querySelectorAll("[data-source-editor]").forEach(wireFolderBrowserScope);
     document.querySelectorAll("[data-inspect-tabs-root]").forEach(wireInspectTabs);
+    document.querySelectorAll("[data-new-provider-form]").forEach(wireProviderForm);
   }
 
   document.addEventListener("htmx:afterSwap", wireAll);

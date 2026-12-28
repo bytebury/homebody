@@ -1,49 +1,131 @@
-<div class="space-y-5">
+{% import "_macros/logos.html" as logos %}
+<div class="space-y-5" data-new-provider-form>
   <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
-    <h2 class="text-base font-semibold text-zinc-100">Connect Compute Provider</h2>
+    <div>
+      <h2 class="text-base font-semibold text-zinc-100">Connect Compute Provider</h2>
+      <p class="mt-0.5 font-mono text-[11px] text-zinc-500">Choose where your apps run—smart defaults handle the rest.</p>
+    </div>
     <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
   </div>
 
   <form hx-post="/providers" hx-swap="none" class="space-y-4">
-    <div class="grid gap-4 sm:grid-cols-2">
-      <label class="block">
-        <span class="label">Display Name</span>
-        <input name="name" type="text" maxlength="80" placeholder="Homelab Node 1 / AWS Prod" class="input mt-1.5" required />
-      </label>
+    {# Step 1: 3 Clickable Pixel-Logo Radio Cards #}
+    <div class="space-y-2">
+      <span class="label">1. Choose Backend</span>
+      <div class="grid grid-cols-3 gap-2.5" role="radiogroup" aria-label="Compute backend">
+        <label
+          data-provider-card="self_hosted"
+          class="flex cursor-pointer flex-col items-center gap-2 border border-emerald-400 bg-emerald-500/10 p-3.5 text-center shadow-[2px_2px_0_#34d399] transition-colors"
+        >
+          <input type="radio" name="kind" value="self_hosted" class="sr-only" checked />
+          <div class="flex h-11 w-11 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+            {% call logos::provider_logo("self_hosted", "h-7 w-7") %}{% endcall %}
+          </div>
+          <div>
+            <div class="font-mono text-xs font-semibold text-zinc-100">In-House</div>
+            <div class="font-mono text-[10px] text-zinc-400">Docker &middot; $0</div>
+          </div>
+        </label>
 
-      <label class="block">
-        <span class="label">Backend Kind</span>
-        <select name="kind" class="input mt-1.5">
-          <option value="self_hosted">Self-Hosted (Docker Engine)</option>
-          <option value="aws">AWS (ECS / EC2)</option>
-          <option value="gcp">GCP (Cloud Run / GCE)</option>
-        </select>
-      </label>
+        <label
+          data-provider-card="aws"
+          class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3.5 text-center transition-colors hover:border-zinc-600"
+        >
+          <input type="radio" name="kind" value="aws" class="sr-only" />
+          <div class="flex h-11 w-11 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+            {% call logos::provider_logo("aws", "h-7 w-7") %}{% endcall %}
+          </div>
+          <div>
+            <div class="font-mono text-xs font-semibold text-zinc-100">AWS</div>
+            <div class="font-mono text-[10px] text-zinc-400">ECS / EC2</div>
+          </div>
+        </label>
+
+        <label
+          data-provider-card="gcp"
+          class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3.5 text-center transition-colors hover:border-zinc-600"
+        >
+          <input type="radio" name="kind" value="gcp" class="sr-only" />
+          <div class="flex h-11 w-11 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+            {% call logos::provider_logo("gcp", "h-7 w-7") %}{% endcall %}
+          </div>
+          <div>
+            <div class="font-mono text-xs font-semibold text-zinc-100">Google Cloud</div>
+            <div class="font-mono text-[10px] text-zinc-400">Cloud Run / GCE</div>
+          </div>
+        </label>
+      </div>
     </div>
 
-    <div class="grid gap-4 sm:grid-cols-2">
-      <label class="block">
-        <span class="label">Region</span>
-        <input name="region" type="text" placeholder="local / us-east-1 / us-central1" value="local" class="input mt-1.5" />
-      </label>
-
-      <label class="block">
-        <span class="label">Endpoint / Cluster / Project ID</span>
-        <input name="endpoint" type="text" placeholder="unix:///var/run/docker.sock or ssh://box" class="input mt-1.5" />
-      </label>
-    </div>
-
+    {# Step 2: Simple Name (auto-updated per backend!) #}
     <label class="block">
-      <span class="label">Credentials JSON (optional, encrypted with AES-256-GCM)</span>
-      <textarea
-        name="credentials_json"
-        rows="4"
-        placeholder='{"access_key_id": "...", "secret_access_key": "...", "cluster": "homebody-prod"}'
-        class="input mt-1.5 font-mono-dev text-xs"
-      ></textarea>
+      <span class="label">2. Display Name</span>
+      <input name="name" type="text" maxlength="80" value="In-House Docker" placeholder="In-House Docker" class="input mt-1.5" required />
     </label>
 
-    <div class="flex justify-end gap-2 pt-2">
+    {# Self-Hosted Docker: Zero config required (optional remote endpoint collapsed) #}
+    <div data-provider-panel="self_hosted">
+      <details class="border border-zinc-800 bg-[#0d0d11]">
+        <summary class="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 font-mono text-xs text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
+          <span>Advanced (remote Docker host / SSH endpoint)</span>
+          <span class="text-[10px] text-zinc-500">optional</span>
+        </summary>
+        <div class="grid gap-3 border-t border-zinc-800 p-3.5 sm:grid-cols-2">
+          <label class="block">
+            <span class="label">Region Label</span>
+            <input name="region" type="text" value="local" placeholder="local" class="input mt-1 font-mono text-xs" data-provider-region="self_hosted" />
+          </label>
+          <label class="block">
+            <span class="label">Docker Endpoint</span>
+            <input name="endpoint" type="text" placeholder="unix:///var/run/docker.sock" class="input mt-1 font-mono text-xs" data-provider-endpoint="self_hosted" />
+          </label>
+        </div>
+      </details>
+    </div>
+
+    {# AWS: Clean key fields instead of raw JSON #}
+    <div data-provider-panel="aws" class="space-y-3" hidden>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <label class="block">
+          <span class="label">AWS Access Key ID</span>
+          <input name="aws_access_key_id" type="text" autocomplete="off" placeholder="AKIA..." class="input mt-1 font-mono text-xs" />
+        </label>
+        <label class="block">
+          <span class="label">AWS Secret Access Key</span>
+          <input name="aws_secret_access_key" type="password" autocomplete="off" placeholder="Encrypted with AES-256-GCM" class="input mt-1 font-mono text-xs" />
+        </label>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <label class="block">
+          <span class="label">Region</span>
+          <input name="region" type="text" value="us-east-1" placeholder="us-east-1" class="input mt-1 font-mono text-xs" data-provider-region="aws" disabled />
+        </label>
+        <label class="block">
+          <span class="label">ECS Cluster (optional)</span>
+          <input name="aws_cluster" type="text" placeholder="homebody-prod" class="input mt-1 font-mono text-xs" />
+        </label>
+      </div>
+    </div>
+
+    {# GCP: Project ID + Region + Service Account JSON #}
+    <div data-provider-panel="gcp" class="space-y-3" hidden>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <label class="block">
+          <span class="label">GCP Project ID</span>
+          <input name="endpoint" type="text" placeholder="my-gcp-project" class="input mt-1 font-mono text-xs" data-provider-endpoint="gcp" disabled />
+        </label>
+        <label class="block">
+          <span class="label">Region</span>
+          <input name="region" type="text" value="us-central1" placeholder="us-central1" class="input mt-1 font-mono text-xs" data-provider-region="gcp" disabled />
+        </label>
+      </div>
+      <label class="block">
+        <span class="label">Service Account JSON (AES-256-GCM encrypted)</span>
+        <textarea name="credentials_json" rows="3" placeholder='Paste GCP service account JSON key...' class="input mt-1 font-mono-dev text-xs"></textarea>
+      </label>
+    </div>
+
+    <div class="flex justify-end gap-2 pt-1">
       <button type="button" data-close-modal class="btn-ghost">Cancel</button>
       <button type="submit" class="btn-primary">Connect &amp; Test</button>
     </div>
