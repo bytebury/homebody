@@ -292,7 +292,7 @@ const DOCKER_COMPOSE_TEMPLATE: &str = r#"services:
     # Loopback-only by default — never expose Homebody directly to your home router.
     # Use Homebody Connect (*.homebody.nexus) from /node for private HTTPS + mobile PWA.
     ports:
-      - "127.0.0.1:${HOMEBODY_PORT:-8080}:8080"
+      - "127.0.0.1:${HOMEBODY_PORT:-4480}:8080"
     group_add:
       - "${DOCKER_GID:-0}"
     volumes:
@@ -302,7 +302,7 @@ const DOCKER_COMPOSE_TEMPLATE: &str = r#"services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
       HOMEBODY_BIND: 0.0.0.0
       HOMEBODY_CONTAINER: "1"
-      HOMEBODY_HOST_PORT: ${HOMEBODY_PORT:-8080}
+      HOMEBODY_HOST_PORT: ${HOMEBODY_PORT:-4480}
       PORT: "8080"
       BYTEBURY_VAULT_ENABLED: "false"
       HOMEBODY_CONNECT_URL: ${HOMEBODY_CONNECT_URL:-https://homebody.cloud}
@@ -329,7 +329,7 @@ async fn install_script() -> impl IntoResponse {
 set -eu
 
 HOMEBODY_DIR="${{HOMEBODY_DIR:-$HOME/.homebody}}"
-HOMEBODY_PORT="${{HOMEBODY_PORT:-8080}}"
+HOMEBODY_PORT="${{HOMEBODY_PORT:-4480}}"
 HOMEBODY_IMAGE="${{HOMEBODY_IMAGE:-ghcr.io/bytebury/homebody:latest}}"
 
 printf '\n  Homebody In-House Installer\n'
@@ -399,6 +399,10 @@ EOF
   echo "Created encrypted config in $ENV_FILE (permissions 600)"
 else
   echo "Keeping existing config in $ENV_FILE"
+  EXISTING_PORT="$(grep -E '^HOMEBODY_PORT=' "$ENV_FILE" 2>/dev/null | head -n1 | cut -d= -f2- || true)"
+  if [ -n "$EXISTING_PORT" ]; then
+    HOMEBODY_PORT="$EXISTING_PORT"
+  fi
 fi
 
 # 4. Write docker-compose.yml (loopback-only + auto-restart on boot)

@@ -15,15 +15,19 @@
       {% when Some with (u) %}
         <div class="flex flex-wrap items-center gap-2">
           {% if u.is_admin() %}
-            <button
-              type="button"
-              hx-post="/node/actions/full-setup"
-              hx-swap="none"
-              hx-disabled-elt="this"
-              class="btn-primary"
-            >
-              One-Click Full Setup
-            </button>
+            {% if let Some(p) = posture %}
+              {% if !p.in_container %}
+                <button
+                  type="button"
+                  hx-post="/node/actions/full-setup"
+                  hx-swap="none"
+                  hx-disabled-elt="this"
+                  class="btn-primary"
+                >
+                  One-Click Full Setup
+                </button>
+              {% endif %}
+            {% endif %}
           {% endif %}
           <a href="/settings#push-notifications" class="btn-secondary">Mobile Push Alerts</a>
         </div>
@@ -318,7 +322,11 @@
 
           {% if is_admin %}
             <div class="mt-4 flex items-center gap-2 border-t border-zinc-800/80 pt-3">
-              {% if !p.tailscale.installed %}
+              {% if p.in_container && !p.tailscale.installed %}
+                <button type="button" hx-get="/node/inspect/tailscale" hx-target="#modal" hx-swap="innerHTML" class="btn-secondary flex-1">
+                  Run on Host &rarr;
+                </button>
+              {% else if !p.tailscale.installed %}
                 <button type="button" hx-post="/node/actions/install-tailscale" hx-swap="none" hx-disabled-elt="this" class="btn-secondary flex-1">
                   Install Tailscale
                 </button>
@@ -335,7 +343,7 @@
                   View &amp; Manage
                 </button>
               {% endif %}
-              {% if !p.tailscale.serve_active %}
+              {% if !p.tailscale.serve_active && !(p.in_container && !p.tailscale.installed) %}
                 <button
                   type="button"
                   hx-get="/node/inspect/tailscale"
@@ -355,13 +363,17 @@
     {# One-Click Host Boot & Firewall Card #}
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">One-Click Boot &amp; Firewall Lockdown</h2>
-        <span class="badge-neutral">linux / systemd</span>
+        <h2 class="card-title">{% if p.in_container %}Host Firewall &amp; Boot Scripts{% else %}One-Click Boot &amp; Firewall Lockdown{% endif %}</h2>
+        <span class="badge-neutral">{% if p.in_container %}docker &middot; host optional{% else %}linux / systemd{% endif %}</span>
       </div>
       <div class="card-body flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div class="space-y-1 text-xs text-zinc-400">
           <p class="leading-relaxed">
-            Configure Docker, systemd boot recovery, and UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall isolation with one click—no terminal required.
+            {% if p.in_container %}
+              Docker already binds Homebody strictly to <code class="text-zinc-200">127.0.0.1:{{ p.port }}</code> with <code class="text-zinc-200">restart: unless-stopped</code>. Download these scripts if you also want UFW + <code class="text-zinc-200">DOCKER-USER</code> rules on your Linux host.
+            {% else %}
+              Configure Docker, systemd boot recovery, and UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall isolation with one click—no terminal required.
+            {% endif %}
           </p>
           <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-zinc-500">
             <span>Export configs:</span>
@@ -369,7 +381,7 @@
             <a href="/node/download/lockdown-firewall.sh" class="btn-link">lockdown-firewall.sh</a>
           </div>
         </div>
-        {% if is_admin %}
+        {% if is_admin && !p.in_container %}
           <div class="flex shrink-0 flex-wrap items-center gap-2">
             <button type="button" hx-post="/node/actions/enable-boot" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
               Enable Auto-Start

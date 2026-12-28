@@ -59,6 +59,14 @@ pub fn host_port() -> String {
         .unwrap_or_else(configured_port)
 }
 
+/// True when Homebody itself is running inside a Docker container (e.g. via
+/// `curl -fsSL https://homebody.cloud/install.sh | sh`), where host-level
+/// `sudo`, `ufw`, `systemctl`, and `tailscale` commands live on the host rather
+/// than inside the container.
+pub fn is_container_mode() -> bool {
+    env::var_os("HOMEBODY_CONTAINER").is_some() || Path::new("/.dockerenv").exists()
+}
+
 /// True when the bind address listens on all network interfaces (`0.0.0.0` / `::`).
 pub fn is_wildcard_bind(host: &str) -> bool {
     matches!(host.trim(), "0.0.0.0" | "::" | "[::]" | "*")
@@ -334,6 +342,18 @@ impl NodeAction {
             _ => ACTION_TIMEOUT,
         }
     }
+
+    pub fn requires_host_sudo(self) -> bool {
+        !matches!(
+            self,
+            Self::StartCloudflareTunnel
+                | Self::RestartCloudflareTunnel
+                | Self::StopCloudflareTunnel
+                | Self::StartWireGuard
+                | Self::RestartWireGuard
+                | Self::StopWireGuard
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -376,6 +396,7 @@ pub struct TailscaleStatus {
 pub struct NodePosture {
     pub bind_host: String,
     pub port: String,
+    pub in_container: bool,
     pub overall_status: CheckStatus,
     pub overall_label: &'static str,
     pub checks: Vec<PostureCheck>,
@@ -407,8 +428,17 @@ impl NodePosture {
 
 /// Runs fast, non-blocking read-only checks against the local host.
 pub async fn inspect_node() -> NodePosture {
-    let bind_host = configured_bind_host();
-    let port = configured_port();
+    let in_container = is_container_mode();
+    let bind_host = if in_container {
+        "127.0.0.1".to_string()
+    } else {
+        configured_bind_host()
+    };
+    let port = if in_container {
+        host_port()
+    } else {
+        configured_port()
+    };
 
     let (
         wireguard,
@@ -429,7 +459,18 @@ pub async fn inspect_node() -> NodePosture {
     let mut checks = Vec::with_capacity(4);
 
     // 1. Bind address isolation (zero internet exposure)
-    let bind_check = if is_wildcard_bind(&bind_host) {
+    let bind_check = if in_container {
+        PostureCheck {
+            id: "bind",
+            title: "Zero Public Internet Exposure",
+            status: CheckStatus::Pass,
+            summary: format!("Locked to host loopback 127.0.0.1:{port} via Docker"),
+            detail: "Docker Compose publishes Homebody strictly on 127.0.0.1 so it is unreachable from your LAN or WAN. Use Homebody Connect for private HTTPS.".to_string(),
+            fix_command: None,
+            action_slug: None,
+            action_label: None,
+        }
+    } else if is_wildcard_bind(&bind_host) {
         PostureCheck {
             id: "bind",
             title: "Zero Public Internet Exposure",
@@ -466,7 +507,18 @@ pub async fn inspect_node() -> NodePosture {
     checks.push(bind_check);
 
     // 2. Host firewall + DOCKER-USER isolation
-    let fw_check = if firewall_active && docker_user_guarded {
+    let fw_check = if in_container {
+        PostureCheck {
+            id: "firewall",
+            title: "Host Firewall & Docker Isolation",
+            status: CheckStatus::Pass,
+            summary: "Loopback-isolated in Docker (0 public ports published)".to_string(),
+            detail: "Homebody and Postgres stay isolated on loopback/internal Docker networks. You can optionally download and run lockdown-firewall.sh directly on your host machine.".to_string(),
+            fix_command: None,
+            action_slug: None,
+            action_label: None,
+        }
+    } else if firewall_active && docker_user_guarded {
         PostureCheck {
             id: "firewall",
             title: "Host Firewall & Docker Isolation",
@@ -503,8 +555,19 @@ pub async fn inspect_node() -> NodePosture {
     };
     checks.push(fw_check);
 
-    // 4. Auto-start on boot (systemd)
-    let boot_check = if systemd_enabled && docker_boot_enabled {
+    // 4. Auto-start on boot (systemd or Docker restart policy)
+    let boot_check = if in_container {
+        PostureCheck {
+            id: "boot",
+            title: "Auto-Start on Boot",
+            status: CheckStatus::Pass,
+            summary: "Managed by Docker Compose (restart: unless-stopped)".to_string(),
+            detail: "Homebody, Postgres, and all deployed project containers automatically recover after power outages or host reboots via Docker's restart policy.".to_string(),
+            fix_command: None,
+            action_slug: None,
+            action_label: None,
+        }
+    } else if systemd_enabled && docker_boot_enabled {
         PostureCheck {
             id: "boot",
             title: "Auto-Start on Boot",
@@ -553,10 +616,14 @@ pub async fn inspect_node() -> NodePosture {
             title: "In-House Docker Engine",
             status: CheckStatus::Warn,
             summary: docker_summary,
-            detail: "Click once to start Docker on boot and grant Homebody immediate access to /var/run/docker.sock.".to_string(),
+            detail: if in_container {
+                "Verify /var/run/docker.sock is mounted and DOCKER_GID matches your host docker group in ~/.homebody/.env.".to_string()
+            } else {
+                "Click once to start Docker on boot and grant Homebody immediate access to /var/run/docker.sock.".to_string()
+            },
             fix_command: Some("sudo systemctl enable --now docker".to_string()),
-            action_slug: Some(NodeAction::FixDocker.slug()),
-            action_label: Some("Fix Docker Access"),
+            action_slug: (!in_container).then(|| NodeAction::FixDocker.slug()),
+            action_label: (!in_container).then_some("Fix Docker Access"),
         }
     };
     checks.push(docker_check);
@@ -578,6 +645,7 @@ pub async fn inspect_node() -> NodePosture {
     NodePosture {
         bind_host,
         port,
+        in_container,
         overall_status,
         overall_label,
         checks,
@@ -1423,6 +1491,13 @@ async fn run_elevated(
     sudo_password: Option<&str>,
     timeout: Duration,
 ) -> ActionOutcome {
+    if is_container_mode() {
+        return ActionOutcome::Failed(
+            "Host-level sudo actions (UFW, systemd, Tailscale) cannot run from inside the Homebody Docker container. Run the downloaded script directly on your host machine, or use Docker-managed Homebody Connect / Cloudflare Tunnel / WireGuard."
+                .to_string(),
+        );
+    }
+
     let mut cmd = Command::new("sudo");
     let has_pw = sudo_password.is_some_and(|p| !p.is_empty());
 
@@ -1439,6 +1514,12 @@ async fn run_elevated(
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ActionOutcome::Failed(
+                "sudo is not available in this environment. Run this host command directly on your server."
+                    .to_string(),
+            );
+        }
         Err(err) => return ActionOutcome::Failed(format!("Failed to invoke sudo: {err}")),
     };
 
@@ -1580,6 +1661,17 @@ fn redact_sensitive_tokens(text: &str) -> String {
 /// specific `/node` card so users can view and modify anything they've set up.
 pub async fn inspect_section(section: &str) -> Option<NodeSectionDetails> {
     let posture = inspect_node().await;
+    let in_container = posture.in_container;
+    let mut details = inspect_section_inner(section, posture).await?;
+    if in_container {
+        details.actions.retain(|action| {
+            NodeAction::parse(action.action_slug).is_none_or(|a| !a.requires_host_sudo())
+        });
+    }
+    Some(details)
+}
+
+async fn inspect_section_inner(section: &str, posture: NodePosture) -> Option<NodeSectionDetails> {
     let port = posture.port.clone();
     let bind = posture.bind_host.clone();
 
