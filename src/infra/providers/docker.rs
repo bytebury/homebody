@@ -59,17 +59,23 @@ impl ComputeDriver for DockerDriver {
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let lower = stderr.to_ascii_lowercase();
+                let message = if lower.contains("permission denied")
+                    && lower.contains("docker.sock")
+                {
+                    "Permission denied on /var/run/docker.sock — add this user to the docker group (`sudo usermod -aG docker $USER`, then restart session) or run Homebody via systemd (`scripts/install.sh`).".to_string()
+                } else if stderr.is_empty() {
+                    "Docker daemon returned a non-zero exit status.".to_string()
+                } else {
+                    stderr
+                        .lines()
+                        .next()
+                        .unwrap_or("Docker unreachable")
+                        .to_string()
+                };
                 ProviderHealth {
                     status: ProviderStatus::Degraded,
-                    message: if stderr.is_empty() {
-                        "Docker daemon returned a non-zero exit status.".to_string()
-                    } else {
-                        stderr
-                            .lines()
-                            .next()
-                            .unwrap_or("Docker unreachable")
-                            .to_string()
-                    },
+                    message,
                 }
             }
             Err(err) => ProviderHealth {
