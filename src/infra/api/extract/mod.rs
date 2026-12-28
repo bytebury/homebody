@@ -13,6 +13,12 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum_extra::extract::CookieJar;
 
+/// Request-scoped cache so middleware (`require_local_host_admin`) and
+/// downstream extractors (`CurrentUser` / `MaybeCurrentUser`) never repeat
+/// JWT verification, DB lookup, or AES-GCM decryption on the same request.
+#[derive(Clone)]
+struct CachedSessionUser(Option<User>);
+
 /// The signed-in user behind the request's `auth_token` cookie, or `None`.
 /// The root of `CurrentUser`, `MaybeCurrentUser` and `Admin`.
 ///
@@ -21,11 +27,17 @@ use axum_extra::extract::CookieJar;
 /// `User::end_all_sessions`) counts as signed out. The audit still records a
 /// locked account's IP, so the shared-IP lock keeps propagating.
 pub async fn session_user(parts: &mut Parts, state: &SharedState) -> Result<Option<User>> {
+    if let Some(cached) = parts.extensions.get::<CachedSessionUser>() {
+        return Ok(cached.0.clone());
+    }
+
     let jar = CookieJar::from_headers(&parts.headers);
     let Some(token) = jar.get("auth_token").map(|c| c.value().to_string()) else {
+        parts.extensions.insert(CachedSessionUser(None));
         return Ok(None);
     };
     let Ok(data) = Jwt::verify::<UserClaims>(&token) else {
+        parts.extensions.insert(CachedSessionUser(None));
         return Ok(None);
     };
     let RealIp(ip) = RealIp::from_request_parts(parts, state).await?;
@@ -38,8 +50,11 @@ pub async fn session_user(parts: &mut Parts, state: &SharedState) -> Result<Opti
     )
     .await
     else {
+        parts.extensions.insert(CachedSessionUser(None));
         return Ok(None);
     };
     let signed_in = !user.locked && user.verified && data.claims.is_current_for(&user);
-    Ok(signed_in.then_some(user))
+    let result = signed_in.then_some(user);
+    parts.extensions.insert(CachedSessionUser(result.clone()));
+    Ok(result)
 }

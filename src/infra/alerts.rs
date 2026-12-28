@@ -20,7 +20,6 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -333,6 +332,15 @@ async fn verify_dns_is_public(url: &url::Url) -> std::result::Result<(), String>
     Ok(())
 }
 
+static ALERT_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(WEBHOOK_TIMEOUT)
+        .user_agent("Homebody-Alerts/1.0")
+        .build()
+        .expect("Alert webhook HTTP client init")
+});
+
 async fn deliver_to_channel(
     channel: &NotificationChannel,
     event: AlertEvent,
@@ -366,12 +374,7 @@ async fn deliver_to_channel(
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("error: failed to serialize payload ({e})"))?;
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(WEBHOOK_TIMEOUT)
-        .user_agent("Homebody-Alerts/1.0")
-        .build()
-        .map_err(|e| format!("error: HTTP client init failed ({e})"))?;
+    let client = &*ALERT_HTTP_CLIENT;
 
     let mut req = client
         .post(valid_url)
@@ -624,54 +627,11 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
         return;
     }
 
-    let out = tokio::time::timeout(
-        Duration::from_secs(6),
-        Command::new("docker")
-            .args([
-                "stats",
-                "--no-stream",
-                "--format",
-                "{{.ID}}|{{.Name}}|{{.CPUPerc}}|{{.MemPerc}}",
-            ])
-            .output(),
-    )
-    .await;
-
-    let Ok(Ok(out)) = out else {
+    // Reuse the shared 10s cached Docker stats snapshot so background alerts
+    // don't spawn an extra `docker stats --no-stream` process every minute.
+    let Some(stats_by_key) = project_metrics::cached_local_cpu_mem_map().await else {
         return;
     };
-    if !out.status.success() {
-        return;
-    }
-
-    let mut stats_by_key: HashMap<String, (f64, f64)> = HashMap::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() != 4 {
-            continue;
-        }
-        let cid = parts[0].trim();
-        let name = parts[1].trim();
-        let cpu = parts[2]
-            .trim()
-            .trim_end_matches('%')
-            .parse::<f64>()
-            .unwrap_or(0.0);
-        let mem = parts[3]
-            .trim()
-            .trim_end_matches('%')
-            .parse::<f64>()
-            .unwrap_or(0.0);
-        if !cid.is_empty() {
-            stats_by_key.insert(cid.to_string(), (cpu, mem));
-            if cid.len() >= 12 {
-                stats_by_key.insert(cid[..12].to_string(), (cpu, mem));
-            }
-        }
-        if !name.is_empty() {
-            stats_by_key.insert(name.to_string(), (cpu, mem));
-        }
-    }
 
     for r in running {
         let rid = r.runtime_id.trim();
@@ -737,17 +697,24 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
 }
 
 async fn evaluate_host_disk_alerts(db: &DbPool) {
-    let telemetry = node::inspect_host_telemetry().await;
-    if telemetry.disk_total_bytes == 0 {
-        return;
-    }
-    let used_pct = f64::from(telemetry.disk_pct);
-
     let admin_ids: Vec<PrimaryKey> =
         sqlx::query_scalar!("SELECT id FROM users WHERE role = 'admin'")
             .fetch_all(db)
             .await
             .unwrap_or_default();
+    if admin_ids.is_empty() {
+        return;
+    }
+
+    let Some((hostname, disk_total_bytes, disk_used_bytes, _disk_avail, disk_pct)) =
+        node::cached_root_disk().await
+    else {
+        return;
+    };
+    if disk_total_bytes == 0 {
+        return;
+    }
+    let used_pct = f64::from(disk_pct);
 
     for admin_id in admin_ids {
         if let Ok(pref) =
@@ -758,10 +725,9 @@ async fn evaluate_host_disk_alerts(db: &DbPool) {
             if used_pct >= limit {
                 let title = format!("Low server disk space ({used_pct:.0}% used)");
                 let body = format!(
-                    "{} has {} used of {} (threshold: {:.0}%). Check /node or prune unused images.",
-                    telemetry.hostname,
-                    node::HostTelemetry::fmt_bytes(telemetry.disk_used_bytes),
-                    node::HostTelemetry::fmt_bytes(telemetry.disk_total_bytes),
+                    "{hostname} has {} used of {} (threshold: {:.0}%). Check /node or prune unused images.",
+                    node::HostTelemetry::fmt_bytes(disk_used_bytes),
+                    node::HostTelemetry::fmt_bytes(disk_total_bytes),
                     limit
                 );
                 let _ = emit_for_user_now(

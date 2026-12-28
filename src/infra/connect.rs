@@ -352,12 +352,68 @@ pub fn max_nodes_for_user(user: &User) -> i64 {
     }
 }
 
-fn http_client() -> Result<Client> {
+static CONNECT_HTTP_CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
     Client::builder()
-        .timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(20))
         .user_agent("homebody-connect/0.1")
         .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client init failed: {e}")))
+        .expect("Homebody Connect HTTP client init")
+});
+
+static LINK_STATUS_SYNC_AT: std::sync::LazyLock<tokio::sync::Mutex<Option<std::time::Instant>>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+type TeamSyncCacheEntry = (std::time::Instant, Option<String>);
+static TEAM_SYNC_CACHE: std::sync::LazyLock<tokio::sync::Mutex<Option<TeamSyncCacheEntry>>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+const RELAY_SYNC_TTL: Duration = Duration::from_secs(60);
+
+fn http_client() -> Result<Client> {
+    Ok(CONNECT_HTTP_CLIENT.clone())
+}
+
+/// Non-blocking refresh of link status (throttled to once every 60s) so
+/// `GET /node` never stalls on an outbound HTTPS round-trip to `homebody.cloud`.
+pub fn maybe_sync_client_link_status_bg(db: crate::infra::db::SharedDatabase) {
+    tokio::spawn(async move {
+        {
+            let mut last = LINK_STATUS_SYNC_AT.lock().await;
+            if last.is_some_and(|at| at.elapsed() < RELAY_SYNC_TTL) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let _ = sync_client_link_status(db.as_ref()).await;
+    });
+}
+
+/// Returns the cached shared-team name immediately (0ms) and triggers a
+/// throttled (60s) background sync with `homebody.cloud` so `GET /teams`
+/// never stalls on outbound HTTPS.
+pub async fn sync_client_teams_cached(
+    db: crate::infra::db::SharedDatabase,
+    user: &User,
+) -> Option<String> {
+    if is_relay_enabled() {
+        return None;
+    }
+    let (cached_name, needs_refresh) = {
+        let guard = TEAM_SYNC_CACHE.lock().await;
+        match guard.as_ref() {
+            Some((at, name)) if at.elapsed() < RELAY_SYNC_TTL => (name.clone(), false),
+            Some((_, name)) => (name.clone(), true),
+            None => (None, true),
+        }
+    };
+    if needs_refresh {
+        let user_cloned = user.clone();
+        tokio::spawn(async move {
+            let shared_name = sync_client_teams(db.as_ref(), &user_cloned)
+                .await
+                .and_then(|r| r.shared_team_name);
+            *TEAM_SYNC_CACHE.lock().await = Some((std::time::Instant::now(), shared_name));
+        });
+    }
+    cached_name
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -2847,14 +2903,9 @@ pub async fn sync_client_teams(db: &PgPool, user: &User) -> Option<NodeTeamsResp
     if config.node_token.trim().is_empty() {
         return None;
     }
-    let client = Client::builder()
-        .timeout(Duration::from_secs(4))
-        .user_agent("homebody/0.1")
-        .build()
-        .ok()?;
-
-    let resp = client
+    let resp = CONNECT_HTTP_CLIENT
         .get(format!("{}/api/connect/node/teams", config.relay_url))
+        .timeout(Duration::from_secs(4))
         .bearer_auth(&config.node_token)
         .send()
         .await

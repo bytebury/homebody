@@ -45,12 +45,16 @@ fn rotate_opt_non_empty(ring: &KeyRing, stored: Option<&str>) -> Result<Option<S
 pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> Result<usize> {
     let mut tx = db.begin().await?;
     let mut updated = 0usize;
+    let rotating = ring.has_previous_key();
 
     // 1. push_vapid_keys (private_key) — must complete before `infra::push::init`.
     {
-        let rows = sqlx::query!("SELECT id, private_key FROM push_vapid_keys")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, private_key FROM push_vapid_keys WHERE $1 OR (private_key <> '' AND private_key NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.private_key)? {
                 sqlx::query!(
@@ -68,7 +72,16 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
     // 2. push_subscriptions (endpoint, p256dh, auth, keyed endpoint_hash)
     {
         let rows = sqlx::query!(
-            "SELECT id, endpoint, p256dh, auth, endpoint_hash FROM push_subscriptions"
+            r#"
+            SELECT id, endpoint, p256dh, auth, endpoint_hash
+              FROM push_subscriptions
+             WHERE $1
+                OR endpoint NOT LIKE 'enc:v1:%'
+                OR p256dh NOT LIKE 'enc:v1:%'
+                OR auth NOT LIKE 'enc:v1:%'
+                OR LENGTH(endpoint_hash) = 64
+            "#,
+            rotating
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -110,9 +123,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 3. team_members (email, keyed email_hash)
     {
-        let rows = sqlx::query!("SELECT id, email, email_hash FROM team_members")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, email, email_hash FROM team_members WHERE $1 OR email NOT LIKE 'enc:v1:%' OR email_hash = ''",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             let (plain, cur) = ring.decrypt_with_status(&row.email)?;
             let normalized = plain.trim().to_ascii_lowercase();
@@ -138,9 +154,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 4. compute_providers (credentials_encrypted)
     {
-        let rows = sqlx::query!("SELECT id, credentials_encrypted FROM compute_providers")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, credentials_encrypted FROM compute_providers WHERE $1 OR (credentials_encrypted <> '' AND credentials_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.credentials_encrypted)? {
                 sqlx::query!(
@@ -157,9 +176,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 5. services (env_vars_encrypted)
     {
-        let rows = sqlx::query!("SELECT id, env_vars_encrypted FROM services")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, env_vars_encrypted FROM services WHERE $1 OR (env_vars_encrypted <> '' AND env_vars_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.env_vars_encrypted)? {
                 sqlx::query!(
@@ -176,9 +198,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 6. projects (webhook_secret)
     {
-        let rows = sqlx::query!("SELECT id, webhook_secret FROM projects")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, webhook_secret FROM projects WHERE $1 OR (webhook_secret <> '' AND webhook_secret NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.webhook_secret)? {
                 sqlx::query!(
@@ -196,7 +221,14 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
     // 7. user_notification_channels (url_encrypted, secret_encrypted)
     {
         let rows = sqlx::query!(
-            "SELECT id, url_encrypted, secret_encrypted FROM user_notification_channels"
+            r#"
+            SELECT id, url_encrypted, secret_encrypted
+              FROM user_notification_channels
+             WHERE $1
+                OR (url_encrypted <> '' AND url_encrypted NOT LIKE 'enc:v1:%')
+                OR (secret_encrypted <> '' AND secret_encrypted NOT LIKE 'enc:v1:%')
+            "#,
+            rotating
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -219,9 +251,18 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 8. notification_events (title, body)
     {
-        let rows = sqlx::query!("SELECT id, title, body FROM notification_events")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, title, body
+              FROM notification_events
+             WHERE $1
+                OR (title <> '' AND title NOT LIKE 'enc:v1:%')
+                OR (body <> '' AND body NOT LIKE 'enc:v1:%')
+            "#,
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             let new_title = rotate_non_empty(ring, &row.title)?;
             let new_body = rotate_non_empty(ring, &row.body)?;
@@ -241,9 +282,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 9. cloudflare_config (api_token_encrypted) — before `app_proxy::init_from_db`.
     {
-        let rows = sqlx::query!("SELECT id, api_token_encrypted FROM cloudflare_config")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, api_token_encrypted FROM cloudflare_config WHERE $1 OR (api_token_encrypted <> '' AND api_token_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.api_token_encrypted)? {
                 sqlx::query!(
@@ -261,7 +305,15 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
     // 10. homebody_connect_client (node_token_encrypted, tunnel_token_encrypted, linked_account_email)
     {
         let rows = sqlx::query!(
-            "SELECT id, node_token_encrypted, tunnel_token_encrypted, linked_account_email FROM homebody_connect_client"
+            r#"
+            SELECT id, node_token_encrypted, tunnel_token_encrypted, linked_account_email
+              FROM homebody_connect_client
+             WHERE $1
+                OR (node_token_encrypted <> '' AND node_token_encrypted NOT LIKE 'enc:v1:%')
+                OR (tunnel_token_encrypted <> '' AND tunnel_token_encrypted NOT LIKE 'enc:v1:%')
+                OR (linked_account_email <> '' AND linked_account_email NOT LIKE 'enc:v1:%')
+            "#,
+            rotating
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -286,9 +338,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 11. homebody_connect_pending (device_code_encrypted)
     {
-        let rows = sqlx::query!("SELECT id, device_code_encrypted FROM homebody_connect_pending")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, device_code_encrypted FROM homebody_connect_pending WHERE $1 OR (device_code_encrypted <> '' AND device_code_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.device_code_encrypted)? {
                 sqlx::query!(
@@ -305,10 +360,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 12. connect_device_challenges (issued_node_token_encrypted)
     {
-        let rows =
-            sqlx::query!("SELECT id, issued_node_token_encrypted FROM connect_device_challenges")
-                .fetch_all(&mut *tx)
-                .await?;
+        let rows = sqlx::query!(
+            "SELECT id, issued_node_token_encrypted FROM connect_device_challenges WHERE $1 OR (issued_node_token_encrypted <> '' AND issued_node_token_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.issued_node_token_encrypted)? {
                 sqlx::query!(
@@ -325,9 +382,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 13. github_auth (token_encrypted) — before `source_picker::init_github_auth`.
     {
-        let rows = sqlx::query!("SELECT id, token_encrypted FROM github_auth")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, token_encrypted FROM github_auth WHERE $1 OR (token_encrypted <> '' AND token_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.token_encrypted)? {
                 sqlx::query!(
@@ -344,9 +404,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 14. homebody_builds_config (registry_token_encrypted)
     {
-        let rows = sqlx::query!("SELECT id, registry_token_encrypted FROM homebody_builds_config")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, registry_token_encrypted FROM homebody_builds_config WHERE $1 OR (registry_token_encrypted <> '' AND registry_token_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.registry_token_encrypted)? {
                 sqlx::query!(
@@ -363,9 +426,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 15. homebody_build_jobs (github_token_encrypted)
     {
-        let rows = sqlx::query!("SELECT id, github_token_encrypted FROM homebody_build_jobs")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, github_token_encrypted FROM homebody_build_jobs WHERE $1 OR (github_token_encrypted <> '' AND github_token_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.github_token_encrypted)? {
                 sqlx::query!(
@@ -382,9 +448,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 16. homebody_backups_config (config_encrypted)
     {
-        let rows = sqlx::query!("SELECT id, config_encrypted FROM homebody_backups_config")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, config_encrypted FROM homebody_backups_config WHERE $1 OR (config_encrypted <> '' AND config_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_non_empty(ring, &row.config_encrypted)? {
                 sqlx::query!(
@@ -401,9 +470,12 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
 
     // 17. feature_toggles (value)
     {
-        let rows = sqlx::query!("SELECT id, value FROM feature_toggles")
-            .fetch_all(&mut *tx)
-            .await?;
+        let rows = sqlx::query!(
+            "SELECT id, value FROM feature_toggles WHERE $1 OR (value IS NOT NULL AND value <> '' AND value NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         for row in rows {
             if let Some(enc) = rotate_opt_non_empty(ring, row.value.as_deref())? {
                 sqlx::query!(

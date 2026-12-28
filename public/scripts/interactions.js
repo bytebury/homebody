@@ -375,11 +375,22 @@ initCooldowns();
         }
     });
 
-    // Pause 5s auto-refresh while the user is actively inspecting a chart spike.
+    // Pause periodic HTMX pollers while hovering a chart, when the browser tab
+    // is backgrounded, or when the poller lives inside a hidden tab/modal.
     document.addEventListener("htmx:beforeRequest", function (event) {
         const elt = event.detail && event.detail.elt;
-        if (elt && elt.dataset && elt.dataset.chartHovering === "1") {
+        if (!elt) {
+            return;
+        }
+        if (elt.dataset && elt.dataset.chartHovering === "1") {
             event.preventDefault();
+            return;
+        }
+        const trigger = elt.getAttribute && (elt.getAttribute("hx-trigger") || "");
+        if (trigger.indexOf("every ") !== -1) {
+            if (document.hidden || elt.closest("[hidden]")) {
+                event.preventDefault();
+            }
         }
     });
 })();

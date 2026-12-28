@@ -69,7 +69,10 @@ pub fn verify_password(plain: &str, stored_hash: &str) -> bool {
 }
 
 pub async fn set_user_password(db: &PgPool, user_id: PrimaryKey, plain: &str) -> Result<()> {
-    let hash = hash_password(plain)?;
+    let plain_owned = plain.to_string();
+    let hash = tokio::task::spawn_blocking(move || hash_password(&plain_owned))
+        .await
+        .map_err(|e| AppError::Internal(format!("Password hashing task failed: {e}")))??;
     sqlx::query!(
         "UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2",
         hash,
@@ -124,7 +127,11 @@ pub async fn authenticate_password(db: &PgPool, email: &str, password: &str) -> 
         .await?
         .unwrap_or_default();
 
-    if !verify_password(password, &stored_hash) {
+    let plain_owned = password.to_string();
+    let verified = tokio::task::spawn_blocking(move || verify_password(&plain_owned, &stored_hash))
+        .await
+        .map_err(|e| AppError::Internal(format!("Password verify task failed: {e}")))?;
+    if !verified {
         return Err(invalid());
     }
     if !user.verified {

@@ -427,8 +427,33 @@ impl NodePosture {
     }
 }
 
-/// Runs fast, non-blocking read-only checks against the local host.
+static NODE_POSTURE_CACHE: LazyLock<tokio::sync::Mutex<Option<(std::time::Instant, NodePosture)>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+const NODE_POSTURE_TTL: Duration = Duration::from_secs(15);
+
+/// Invalidates cached node posture & telemetry so state-changing actions
+/// (starting tunnels, firewall lockdown, systemd changes) reflect immediately.
+pub async fn invalidate_node_cache() {
+    *NODE_POSTURE_CACHE.lock().await = None;
+    *HOST_TELEMETRY_CACHE.lock().await = None;
+}
+
+/// Runs fast, non-blocking read-only checks against the local host (coalesced
+/// with a 15-second in-memory cache so concurrent or repeated `/node` visits
+/// don't spawn a dozen subprocesses per hit).
 pub async fn inspect_node() -> NodePosture {
+    let mut cache = NODE_POSTURE_CACHE.lock().await;
+    if let Some((at, ref posture)) = *cache
+        && at.elapsed() < NODE_POSTURE_TTL
+    {
+        return posture.clone();
+    }
+    let fresh = inspect_node_uncached().await;
+    *cache = Some((std::time::Instant::now(), fresh.clone()));
+    fresh
+}
+
+async fn inspect_node_uncached() -> NodePosture {
     let in_container = is_container_mode();
     let bind_host = if in_container {
         "127.0.0.1".to_string()
@@ -1003,6 +1028,12 @@ fn is_safe_username(u: &str) -> bool {
 /// Never interpolates untrusted strings into shell commands and never logs or
 /// persists `sudo_password` or `tunnel_token`.
 pub async fn execute_action(action: NodeAction, input: ActionInput<'_>) -> ActionOutcome {
+    let out = execute_action_inner(action, input).await;
+    invalidate_node_cache().await;
+    out
+}
+
+async fn execute_action_inner(action: NodeAction, input: ActionInput<'_>) -> ActionOutcome {
     let port_num: u16 = match configured_port().parse() {
         Ok(p) if p > 0 => p,
         _ => return ActionOutcome::Failed("Invalid PORT configuration.".to_string()),
@@ -2643,12 +2674,48 @@ impl HostTelemetry {
 }
 
 static LAST_CPU_SAMPLE: LazyLock<Mutex<Option<(u64, u64)>>> = LazyLock::new(|| Mutex::new(None));
+static HOST_TELEMETRY_CACHE: LazyLock<
+    tokio::sync::Mutex<Option<(std::time::Instant, HostTelemetry)>>,
+> = LazyLock::new(|| tokio::sync::Mutex::new(None));
+const HOST_TELEMETRY_TTL: Duration = Duration::from_secs(5);
+
+type StaticDockerHostTuple = (String, String, String, String, u32, u64);
+static STATIC_DOCKER_HOST_INFO: LazyLock<tokio::sync::OnceCell<Option<StaticDockerHostTuple>>> =
+    LazyLock::new(tokio::sync::OnceCell::new);
+type RootDiskTuple = (u64, u64, u64, u8);
+type RootDiskCacheEntry = (std::time::Instant, Option<RootDiskTuple>);
+static ROOT_DISK_CACHE: LazyLock<tokio::sync::Mutex<Option<RootDiskCacheEntry>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+const ROOT_DISK_TTL: Duration = Duration::from_secs(15);
+static HAS_NVIDIA_SMI: LazyLock<tokio::sync::OnceCell<bool>> =
+    LazyLock::new(tokio::sync::OnceCell::new);
+static STATIC_DRM_GPU: LazyLock<Option<(String, Option<String>)>> =
+    LazyLock::new(detect_drm_gpu_once);
+
+/// Lightweight cached root filesystem stats `(hostname, total, used, avail, used_pct)`
+/// (15s TTL) — used by `alerts.rs` so low-disk checks never spawn `docker info` or `nvidia-smi`.
+pub async fn cached_root_disk() -> Option<(String, u64, u64, u64, u8)> {
+    let (total, used, avail, pct) = inspect_root_disk().await?;
+    let host = read_local_hostname();
+    Some((host, total, used, avail, pct))
+}
 
 /// Collects real host hardware specs (OS, kernel, CPU, GPU) and live health
-/// metrics (CPU %, load avg, RAM/swap, disk, temperature, uptime). Works both
-/// on bare-metal Linux hosts and inside Homebody's Docker container by reading
-/// host info from Docker Engine + kernel `/proc` & `/sys`.
+/// metrics (CPU %, load avg, RAM/swap, disk, temperature, uptime). Coalesced
+/// with a 5s cache and static caching for `docker info` and GPU presence.
 pub async fn inspect_host_telemetry() -> HostTelemetry {
+    let mut cache = HOST_TELEMETRY_CACHE.lock().await;
+    if let Some((at, ref telemetry)) = *cache
+        && at.elapsed() < HOST_TELEMETRY_TTL
+    {
+        return telemetry.clone();
+    }
+    let fresh = inspect_host_telemetry_uncached().await;
+    *cache = Some((std::time::Instant::now(), fresh.clone()));
+    fresh
+}
+
+async fn inspect_host_telemetry_uncached() -> HostTelemetry {
     let (docker_host, disk, gpu, cpu_pct) = tokio::join!(
         inspect_docker_host_info(),
         inspect_root_disk(),
@@ -2740,43 +2807,48 @@ fn pct_u8(used: u64, total: u64) -> u8 {
 }
 
 async fn inspect_docker_host_info() -> Option<(String, String, String, String, u32, u64)> {
-    let (ok, out) = run_cmd(
-        "docker",
-        &[
-            "info",
-            "--format",
-            "{{.Name}}|{{.OperatingSystem}}|{{.KernelVersion}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}",
-        ],
-    )
-    .await?;
-    if !ok || out.is_empty() {
-        return None;
-    }
-    let parts: Vec<&str> = out.split('|').collect();
-    if parts.len() < 6 {
-        return None;
-    }
-    let hostname = parts[0].trim().to_string();
-    let os_name = parts[1].trim().to_string();
-    let kernel = parts[2].trim().to_string();
-    let arch = parts[3].trim().to_string();
-    let ncpu = parts[4].trim().parse::<u32>().unwrap_or(0);
-    let mem_total = parts[5].trim().parse::<u64>().unwrap_or(0);
-    if os_name.is_empty() {
-        return None;
-    }
-    Some((
-        if hostname.is_empty() {
-            read_local_hostname()
-        } else {
-            hostname
-        },
-        os_name,
-        kernel,
-        arch,
-        ncpu,
-        mem_total,
-    ))
+    STATIC_DOCKER_HOST_INFO
+        .get_or_init(|| async {
+            let (ok, out) = run_cmd(
+                "docker",
+                &[
+                    "info",
+                    "--format",
+                    "{{.Name}}|{{.OperatingSystem}}|{{.KernelVersion}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}",
+                ],
+            )
+            .await?;
+            if !ok || out.is_empty() {
+                return None;
+            }
+            let parts: Vec<&str> = out.split('|').collect();
+            if parts.len() < 6 {
+                return None;
+            }
+            let hostname = parts[0].trim().to_string();
+            let os_name = parts[1].trim().to_string();
+            let kernel = parts[2].trim().to_string();
+            let arch = parts[3].trim().to_string();
+            let ncpu = parts[4].trim().parse::<u32>().unwrap_or(0);
+            let mem_total = parts[5].trim().parse::<u64>().unwrap_or(0);
+            if os_name.is_empty() {
+                return None;
+            }
+            Some((
+                if hostname.is_empty() {
+                    read_local_hostname()
+                } else {
+                    hostname
+                },
+                os_name,
+                kernel,
+                arch,
+                ncpu,
+                mem_total,
+            ))
+        })
+        .await
+        .clone()
 }
 
 fn read_local_hostname() -> String {
@@ -2970,6 +3042,18 @@ fn format_uptime_secs(secs: u64) -> String {
 }
 
 async fn inspect_root_disk() -> Option<(u64, u64, u64, u8)> {
+    let mut cache = ROOT_DISK_CACHE.lock().await;
+    if let Some((at, stats)) = *cache
+        && at.elapsed() < ROOT_DISK_TTL
+    {
+        return stats;
+    }
+    let fresh = inspect_root_disk_uncached().await;
+    *cache = Some((std::time::Instant::now(), fresh));
+    fresh
+}
+
+async fn inspect_root_disk_uncached() -> Option<(u64, u64, u64, u8)> {
     let (ok, out) = run_cmd("df", &["-Pk", "/"]).await?;
     if !ok {
         return None;
@@ -3053,15 +3137,26 @@ fn read_cpu_temperature_c() -> Option<f64> {
 }
 
 async fn inspect_gpu() -> Option<(String, Option<String>)> {
-    // 1. NVIDIA GPU with live utilization, VRAM, and temperature via nvidia-smi.
-    if let Some((true, out)) = run_cmd(
-        "nvidia-smi",
-        &[
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
-            "--format=csv,noheader,nounits",
-        ],
-    )
-    .await
+    // Probe `nvidia-smi` at most once per process; non-NVIDIA hosts (Raspberry
+    // Pi, AMD/Intel mini-PCs, VPSes) skip spawning `nvidia-smi` forever after.
+    let has_nvidia = *HAS_NVIDIA_SMI
+        .get_or_init(|| async {
+            matches!(
+                run_cmd("nvidia-smi", &["--query-gpu=name", "--format=csv,noheader"]).await,
+                Some((true, ref out)) if !out.trim().is_empty()
+            )
+        })
+        .await;
+
+    if has_nvidia
+        && let Some((true, out)) = run_cmd(
+            "nvidia-smi",
+            &[
+                "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+        )
+        .await
         && let Some(line) = out.lines().next()
     {
         let cols: Vec<&str> = line.split(',').map(str::trim).collect();
@@ -3074,6 +3169,10 @@ async fn inspect_gpu() -> Option<(String, Option<String>)> {
         }
     }
 
+    STATIC_DRM_GPU.clone()
+}
+
+fn detect_drm_gpu_once() -> Option<(String, Option<String>)> {
     // 2. Linux DRM kernel driver detection (AMD, Intel, Raspberry Pi VideoCore, VirtIO).
     if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
         let mut drivers = Vec::new();

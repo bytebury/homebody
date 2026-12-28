@@ -67,13 +67,37 @@ pub struct GitHubAuthScopes {
     pub scopes: Vec<String>,
 }
 
-/// Queries GitHub's `/user` endpoint once to verify the active account and
-/// inspect `X-OAuth-Scopes` (e.g., whether `workflow` and `read:packages` are granted).
+static GITHUB_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .user_agent("homebody/0.1")
+        .build()
+        .expect("GitHub HTTP client init")
+});
+
+static GITHUB_SCOPES_CACHE: std::sync::LazyLock<
+    tokio::sync::Mutex<Option<(String, std::time::Instant, GitHubAuthScopes)>>,
+> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+const GITHUB_SCOPES_TTL: Duration = Duration::from_secs(120);
+
+/// Queries GitHub's `/user` endpoint (cached 120s per token) to verify the
+/// active account and inspect `X-OAuth-Scopes`.
 pub async fn inspect_github_scopes(db: &PgPool) -> GitHubAuthScopes {
     let mut info = GitHubAuthScopes::default();
     let Some(token) = resolve_github_token(db).await else {
         return info;
     };
+
+    {
+        let cache = GITHUB_SCOPES_CACHE.lock().await;
+        if let Some((ref cached_tok, at, ref cached_info)) = *cache
+            && cached_tok == &token
+            && at.elapsed() < GITHUB_SCOPES_TTL
+        {
+            return cached_info.clone();
+        }
+    }
+
     info.authenticated = true;
     if let Some((acct, _)) = load_github_auth(db).await
         && !acct.trim().is_empty()
@@ -81,16 +105,9 @@ pub async fn inspect_github_scopes(db: &PgPool) -> GitHubAuthScopes {
         info.account = Some(acct);
     }
 
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .user_agent("homebody/0.1")
-        .build()
-    else {
-        return info;
-    };
-
-    if let Ok(resp) = client
+    if let Ok(resp) = GITHUB_HTTP_CLIENT
         .get("https://api.github.com/user")
+        .timeout(Duration::from_secs(4))
         .bearer_auth(&token)
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -129,6 +146,7 @@ pub async fn inspect_github_scopes(db: &PgPool) -> GitHubAuthScopes {
         }
     }
 
+    *GITHUB_SCOPES_CACHE.lock().await = Some((token, std::time::Instant::now(), info.clone()));
     info
 }
 

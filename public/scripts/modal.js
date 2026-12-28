@@ -103,6 +103,9 @@ function closeModal() {
         }
         modalWrapper.classList.remove("closing");
         modalWrapper.hidden = true;
+        // Clear modal contents so any HTMX pollers inside the modal (e.g.
+        // service usage / deployment log refresh) stop firing immediately.
+        modalDialog.innerHTML = "";
         setPageInert(false);
         if (modalOpener && modalOpener.isConnected) {
             modalOpener.focus();

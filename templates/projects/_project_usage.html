@@ -3,7 +3,7 @@
   id="project-usage-panel"
   class="card"
   hx-get="/projects/{{ project.id }}/usage?env={{ active_env.id }}"
-  hx-trigger="every 5s"
+  hx-trigger="every 10s"
   hx-target="#project-usage-panel"
   hx-swap="outerHTML"
 >
@@ -19,7 +19,7 @@
     </div>
     <div class="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-500">
       <span class="badge-neutral">{{ usage.running_count }}/{{ usage.total_services }} live</span>
-      <span>5s refresh</span>
+      <span>10s refresh</span>
     </div>
   </div>
 

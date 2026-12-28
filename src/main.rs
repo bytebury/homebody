@@ -10,6 +10,7 @@ use homebody::infra::{
 use homebody::{AppError, AppState};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
 
@@ -291,6 +292,7 @@ async fn run_server() {
     connect::spawn_edge_error_worker_sync();
     alerts::start_performance_monitor(state.db.clone());
     self_update::start_checker();
+    homebody::infra::project_metrics::warm_caches();
 
     let serve_static = Router::new()
         .nest_service("/assets", ServeDir::new("public"))
@@ -308,7 +310,7 @@ async fn run_server() {
         .layer(axum::middleware::from_fn(origin::capture_request_origin))
         .layer(axum::middleware::from_fn(monitoring::track_requests))
         .with_state(state)
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest))
         .layer(axum::middleware::from_fn(app_proxy::middleware))
         .into_make_service_with_connect_info::<SocketAddr>();
 

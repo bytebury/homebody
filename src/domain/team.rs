@@ -340,32 +340,66 @@ impl Team {
     }
 
     pub async fn list_summaries_for_user(db: &PgPool, user: &User) -> Result<Vec<TeamSummary>> {
-        let teams = Self::list_for_user(db, user).await?;
-        let mut out = Vec::with_capacity(teams.len());
-        for team in teams {
-            let member_count = sqlx::query_scalar!(
-                "SELECT COUNT(*) FROM team_members WHERE team_id = $1",
-                team.id
-            )
-            .fetch_one(db)
-            .await?
-            .unwrap_or(0);
-            let project_count =
-                sqlx::query_scalar!("SELECT COUNT(*) FROM projects WHERE team_id = $1", team.id)
-                    .fetch_one(db)
-                    .await?
-                    .unwrap_or(0);
-            let my_role = Self::role_for_user(db, &team, user)
-                .await?
-                .unwrap_or_else(|| "member".to_string());
-            out.push(TeamSummary {
-                team,
-                member_count,
-                project_count,
-                my_role,
-            });
-        }
-        Ok(out)
+        let email_hash = crate::infra::encryption::email_hash(&user.email);
+        let _ = sqlx::query!(
+            "UPDATE team_members SET user_id = $1 WHERE user_id IS NULL AND email_hash = $2",
+            user.id,
+            email_hash,
+        )
+        .execute(db)
+        .await;
+
+        let rows = sqlx::query!(
+            r#"
+            SELECT t.id,
+                   t.owner_user_id,
+                   t.name,
+                   t.slug as "slug: Slug",
+                   t.logo,
+                   t.created_at,
+                   t.updated_at,
+                   (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS "member_count!",
+                   (SELECT COUNT(*) FROM projects p WHERE p.team_id = t.id) AS "project_count!",
+                   COALESCE(
+                       CASE WHEN t.owner_user_id = $1 THEN 'owner' ELSE NULL END,
+                       (SELECT tm.role FROM team_members tm
+                         WHERE tm.team_id = t.id
+                           AND (tm.user_id = $1 OR tm.email_hash = $2)
+                         LIMIT 1),
+                       'member'
+                   ) AS "my_role!"
+              FROM teams t
+             WHERE t.owner_user_id = $1
+                OR EXISTS (
+                    SELECT 1 FROM team_members m
+                     WHERE m.team_id = t.id
+                       AND (m.user_id = $1 OR m.email_hash = $2)
+                )
+             ORDER BY t.updated_at DESC, t.id DESC
+            "#,
+            user.id,
+            email_hash,
+        )
+        .fetch_all(db)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| TeamSummary {
+                team: Team {
+                    id: r.id,
+                    owner_user_id: r.owner_user_id,
+                    name: r.name,
+                    slug: r.slug,
+                    logo: r.logo,
+                    created_at: r.created_at,
+                    updated_at: r.updated_at,
+                },
+                member_count: r.member_count,
+                project_count: r.project_count,
+                my_role: r.my_role,
+            })
+            .collect())
     }
 
     pub async fn list_members(db: &PgPool, team_id: PrimaryKey) -> Result<Vec<TeamMember>> {

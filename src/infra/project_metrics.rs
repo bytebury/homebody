@@ -13,6 +13,7 @@ use crate::domain::service::{Service, ServiceRuntimeSummary};
 use crate::domain::value_objects::orchestrator::ServiceStatus;
 use crate::prelude::*;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -22,6 +23,10 @@ const TRAFFIC_WINDOW: Duration = Duration::from_secs(300);
 const TRAFFIC_RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRAFFIC_SAMPLES: usize = 2000;
 const DOCKER_CMD_TIMEOUT: Duration = Duration::from_secs(6);
+const LOCAL_STATS_FRESH_TTL: Duration = Duration::from_secs(10);
+const LOCAL_STATS_STALE_TTL: Duration = Duration::from_secs(60);
+const LOCAL_DISK_PS_TTL: Duration = Duration::from_secs(60);
+const HOST_DISK_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
 struct SamplePoint {
@@ -462,7 +467,7 @@ impl ProjectUsageSnapshot {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RawDockerStats {
     #[serde(rename = "ID", default)]
     id: String,
@@ -920,6 +925,123 @@ pub async fn collect_service_usage(
     (row, snap.host_disk)
 }
 
+struct CachedDockerStats {
+    fetched_at: Instant,
+    ok: bool,
+    map: HashMap<String, RawDockerStats>,
+}
+
+struct CachedContainerDisks {
+    fetched_at: Instant,
+    map: HashMap<String, ContainerDiskInfo>,
+}
+
+struct CachedHostDisk {
+    fetched_at: Instant,
+    stats: Option<HostDiskStats>,
+}
+
+static LOCAL_STATS_CACHE: LazyLock<tokio::sync::RwLock<Option<CachedDockerStats>>> =
+    LazyLock::new(|| tokio::sync::RwLock::new(None));
+static LOCAL_STATS_FETCH_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+static LOCAL_STATS_BG_REFRESH: AtomicBool = AtomicBool::new(false);
+
+static LOCAL_DISK_PS_CACHE: LazyLock<tokio::sync::Mutex<Option<CachedContainerDisks>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+static HOST_DISK_CACHE: LazyLock<tokio::sync::Mutex<Option<CachedHostDisk>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+fn is_local_docker(provider: Option<&ComputeProvider>) -> bool {
+    match provider {
+        None => true,
+        Some(p) => {
+            let ep = p.endpoint.trim();
+            ep.is_empty() || ep == "unix:///var/run/docker.sock"
+        }
+    }
+}
+
+/// Spawns a non-blocking warm-up of local Docker stats & disk caches at server
+/// startup so the very first `/projects` and `/node` requests return immediately.
+pub fn warm_caches() {
+    tokio::spawn(async {
+        let _ = tokio::join!(refresh_local_docker_stats(), fetch_host_disk_stats());
+    });
+}
+
+/// Returns parsed `(cpu_pct, mem_pct)` keyed by container ID / 12-char short ID / name
+/// from the shared 10s local Docker stats cache (reused by `alerts.rs`).
+pub async fn cached_local_cpu_mem_map() -> Option<HashMap<String, (f64, f64)>> {
+    let stats = fetch_local_docker_stats_cached(true).await.ok()?;
+    let mut out = HashMap::with_capacity(stats.len());
+    for (k, v) in stats {
+        out.insert(k, (parse_percent(&v.cpu_perc), parse_percent(&v.mem_perc)));
+    }
+    Some(out)
+}
+
+async fn refresh_local_docker_stats() -> std::result::Result<HashMap<String, RawDockerStats>, ()> {
+    let _guard = LOCAL_STATS_FETCH_LOCK.lock().await;
+    // Double-check if another caller refreshed while we waited for the lock.
+    if let Some(cached) = LOCAL_STATS_CACHE.read().await.as_ref()
+        && cached.fetched_at.elapsed() < LOCAL_STATS_FRESH_TTL
+    {
+        return if cached.ok {
+            Ok(cached.map.clone())
+        } else {
+            Err(())
+        };
+    }
+
+    let res = run_docker_stats_cmd(None, &[]).await;
+    let (ok, map) = match res {
+        Ok(m) => (true, m),
+        Err(()) => (false, HashMap::new()),
+    };
+    *LOCAL_STATS_CACHE.write().await = Some(CachedDockerStats {
+        fetched_at: Instant::now(),
+        ok,
+        map: map.clone(),
+    });
+    if ok { Ok(map) } else { Err(()) }
+}
+
+async fn fetch_local_docker_stats_cached(
+    stale_while_revalidate: bool,
+) -> std::result::Result<HashMap<String, RawDockerStats>, ()> {
+    {
+        let guard = LOCAL_STATS_CACHE.read().await;
+        if let Some(cached) = guard.as_ref() {
+            let age = cached.fetched_at.elapsed();
+            if age < LOCAL_STATS_FRESH_TTL {
+                return if cached.ok {
+                    Ok(cached.map.clone())
+                } else {
+                    Err(())
+                };
+            }
+            if stale_while_revalidate && age < LOCAL_STATS_STALE_TTL {
+                if LOCAL_STATS_BG_REFRESH
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    tokio::spawn(async {
+                        let _ = refresh_local_docker_stats().await;
+                        LOCAL_STATS_BG_REFRESH.store(false, Ordering::Release);
+                    });
+                }
+                return if cached.ok {
+                    Ok(cached.map.clone())
+                } else {
+                    Err(())
+                };
+            }
+        }
+    }
+    refresh_local_docker_stats().await
+}
+
 async fn fetch_docker_stats(
     provider: Option<&ComputeProvider>,
     containers: &[String],
@@ -927,6 +1049,16 @@ async fn fetch_docker_stats(
     if containers.is_empty() {
         return Ok(HashMap::new());
     }
+    if is_local_docker(provider) {
+        return fetch_local_docker_stats_cached(true).await;
+    }
+    run_docker_stats_cmd(provider, containers).await
+}
+
+async fn run_docker_stats_cmd(
+    provider: Option<&ComputeProvider>,
+    containers: &[String],
+) -> std::result::Result<HashMap<String, RawDockerStats>, ()> {
     let mut cmd = docker_cmd(provider);
     cmd.args(["stats", "--no-stream", "--format", "{{json .}}"]);
     for c in containers {
@@ -978,6 +1110,38 @@ async fn fetch_container_disk_and_uptime(
     if containers.is_empty() {
         return map;
     }
+
+    // `docker ps -a --size` walks overlay2 container layers on disk — cache for
+    // 60s on local Docker hosts to protect Raspberry Pi SD-card / eMMC I/O.
+    if is_local_docker(provider) {
+        let mut cache = LOCAL_DISK_PS_CACHE.lock().await;
+        if let Some(cached) = cache.as_ref()
+            && cached.fetched_at.elapsed() < LOCAL_DISK_PS_TTL
+        {
+            return cached.map.clone();
+        }
+        let fresh = run_container_disk_ps(None).await;
+        *cache = Some(CachedContainerDisks {
+            fetched_at: Instant::now(),
+            map: fresh.clone(),
+        });
+        return fresh;
+    }
+
+    let fresh = run_container_disk_ps(provider).await;
+    let wanted: std::collections::HashSet<&str> = containers.iter().map(String::as_str).collect();
+    for (k, v) in fresh {
+        if wanted.contains(k.as_str()) {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
+async fn run_container_disk_ps(
+    provider: Option<&ComputeProvider>,
+) -> HashMap<String, ContainerDiskInfo> {
+    let mut map = HashMap::new();
     let mut cmd = docker_cmd(provider);
     cmd.args([
         "ps",
@@ -992,7 +1156,6 @@ async fn fetch_container_disk_and_uptime(
     if !out.status.success() {
         return map;
     }
-    let wanted: std::collections::HashSet<&str> = containers.iter().map(String::as_str).collect();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut parts = line.split('\t');
         let Some(raw_id) = parts.next() else {
@@ -1003,9 +1166,6 @@ async fn fetch_container_disk_and_uptime(
         };
         let short_id: String = raw_id.trim().chars().take(12).collect();
         let name = raw_name.trim().trim_start_matches('/');
-        if !wanted.contains(name) && !wanted.contains(short_id.as_str()) {
-            continue;
-        }
         let size_str = parts.next().unwrap_or("");
         let uptime = parts.next().unwrap_or("").trim().to_string();
         let (writable_bytes, virtual_bytes) = parse_docker_ps_size(size_str);
@@ -1023,6 +1183,21 @@ async fn fetch_container_disk_and_uptime(
 }
 
 async fn fetch_host_disk_stats() -> Option<HostDiskStats> {
+    let mut cache = HOST_DISK_CACHE.lock().await;
+    if let Some(cached) = cache.as_ref()
+        && cached.fetched_at.elapsed() < HOST_DISK_TTL
+    {
+        return cached.stats.clone();
+    }
+    let stats = run_host_disk_df().await;
+    *cache = Some(CachedHostDisk {
+        fetched_at: Instant::now(),
+        stats: stats.clone(),
+    });
+    stats
+}
+
+async fn run_host_disk_df() -> Option<HostDiskStats> {
     let out = tokio::time::timeout(
         Duration::from_secs(2),
         Command::new("df").args(["-k", "/"]).output(),

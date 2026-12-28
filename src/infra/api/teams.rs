@@ -68,9 +68,7 @@ async fn list_teams(
     {
         cloud_synced = true;
         cloud_hub_url = cfg.relay_url.trim_end_matches('/').to_string();
-        if let Some(resp) = connect::sync_client_teams(state.db.as_ref(), &user).await {
-            shared_team_name = resp.shared_team_name;
-        }
+        shared_team_name = connect::sync_client_teams_cached(state.db.clone(), &user).await;
     }
 
     let teams = Team::list_summaries_for_user(state.db.as_ref(), &user).await?;

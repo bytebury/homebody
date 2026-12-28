@@ -245,7 +245,15 @@
         tab.setAttribute("aria-selected", active ? "true" : "false");
       }
       for (const panel of panels) {
-        panel.hidden = panel.getAttribute("data-inspect-panel") !== name;
+        const isActive = panel.getAttribute("data-inspect-panel") === name;
+        panel.hidden = !isActive;
+        if (isActive && window.htmx) {
+          const lazy = panel.querySelector("[data-lazy-load]");
+          if (lazy && lazy.dataset.lazyLoaded !== "1") {
+            lazy.dataset.lazyLoaded = "1";
+            window.htmx.trigger(lazy, "hb-tab-activated");
+          }
+        }
       }
     }
 

@@ -229,26 +229,35 @@ pub async fn save_config(db: &PgPool, input: UpdateBuildsConfig) -> Result<Homeb
     load_config(db).await
 }
 
+static TARGET_PLATFORM_CACHE: std::sync::LazyLock<tokio::sync::OnceCell<String>> =
+    std::sync::LazyLock::new(tokio::sync::OnceCell::new);
+
 /// Detects the target Docker platform (`linux/amd64` or `linux/arm64`) of the
 /// host Docker daemon so serverless builds always match the target machine.
+/// Cached once per process lifetime since host CPU architecture never changes.
 pub async fn detect_target_platform() -> String {
-    if let Ok(Ok(out)) = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new("docker")
-            .args(["info", "--format", "{{.Architecture}}"])
-            .output(),
-    )
-    .await
-        && out.status.success()
-    {
-        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if let Some(plat) = normalize_platform_arch(&raw) {
-            return plat.to_string();
-        }
-    }
-    normalize_platform_arch(std::env::consts::ARCH)
-        .unwrap_or("linux/amd64")
-        .to_string()
+    TARGET_PLATFORM_CACHE
+        .get_or_init(|| async {
+            if let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                Command::new("docker")
+                    .args(["info", "--format", "{{.Architecture}}"])
+                    .output(),
+            )
+            .await
+                && out.status.success()
+            {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if let Some(plat) = normalize_platform_arch(&raw) {
+                    return plat.to_string();
+                }
+            }
+            normalize_platform_arch(std::env::consts::ARCH)
+                .unwrap_or("linux/amd64")
+                .to_string()
+        })
+        .await
+        .clone()
 }
 
 pub fn normalize_platform_arch(raw: &str) -> Option<&'static str> {

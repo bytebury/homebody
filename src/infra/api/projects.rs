@@ -1691,42 +1691,56 @@ async fn load_inspect_modal_ext(
     let sibling_groups = service.sibling_var_groups(&siblings);
     let (deployments, has_active_deployments, active_build_count) =
         load_deployments_for_inspector(state.db.as_ref(), &service, &siblings).await?;
-    let runtime_log_lines = if service.is_native_builtin_plugin() {
-        Vec::new()
-    } else {
-        state
-            .orchestrator
-            .runtime_logs(user, service.id)
-            .await
-            .ok()
-            .flatten()
-            .map(|raw| log_format::format_log_lines(&raw))
-            .unwrap_or_default()
-    };
-    let cloudflare = cloudflare::load_config(state.db.as_ref())
-        .await
-        .ok()
-        .flatten();
-    let connect_client = connect::load_client(state.db.as_ref()).await.ok().flatten();
-    let connect_pending = connect::load_pending(state.db.as_ref())
-        .await
-        .ok()
-        .flatten();
+    let db = state.db.as_ref();
+    let (
+        runtime_log_lines,
+        cloudflare_res,
+        connect_client_res,
+        connect_pending_res,
+        service_domains_res,
+        update_notice,
+        builds_cfg_res,
+        builds_target_platform,
+    ) = tokio::join!(
+        async {
+            if service.is_native_builtin_plugin() {
+                Vec::new()
+            } else {
+                state
+                    .orchestrator
+                    .runtime_logs(user, service.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|raw| log_format::format_log_lines(&raw))
+                    .unwrap_or_default()
+            }
+        },
+        cloudflare::load_config(db),
+        connect::load_client(db),
+        connect::load_pending(db),
+        Service::list_domains(db, service.id),
+        async {
+            match service.plugin_id {
+                Some(pid) => Plugin::find_by_id(db, pid)
+                    .await
+                    .ok()
+                    .and_then(|plugin| service.update_notice(&plugin)),
+                None => None,
+            }
+        },
+        crate::infra::builds::load_config(db),
+        crate::infra::builds::detect_target_platform(),
+    );
+    let cloudflare = cloudflare_res.ok().flatten();
+    let connect_client = connect_client_res.ok().flatten();
+    let connect_pending = connect_pending_res.ok().flatten();
     let connect_domain = connect::relay_domain();
     let default_subdomain = match &connect_client {
         Some(hc) => hc.default_app_subdomain(service.slug.as_str()),
         None => service.slug.to_string(),
     };
-    let service_domains = Service::list_domains(state.db.as_ref(), service.id)
-        .await
-        .unwrap_or_default();
-    let update_notice = match service.plugin_id {
-        Some(pid) => Plugin::find_by_id(state.db.as_ref(), pid)
-            .await
-            .ok()
-            .and_then(|plugin| service.update_notice(&plugin)),
-        None => None,
-    };
+    let service_domains = service_domains_res.unwrap_or_default();
     let telemetry_targets: Vec<TelemetryTargetOption> = if service.is_telemetry_plugin() {
         let attached_set: std::collections::HashSet<PrimaryKey> =
             service.telemetry_attached_ids().into_iter().collect();
@@ -1743,10 +1757,7 @@ async fn load_inspect_modal_ext(
     } else {
         Vec::new()
     };
-    let builds_cfg = crate::infra::builds::load_config(state.db.as_ref())
-        .await
-        .unwrap_or_default();
-    let builds_target_platform = crate::infra::builds::detect_target_platform().await;
+    let builds_cfg = builds_cfg_res.unwrap_or_default();
     let builds_backend_label = builds_cfg.backend.label().to_string();
     let builds_base_url = connect_client
         .as_ref()
@@ -1939,7 +1950,11 @@ async fn service_deployments_partial(
         active_build_count,
         runtime_log_lines,
     };
-    Ok(([("HX-Trigger", "canvasUpdated")], panel))
+    if has_active_deployments {
+        Ok(([("HX-Trigger", "canvasUpdated")], panel).into_response())
+    } else {
+        Ok(panel.into_response())
+    }
 }
 
 #[derive(Deserialize, Default)]

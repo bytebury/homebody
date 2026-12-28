@@ -165,32 +165,32 @@ async fn node_page(
         meta,
     ) = match &user {
         Some(_) => {
-            let (posture, telemetry, builds_status, backups_status) = tokio::join!(
+            connect::maybe_sync_client_link_status_bg(state.db.clone());
+            let (
+                posture,
+                telemetry,
+                builds_status,
+                backups_status,
+                cloudflare_cfg,
+                connect_cfg,
+                connect_pend,
+            ) = tokio::join!(
                 node::inspect_node(),
                 node::inspect_host_telemetry(),
                 builds::inspect_status(state.db.as_ref(), None),
                 backups::inspect_status(state.db.as_ref(), None, None),
+                cloudflare::load_config(state.db.as_ref()),
+                connect::load_client(state.db.as_ref()),
+                connect::load_pending(state.db.as_ref()),
             );
             (
                 Some(posture),
                 Some(telemetry),
                 Some(builds_status),
                 Some(backups_status),
-                cloudflare::load_config(state.db.as_ref())
-                    .await
-                    .ok()
-                    .flatten(),
-                {
-                    let _ = connect::sync_client_link_status(state.db.as_ref()).await;
-                    connect::load_client(state.db.as_ref())
-                        .await
-                        .ok()
-                        .flatten()
-                },
-                connect::load_pending(state.db.as_ref())
-                    .await
-                    .ok()
-                    .flatten(),
+                cloudflare_cfg.ok().flatten(),
+                connect_cfg.ok().flatten(),
+                connect_pend.ok().flatten(),
                 PageMeta::private("Node & Security"),
             )
         }

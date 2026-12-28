@@ -461,8 +461,9 @@
   <div data-inspect-panel="usage" {% if active_tab != "usage" %}hidden{% endif %}>
     <div
       id="service-usage-panel"
+      data-lazy-load="1"
       hx-get="/projects/{{ project.id }}/services/{{ service.id }}/usage"
-      hx-trigger="load"
+      hx-trigger="{% if active_tab == "usage" %}load{% else %}hb-tab-activated{% endif %}"
       hx-target="#service-usage-panel"
       hx-swap="outerHTML"
       class="border border-zinc-800 bg-[#0d0d11] p-4 font-mono text-xs text-zinc-500"

@@ -446,46 +446,122 @@ impl User {
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let email_hash = encryption::email_hash(email);
-        let encrypted_ip = encryption::encrypt(ip)?;
         let ip_hash = encryption::ip_hash(ip);
 
-        let user = sqlx::query_as(
-            r#"
-            WITH _audited AS (
-                UPDATE users
-                   SET last_known_ip = $2, last_known_ip_hash = $3, last_seen_at = NOW()
-                 WHERE email_hash = $1
-                   AND ($4::BIGINT IS NULL OR id = $4)
-                   AND session_version = $5
-                   AND (last_known_ip_hash IS DISTINCT FROM $3
-                        OR last_seen_at < NOW() - INTERVAL '1 minute')
-            ),
-            -- Every request, not only when the audit writes: a sign-in sets
-            -- `last_seen_at` itself, so tying this to the audit would miss
-            -- the day for someone who signs in and leaves within a minute.
-            -- Once the day's row exists the insert is a no-op.
-            _activity AS (
-                INSERT INTO user_daily_activity (user_id, day)
-                SELECT id, (NOW() AT TIME ZONE 'UTC')::DATE
-                  FROM users
-                 WHERE email_hash = $1
-                   AND ($4::BIGINT IS NULL OR id = $4)
-                   AND session_version = $5
-                   AND verified = true
-                   AND locked = false
-                ON CONFLICT DO NOTHING
+        // Fast read-only path: when this (email, ip, session_version, UTC day)
+        // was already audited within the last 60s, skip the 2-table write CTE
+        // and execute a pure SELECT. Disabled under `#[cfg(test)]` so isolated
+        // SQLx test databases never share in-memory audit state.
+        #[cfg(not(test))]
+        {
+            use std::collections::HashMap;
+            use std::sync::{LazyLock, Mutex};
+            use std::time::{Duration, Instant};
+
+            type AuditCache = HashMap<String, (String, i32, chrono::NaiveDate, Instant)>;
+            static RECENT_AUDITS: LazyLock<Mutex<AuditCache>> =
+                LazyLock::new(|| Mutex::new(HashMap::new()));
+
+            let today = Utc::now().date_naive();
+            let recently_audited = {
+                let guard = RECENT_AUDITS.lock().unwrap_or_else(|e| e.into_inner());
+                guard.get(&email_hash).is_some_and(|(h, v, d, at)| {
+                    *h == ip_hash
+                        && *v == expected_ver
+                        && *d == today
+                        && at.elapsed() < Duration::from_secs(60)
+                })
+            };
+
+            if recently_audited {
+                let user: User = sqlx::query_as("SELECT * FROM user_details WHERE email_hash = $1")
+                    .bind(&email_hash)
+                    .fetch_one(exec)
+                    .await?;
+                return Ok(user);
+            }
+
+            let encrypted_ip = encryption::encrypt(ip)?;
+            let user: User = sqlx::query_as(
+                r#"
+                WITH _audited AS (
+                    UPDATE users
+                       SET last_known_ip = $2, last_known_ip_hash = $3, last_seen_at = NOW()
+                     WHERE email_hash = $1
+                       AND ($4::BIGINT IS NULL OR id = $4)
+                       AND session_version = $5
+                       AND (last_known_ip_hash IS DISTINCT FROM $3
+                            OR last_seen_at < NOW() - INTERVAL '1 minute')
+                ),
+                _activity AS (
+                    INSERT INTO user_daily_activity (user_id, day)
+                    SELECT id, (NOW() AT TIME ZONE 'UTC')::DATE
+                      FROM users
+                     WHERE email_hash = $1
+                       AND ($4::BIGINT IS NULL OR id = $4)
+                       AND session_version = $5
+                       AND verified = true
+                       AND locked = false
+                    ON CONFLICT DO NOTHING
+                )
+                SELECT * FROM user_details WHERE email_hash = $1
+                "#,
             )
-            SELECT * FROM user_details WHERE email_hash = $1
-            "#,
-        )
-        .bind(&email_hash)
-        .bind(&encrypted_ip)
-        .bind(&ip_hash)
-        .bind(expected_uid)
-        .bind(expected_ver)
-        .fetch_one(exec)
-        .await?;
-        Ok(user)
+            .bind(&email_hash)
+            .bind(&encrypted_ip)
+            .bind(&ip_hash)
+            .bind(expected_uid)
+            .bind(expected_ver)
+            .fetch_one(exec)
+            .await?;
+
+            if !user.locked && user.verified && user.session_version == expected_ver {
+                let mut guard = RECENT_AUDITS.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= 2048 {
+                    guard.clear();
+                }
+                guard.insert(email_hash, (ip_hash, expected_ver, today, Instant::now()));
+            }
+            Ok(user)
+        }
+
+        #[cfg(test)]
+        {
+            let encrypted_ip = encryption::encrypt(ip)?;
+            let user = sqlx::query_as(
+                r#"
+                WITH _audited AS (
+                    UPDATE users
+                       SET last_known_ip = $2, last_known_ip_hash = $3, last_seen_at = NOW()
+                     WHERE email_hash = $1
+                       AND ($4::BIGINT IS NULL OR id = $4)
+                       AND session_version = $5
+                       AND (last_known_ip_hash IS DISTINCT FROM $3
+                            OR last_seen_at < NOW() - INTERVAL '1 minute')
+                ),
+                _activity AS (
+                    INSERT INTO user_daily_activity (user_id, day)
+                    SELECT id, (NOW() AT TIME ZONE 'UTC')::DATE
+                      FROM users
+                     WHERE email_hash = $1
+                       AND ($4::BIGINT IS NULL OR id = $4)
+                       AND session_version = $5
+                       AND verified = true
+                       AND locked = false
+                    ON CONFLICT DO NOTHING
+                )
+                SELECT * FROM user_details WHERE email_hash = $1
+                "#,
+            )
+            .bind(&email_hash)
+            .bind(&encrypted_ip)
+            .bind(&ip_hash)
+            .bind(expected_uid)
+            .bind(expected_ver)
+            .fetch_one(exec)
+            .await?;
+            Ok(user)
+        }
     }
 
     /// Admin edit from the manage-users modal. Only the fields that form edits
