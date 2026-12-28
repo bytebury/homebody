@@ -38,7 +38,14 @@
 
     <div class="terminal-box mt-6 inline-flex max-w-full items-center gap-2.5 px-3.5 py-2 text-xs text-zinc-300">
       <span class="select-none text-emerald-400">$</span>
-      <code class="truncate">homebody up --provider self-hosted --plugins postgres,redis,caddy</code>
+      <code class="truncate">curl -fsSL https://homebody.cloud/install.sh | sh</code>
+      <button
+        type="button"
+        data-copy-text="curl -fsSL https://homebody.cloud/install.sh | sh"
+        class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]"
+      >
+        Copy
+      </button>
     </div>
   </section>
 

@@ -39,10 +39,14 @@ RUN npx tailwindcss -i ./public/styles/tailwind.css -o ./public/styles.css --min
 RUN find public -name "*.js" ! -name "*.min.js" -exec sh -c 'terser "$1" --compress --mangle -o "$1"' _ {} \; && \
     find public -name "*.css" -exec sh -c 'lightningcss --minify --targets ">= 0.25%" -o "$1" "$1"' _ {} \;
 
+FROM docker:27-cli AS docker-cli
+
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    git \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin app
 WORKDIR /app
 

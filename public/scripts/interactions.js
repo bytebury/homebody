@@ -1,5 +1,28 @@
 // Delegated UI interactions that avoid inline event handlers and HTMX eval.
 
+// One-click copy buttons (`data-copy-text="..."`) for CLI / installer snippets.
+document.addEventListener("click", function (event) {
+    const btn = event.target.closest("[data-copy-text]");
+    if (!btn) {
+        return;
+    }
+    const text = btn.getAttribute("data-copy-text") || "";
+    if (!text || !navigator.clipboard) {
+        return;
+    }
+    navigator.clipboard.writeText(text).then(function () {
+        const original = btn.dataset.originalLabel || btn.textContent;
+        btn.dataset.originalLabel = original;
+        btn.textContent = "Copied!";
+        clearTimeout(Number(btn.dataset.copyTimer || 0));
+        btn.dataset.copyTimer = String(
+            setTimeout(function () {
+                btn.textContent = original;
+            }, 1800)
+        );
+    }).catch(function () {});
+});
+
 // Clickable table rows (`data-href="/..."`) that still let inner links/buttons work.
 document.addEventListener("click", function (event) {
     const row = event.target.closest("[data-href]");

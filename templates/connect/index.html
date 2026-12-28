@@ -127,51 +127,132 @@
         </section>
     {% endmatch %}
 
-    {# Guided 3-step In-House Setup #}
-    <section class="card">
+    {# Complete In-House Installation Guide #}
+    <section id="install-guide" class="card">
       <div class="card-header">
         <div class="flex items-center gap-2.5">
           {% call mascot::server_buddy("h-5 w-5") %}{% endcall %}
-          <h2 class="card-title">Set Up Your Own Homebody Server In-House</h2>
+          <h2 class="card-title">Install Homebody In-House</h2>
         </div>
         <span class="badge-success">$0 &middot; self-hosted</span>
       </div>
-      <div class="card-body space-y-5">
-        <p class="text-xs leading-relaxed text-zinc-400">
-          Projects, databases, and node security run directly on your own machine (Mac, Linux PC, mini PC, or Raspberry Pi). Your server binds strictly to <code class="text-zinc-200">127.0.0.1</code> by default and never exposes home router ports.
-        </p>
+      <div class="card-body space-y-6">
+        <div class="flex flex-wrap gap-2 font-mono text-[11px] text-zinc-400">
+          <span class="badge-neutral">Linux &middot; macOS &middot; Raspberry Pi</span>
+          <span class="badge-neutral">Docker Engine</span>
+          <span class="badge-neutral">127.0.0.1 loopback only</span>
+          <span class="badge-neutral">Auto-starts on boot</span>
+          <span class="badge-neutral">No API keys required</span>
+        </div>
 
-        <div class="grid gap-4 md:grid-cols-3">
+        {# Method 1: 1-Command Installer #}
+        <div class="space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 1 &middot; Install &amp; start on your machine</div>
+              <p class="mt-0.5 text-xs text-zinc-400">
+                Creates <code class="text-zinc-200">~/.homebody</code> with an auto-generated AES-256 encryption key, private Postgres database, and loopback-only Homebody server.
+              </p>
+            </div>
+            <a href="/install.sh" target="_blank" rel="noopener noreferrer" class="font-mono text-[11px] text-zinc-400 underline hover:text-zinc-200">
+              inspect install.sh &nearr;
+            </a>
+          </div>
+
+          <div class="terminal-box flex items-center justify-between gap-3 px-3.5 py-3 text-xs">
+            <div class="min-w-0 overflow-x-auto whitespace-nowrap">
+              <span class="select-none text-emerald-400">$</span>
+              <code class="ml-1.5 text-zinc-100">curl -fsSL https://homebody.cloud/install.sh | sh</code>
+            </div>
+            <button
+              type="button"
+              data-copy-text="curl -fsSL https://homebody.cloud/install.sh | sh"
+              class="btn-secondary shrink-0 px-2.5 py-1 text-[11px]"
+            >
+              Copy
+            </button>
+          </div>
+        </div>
+
+        {# Alternative Install Methods (Collapsed cleanly) #}
+        <div class="grid gap-3 md:grid-cols-2">
+          <details class="border border-zinc-800 bg-[#0d0d11]">
+            <summary class="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 font-mono text-xs text-zinc-300 hover:text-zinc-100 [&::-webkit-details-marker]:hidden">
+              <span>Manual Docker Compose</span>
+              <span class="text-[10px] text-zinc-500">docker-compose.yml</span>
+            </summary>
+            <div class="space-y-2.5 border-t border-zinc-800 p-3.5 text-xs text-zinc-400">
+              <p>Download the loopback-locked compose file and start with your own <code class="text-zinc-200">.env</code>:</p>
+              <div class="terminal-box flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                <code class="overflow-x-auto whitespace-nowrap text-zinc-200">curl -fsSLO https://homebody.cloud/docker-compose.yml</code>
+                <button
+                  type="button"
+                  data-copy-text="curl -fsSLO https://homebody.cloud/docker-compose.yml"
+                  class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]"
+                >
+                  Copy
+                </button>
+              </div>
+              <p class="font-mono text-[11px] text-zinc-500">
+                Set <code>POSTGRES_PASSWORD</code>, <code>ENCRYPTION_KEY</code> (64 hex chars), and <code>ADMIN_EMAILS</code> in <code>.env</code>, then run <code>docker compose up -d</code>.
+              </p>
+            </div>
+          </details>
+
+          <details class="border border-zinc-800 bg-[#0d0d11]">
+            <summary class="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 font-mono text-xs text-zinc-300 hover:text-zinc-100 [&::-webkit-details-marker]:hidden">
+              <span>Build From Source (Rust)</span>
+              <span class="text-[10px] text-zinc-500">cargo</span>
+            </summary>
+            <div class="space-y-2.5 border-t border-zinc-800 p-3.5 text-xs text-zinc-400">
+              <p>Requires Rust 1.88+, Postgres 16+, and Docker Engine:</p>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] leading-relaxed text-zinc-200"><code>export DATABASE_URL=postgres:///homebody
+export ENCRYPTION_KEY=$(openssl rand -hex 32)
+export ADMIN_EMAILS=you@example.com
+cargo run --release</code></pre>
+            </div>
+          </details>
+        </div>
+
+        {# Steps 2 & 3: Sign In + Connect to homebody.nexus #}
+        <div class="grid gap-4 border-t border-zinc-800/80 pt-5 md:grid-cols-3">
           <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
-            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">01 &middot; Start locally</div>
-            <h3 class="text-sm font-medium text-zinc-100">Run Homebody on your box</h3>
+            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 2 &middot; First Sign-In</div>
+            <h3 class="text-sm font-medium text-zinc-100">Open localhost:8080</h3>
             <p class="text-xs leading-relaxed text-zinc-400">
-              Launch Homebody alongside Docker Engine and Postgres on your own machine. Sign in as your local admin to unlock Projects, Providers, and Node Security.
+              Sign in with the admin email you entered. With no external mailer needed, your 6-digit code prints straight to your local container logs:
             </p>
-            <div class="terminal-box px-2.5 py-2 text-[11px] text-zinc-200">
-              <code>homebody serve</code>
+            <div class="terminal-box flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]">
+              <code class="overflow-x-auto whitespace-nowrap text-zinc-200">docker compose -f ~/.homebody/docker-compose.yml logs --tail 20 homebody</code>
+              <button
+                type="button"
+                data-copy-text="docker compose -f ~/.homebody/docker-compose.yml logs --tail 20 homebody"
+                class="btn-ghost shrink-0 px-1.5 py-0.5 text-[10px]"
+              >
+                Copy
+              </button>
             </div>
           </div>
 
           <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
-            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">02 &middot; Pair with cloud</div>
-            <h3 class="text-sm font-medium text-zinc-100">Connect in one click</h3>
+            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 3 &middot; Pair with Cloud</div>
+            <h3 class="text-sm font-medium text-zinc-100">Connect in One Click</h3>
             <p class="text-xs leading-relaxed text-zinc-400">
-              Open <code class="text-zinc-200">/node</code> on your local server and click <strong>Connect Home Server</strong>, or run the CLI command below to get a pairing code.
+              In your local Homebody, open <code class="text-zinc-200">/node</code> and click <strong>Connect Home Server</strong> (or run <code class="text-emerald-300">homebody connect</code>) to get a code like <code class="text-zinc-200">HB-7K4M-9P2Q</code>.
             </p>
             <div class="terminal-box px-2.5 py-2 text-[11px] text-emerald-300">
-              <code>homebody connect</code>
+              <code>http://127.0.0.1:8080/node</code>
             </div>
           </div>
 
           <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
-            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">03 &middot; Ship apps</div>
-            <h3 class="text-sm font-medium text-zinc-100">Access from anywhere</h3>
+            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 4 &middot; Ship Anywhere</div>
+            <h3 class="text-sm font-medium text-zinc-100">Instant *.{{ domain }}</h3>
             <p class="text-xs leading-relaxed text-zinc-400">
-              Approve the code here and your home server immediately gets <code class="text-zinc-200">https://your-node.{{ domain }}</code> plus 1-click domains for every app you deploy.
+              Approve your code above. Your home box immediately gets <code class="text-zinc-200">https://your-node.{{ domain }}</code>, mobile PWA push alerts, and 1-click app domains.
             </p>
             <div class="terminal-box px-2.5 py-2 text-[11px] text-zinc-300">
-              <code>https://home.{{ domain }}</code>
+              <code>https://your-node.{{ domain }}</code>
             </div>
           </div>
         </div>

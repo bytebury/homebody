@@ -24,6 +24,22 @@ pub async fn send_sign_in_code(
     code: &OneTimeCode,
     verifying: bool,
 ) -> Result<()> {
+    if bytebury::from_env().is_none() {
+        tracing::info!(
+            recipient = %recipient.as_str(),
+            code = %code.as_str(),
+            "HOMEBODY SIGN-IN CODE (standalone mode, no mailer configured)"
+        );
+        eprintln!(
+            "\n========================================================\n\
+             HOMEBODY SIGN-IN CODE for {email}: {code}\n\
+             (Standalone self-hosted mode — paste this in your browser)\n\
+             ========================================================\n",
+            email = recipient.as_str(),
+            code = code.as_str(),
+        );
+        return Ok(());
+    }
     let app_name = seo::app_name_from_env();
     send(&sign_in_code_request(
         recipient, first_name, code, verifying, &app_name,

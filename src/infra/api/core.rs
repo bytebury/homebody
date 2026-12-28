@@ -21,6 +21,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/sitemap.xml", get(sitemap_xml))
         .route("/site.webmanifest", get(site_webmanifest))
         .route("/service-worker.js", get(service_worker_js))
+        .route("/install.sh", get(install_script))
+        .route("/docker-compose.yml", get(docker_compose_yml))
 }
 
 #[derive(Template, WebTemplate)]
@@ -254,6 +256,179 @@ self.addEventListener("notificationclick", (event) => {{
             (CACHE_CONTROL, "no-cache"),
         ],
         body,
+    )
+}
+
+const DOCKER_COMPOSE_TEMPLATE: &str = r#"services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: homebody
+      POSTGRES_USER: homebody
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - homebody_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U homebody -d homebody"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  homebody:
+    image: ${HOMEBODY_IMAGE:-ghcr.io/bytebury/homebody:latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Loopback-only by default — never expose Homebody directly to your home router.
+    # Use Homebody Connect (*.homebody.nexus) from /node for private HTTPS + mobile PWA.
+    ports:
+      - "127.0.0.1:${HOMEBODY_PORT:-8080}:8080"
+    group_add:
+      - "${DOCKER_GID:-0}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      DATABASE_URL: postgres://homebody:${POSTGRES_PASSWORD}@postgres:5432/homebody
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      ADMIN_EMAILS: ${ADMIN_EMAILS}
+      HOMEBODY_BIND: 0.0.0.0
+      HOMEBODY_CONTAINER: "1"
+      PORT: "8080"
+      BYTEBURY_VAULT_ENABLED: "false"
+      HOMEBODY_CONNECT_URL: ${HOMEBODY_CONNECT_URL:-https://homebody.cloud}
+
+volumes:
+  homebody_pgdata:
+"#;
+
+async fn docker_compose_yml() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "text/yaml; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=300"),
+        ],
+        DOCKER_COMPOSE_TEMPLATE,
+    )
+}
+
+async fn install_script() -> impl IntoResponse {
+    let script = format!(
+        r#"#!/usr/bin/env sh
+# Homebody In-House Installer (https://homebody.cloud)
+# Zero open router ports, loopback-only (127.0.0.1), auto-starts on boot via Docker.
+set -eu
+
+HOMEBODY_DIR="${{HOMEBODY_DIR:-$HOME/.homebody}}"
+HOMEBODY_PORT="${{HOMEBODY_PORT:-8080}}"
+HOMEBODY_IMAGE="${{HOMEBODY_IMAGE:-ghcr.io/bytebury/homebody:latest}}"
+
+printf '\n  Homebody In-House Installer\n'
+printf '  ---------------------------\n\n'
+
+# 1. Verify Docker + Docker Compose v2
+if ! command -v docker >/dev/null 2>&1; then
+  echo "Docker is required to run Homebody in-house."
+  case "$(uname -s)" in
+    Linux)
+      echo "Install Docker on Linux with:"
+      echo "  curl -fsSL https://get.docker.com | sh"
+      echo "  sudo usermod -aG docker \"\$USER\" && newgrp docker"
+      ;;
+    Darwin)
+      echo "Install Docker Desktop for macOS: https://www.docker.com/products/docker-desktop/"
+      ;;
+  esac
+  exit 1
+fi
+
+if ! docker compose version >/dev/null 2>&1; then
+  echo "Docker Compose v2 ('docker compose') is required. Please update Docker and re-run."
+  exit 1
+fi
+
+if ! docker info >/dev/null 2>&1; then
+  echo "Docker is installed, but the Docker daemon is not reachable."
+  echo "Start Docker (or run 'sudo usermod -aG docker \$USER' on Linux) and re-run."
+  exit 1
+fi
+
+# 2. Helper for cryptographically strong hex tokens
+rand_hex() {{
+  bytes="$1"
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "$bytes"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c "import secrets; print(secrets.token_hex($bytes))"
+  else
+    od -An -N "$bytes" -tx1 /dev/urandom | tr -d ' \n'
+  fi
+}}
+
+mkdir -p "$HOMEBODY_DIR"
+chmod 700 "$HOMEBODY_DIR"
+
+ENV_FILE="$HOMEBODY_DIR/.env"
+COMPOSE_FILE="$HOMEBODY_DIR/docker-compose.yml"
+
+# 3. Ask for admin email on first install
+if [ ! -f "$ENV_FILE" ]; then
+  ADMIN_EMAIL="${{HOMEBODY_ADMIN_EMAIL:-}}"
+  if [ -z "$ADMIN_EMAIL" ] && [ -r /dev/tty ]; then
+    printf 'Admin email (unlocks Projects, Providers & Node Security): ' > /dev/tty
+    IFS= read -r ADMIN_EMAIL < /dev/tty || true
+  fi
+  if [ -z "$ADMIN_EMAIL" ]; then
+    ADMIN_EMAIL="admin@homebody.local"
+    echo "Using default admin email: $ADMIN_EMAIL (edit $ENV_FILE to change anytime)"
+  fi
+
+  ENC_KEY="$(rand_hex 32)"
+  PG_PASS="$(rand_hex 20)"
+  DOCKER_GID="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock 2>/dev/null || echo 0)"
+
+  umask 077
+  cat > "$ENV_FILE" <<EOF
+POSTGRES_PASSWORD=$PG_PASS
+ENCRYPTION_KEY=$ENC_KEY
+ADMIN_EMAILS=$ADMIN_EMAIL
+HOMEBODY_PORT=$HOMEBODY_PORT
+HOMEBODY_IMAGE=$HOMEBODY_IMAGE
+DOCKER_GID=$DOCKER_GID
+HOMEBODY_CONNECT_URL=https://homebody.cloud
+EOF
+  chmod 600 "$ENV_FILE"
+  echo "Created encrypted config in $ENV_FILE (permissions 600)"
+else
+  echo "Keeping existing config in $ENV_FILE"
+fi
+
+# 4. Write docker-compose.yml (loopback-only + auto-restart on boot)
+cat > "$COMPOSE_FILE" <<'EOF'
+{compose}EOF
+
+# 5. Pull & start Homebody
+echo "Starting Homebody on http://127.0.0.1:$HOMEBODY_PORT ..."
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" pull || true
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
+
+printf '\n  Homebody is running!\n'
+printf '  --------------------\n'
+printf '  1. Open:       http://127.0.0.1:%s\n' "$HOMEBODY_PORT"
+printf '  2. Sign in:    Enter your admin email, then read your 6-digit login code:\n'
+printf '                 docker compose -f %s logs --tail 20 homebody\n' "$COMPOSE_FILE"
+printf '  3. Go remote:  Open /node and click "Connect Home Server" to claim\n'
+printf '                 https://your-node.homebody.nexus (0 open router ports).\n\n'
+"#,
+        compose = DOCKER_COMPOSE_TEMPLATE
+    );
+    (
+        [
+            (CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=300"),
+        ],
+        script,
     )
 }
 

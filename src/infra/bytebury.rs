@@ -48,12 +48,19 @@ pub fn from_env() -> Option<&'static Bibby> {
     CLIENT.get_or_init(build_from_env).as_ref()
 }
 
-/// Initializes and returns the core [`Bibby`] client, panicking with a clear
-/// message if `BYTEBURY_API_TOKEN` is missing or invalid.
+/// Initializes and returns the core [`Bibby`] client configured from
+/// `BYTEBURY_API_TOKEN`, or a disabled standalone client when running
+/// self-hosted without a Bytebury API token.
 pub fn init() -> Bibby {
-    from_env()
-        .cloned()
-        .expect("BYTEBURY_API_TOKEN must be set (create a key at https://bytebury.com/api-keys)")
+    from_env().cloned().unwrap_or_else(|| {
+        tracing::info!(
+            "BYTEBURY_API_TOKEN is not set; running in standalone self-hosted mode (sign-in codes print to server logs)."
+        );
+        Bibby::builder()
+            .api_token("homebody-standalone-disabled")
+            .build()
+            .expect("Failed to construct standalone Bibby placeholder")
+    })
 }
 
 /// Loads all secrets from Bytebury Vault into the process environment before
@@ -100,9 +107,15 @@ pub fn load_vault_env() {
     // opened them; dropping `rt` kills those tasks and would poison the global
     // client for every later Bytebury call (Mailer, Geo, Images, Webhooks).
     let secrets = {
-        let client = build_from_env().expect(
-            "BYTEBURY_API_TOKEN must be set (create a key at https://bytebury.com/api-keys)",
-        );
+        let Some(client) = build_from_env() else {
+            if explicit_project.is_some() {
+                panic!("BYTEBURY_API_TOKEN must be set when BYTEBURY_VAULT_PROJECT is configured.");
+            }
+            info!(
+                "Skipping Bytebury Vault bootstrap (BYTEBURY_API_TOKEN not set; running standalone)."
+            );
+            return;
+        };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
