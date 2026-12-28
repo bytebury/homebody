@@ -17,7 +17,7 @@
         <span class="label">Source Kind</span>
         <select name="source_kind" class="input mt-1.5">
           <option value="image">Container Image (OCI / Docker)</option>
-          <option value="git">Git Repository</option>
+          <option value="git">Git Repository or Local Folder</option>
         </select>
       </label>
     </div>
@@ -29,8 +29,8 @@
 
     <div class="grid gap-4 sm:grid-cols-3">
       <label class="block sm:col-span-2">
-        <span class="label">Git Repo URL (optional)</span>
-        <input name="git_repo" type="text" placeholder="https://github.com/you/app" class="input mt-1.5" />
+        <span class="label">Git Repo URL or Local Folder Path</span>
+        <input name="git_repo" type="text" placeholder="https://github.com/you/app or /home/marcello/my-app" class="input mt-1.5" />
       </label>
       <label class="block">
         <span class="label">Branch</span>
