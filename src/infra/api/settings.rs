@@ -11,18 +11,22 @@ use crate::infra::api::auth::clear_auth_cookie;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::image_upload::AvatarUpload;
 use crate::infra::auth::local_auth;
+use crate::infra::channel_oauth;
 use crate::infra::connect;
 use crate::infra::images::MAX_IMAGE_BYTES;
 use crate::infra::origin;
 use crate::infra::push::{self, PushMessage};
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Form, Json, Router};
 use axum_extra::extract::CookieJar;
+use cookie::Cookie;
+
+const CHANNEL_OAUTH_COOKIE: &str = "hb_channel_oauth";
 
 // Settings only ever touch the caller's own rows (except delete_push_device,
 // which explicitly enforces `Access<PushSubscription>`).
@@ -67,6 +71,22 @@ pub fn routes() -> Router<SharedState> {
             post(create_notification_channel),
         )
         .route(
+            "/settings/notifications/channels/oauth/discord",
+            get(connect_discord_channel),
+        )
+        .route(
+            "/settings/notifications/channels/oauth/discord/callback",
+            get(discord_channel_callback),
+        )
+        .route(
+            "/settings/notifications/channels/oauth/slack",
+            get(connect_slack_channel),
+        )
+        .route(
+            "/settings/notifications/channels/oauth/slack/callback",
+            get(slack_channel_callback),
+        )
+        .route(
             "/settings/notifications/channels/{id}/toggle",
             post(toggle_notification_channel),
         )
@@ -80,11 +100,22 @@ pub fn routes() -> Router<SharedState> {
         )
 }
 
+#[derive(Deserialize, Default)]
+struct SettingsQuery {
+    #[serde(default)]
+    tab: String,
+    #[serde(default)]
+    connected: String,
+    #[serde(default)]
+    channel_err: String,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "settings/settings.html")]
 struct SettingsTemplate {
     shared: SharedContext,
     user: User,
+    active_tab: &'static str,
     vapid_public_key: &'static str,
     push_subscriptions: Vec<PushSubscription>,
     notification_groups: Vec<NotificationCategoryGroup>,
@@ -92,6 +123,8 @@ struct SettingsTemplate {
     total_notification_count: usize,
     notification_channels: Vec<NotificationChannelView>,
     enabled_channel_count: usize,
+    discord_oauth_enabled: bool,
+    slack_oauth_enabled: bool,
     channel_notice: Option<String>,
     channel_error: Option<String>,
     recent_alerts: Vec<NotificationEvent>,
@@ -102,6 +135,7 @@ struct SettingsTemplate {
 async fn settings_page(
     State(state): State<SharedState>,
     CurrentUser(user): CurrentUser,
+    Query(query): Query<SettingsQuery>,
 ) -> Result<impl IntoResponse> {
     let push_subscriptions = PushSubscription::list_for_user(state.db.as_ref(), user.id).await?;
     let (notification_groups, active_notification_count) =
@@ -120,9 +154,35 @@ async fn settings_page(
         .with_user(Some(user.clone()))
         .with_canonical_path("/settings")
         .with_meta(PageMeta::private("Settings"));
+    let active_tab = match query.tab.trim().to_ascii_lowercase().as_str() {
+        "channels" | "push" | "notifications" => "channels",
+        "rules" | "events" => "rules",
+        "history" | "alerts" => "history",
+        "github" | "integrations" if shared.can_manage_local_host() => "github",
+        _ => "profile",
+    };
+    let channel_notice = match query.connected.trim().to_ascii_lowercase().as_str() {
+        "discord" => {
+            Some("Connected Discord channel! Click Test below to send a sample embed.".into())
+        }
+        "slack" => {
+            Some("Connected Slack channel! Click Test below to send a sample message.".into())
+        }
+        _ => None,
+    };
+    let channel_error = match query.channel_err.trim() {
+        "" => None,
+        "state" => {
+            Some("OAuth state expired or did not match. Please try connecting again.".into())
+        }
+        "cancelled" => Some("Connection was cancelled before authorizing a channel.".into()),
+        "exchange" => Some("Could not complete webhook authorization. Please try again.".into()),
+        _ => Some("Could not connect delivery channel.".into()),
+    };
     Ok(SettingsTemplate {
         shared,
         user,
+        active_tab,
         vapid_public_key: push::public_vapid_key(),
         push_subscriptions,
         notification_groups,
@@ -130,8 +190,10 @@ async fn settings_page(
         total_notification_count: ALERT_EVENT_SPECS.len(),
         notification_channels,
         enabled_channel_count,
-        channel_notice: None,
-        channel_error: None,
+        discord_oauth_enabled: channel_oauth::discord_oauth_enabled(),
+        slack_oauth_enabled: channel_oauth::slack_oauth_enabled(),
+        channel_notice,
+        channel_error,
         recent_alerts,
         unread_alert_count,
         pixel_avatars: &PIXEL_AVATARS,
@@ -459,6 +521,8 @@ async fn clear_notifications(
 struct ChannelsCardTemplate {
     notification_channels: Vec<NotificationChannelView>,
     enabled_channel_count: usize,
+    discord_oauth_enabled: bool,
+    slack_oauth_enabled: bool,
     channel_notice: Option<String>,
     channel_error: Option<String>,
 }
@@ -475,9 +539,196 @@ async fn render_channels_card(
     Ok(ChannelsCardTemplate {
         notification_channels,
         enabled_channel_count,
+        discord_oauth_enabled: channel_oauth::discord_oauth_enabled(),
+        slack_oauth_enabled: channel_oauth::slack_oauth_enabled(),
         channel_notice,
         channel_error,
     })
+}
+
+#[derive(Deserialize, Default)]
+struct ChannelOAuthCallbackQuery {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    error: String,
+}
+
+fn build_channel_oauth_cookie(value: String, headers: &HeaderMap) -> Cookie<'static> {
+    Cookie::build((CHANNEL_OAUTH_COOKIE, value))
+        .path("/settings/notifications/channels/oauth")
+        .max_age(::cookie::time::Duration::minutes(10))
+        .http_only(true)
+        .same_site(cookie::SameSite::Lax)
+        .secure(origin::is_https(Some(headers)))
+        .build()
+}
+
+fn clear_channel_oauth_cookie(headers: &HeaderMap) -> Cookie<'static> {
+    Cookie::build(CHANNEL_OAUTH_COOKIE)
+        .path("/settings/notifications/channels/oauth")
+        .http_only(true)
+        .same_site(cookie::SameSite::Lax)
+        .secure(origin::is_https(Some(headers)))
+        .build()
+}
+
+async fn connect_discord_channel(
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    cookies: CookieJar,
+) -> Result<impl IntoResponse> {
+    let nonce = channel_oauth::generate_state();
+    let state_val = format!("discord:{}:{nonce}", user.id);
+    let redirect_uri = channel_oauth::discord_callback_url(Some(&headers));
+    let auth_url = channel_oauth::discord_authorize_url(&state_val, &redirect_uri)?;
+    let cookies = cookies.add(build_channel_oauth_cookie(state_val, &headers));
+    Ok((cookies, axum::response::Redirect::to(&auth_url)))
+}
+
+async fn discord_channel_callback(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Query(query): Query<ChannelOAuthCallbackQuery>,
+) -> Result<impl IntoResponse> {
+    let expected = cookies
+        .get(CHANNEL_OAUTH_COOKIE)
+        .map(|c| c.value().to_string())
+        .unwrap_or_default();
+    let cookies = cookies.remove(clear_channel_oauth_cookie(&headers));
+
+    if !query.error.is_empty() {
+        return Ok((
+            cookies,
+            axum::response::Redirect::to("/settings?tab=channels&channel_err=cancelled"),
+        ));
+    }
+    let expected_prefix = format!("discord:{}:", user.id);
+    if expected.is_empty()
+        || !expected.starts_with(&expected_prefix)
+        || query.state != expected
+        || query.code.trim().is_empty()
+    {
+        return Ok((
+            cookies,
+            axum::response::Redirect::to("/settings?tab=channels&channel_err=state"),
+        ));
+    }
+
+    let redirect_uri = channel_oauth::discord_callback_url(Some(&headers));
+    match channel_oauth::exchange_discord_webhook(query.code.trim(), &redirect_uri).await {
+        Ok(connected) => {
+            if let Err(err) = notification_event::create_channel(
+                state.db.as_ref(),
+                user.id,
+                ChannelKind::Discord,
+                &connected.name,
+                &connected.url,
+                "",
+            )
+            .await
+            {
+                tracing::warn!(user_id = user.id, %err, "failed to persist Discord OAuth webhook");
+                return Ok((
+                    cookies,
+                    axum::response::Redirect::to("/settings?tab=channels&channel_err=exchange"),
+                ));
+            }
+            Ok((
+                cookies,
+                axum::response::Redirect::to("/settings?tab=channels&connected=discord"),
+            ))
+        }
+        Err(err) => {
+            tracing::warn!(user_id = user.id, %err, "Discord webhook OAuth exchange failed");
+            Ok((
+                cookies,
+                axum::response::Redirect::to("/settings?tab=channels&channel_err=exchange"),
+            ))
+        }
+    }
+}
+
+async fn connect_slack_channel(
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    cookies: CookieJar,
+) -> Result<impl IntoResponse> {
+    let nonce = channel_oauth::generate_state();
+    let state_val = format!("slack:{}:{nonce}", user.id);
+    let redirect_uri = channel_oauth::slack_callback_url(Some(&headers));
+    let auth_url = channel_oauth::slack_authorize_url(&state_val, &redirect_uri)?;
+    let cookies = cookies.add(build_channel_oauth_cookie(state_val, &headers));
+    Ok((cookies, axum::response::Redirect::to(&auth_url)))
+}
+
+async fn slack_channel_callback(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    cookies: CookieJar,
+    Query(query): Query<ChannelOAuthCallbackQuery>,
+) -> Result<impl IntoResponse> {
+    let expected = cookies
+        .get(CHANNEL_OAUTH_COOKIE)
+        .map(|c| c.value().to_string())
+        .unwrap_or_default();
+    let cookies = cookies.remove(clear_channel_oauth_cookie(&headers));
+
+    if !query.error.is_empty() {
+        return Ok((
+            cookies,
+            axum::response::Redirect::to("/settings?tab=channels&channel_err=cancelled"),
+        ));
+    }
+    let expected_prefix = format!("slack:{}:", user.id);
+    if expected.is_empty()
+        || !expected.starts_with(&expected_prefix)
+        || query.state != expected
+        || query.code.trim().is_empty()
+    {
+        return Ok((
+            cookies,
+            axum::response::Redirect::to("/settings?tab=channels&channel_err=state"),
+        ));
+    }
+
+    let redirect_uri = channel_oauth::slack_callback_url(Some(&headers));
+    match channel_oauth::exchange_slack_webhook(query.code.trim(), &redirect_uri).await {
+        Ok(connected) => {
+            if let Err(err) = notification_event::create_channel(
+                state.db.as_ref(),
+                user.id,
+                ChannelKind::Slack,
+                &connected.name,
+                &connected.url,
+                "",
+            )
+            .await
+            {
+                tracing::warn!(user_id = user.id, %err, "failed to persist Slack OAuth webhook");
+                return Ok((
+                    cookies,
+                    axum::response::Redirect::to("/settings?tab=channels&channel_err=exchange"),
+                ));
+            }
+            Ok((
+                cookies,
+                axum::response::Redirect::to("/settings?tab=channels&connected=slack"),
+            ))
+        }
+        Err(err) => {
+            tracing::warn!(user_id = user.id, %err, "Slack webhook OAuth exchange failed");
+            Ok((
+                cookies,
+                axum::response::Redirect::to("/settings?tab=channels&channel_err=exchange"),
+            ))
+        }
+    }
 }
 
 #[derive(Deserialize)]

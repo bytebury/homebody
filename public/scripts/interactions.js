@@ -383,3 +383,126 @@ initCooldowns();
         }
     });
 })();
+
+// Full-page tabbed navigation (`[data-page-tabs-root]`) with `?tab=` URL sync
+// and legacy `#anchor` deep-link support. Zero inline handlers (strict CSP).
+(function initPageTabs() {
+    function activateTab(root, tabName, updateUrl) {
+        const tabs = root.querySelectorAll("[data-page-tab]");
+        const panels = root.querySelectorAll("[data-page-panel]");
+        if (!tabs.length || !panels.length) {
+            return;
+        }
+        let target = tabName;
+        const hasTarget = Array.prototype.some.call(tabs, function (btn) {
+            return btn.getAttribute("data-page-tab") === target;
+        });
+        if (!hasTarget) {
+            target = tabs[0].getAttribute("data-page-tab");
+        }
+        tabs.forEach(function (btn) {
+            const active = btn.getAttribute("data-page-tab") === target;
+            btn.classList.toggle("modal-tab-active", active);
+            btn.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        panels.forEach(function (panel) {
+            const active = panel.getAttribute("data-page-panel") === target;
+            if (active) {
+                panel.removeAttribute("hidden");
+            } else {
+                panel.setAttribute("hidden", "");
+            }
+        });
+        if (updateUrl && window.history && window.history.replaceState) {
+            try {
+                const url = new URL(window.location.href);
+                if (target === root.getAttribute("data-default-tab")) {
+                    url.searchParams.delete("tab");
+                } else {
+                    url.searchParams.set("tab", target);
+                }
+                url.hash = "";
+                window.history.replaceState(null, "", url.pathname + url.search);
+            } catch (_) {}
+        }
+    }
+
+    document.addEventListener("click", function (event) {
+        const btn = event.target.closest && event.target.closest("[data-page-tab]");
+        if (!btn) {
+            return;
+        }
+        const root = btn.closest("[data-page-tabs-root]");
+        if (!root) {
+            return;
+        }
+        event.preventDefault();
+        activateTab(root, btn.getAttribute("data-page-tab"), true);
+    });
+
+    function syncHashTab() {
+        const hash = (window.location.hash || "").replace(/^#/, "");
+        if (!hash) {
+            return;
+        }
+        const targetEl = document.getElementById(hash);
+        if (!targetEl) {
+            return;
+        }
+        const panel = targetEl.closest("[data-page-panel]");
+        const root = targetEl.closest("[data-page-tabs-root]");
+        if (panel && root) {
+            activateTab(root, panel.getAttribute("data-page-panel"), false);
+        }
+    }
+
+    document.addEventListener("DOMContentLoaded", syncHashTab);
+    window.addEventListener("hashchange", syncHashTab);
+})();
+
+// Delivery channel radio-tile picker (`[data-channel-picker]`): swaps active
+// tile styling and toggles Discord / Slack / Custom Webhook panels cleanly.
+(function initChannelPicker() {
+    const ACTIVE = [
+        "border-emerald-400",
+        "bg-emerald-500/10",
+        "shadow-[2px_2px_0_#34d399]",
+    ];
+    const INACTIVE = [
+        "border-zinc-800",
+        "bg-[#0a0a0d]",
+        "hover:border-zinc-600",
+    ];
+
+    function syncPicker(picker, selected) {
+        picker.querySelectorAll("[data-channel-card]").forEach(function (card) {
+            const isSelected = card.getAttribute("data-channel-card") === selected;
+            ACTIVE.forEach(function (cls) {
+                card.classList.toggle(cls, isSelected);
+            });
+            INACTIVE.forEach(function (cls) {
+                card.classList.toggle(cls, !isSelected);
+            });
+        });
+        picker.querySelectorAll("[data-channel-panel]").forEach(function (panel) {
+            const isSelected = panel.getAttribute("data-channel-panel") === selected;
+            if (isSelected) {
+                panel.removeAttribute("hidden");
+            } else {
+                panel.setAttribute("hidden", "");
+            }
+        });
+    }
+
+    document.addEventListener("change", function (event) {
+        const input = event.target;
+        if (!input || input.name !== "channel_picker") {
+            return;
+        }
+        const picker = input.closest("[data-channel-picker]");
+        if (!picker) {
+            return;
+        }
+        syncPicker(picker, input.value);
+    });
+})();

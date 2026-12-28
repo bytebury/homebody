@@ -406,7 +406,7 @@ pub async fn send_test_to_channel(
     let channel = notification_event::find_channel_for_user(db, user_id, channel_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Delivery channel not found.".into()))?;
-    let full_url = resolve_alert_url(db, "/settings#notification-channels").await;
+    let full_url = resolve_alert_url(db, "/settings?tab=channels").await;
     let res = deliver_to_channel(
         &channel,
         AlertEvent::DeploySucceeded,

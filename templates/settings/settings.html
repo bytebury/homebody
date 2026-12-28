@@ -5,15 +5,66 @@
 {% block title %}{{ shared.title_tag() }}{% endblock %}
 
 {% block content %}
-<div class="mx-auto max-w-2xl">
+<div class="mx-auto max-w-2xl" data-page-tabs-root data-default-tab="profile">
   <header class="page-header">
     <div>
       <h1 class="page-title">Settings</h1>
-      <p class="page-subtitle">Manage your profile, mobile PWA push notifications, and active sessions.</p>
+      <p class="page-subtitle">Manage your profile, alert channels, subscriptions, and connected accounts.</p>
     </div>
   </header>
 
-  <div class="space-y-4">
+  <nav class="modal-tabs mb-5" role="tablist" aria-label="Settings sections">
+    <a
+      href="/settings"
+      role="tab"
+      data-page-tab="profile"
+      aria-selected="{% if active_tab == "profile" %}true{% else %}false{% endif %}"
+      class="modal-tab {% if active_tab == "profile" %}modal-tab-active{% endif %}"
+    >
+      Profile
+    </a>
+    <a
+      href="/settings?tab=channels"
+      role="tab"
+      data-page-tab="channels"
+      aria-selected="{% if active_tab == "channels" %}true{% else %}false{% endif %}"
+      class="modal-tab {% if active_tab == "channels" %}modal-tab-active{% endif %}"
+    >
+      Channels{% let total_channels = enabled_channel_count + push_subscriptions.len() %}{% if total_channels > 0 %} ({{ total_channels }}){% endif %}
+    </a>
+    <a
+      href="/settings?tab=rules"
+      role="tab"
+      data-page-tab="rules"
+      aria-selected="{% if active_tab == "rules" %}true{% else %}false{% endif %}"
+      class="modal-tab {% if active_tab == "rules" %}modal-tab-active{% endif %}"
+    >
+      Alert Rules ({{ active_notification_count }}/{{ total_notification_count }})
+    </a>
+    <a
+      href="/settings?tab=history"
+      role="tab"
+      data-page-tab="history"
+      aria-selected="{% if active_tab == "history" %}true{% else %}false{% endif %}"
+      class="modal-tab {% if active_tab == "history" %}modal-tab-active{% endif %}"
+    >
+      History{% if unread_alert_count > 0 %} <span class="ml-1 rounded-xs bg-emerald-400 px-1 py-0.25 text-[9px] font-bold text-zinc-950">{{ unread_alert_count }}</span>{% endif %}
+    </a>
+    {% if shared.can_manage_local_host() %}
+      <a
+        href="/settings?tab=github"
+        role="tab"
+        data-page-tab="github"
+        aria-selected="{% if active_tab == "github" %}true{% else %}false{% endif %}"
+        class="modal-tab {% if active_tab == "github" %}modal-tab-active{% endif %}"
+      >
+        GitHub
+      </a>
+    {% endif %}
+  </nav>
+
+  {# TAB 1: Profile, Plan & Sessions #}
+  <div class="space-y-4" data-page-panel="profile" {% if active_tab != "profile" %}hidden{% endif %}>
     <section class="card">
       <div class="card-header">
         <h2 class="card-title">Profile</h2>
@@ -132,6 +183,52 @@
       </div>
     </section>
 
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">Plan</h2>
+      </div>
+      <div class="card-body flex flex-wrap items-center justify-between gap-4">
+        <div class="text-sm">
+          <div class="plan-name font-medium text-zinc-100">
+            {% if user.is_admin() %}Admin{% else if user.is_pro() %}Professional{% else %}Free{% endif %}
+          </div>
+          <div class="text-xs text-zinc-400">
+            {% if user.is_pro() %}
+              {% if let Some(plan_expiry_date) = user.plan_expiry_date %}
+                Active through <time datetime="{{ plan_expiry_date }}">{{ plan_expiry_date.format("%B %-d, %Y") }}</time>.
+              {% else if user.stripe_customer_id.is_some() %}
+                Billed through Stripe.
+              {% else %}
+                No end date.
+              {% endif %}
+            {% else if user.is_free() %}
+              Upgrade for the full toolkit.
+            {% else %}
+              Admins have every feature.
+            {% endif %}
+          </div>
+        </div>
+        {% if shared.payments_enabled() && (user.is_free() || (user.is_pro() && user.plan_expiry_date.is_some())) %}
+          <a href="/upgrade" class="btn-primary">Upgrade</a>
+        {% else if shared.payments_enabled() && user.stripe_customer_id.is_some() %}
+          {% call ui::spinner_button("post", "/manage-subscriptions", "Manage billing", "btn-ghost") %}{% endcall %}
+        {% endif %}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-body flex flex-wrap items-center justify-between gap-4">
+        <div class="font-mono text-xs text-zinc-400">Signed in as {{ user.email }}</div>
+        <div class="flex flex-wrap items-center gap-2">
+          {% call ui::spinner_button("delete", "/settings/sessions", "Sign out everywhere", "btn-ghost") %}{% endcall %}
+          {% call ui::spinner_button("delete", "/auth", "Sign out", "btn-ghost") %}{% endcall %}
+        </div>
+      </div>
+    </section>
+  </div>
+
+  {# TAB 2: Mobile Push & Outbound Delivery Channels (Discord, Slack, Webhooks) #}
+  <div class="space-y-4" data-page-panel="channels" {% if active_tab != "channels" %}hidden{% endif %}>
     {# Mobile PWA & Web Push Notifications #}
     <section id="push-notifications" class="card" data-push-root data-vapid-key="{{ vapid_public_key }}">
       <div class="card-header">
@@ -199,6 +296,12 @@
       </div>
     </section>
 
+    {# Delivery Channels (Discord, Slack, Custom Webhooks) #}
+    {% include "settings/_channels_card.html" %}
+  </div>
+
+  {# TAB 3: Event Alert Subscriptions #}
+  <div class="space-y-4" data-page-panel="rules" {% if active_tab != "rules" %}hidden{% endif %}>
     {# Notification Event Subscriptions #}
     <section id="notification-events" class="card">
       <div class="card-header">
@@ -266,10 +369,10 @@
         </form>
       </div>
     </section>
+  </div>
 
-    {# Delivery Channels (Discord, Slack, Custom Webhooks) #}
-    {% include "settings/_channels_card.html" %}
-
+  {# TAB 4: Recent Alerts Feed #}
+  <div class="space-y-4" data-page-panel="history" {% if active_tab != "history" %}hidden{% endif %}>
     {# Recent Alerts Feed #}
     <section id="recent-alerts" class="card">
       <div class="card-header">
@@ -337,8 +440,11 @@
         {% endif %}
       </div>
     </section>
+  </div>
 
-    {% if shared.can_manage_local_host() %}
+  {% if shared.can_manage_local_host() %}
+    {# TAB 5: GitHub Account (self-hosted only) #}
+    <div class="space-y-4" data-page-panel="github" {% if active_tab != "github" %}hidden{% endif %}>
       <section id="github-account" class="card">
         <div class="card-header">
           <h2 class="card-title">GitHub Account</h2>
@@ -360,51 +466,8 @@
           </div>
         </div>
       </section>
-    {% endif %}
-
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">Plan</h2>
-      </div>
-      <div class="card-body flex flex-wrap items-center justify-between gap-4">
-        <div class="text-sm">
-          <div class="plan-name font-medium text-zinc-100">
-            {% if user.is_admin() %}Admin{% else if user.is_pro() %}Professional{% else %}Free{% endif %}
-          </div>
-          <div class="text-xs text-zinc-400">
-            {% if user.is_pro() %}
-              {% if let Some(plan_expiry_date) = user.plan_expiry_date %}
-                Active through <time datetime="{{ plan_expiry_date }}">{{ plan_expiry_date.format("%B %-d, %Y") }}</time>.
-              {% else if user.stripe_customer_id.is_some() %}
-                Billed through Stripe.
-              {% else %}
-                No end date.
-              {% endif %}
-            {% else if user.is_free() %}
-              Upgrade for the full toolkit.
-            {% else %}
-              Admins have every feature.
-            {% endif %}
-          </div>
-        </div>
-        {% if shared.payments_enabled() && (user.is_free() || (user.is_pro() && user.plan_expiry_date.is_some())) %}
-          <a href="/upgrade" class="btn-primary">Upgrade</a>
-        {% else if shared.payments_enabled() && user.stripe_customer_id.is_some() %}
-          {% call ui::spinner_button("post", "/manage-subscriptions", "Manage billing", "btn-ghost") %}{% endcall %}
-        {% endif %}
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="card-body flex flex-wrap items-center justify-between gap-4">
-        <div class="font-mono text-xs text-zinc-400">Signed in as {{ user.email }}</div>
-        <div class="flex flex-wrap items-center gap-2">
-          {% call ui::spinner_button("delete", "/settings/sessions", "Sign out everywhere", "btn-ghost") %}{% endcall %}
-          {% call ui::spinner_button("delete", "/auth", "Sign out", "btn-ghost") %}{% endcall %}
-        </div>
-      </div>
-    </section>
-  </div>
+    </div>
+  {% endif %}
 </div>
 
 <script src="{{ shared.asset("/assets/scripts/push_notifications.js") }}" defer></script>
