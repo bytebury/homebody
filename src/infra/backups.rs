@@ -665,6 +665,16 @@ pub async fn run_service_backup(
             )
             .execute(db)
             .await;
+            let _ = crate::infra::alerts::emit_for_user_now(
+                db,
+                project.user_id,
+                crate::domain::notification_event::AlertEvent::BackupFailed,
+                &format!("Backup failed: {}", service.name),
+                &format!("{} ({}): {}", project.name, env.name, err_msg),
+                &format!("/projects/{}?env={}", project.id, env.id),
+                &format!("backup-failed-{}", service.id),
+            )
+            .await;
             Err(err)
         }
     }

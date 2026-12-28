@@ -4,7 +4,7 @@ use homebody::infra::connect;
 use homebody::infra::db::Database;
 use homebody::infra::encryption::Encryption;
 use homebody::infra::{
-    api, app_proxy, assets, bytebury, csrf, monitoring, node, origin, scheduler, security,
+    alerts, api, app_proxy, assets, bytebury, csrf, monitoring, node, origin, scheduler, security,
     self_update,
 };
 use homebody::{AppError, AppState};
@@ -288,6 +288,7 @@ async fn run_server() {
     let state = Arc::new(AppState::new(db).await);
     scheduler::start(state.clone());
     app_proxy::start_tunnel_watchdog(state.db.clone());
+    alerts::start_performance_monitor(state.db.clone());
     self_update::start_checker();
 
     let serve_static = Router::new()

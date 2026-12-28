@@ -6,18 +6,31 @@ use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::HeaderMap;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
-        .route("/teams", get(list_teams).post(create_team))
+        .route(
+            "/teams",
+            get(list_teams)
+                .post(create_team)
+                .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
         .route("/teams/new", get(new_team_modal))
         .route(
             "/teams/{id}",
             get(show_team).post(update_team).delete(delete_team),
+        )
+        .route(
+            "/teams/{id}/logo",
+            get(serve_team_logo)
+                .post(upload_team_logo)
+                .delete(delete_team_logo)
+                .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
         )
         .route("/teams/{id}/members", post(add_team_member))
         .route(
@@ -93,11 +106,144 @@ async fn create_team(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     headers: HeaderMap,
-    ValidatedForm(form): ValidatedForm<TeamForm>,
+    mut multipart: Multipart,
 ) -> Result<impl IntoResponse> {
-    let team = Team::create(state.db.as_ref(), &user, &form.name, &form.logo).await?;
+    let mut name = String::new();
+    let mut logo = String::new();
+    let mut logo_bytes: Option<Vec<u8>> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Invalid form upload: {e}")))?
+    {
+        let field_name = field.name().unwrap_or_default().to_string();
+        if field_name == "logo_file" {
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Failed reading logo upload: {e}")))?;
+            if !bytes.is_empty() {
+                if bytes.len() > crate::domain::project::MAX_PROJECT_LOGO_BYTES {
+                    return Err(AppError::BadRequest(
+                        "Team logo must be 2 MiB or smaller.".into(),
+                    ));
+                }
+                if crate::domain::project::detect_raster_image_mime(&bytes).is_none() {
+                    return Err(AppError::BadRequest(
+                        "Unsupported image format. Upload a PNG, JPEG, WebP, or GIF image.".into(),
+                    ));
+                }
+                logo_bytes = Some(bytes.to_vec());
+            }
+        } else {
+            let text = field.text().await.unwrap_or_default();
+            match field_name.as_str() {
+                "name" => name = text,
+                "logo" => logo = text,
+                _ => {}
+            }
+        }
+    }
+
+    if name.trim().is_empty() {
+        return Err(AppError::BadRequest("Team name is required.".to_string()));
+    }
+
+    let team = Team::create(state.db.as_ref(), &user, &name, &logo).await?;
+    if let Some(bytes) = logo_bytes {
+        Team::save_custom_logo(state.db.as_ref(), team.id, &bytes).await?;
+    }
     let url = format!("/teams/{}", team.id);
     Ok(redirect!(&url, &headers))
+}
+
+async fn serve_team_logo(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let team = Team::find_by_id(db, id).await?;
+    if !Team::is_member(db, team.id, &user).await? && !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "You do not belong to this team.".to_string(),
+        ));
+    }
+    let Some((content_type, data, _hash)) = Team::load_custom_logo(db, team.id).await? else {
+        return Err(AppError::NotFound("Custom logo not found.".into()));
+    };
+    Ok((
+        [
+            (CONTENT_TYPE, content_type),
+            (
+                CACHE_CONTROL,
+                "private, max-age=31536000, immutable".to_string(),
+            ),
+            (
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff".to_string(),
+            ),
+        ],
+        data,
+    ))
+}
+
+async fn upload_team_logo(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let team = Team::find_by_id(db, id).await?;
+    if !Team::can_manage(db, &team, &user).await? {
+        return Err(AppError::Forbidden(
+            "Only team owners and admins can edit team settings.".to_string(),
+        ));
+    }
+    let mut uploaded: Option<Vec<u8>> = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Invalid logo upload: {e}")))?
+    {
+        if field.name() == Some("logo_file") {
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Failed reading logo file: {e}")))?;
+            if !bytes.is_empty() {
+                uploaded = Some(bytes.to_vec());
+            }
+            break;
+        }
+    }
+    let Some(bytes) = uploaded else {
+        return Err(AppError::BadRequest(
+            "Choose a PNG, JPEG, WebP, or GIF image to upload.".into(),
+        ));
+    };
+    Team::save_custom_logo(db, team.id, &bytes).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn delete_team_logo(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let team = Team::find_by_id(db, id).await?;
+    if !Team::can_manage(db, &team, &user).await? {
+        return Err(AppError::Forbidden(
+            "Only team owners and admins can edit team settings.".to_string(),
+        ));
+    }
+    Team::clear_custom_logo(db, team.id).await?;
+    Ok(refresh!(&headers))
 }
 
 #[derive(Template, WebTemplate)]

@@ -6,8 +6,9 @@
 <div class="mx-auto max-w-4xl space-y-6">
   <div class="page-header">
     <div class="flex min-w-0 items-center gap-3.5">
-      <div class="flex h-12 w-12 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
-        {% call logos_macro::project_logo(team.logo.as_str(), "h-7 w-7") %}{% endcall %}
+      <div class="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+        {% let team_header_custom = team.custom_logo_url() %}
+        {% call logos_macro::project_icon(team.logo.as_str(), team_header_custom.as_str(), "h-8 w-8") %}{% endcall %}
       </div>
       <div class="min-w-0">
         <div class="flex items-center gap-2 font-mono text-xs text-zinc-500">
@@ -142,7 +143,52 @@
       <div class="card-header">
         <h2 class="card-title">Team Settings</h2>
       </div>
-      <div class="card-body">
+      <div class="card-body space-y-5">
+        {# Custom Team Logo Auto-Upload Bar #}
+        <div class="flex flex-wrap items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] p-3.5">
+          <div class="flex min-w-0 items-center gap-3">
+            <div class="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden border border-zinc-700 bg-[#0a0a0d]">
+              {% let team_settings_custom = team.custom_logo_url() %}
+              {% call logos_macro::project_icon(team.logo.as_str(), team_settings_custom.as_str(), "h-8 w-8") %}{% endcall %}
+            </div>
+            <div class="min-w-0">
+              <div class="text-xs font-medium text-zinc-100">Custom Team Logo</div>
+              <p class="font-mono text-[10px] text-zinc-400">PNG, JPEG, WebP, or GIF &middot; up to 2 MB</p>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <form
+              hx-post="/teams/{{ team.id }}/logo"
+              hx-encoding="multipart/form-data"
+              hx-trigger="change"
+              hx-swap="none"
+              class="inline-flex items-center"
+            >
+              <label class="btn-mint cursor-pointer px-3 py-1.5 text-xs">
+                <span>{% if team.is_custom_logo() %}Change Logo{% else %}Upload Logo{% endif %}</span>
+                <input
+                  type="file"
+                  name="logo_file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  aria-label="Upload custom team logo"
+                  class="sr-only"
+                />
+              </label>
+            </form>
+            {% if team.is_custom_logo() %}
+              <button
+                type="button"
+                hx-delete="/teams/{{ team.id }}/logo"
+                hx-swap="none"
+                hx-disabled-elt="this"
+                class="btn-ghost border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-rose-300"
+              >
+                Remove
+              </button>
+            {% endif %}
+          </div>
+        </div>
+
         <form hx-post="/teams/{{ team.id }}" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
           <label class="block">
             <span class="label">Team Name</span>
@@ -150,8 +196,16 @@
           </label>
 
           <div class="space-y-2">
-            <span class="label">Team Logo</span>
+            <span class="label">Or Choose a Pixel Icon</span>
             <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Team logo">
+              {% if team.is_custom_logo() %}
+                {% let team_custom_tile = team.custom_logo_url() %}
+                <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+                  <input type="radio" name="logo" value="{{ team.logo }}" class="sr-only" checked />
+                  <img src="{{ team_custom_tile }}" alt="" class="h-5 w-5 shrink-0 object-cover" />
+                  <span class="font-mono text-[10px] text-emerald-300">Custom</span>
+                </label>
+              {% endif %}
               {% for choice in logos %}
                 <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
                   <input

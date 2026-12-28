@@ -2,7 +2,9 @@ use crate::domain::compute_provider::{ComputeProvider, CreateComputeProvider};
 use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::{Plugin, RegistryPluginEntry, UpdateOfficialPlugin, UpsertPlugin};
-use crate::domain::project::{CreateProject, Project, UpdateProject, normalize_logo};
+use crate::domain::project::{
+    CreateProject, Project, UpdateProject, normalize_logo, normalize_logo_preserving_custom,
+};
 use crate::domain::service::{CreateService, Service};
 use crate::domain::team::Team;
 use crate::domain::user::User;
@@ -16,7 +18,6 @@ use crate::infra::connect;
 use crate::infra::db::SharedDatabase;
 use crate::infra::plugins::hooks::{HookDispatcher, HookPayload};
 use crate::infra::providers::{DeploySpec, DriverRegistry};
-use crate::infra::push::{self, PushMessage};
 use crate::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 
@@ -288,7 +289,7 @@ impl OrchestratorUseCases {
             &UpdateProject {
                 name: name.to_string(),
                 description: req.description.trim().to_string(),
-                logo: normalize_logo(&req.logo, "rocket").to_string(),
+                logo: normalize_logo_preserving_custom(&req.logo, "rocket"),
                 team_id: req.team_id,
                 default_provider_id: req.default_provider_id,
                 auto_deploy: req.auto_deploy,
@@ -1429,22 +1430,27 @@ impl OrchestratorUseCases {
             );
 
             let deep_link = format!("/projects/{}?env={}", project.id, env.id);
-            let push_msg = if succeeded {
-                PushMessage::info(
+            if succeeded {
+                crate::infra::alerts::emit_for_user(
+                    db,
+                    user_id,
+                    crate::domain::notification_event::AlertEvent::DeploySucceeded,
                     format!("Deployed {}", service.name),
                     format!("{} ({}) is up on {}", project.name, env.name, provider.name),
                     deep_link,
                     format!("deploy-{}", service.id),
-                )
+                );
             } else {
-                PushMessage::alert(
+                crate::infra::alerts::emit_for_user(
+                    db,
+                    user_id,
+                    crate::domain::notification_event::AlertEvent::DeployFailed,
                     format!("Deploy failed: {}", service.name),
                     format!("{} ({}): {}", project.name, env.name, summary),
                     deep_link,
                     format!("deploy-{}", service.id),
-                )
-            };
-            push::notify_user_background(db, user_id, push_msg);
+                );
+            }
         });
 
         Ok(deployment)
@@ -1920,6 +1926,18 @@ impl OrchestratorUseCases {
             service_id = service.id,
             %due_at,
             "service scheduled for deletion in 7 days"
+        );
+        crate::infra::alerts::emit_for_user(
+            self.db.clone(),
+            project.user_id,
+            crate::domain::notification_event::AlertEvent::ServiceScheduledDelete,
+            format!("Scheduled deletion: {}", service.name),
+            format!(
+                "{} moved to Scheduled for Deletion (still running for 7 days before permanent teardown).",
+                service.name
+            ),
+            format!("/projects/{}?env={}", project.id, service.environment_id),
+            format!("scheduled-delete-{}", service.id),
         );
         Ok(project.id)
     }
@@ -2651,22 +2669,15 @@ impl OrchestratorUseCases {
                                     plugin.name, plugin.version, notice.security_advisory
                                 )
                             };
-                            let msg = if notice.is_security_update {
-                                PushMessage::alert(
-                                    title,
-                                    detail,
-                                    deep_link,
-                                    format!("plugin-upgrade-{}", svc.id),
-                                )
-                            } else {
-                                PushMessage::info(
-                                    title,
-                                    detail,
-                                    deep_link,
-                                    format!("plugin-upgrade-{}", svc.id),
-                                )
-                            };
-                            push::notify_user_background(self.db.clone(), owner.id, msg);
+                            crate::infra::alerts::emit_for_user(
+                                self.db.clone(),
+                                owner.id,
+                                crate::domain::notification_event::AlertEvent::PluginSecurityUpdate,
+                                title,
+                                detail,
+                                deep_link,
+                                format!("plugin-upgrade-{}", svc.id),
+                            );
                         }
                         Err(err) => {
                             error!(
@@ -2714,15 +2725,14 @@ impl OrchestratorUseCases {
                         plugin.name, plugin.version, notice.security_advisory
                     )
                 };
-                push::notify_user_background(
+                crate::infra::alerts::emit_for_user(
                     self.db.clone(),
                     owner.id,
-                    PushMessage::alert(
-                        format!("Security update available: {}", svc.name),
-                        detail,
-                        deep_link,
-                        format!("plugin-cve-{}", svc.id),
-                    ),
+                    crate::domain::notification_event::AlertEvent::PluginSecurityUpdate,
+                    format!("Security update available: {}", svc.name),
+                    detail,
+                    deep_link,
+                    format!("plugin-cve-{}", svc.id),
                 );
             }
         }

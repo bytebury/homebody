@@ -476,6 +476,18 @@ async fn complete_cloud_sso(
     let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
     SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
     info!(user_id = user.id, "signed in via homebody.cloud SSO");
+    crate::infra::alerts::emit_for_user(
+        state.db.clone(),
+        user.id,
+        crate::domain::notification_event::AlertEvent::SignIn,
+        "New sign-in to Homebody",
+        format!(
+            "Signed in via homebody.cloud SSO from {}",
+            user.last_known_ip
+        ),
+        "/settings#recent-alerts",
+        "sign-in-sso",
+    );
 
     Ok((
         cookies.add(auth_cookie(&user)?),
@@ -592,6 +604,15 @@ async fn dev_sign_in(
     let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
     SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
     info!(user_id = user.id, role = %role, "local dev sign-in");
+    crate::infra::alerts::emit_for_user(
+        state.db.clone(),
+        user.id,
+        crate::domain::notification_event::AlertEvent::SignIn,
+        "New sign-in to Homebody",
+        format!("Signed in locally ({role}) from {}", user.last_known_ip),
+        "/settings#recent-alerts",
+        "sign-in-dev",
+    );
 
     let (cookies, next) = consume_sign_in_next(cookies, &headers);
     Ok((cookies.add(auth_cookie(&user)?), redirect!(&next, &headers)))
@@ -809,6 +830,16 @@ async fn verify_sign_in_code(
         return Ok(redirect!("/", &headers));
     }
 
+    crate::infra::alerts::emit_for_user(
+        state.db.clone(),
+        user.id,
+        crate::domain::notification_event::AlertEvent::SignIn,
+        "New sign-in to Homebody",
+        format!("Signed in with one-time code from {}", user.last_known_ip),
+        "/settings#recent-alerts",
+        "sign-in-otp",
+    );
+
     let (cookies, next) = consume_sign_in_next(cookies, &headers);
     Ok((cookies.add(auth_cookie(&user)?), redirect!(&next, &headers)).into_response())
 }
@@ -956,6 +987,15 @@ async fn sign_in_with_google_callback(
 
     let (cookies, next) = consume_sign_in_next(clear_oauth_cookies(cookies), &headers);
     let cookies = cookies.add(auth_cookie(&user)?);
+    crate::infra::alerts::emit_for_user(
+        state.db.clone(),
+        user.id,
+        crate::domain::notification_event::AlertEvent::SignIn,
+        "New sign-in to Homebody",
+        format!("Signed in with Google from {}", user.last_known_ip),
+        "/settings#recent-alerts",
+        "sign-in-google",
+    );
 
     Ok((cookies, redirect!(&next, &headers)).into_response())
 }

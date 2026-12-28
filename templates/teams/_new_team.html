@@ -8,7 +8,7 @@
     <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
   </div>
 
-  <form hx-post="/teams" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
+  <form hx-post="/teams" hx-encoding="multipart/form-data" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
     <label class="block">
       <span class="label">Team Name</span>
       <input name="name" type="text" maxlength="80" placeholder="Core Engineering" class="input mt-1.5" required />
@@ -30,6 +30,16 @@
             <span class="font-mono text-[10px] text-zinc-400">{{ choice.label }}</span>
           </label>
         {% endfor %}
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800 bg-[#0d0d11] px-3 py-2">
+        <span class="font-mono text-[11px] text-zinc-400">Or upload custom logo (PNG, JPG, WebP, GIF)</span>
+        <input
+          type="file"
+          name="logo_file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          aria-label="Upload custom team logo"
+          class="max-w-[13rem] cursor-pointer font-mono text-[11px] text-zinc-300 file:mr-2 file:cursor-pointer file:border file:border-zinc-700 file:bg-[#111116] file:px-2 file:py-0.5 file:font-mono file:text-[10px] file:text-zinc-200 hover:file:border-zinc-500"
+        />
       </div>
     </div>
 

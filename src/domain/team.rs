@@ -1,9 +1,13 @@
-use crate::domain::project::normalize_logo;
+use crate::domain::project::{
+    MAX_PROJECT_LOGO_BYTES, detect_raster_image_mime, normalize_logo,
+    normalize_logo_preserving_custom,
+};
 use crate::domain::user::User;
 use crate::domain::value_objects::email::Email;
 use crate::domain::value_objects::slug::Slug;
 use crate::prelude::*;
 use rand::RngExt;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -58,6 +62,20 @@ fn random_slug_suffix() -> String {
 }
 
 impl Team {
+    pub fn is_custom_logo(&self) -> bool {
+        self.logo.starts_with("custom:")
+    }
+
+    pub fn custom_logo_url(&self) -> String {
+        if let Some(hash) = self.logo.strip_prefix("custom:")
+            && !hash.is_empty()
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return format!("/teams/{}/logo?v={hash}", self.id);
+        }
+        String::new()
+    }
+
     pub async fn find_by_id<'e, E>(exec: E, id: PrimaryKey) -> Result<Self>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
@@ -158,7 +176,7 @@ impl Team {
                 "Team name must be between 1 and 80 characters.".to_string(),
             ));
         }
-        let logo = normalize_logo(raw_logo, "bolt");
+        let logo = normalize_logo_preserving_custom(raw_logo, "bolt");
         let row = sqlx::query_as!(
             Team,
             r#"
@@ -179,6 +197,86 @@ impl Team {
         .await?
         .ok_or_else(|| AppError::NotFound("Team not found.".to_string()))?;
         Ok(row)
+    }
+
+    pub async fn save_custom_logo(
+        db: &PgPool,
+        team_id: PrimaryKey,
+        bytes: &[u8],
+    ) -> Result<String> {
+        if bytes.is_empty() {
+            return Err(AppError::BadRequest(
+                "Please select an image file to upload.".to_string(),
+            ));
+        }
+        if bytes.len() > MAX_PROJECT_LOGO_BYTES {
+            return Err(AppError::BadRequest(
+                "Team logo must be 2 MiB or smaller.".to_string(),
+            ));
+        }
+        let Some(content_type) = detect_raster_image_mime(bytes) else {
+            return Err(AppError::BadRequest(
+                "Unsupported image format. Upload a PNG, JPEG, WebP, or GIF image.".to_string(),
+            ));
+        };
+
+        let digest = Sha256::digest(bytes);
+        let version_hash: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+        let marker = format!("custom:{version_hash}");
+
+        sqlx::query!(
+            r#"
+            INSERT INTO team_logos (team_id, content_type, data, version_hash, updated_at)
+            VALUES ($1, $2, $3, $4, NOW())
+            ON CONFLICT (team_id) DO UPDATE SET
+                content_type = EXCLUDED.content_type,
+                data = EXCLUDED.data,
+                version_hash = EXCLUDED.version_hash,
+                updated_at = NOW()
+            "#,
+            team_id,
+            content_type,
+            bytes,
+            version_hash,
+        )
+        .execute(db)
+        .await?;
+
+        sqlx::query!(
+            "UPDATE teams SET logo = $1, updated_at = NOW() WHERE id = $2",
+            marker,
+            team_id,
+        )
+        .execute(db)
+        .await?;
+
+        Ok(version_hash)
+    }
+
+    pub async fn load_custom_logo(
+        db: &PgPool,
+        team_id: PrimaryKey,
+    ) -> Result<Option<(String, Vec<u8>, String)>> {
+        let row = sqlx::query!(
+            "SELECT content_type, data, version_hash FROM team_logos WHERE team_id = $1",
+            team_id,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row.map(|r| (r.content_type, r.data, r.version_hash)))
+    }
+
+    pub async fn clear_custom_logo(db: &PgPool, team_id: PrimaryKey) -> Result<()> {
+        sqlx::query!("DELETE FROM team_logos WHERE team_id = $1", team_id)
+            .execute(db)
+            .await?;
+        sqlx::query!(
+            "UPDATE teams SET logo = 'bolt', updated_at = NOW() WHERE id = $1 AND logo LIKE 'custom:%'",
+            team_id,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
     }
 
     pub async fn delete(db: &PgPool, id: PrimaryKey) -> Result<()> {

@@ -199,6 +199,142 @@
       </div>
     </section>
 
+    {# Notification Event Subscriptions #}
+    <section id="notification-events" class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Event Alert Subscriptions</h2>
+          <p class="card-subtitle">Choose which security, deployment, latency, and server events alert you.</p>
+        </div>
+        <span class="badge-success">{{ active_notification_count }}/{{ total_notification_count }} active</span>
+      </div>
+      <div class="card-body">
+        <form
+          hx-post="/settings/notifications/preferences"
+          hx-swap="none"
+          hx-disabled-elt="find button"
+          class="space-y-5"
+        >
+          {% for group in notification_groups %}
+            <div class="space-y-2">
+              <div class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                {{ group.name }}
+              </div>
+              <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+                {% for item in group.items %}
+                  <div class="flex flex-wrap items-start justify-between gap-3 px-3.5 py-3 hover:bg-zinc-900/40">
+                    <label class="flex min-w-0 flex-1 cursor-pointer items-start gap-3">
+                      <input
+                        type="checkbox"
+                        name="ev_{{ item.key }}"
+                        value="1"
+                        class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+                        {% if item.enabled %}checked{% endif %}
+                      />
+                      <span class="min-w-0 space-y-0.5">
+                        <span class="block text-xs font-medium text-zinc-100">{{ item.title }}</span>
+                        <span class="block text-[11px] leading-relaxed text-zinc-400">{{ item.description }}</span>
+                      </span>
+                    </label>
+                    {% if item.has_threshold %}
+                      <label class="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-zinc-400">
+                        <span>&gt;</span>
+                        <input
+                          type="number"
+                          name="thr_{{ item.key }}"
+                          min="{{ item.threshold_min }}"
+                          max="{{ item.threshold_max }}"
+                          value="{{ item.threshold_value }}"
+                          aria-label="{{ item.title }} threshold"
+                          class="input w-20 py-1 text-right font-mono text-xs"
+                        />
+                        <span class="text-zinc-500">{{ item.threshold_unit }}</span>
+                      </label>
+                    {% endif %}
+                  </div>
+                {% endfor %}
+              </div>
+            </div>
+          {% endfor %}
+
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
+            <span class="font-mono text-[10px] text-zinc-500">
+              Performance &amp; disk alerts include a 15-minute cooldown to prevent spam.
+            </span>
+            <button type="submit" class="btn-primary px-3.5 py-1.5 text-xs">Save Alert Subscriptions</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    {# Recent Alerts Feed #}
+    <section id="recent-alerts" class="card">
+      <div class="card-header">
+        <div class="flex items-center gap-2">
+          <h2 class="card-title">Recent Alerts</h2>
+          {% if unread_alert_count > 0 %}
+            <span class="badge-warning">{{ unread_alert_count }} unread</span>
+          {% else %}
+            <span class="badge-neutral">{{ recent_alerts.len() }}</span>
+          {% endif %}
+        </div>
+        {% if !recent_alerts.is_empty() %}
+          <div class="flex items-center gap-2">
+            {% if unread_alert_count > 0 %}
+              <button
+                type="button"
+                hx-post="/settings/notifications/read-all"
+                hx-swap="none"
+                class="btn-link text-xs"
+              >
+                Mark all read
+              </button>
+            {% endif %}
+            <button
+              type="button"
+              hx-delete="/settings/notifications"
+              hx-swap="none"
+              hx-confirm="Clear all recent alerts from your history?"
+              class="btn-link text-xs text-zinc-500 hover:text-rose-300"
+            >
+              Clear
+            </button>
+          </div>
+        {% endif %}
+      </div>
+      <div class="card-body">
+        {% if recent_alerts.is_empty() %}
+          <div class="terminal-box px-4 py-5 text-center font-mono text-xs text-zinc-500">
+            No alerts yet. Sign-ins, deployment events, high latency, and server warnings will appear here as they happen.
+          </div>
+        {% else %}
+          <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+            {% for alert in recent_alerts %}
+              <a
+                href="{{ alert.url }}"
+                class="block px-3.5 py-3 transition-colors hover:bg-zinc-900/50 {% if alert.is_unread() %}bg-emerald-500/5{% endif %}"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex min-w-0 items-center gap-2">
+                    <span class="led {{ alert.led_class() }}" aria-hidden="true"></span>
+                    <span class="truncate text-xs font-medium text-zinc-100">{{ alert.title }}</span>
+                    <span class="{{ alert.badge_class() }} text-[10px]">{{ alert.event_label() }}</span>
+                    {% if alert.is_unread() %}
+                      <span class="font-mono text-[10px] text-emerald-400">new</span>
+                    {% endif %}
+                  </div>
+                  <span class="shrink-0 font-mono text-[10px] text-zinc-500">
+                    <time data-utc="{{ alert.created_at }}" data-format="relative"></time>
+                  </span>
+                </div>
+                <p class="mt-1 text-[11px] leading-relaxed text-zinc-400">{{ alert.body }}</p>
+              </a>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </div>
+    </section>
+
     {% if shared.can_manage_local_host() %}
       <section id="github-account" class="card">
         <div class="card-header">

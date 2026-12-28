@@ -1,4 +1,7 @@
 use crate::domain::avatar::{self, AvatarChoice, PIXEL_AVATARS};
+use crate::domain::notification_event::{
+    self, ALERT_EVENT_SPECS, NotificationCategoryGroup, NotificationEvent,
+};
 use crate::domain::push_subscription::PushSubscription;
 use crate::domain::user::{NameForm, NameUpdate, User};
 use crate::infra::api::SharedContext;
@@ -43,6 +46,15 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/settings/push/test", post(send_test_push))
         .route("/settings/push/{id}", delete(delete_push_device))
+        .route(
+            "/settings/notifications/preferences",
+            post(save_notification_preferences),
+        )
+        .route(
+            "/settings/notifications/read-all",
+            post(mark_notifications_read),
+        )
+        .route("/settings/notifications", delete(clear_notifications))
 }
 
 #[derive(Template, WebTemplate)]
@@ -52,6 +64,11 @@ struct SettingsTemplate {
     user: User,
     vapid_public_key: &'static str,
     push_subscriptions: Vec<PushSubscription>,
+    notification_groups: Vec<NotificationCategoryGroup>,
+    active_notification_count: usize,
+    total_notification_count: usize,
+    recent_alerts: Vec<NotificationEvent>,
+    unread_alert_count: usize,
     pixel_avatars: &'static [AvatarChoice],
 }
 
@@ -60,6 +77,12 @@ async fn settings_page(
     CurrentUser(user): CurrentUser,
 ) -> Result<impl IntoResponse> {
     let push_subscriptions = PushSubscription::list_for_user(state.db.as_ref(), user.id).await?;
+    let (notification_groups, active_notification_count) =
+        notification_event::list_preferences_grouped(state.db.as_ref(), user.id).await?;
+    let recent_alerts = notification_event::list_recent_for_user(state.db.as_ref(), user.id, 25)
+        .await
+        .unwrap_or_default();
+    let unread_alert_count = recent_alerts.iter().filter(|a| a.is_unread()).count();
     let shared = SharedContext::new(&state)
         .await
         .with_user(Some(user.clone()))
@@ -70,6 +93,11 @@ async fn settings_page(
         user,
         vapid_public_key: push::public_vapid_key(),
         push_subscriptions,
+        notification_groups,
+        active_notification_count,
+        total_notification_count: ALERT_EVENT_SPECS.len(),
+        recent_alerts,
+        unread_alert_count,
         pixel_avatars: &PIXEL_AVATARS,
     })
 }
@@ -296,4 +324,42 @@ async fn send_test_push(
         "pruned": report.pruned,
         "failed": report.failed,
     })))
+}
+
+async fn save_notification_preferences(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    Form(fields): Form<std::collections::HashMap<String, String>>,
+) -> Result<impl IntoResponse> {
+    let mut updates = Vec::with_capacity(ALERT_EVENT_SPECS.len());
+    for spec in &ALERT_EVENT_SPECS {
+        let enabled_key = format!("ev_{}", spec.key);
+        let threshold_key = format!("thr_{}", spec.key);
+        let enabled = fields.contains_key(&enabled_key);
+        let threshold = fields
+            .get(&threshold_key)
+            .and_then(|v| v.trim().parse::<i32>().ok());
+        updates.push((spec.event, enabled, threshold));
+    }
+    notification_event::save_preferences(state.db.as_ref(), user.id, &updates).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn mark_notifications_read(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    notification_event::mark_all_read(state.db.as_ref(), user.id).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn clear_notifications(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    notification_event::clear_all_for_user(state.db.as_ref(), user.id).await?;
+    Ok(refresh!(&headers))
 }

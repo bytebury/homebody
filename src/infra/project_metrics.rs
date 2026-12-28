@@ -225,6 +225,20 @@ fn read_service_traffic(service_id: PrimaryKey) -> TrafficStats {
         .unwrap_or_default()
 }
 
+/// Returns recent traffic summaries for all services with active observations
+/// in the last 5 minutes, used by the background performance alert monitor.
+pub fn snapshot_service_traffic_for_alerts() -> Vec<(PrimaryKey, TrafficStats)> {
+    let now = Instant::now();
+    let mut guard = SERVICE_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter_mut()
+        .filter_map(|(&service_id, bucket)| {
+            let stats = bucket.summarize(now);
+            (stats.recent_requests > 0).then_some((service_id, stats))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HostDiskStats {
     pub used_bytes: u64,

@@ -62,8 +62,9 @@
         <a href="/teams/{{ item.team.id }}" class="card card-hover flex flex-col justify-between p-5">
           <div class="flex items-start justify-between gap-3">
             <div class="flex min-w-0 items-center gap-3">
-              <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
-                {% call logos::project_logo(item.team.logo.as_str(), "h-6 w-6") %}{% endcall %}
+              <div class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                {% let team_card_custom = item.team.custom_logo_url() %}
+                {% call logos::project_icon(item.team.logo.as_str(), team_card_custom.as_str(), "h-6 w-6") %}{% endcall %}
               </div>
               <div class="min-w-0">
                 <h2 class="truncate text-sm font-semibold text-zinc-100">{{ item.team.name }}</h2>
