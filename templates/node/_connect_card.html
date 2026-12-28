@@ -62,6 +62,44 @@
         </div>
       {% endif %}
     </div>
+  {% else if connect_relay_enabled %}
+    <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+      <div class="flex items-start gap-3.5 min-w-0">
+        <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-emerald-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+          {% call logos::connect_logo("h-7 w-7") %}{% endcall %}
+        </div>
+        <div class="min-w-0 space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="led {% if cloudflared_running %}led-running{% else %}led-building{% endif %}" aria-hidden="true"></span>
+            <h3 class="text-sm font-semibold text-zinc-100">Homebody Connect</h3>
+            <span class="badge-success">relay active &middot; *.{{ connect_domain }}</span>
+            {% if !cloudflared_running %}
+              <span class="badge-warning">tunnel stopped</span>
+            {% endif %}
+          </div>
+          <a
+            href="{{ connect_relay_url }}"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="block truncate font-mono text-sm font-medium text-emerald-400 hover:underline"
+          >
+            {{ connect_relay_url }} &nearr;
+          </a>
+          <p class="text-xs text-zinc-400">
+            This server is hosting the Homebody Connect relay &mdash; publish apps directly to <code class="text-zinc-200">*.{{ connect_domain }}</code> in 1 click or approve remote home servers on <code class="text-zinc-200">/connect</code>.
+          </p>
+        </div>
+      </div>
+
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <a href="{{ connect_relay_url }}" target="_blank" rel="noopener noreferrer" class="btn-mint px-3 py-1.5 text-xs">
+          Open {{ connect_relay_url }} &nearr;
+        </a>
+        <a href="/connect" class="btn-secondary px-3 py-1.5 text-xs">
+          Manage Nodes &rarr;
+        </a>
+      </div>
+    </div>
   {% else if let Some(pending) = connect_pending %}
     <div
       hx-get="/node/connect/poll"
