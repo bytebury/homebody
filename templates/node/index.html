@@ -69,6 +69,20 @@
       {% include "node/_host_telemetry.html" %}
     {% endif %}
 
+    {# Homebody Builds: Serverless Docker Image Builds for Small Boxes #}
+    {% if let Some(b) = builds_status %}
+      <section class="space-y-3">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Serverless Docker Builds</div>
+            <h2 class="mt-0.5 text-base font-semibold text-zinc-100">Offload heavy builds off small servers</h2>
+          </div>
+          <span class="font-mono text-[11px] text-zinc-500">GitHub Actions ($0) &middot; or Remote BuildKit</span>
+        </div>
+        {% include "node/_builds_card.html" %}
+      </section>
+    {% endif %}
+
     {# Live Security & Readiness Checklist #}
     <section class="grid gap-4 md:grid-cols-2">
       {% for check in p.checks %}

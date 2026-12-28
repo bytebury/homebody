@@ -115,6 +115,25 @@
     <rect x="3" y="11" width="2" height="2" fill="#52525b" />
     <rect x="7" y="11" width="2" height="2" fill="#f3f3f6" />
     <rect x="11" y="11" width="2" height="2" fill="#52525b" />
+  {% else if slug == "homebody-builds" %}
+    {# Homebody Builds: animated pixel cloud forge & container anvil with rising sparks #}
+    <g class="builds-spark-2" fill="#38bdf8">
+      <rect x="4" y="1" width="1" height="1" />
+      <rect x="11" y="1" width="1" height="1" />
+      <rect x="7" y="1" width="2" height="1" />
+    </g>
+    <g class="builds-spark-1" fill="#fbbf24">
+      <rect x="5" y="3" width="1" height="1" />
+      <rect x="10" y="3" width="1" height="1" />
+      <rect x="7" y="2" width="2" height="2" />
+    </g>
+    <rect x="5" y="5" width="6" height="1" fill="#f3f3f6" />
+    <rect x="4" y="6" width="8" height="4" fill="#d4d4de" />
+    <rect x="5" y="7" width="6" height="2" fill="#0a0a0d" />
+    <rect class="builds-core" x="6" y="7" width="4" height="2" fill="#f59e0b" />
+    <rect x="2" y="10" width="12" height="2" fill="#a1a1aa" />
+    <rect x="4" y="12" width="8" height="2" fill="#71717a" />
+    <rect x="3" y="14" width="10" height="1" fill="#34d399" />
   {% else if slug == "telemetry" %}
     {# Telemetry pixel oscilloscope waveform #}
     <rect x="1" y="2" width="14" height="12" fill="#18181f" />
@@ -252,6 +271,35 @@
   <rect x="5" y="12" width="6" height="2" fill="#a1a1aa" />
   <rect x="7" y="11" width="2" height="2" fill="#0a0a0d" />
   <rect x="4" y="14" width="8" height="1" fill="#34d399" />
+</svg>
+{% endmacro %}
+
+{% macro builds_logo(class = "h-7 w-7") %}
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 16 16"
+  shape-rendering="crispEdges"
+  class="pixel-art shrink-0 {{ class }}"
+  aria-hidden="true"
+>
+  {# Homebody Builds: animated pixel cloud forge & container anvil with rising amber/cyan sparks #}
+  <g class="builds-spark-2" fill="#38bdf8">
+    <rect x="4" y="1" width="1" height="1" />
+    <rect x="11" y="1" width="1" height="1" />
+    <rect x="7" y="1" width="2" height="1" />
+  </g>
+  <g class="builds-spark-1" fill="#fbbf24">
+    <rect x="5" y="3" width="1" height="1" />
+    <rect x="10" y="3" width="1" height="1" />
+    <rect x="7" y="2" width="2" height="2" />
+  </g>
+  <rect x="5" y="5" width="6" height="1" fill="#f3f3f6" />
+  <rect x="4" y="6" width="8" height="4" fill="#d4d4de" />
+  <rect x="5" y="7" width="6" height="2" fill="#0a0a0d" />
+  <rect class="builds-core" x="6" y="7" width="4" height="2" fill="#f59e0b" />
+  <rect x="2" y="10" width="12" height="2" fill="#a1a1aa" />
+  <rect x="4" y="12" width="8" height="2" fill="#71717a" />
+  <rect x="3" y="14" width="10" height="1" fill="#34d399" />
 </svg>
 {% endmacro %}
 

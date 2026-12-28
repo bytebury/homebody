@@ -745,10 +745,28 @@ impl OrchestratorUseCases {
                     Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
                 let initial_ids: Vec<PrimaryKey> = existing
                     .into_iter()
-                    .filter(|s| s.public_domain.starts_with("https://") && !s.is_telemetry_plugin())
+                    .filter(|s| {
+                        s.public_domain.starts_with("https://") && !s.is_native_builtin_plugin()
+                    })
                     .map(|s| s.id)
                     .collect();
                 Service::encode_telemetry_attached_ids(&initial_ids)
+            }
+        } else if plugin.slug.as_str() == "homebody-builds" {
+            if let Some(target_id) = config_overrides
+                .get("attach_service_id")
+                .and_then(|v| v.trim().parse::<PrimaryKey>().ok())
+            {
+                Service::encode_builds_attached_ids(&[target_id])
+            } else {
+                let existing =
+                    Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+                let initial_ids: Vec<PrimaryKey> = existing
+                    .into_iter()
+                    .filter(|s| !s.git_repo.trim().is_empty() && !s.is_native_builtin_plugin())
+                    .map(|s| s.id)
+                    .collect();
+                Service::encode_builds_attached_ids(&initial_ids)
             }
         } else {
             serde_json::to_string(config_overrides).unwrap_or_else(|_| "{}".into())
@@ -780,8 +798,8 @@ impl OrchestratorUseCases {
 
         Plugin::increment_installs(self.db.as_ref(), plugin.id).await?;
 
-        // Built-in host telemetry plugin runs natively inside Homebody's proxy
-        // (zero Docker container needed) — activate immediately for this environment.
+        // Built-in host plugins run natively inside Homebody (zero Docker
+        // container needed) — activate immediately for this environment.
         if plugin.slug.as_str() == "telemetry" {
             Service::update_runtime_state(
                 self.db.as_ref(),
@@ -793,6 +811,15 @@ impl OrchestratorUseCases {
             .await?;
             crate::infra::app_proxy::sync_environment_telemetry(self.db.as_ref(), target_env.id)
                 .await;
+        } else if plugin.slug.as_str() == "homebody-builds" {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:builds",
+                true,
+            )
+            .await?;
         }
 
         let provision_logs = self
@@ -838,11 +865,32 @@ impl OrchestratorUseCases {
             .await
     }
 
+    pub async fn deploy_service_with_prebuilt_image(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        prebuilt_image: String,
+    ) -> Result<Deployment> {
+        self.deploy_service_inner(user, service_id, false, Some(prebuilt_image))
+            .await
+    }
+
     pub async fn deploy_service_with_options(
         &self,
         user: &User,
         service_id: PrimaryKey,
         reuse_cached_image: bool,
+    ) -> Result<Deployment> {
+        self.deploy_service_inner(user, service_id, reuse_cached_image, None)
+            .await
+    }
+
+    async fn deploy_service_inner(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        reuse_cached_image: bool,
+        prebuilt_image_override: Option<String>,
     ) -> Result<Deployment> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
@@ -856,11 +904,7 @@ impl OrchestratorUseCases {
         let env = Environment::find_by_id(self.db.as_ref(), service.environment_id).await?;
 
         // Built-in telemetry plugin activates natively inside Homebody's proxy.
-        if service.runtime_id == "builtin:telemetry"
-            || (service.source_kind == ServiceSourceKind::Plugin
-                && service.image.trim().is_empty()
-                && service.slug.as_str().contains("telemetry"))
-        {
+        if service.is_telemetry_plugin() {
             Service::update_runtime_state(
                 self.db.as_ref(),
                 service.id,
@@ -879,6 +923,39 @@ impl OrchestratorUseCases {
                 "Telemetry proxy active",
                 "[homebody:telemetry] built-in HTTP request telemetry proxy attached to published services in this environment\n",
                 "builtin:telemetry",
+            )
+            .await;
+        }
+
+        // Built-in Homebody Builds plugin runs natively inside Homebody.
+        if service.is_builds_plugin() {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:builds",
+                true,
+            )
+            .await?;
+            let platform = crate::infra::builds::detect_target_platform().await;
+            let cfg = crate::infra::builds::load_config(self.db.as_ref())
+                .await
+                .unwrap_or_default();
+            let log_line = format!(
+                "[homebody:builds] serverless Docker builder active (backend={}, target_platform={}, attached_services={})\n",
+                cfg.backend.as_str(),
+                platform,
+                service.builds_attached_ids().len()
+            );
+            return Deployment::create(
+                self.db.as_ref(),
+                service.id,
+                Some(user.id),
+                ProviderKind::SelfHosted,
+                DeploymentStatus::Succeeded,
+                "Homebody Builds active",
+                &log_line,
+                "builtin:builds",
             )
             .await;
         }
@@ -935,7 +1012,9 @@ impl OrchestratorUseCases {
         )
         .await?;
 
-        let initial_summary = if reuse_cached_image {
+        let initial_summary = if prebuilt_image_override.is_some() {
+            "Pulling prebuilt image from Homebody Builds..."
+        } else if reuse_cached_image {
             "Restarting with updated env vars..."
         } else {
             "Building & deploying..."
@@ -954,7 +1033,7 @@ impl OrchestratorUseCases {
         .await?;
 
         let expose_loopback = service.source_kind != ServiceSourceKind::Plugin;
-        let spec = DeploySpec {
+        let mut spec = DeploySpec {
             project_slug: project.slug.to_string(),
             environment_slug: env.slug.to_string(),
             service_slug: service.slug.to_string(),
@@ -1035,10 +1114,75 @@ impl OrchestratorUseCases {
                 }
             }
 
-            let driver_res = drivers
-                .driver_for(provider.kind)
-                .deploy_with_logs(&provider, &spec, Some(log_tx.clone()))
-                .await;
+            // Optional Homebody Builds serverless / remote build offloading:
+            // builds the Docker image off-box (GitHub Actions or Remote BuildKit)
+            // and swaps `spec.image` so `DockerDriver` only pulls the tiny runtime
+            // image and performs a zero-downtime blue/green rollout.
+            let mut offloaded_build_error: Option<String> = None;
+            if let Some(prebuilt_image) = prebuilt_image_override {
+                let msg = format!(
+                    "[homebody:builds] deploying prebuilt image '{prebuilt_image}' (zero-downtime pull & swap)\n"
+                );
+                let _ = log_tx.send(msg.clone());
+                full_logs.push_str(&msg);
+                spec.image = prebuilt_image;
+            } else if !reuse_cached_image
+                && provider.kind == ProviderKind::SelfHosted
+                && spec.image.trim().is_empty()
+                && !spec.git_repo.trim().is_empty()
+            {
+                let plugin_attached =
+                    Service::is_service_builds_attached(db.as_ref(), env.id, service.id)
+                        .await
+                        .unwrap_or(false);
+                let builds_cfg = crate::infra::builds::load_config(db.as_ref())
+                    .await
+                    .unwrap_or_default();
+                if crate::infra::builds::should_offload_build(
+                    db.as_ref(),
+                    &service,
+                    plugin_attached,
+                    &builds_cfg,
+                )
+                .await
+                {
+                    match crate::infra::builds::run_offloaded_build(
+                        db.as_ref(),
+                        &builds_cfg,
+                        &service,
+                        &spec,
+                        &Some(log_tx.clone()),
+                    )
+                    .await
+                    {
+                        Ok((built_image, build_logs)) => {
+                            full_logs.push_str(&build_logs);
+                            spec.image = built_image;
+                        }
+                        Err(err_summary) => {
+                            full_logs.push_str(&format!("[homebody:builds] {err_summary}\n"));
+                            offloaded_build_error = Some(err_summary);
+                        }
+                    }
+                }
+            }
+
+            let driver_res = if let Some(err_summary) = offloaded_build_error {
+                Ok(crate::infra::providers::DeployOutcome {
+                    succeeded: false,
+                    runtime_ref: String::new(),
+                    summary: err_summary,
+                    logs: String::new(),
+                    access_url: None,
+                    retiring_runtime_id: None,
+                    preserve_existing_on_failure: !service.runtime_id.is_empty(),
+                })
+            } else {
+                drivers
+                    .driver_for(provider.kind)
+                    .deploy_with_logs(&provider, &spec, Some(log_tx.clone()))
+                    .await
+            };
 
             let (
                 succeeded,
@@ -1266,8 +1410,10 @@ impl OrchestratorUseCases {
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         user.ensure_can_write(&project)?;
 
-        let is_telemetry = service.runtime_id == "builtin:telemetry";
-        if !is_telemetry
+        let is_telemetry = service.is_telemetry_plugin();
+        let is_builds = service.is_builds_plugin();
+        let is_native = is_telemetry || is_builds;
+        if !is_native
             && let Some(pid) = service.provider_id.or(project.default_provider_id)
             && let Ok(provider) = ComputeProvider::find_by_id(self.db.as_ref(), pid).await
         {
@@ -1284,6 +1430,8 @@ impl OrchestratorUseCases {
             ServiceStatus::Stopped,
             if is_telemetry {
                 "builtin:telemetry"
+            } else if is_builds {
+                "builtin:builds"
             } else {
                 ""
             },
@@ -1297,7 +1445,7 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
-        } else {
+        } else if !is_builds {
             crate::infra::app_proxy::remove_route(&service.public_domain);
         }
         Ok(())
@@ -1665,10 +1813,9 @@ impl OrchestratorUseCases {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         user.ensure_can_write(&project)?;
-        let was_telemetry = service.runtime_id == "builtin:telemetry"
-            || (service.source_kind == ServiceSourceKind::Plugin
-                && service.slug.as_str().contains("telemetry"));
-        if !was_telemetry {
+        let was_telemetry = service.is_telemetry_plugin();
+        let was_builds = service.is_builds_plugin();
+        if !was_telemetry && !was_builds {
             if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
             {
                 self.teardown_service_runtime(&project, &env, &service)
@@ -1684,15 +1831,31 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
-        } else if let Ok(Some(tel)) =
-            Service::find_telemetry_for_environment(self.db.as_ref(), service.environment_id).await
-        {
-            let mut ids = tel.telemetry_attached_ids();
-            let before = ids.len();
-            ids.retain(|&id| id != service.id);
-            if ids.len() != before {
-                let json = Service::encode_telemetry_attached_ids(&ids);
-                let _ = Service::update_plugin_config_json(self.db.as_ref(), tel.id, &json).await;
+        } else if !was_builds {
+            if let Ok(Some(tel)) =
+                Service::find_telemetry_for_environment(self.db.as_ref(), service.environment_id)
+                    .await
+            {
+                let mut ids = tel.telemetry_attached_ids();
+                let before = ids.len();
+                ids.retain(|&id| id != service.id);
+                if ids.len() != before {
+                    let json = Service::encode_telemetry_attached_ids(&ids);
+                    let _ =
+                        Service::update_plugin_config_json(self.db.as_ref(), tel.id, &json).await;
+                }
+            }
+            if let Ok(Some(builds)) =
+                Service::find_builds_for_environment(self.db.as_ref(), service.environment_id).await
+            {
+                let mut ids = builds.builds_attached_ids();
+                let before = ids.len();
+                ids.retain(|&id| id != service.id);
+                if ids.len() != before {
+                    let json = Service::encode_builds_attached_ids(&ids);
+                    let _ = Service::update_plugin_config_json(self.db.as_ref(), builds.id, &json)
+                        .await;
+                }
             }
         }
         Ok(project.id)
@@ -1766,6 +1929,75 @@ impl OrchestratorUseCases {
         let json = Service::encode_telemetry_attached_ids(&ids);
         Service::update_plugin_config_json(self.db.as_ref(), tel.id, &json).await?;
         crate::infra::app_proxy::sync_environment_telemetry(self.db.as_ref(), environment_id).await;
+        Ok(())
+    }
+
+    /// Attaches or detaches a specific service to/from the environment's
+    /// Homebody Builds plugin so its Docker images build serverlessly off-box.
+    pub async fn set_builds_attachment(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        environment_id: PrimaryKey,
+        target_service_id: PrimaryKey,
+        attach: bool,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
+        if target.project_id != project.id || target.environment_id != environment_id {
+            return Err(AppError::NotFound("Target service not found.".into()));
+        }
+        if target.is_native_builtin_plugin() {
+            return Err(AppError::BadRequest(
+                "Homebody Builds cannot attach to a built-in host plugin.".into(),
+            ));
+        }
+
+        let builds =
+            match Service::find_builds_for_environment(self.db.as_ref(), environment_id).await? {
+                Some(existing) => existing,
+                None => {
+                    if !attach {
+                        return Ok(());
+                    }
+                    let mut overrides = BTreeMap::new();
+                    overrides.insert("attach_service_id".to_string(), target.id.to_string());
+                    return self
+                        .install_plugin(
+                            user,
+                            "homebody-builds",
+                            project.id,
+                            Some(environment_id),
+                            None,
+                            &overrides,
+                        )
+                        .await
+                        .map(|_| ());
+                }
+            };
+
+        let mut ids = builds.builds_attached_ids();
+        if attach {
+            if !ids.contains(&target.id) {
+                ids.push(target.id);
+            }
+            if builds.status != ServiceStatus::Running {
+                Service::update_runtime_state(
+                    self.db.as_ref(),
+                    builds.id,
+                    ServiceStatus::Running,
+                    "builtin:builds",
+                    true,
+                )
+                .await?;
+            }
+        } else {
+            ids.retain(|&id| id != target.id);
+        }
+
+        let json = Service::encode_builds_attached_ids(&ids);
+        Service::update_plugin_config_json(self.db.as_ref(), builds.id, &json).await?;
         Ok(())
     }
 

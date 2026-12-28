@@ -4,6 +4,7 @@ use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
+use crate::infra::builds::{self, BuildsBackend, BuildsStatusView, UpdateBuildsConfig};
 use crate::infra::cloudflare::{self, CloudflareConfig};
 use crate::infra::connect::{self, ClientPollOutcome, ConnectClientConfig, PendingConnect};
 use crate::infra::log_format::{self, FormattedLogLine};
@@ -24,6 +25,9 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/node", get(node_page))
         .route("/node/telemetry", get(node_telemetry_partial))
+        .route("/node/builds/config", post(update_node_builds_config))
+        .route("/node/builds/github-login", post(start_builds_github_login))
+        .route("/node/builds/poll-github", get(poll_builds_github_login))
         .route("/node/inspect/{section}", get(inspect_section_modal))
         .route("/node/connect/start", post(start_node_connect))
         .route("/node/connect/poll", get(poll_node_connect))
@@ -66,6 +70,7 @@ struct NodeIndexTemplate {
     shared: SharedContext,
     posture: Option<NodePosture>,
     host_telemetry: Option<HostTelemetry>,
+    builds_status: Option<BuildsStatusView>,
     cloudflare: Option<CloudflareConfig>,
     connect_client: Option<ConnectClientConfig>,
     connect_pending: Option<PendingConnect>,
@@ -92,6 +97,19 @@ struct HostTelemetryTemplate {
 }
 
 #[derive(Template, WebTemplate)]
+#[template(path = "node/_builds_card.html")]
+struct BuildsCardTemplate {
+    b: BuildsStatusView,
+    is_admin: bool,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_builds_github_login.html")]
+struct BuildsGitHubLoginTemplate {
+    challenge: crate::infra::source_picker::GitHubLoginChallenge,
+}
+
+#[derive(Template, WebTemplate)]
 #[template(path = "node/_connect_card.html")]
 struct ConnectCardTemplate {
     connect_client: Option<ConnectClientConfig>,
@@ -111,42 +129,48 @@ async fn node_page(
     let port = node::configured_port();
     let is_admin = user.as_ref().is_some_and(|u| u.is_admin());
     let connect_domain = connect::relay_domain();
-    let (posture, host_telemetry, cloudflare, connect_client, connect_pending, meta) = match &user {
-        Some(_) => {
-            let (posture, telemetry) =
-                tokio::join!(node::inspect_node(), node::inspect_host_telemetry());
-            (
-                Some(posture),
-                Some(telemetry),
-                cloudflare::load_config(state.db.as_ref())
-                    .await
-                    .ok()
-                    .flatten(),
-                {
-                    let _ = connect::sync_client_link_status(state.db.as_ref()).await;
-                    connect::load_client(state.db.as_ref())
+    let (posture, host_telemetry, builds_status, cloudflare, connect_client, connect_pending, meta) =
+        match &user {
+            Some(_) => {
+                let (posture, telemetry, builds_status) = tokio::join!(
+                    node::inspect_node(),
+                    node::inspect_host_telemetry(),
+                    builds::inspect_status(state.db.as_ref(), None),
+                );
+                (
+                    Some(posture),
+                    Some(telemetry),
+                    Some(builds_status),
+                    cloudflare::load_config(state.db.as_ref())
                         .await
                         .ok()
-                        .flatten()
-                },
-                connect::load_pending(state.db.as_ref())
-                    .await
-                    .ok()
-                    .flatten(),
-                PageMeta::private("Node & Security"),
-            )
-        }
-        None => (
-            None,
-            None,
-            None,
-            None,
-            None,
-            PageMeta::new().title("Home Server Setup & Security").description(
-                "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and $0 pluggable remote access (Homebody Connect, WireGuard QR, Cloudflare Tunnel, or Tailscale).",
+                        .flatten(),
+                    {
+                        let _ = connect::sync_client_link_status(state.db.as_ref()).await;
+                        connect::load_client(state.db.as_ref())
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    connect::load_pending(state.db.as_ref())
+                        .await
+                        .ok()
+                        .flatten(),
+                    PageMeta::private("Node & Security"),
+                )
+            }
+            None => (
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                PageMeta::new().title("Home Server Setup & Security").description(
+                    "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and $0 pluggable remote access (Homebody Connect, WireGuard QR, Cloudflare Tunnel, or Tailscale).",
+                ),
             ),
-        ),
-    };
+        };
     let cloudflared_running = posture.as_ref().is_some_and(|p| p.cloudflared.running);
 
     Ok(NodeIndexTemplate {
@@ -157,6 +181,7 @@ async fn node_page(
             .with_meta(meta),
         posture,
         host_telemetry,
+        builds_status,
         cloudflare,
         connect_client,
         connect_pending,
@@ -179,6 +204,88 @@ async fn node_telemetry_partial(CurrentUser(user): CurrentUser) -> Result<impl I
     }
     let t = node::inspect_host_telemetry().await;
     Ok(HostTelemetryTemplate { t })
+}
+
+#[derive(Deserialize)]
+struct UpdateBuildsConfigForm {
+    #[serde(default)]
+    backend: String,
+    #[serde(default)]
+    auto_offload_small_host: Option<String>,
+    #[serde(default)]
+    remote_builder_endpoint: String,
+    #[serde(default)]
+    remote_registry_prefix: String,
+    #[serde(default)]
+    registry_username: String,
+    #[serde(default)]
+    registry_token: String,
+}
+
+impl Validate for UpdateBuildsConfigForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn update_node_builds_config(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    ValidatedForm(form): ValidatedForm<UpdateBuildsConfigForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to configure Homebody Builds.".into(),
+        ));
+    }
+    let err = match builds::save_config(
+        state.db.as_ref(),
+        UpdateBuildsConfig {
+            backend: BuildsBackend::parse(&form.backend),
+            auto_offload_small_host: form.auto_offload_small_host.is_some(),
+            remote_builder_endpoint: form.remote_builder_endpoint,
+            remote_registry_prefix: form.remote_registry_prefix,
+            registry_username: form.registry_username,
+            registry_token: (!form.registry_token.trim().is_empty()).then_some(form.registry_token),
+        },
+    )
+    .await
+    {
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    let b = builds::inspect_status(state.db.as_ref(), err).await;
+    Ok(BuildsCardTemplate { b, is_admin: true })
+}
+
+async fn start_builds_github_login(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to connect GitHub for Homebody Builds.".into(),
+        ));
+    }
+    let challenge =
+        crate::infra::source_picker::start_github_device_login(state.db.as_ref().clone()).await?;
+    Ok(BuildsGitHubLoginTemplate { challenge })
+}
+
+async fn poll_builds_github_login(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<axum::response::Response> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to check GitHub status.".into(),
+        ));
+    }
+    let b = builds::inspect_status(state.db.as_ref(), None).await;
+    if !b.ready {
+        return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+    }
+    Ok(BuildsCardTemplate { b, is_admin: true }.into_response())
 }
 
 async fn check_node_update(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {

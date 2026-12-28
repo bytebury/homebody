@@ -1,0 +1,154 @@
+{% import "_macros/logos.html" as logos %}
+<div id="homebody_builds_card" class="card border-amber-500/30 p-5">
+  {% if let Some(err) = b.error %}
+    <div class="mb-4 border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200" role="alert">
+      {{ err }}
+    </div>
+  {% endif %}
+
+  <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+    <div class="flex min-w-0 items-start gap-3.5">
+      <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-amber-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#f59e0b]">
+        {% call logos::builds_logo("h-7 w-7") %}{% endcall %}
+      </div>
+      <div class="min-w-0 space-y-1">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="led {% if b.ready %}led-running{% else %}led-building{% endif %}" aria-hidden="true"></span>
+          <h3 class="text-sm font-semibold text-zinc-100">Homebody Builds</h3>
+          <span class="{{ b.status_badge_class }}">{{ b.status_label }}</span>
+          <span class="badge-neutral font-mono">{{ b.target_platform }}</span>
+        </div>
+        <div class="font-mono text-xs text-zinc-300">
+          {{ b.config.backend.label() }}
+          {% if b.config.backend.as_str() == "github_actions" %}
+            {% if let Some(acct) = b.github.account %}
+              &middot; <span class="text-emerald-400">@{{ acct }}</span>
+            {% endif %}
+          {% else if !b.config.remote_builder_endpoint.is_empty() %}
+            &middot; <span class="text-emerald-400">{{ b.config.remote_builder_endpoint }}</span>
+          {% endif %}
+        </div>
+        <p class="text-xs leading-relaxed text-zinc-400">
+          Offload heavy Docker builds to serverless runners so small boxes
+          {% if b.host_ram_mib > 0 %}
+            (this server: <code class="text-zinc-200">{{ b.host_ram_mib }} MiB RAM</code>{% if b.is_small_host %}, auto-offload recommended{% endif %})
+          {% endif %}
+          never run out of memory or disk. Add the <code class="text-zinc-200">Homebody Builds</code> plugin to any project, or let small boxes auto-offload GitHub builds automatically.
+        </p>
+      </div>
+    </div>
+
+    {% if is_admin && b.config.backend.as_str() == "github_actions" && !b.ready %}
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <button
+          type="button"
+          hx-post="/node/builds/github-login"
+          hx-target="#builds-github-login-slot"
+          hx-swap="innerHTML"
+          hx-disabled-elt="this"
+          class="btn-primary px-3 py-1.5 text-xs"
+        >
+          {% if b.github.authenticated %}Grant Workflow Scope{% else %}Sign in to GitHub{% endif %}
+        </button>
+      </div>
+    {% endif %}
+  </div>
+
+  <div id="builds-github-login-slot" class="mt-3 empty:hidden"></div>
+
+  {% if is_admin %}
+    <form
+      hx-post="/node/builds/config"
+      hx-target="#homebody_builds_card"
+      hx-swap="outerHTML"
+      hx-disabled-elt="find button[type='submit']"
+      class="mt-4 space-y-3 border-t border-zinc-800/80 pt-4"
+    >
+      <div class="grid gap-3 md:grid-cols-2">
+        <label class="block space-y-1">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">Build Backend</span>
+          <select name="backend" class="input py-1.5 font-mono text-xs">
+            <option value="github_actions" {% if b.config.backend.as_str() == "github_actions" %}selected{% endif %}>
+              GitHub Actions Serverless ($0 · ghcr.io)
+            </option>
+            <option value="remote_buildkit" {% if b.config.backend.as_str() == "remote_buildkit" %}selected{% endif %}>
+              Remote BuildKit / Docker Host (BYO)
+            </option>
+          </select>
+        </label>
+
+        <label class="flex items-start gap-2.5 border border-zinc-800 bg-[#0d0d11] px-3 py-2 text-xs text-zinc-300">
+          <input
+            type="checkbox"
+            name="auto_offload_small_host"
+            value="1"
+            {% if b.config.auto_offload_small_host %}checked{% endif %}
+            class="mt-0.5 accent-emerald-400"
+          />
+          <span class="leading-snug">
+            <span class="font-medium text-zinc-100">Auto-offload on small hosts (&lt; 2 GB RAM)</span>
+            <span class="mt-0.5 block text-[11px] text-zinc-500">Automatically build GitHub repos off-box even without adding the plugin.</span>
+          </span>
+        </label>
+      </div>
+
+      <details {% if b.config.backend.as_str() == "remote_buildkit" %}open{% endif %}>
+        <summary class="cursor-pointer font-mono text-[11px] text-zinc-400 hover:text-zinc-200">
+          Remote BuildKit / custom builder settings (optional)
+        </summary>
+        <div class="mt-2.5 grid gap-2.5 sm:grid-cols-2">
+          <label class="block space-y-1">
+            <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Remote Docker / BuildKit Host</span>
+            <input
+              type="text"
+              name="remote_builder_endpoint"
+              value="{{ b.config.remote_builder_endpoint }}"
+              placeholder="ssh://user@beefy-pc or tcp://builder:2375"
+              class="input py-1.5 font-mono text-xs"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Target Registry Prefix</span>
+            <input
+              type="text"
+              name="remote_registry_prefix"
+              value="{{ b.config.remote_registry_prefix }}"
+              placeholder="ghcr.io/yourname or registry.local:5000/apps"
+              class="input py-1.5 font-mono text-xs"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Registry Username (optional)</span>
+            <input
+              type="text"
+              name="registry_username"
+              value="{{ b.config.registry_username }}"
+              placeholder="username"
+              class="input py-1.5 font-mono text-xs"
+            />
+          </label>
+          <label class="block space-y-1">
+            <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+              Registry Token {% if b.has_registry_token %}(saved — leave blank to keep){% else %}(optional){% endif %}
+            </span>
+            <input
+              type="password"
+              name="registry_token"
+              value=""
+              autocomplete="off"
+              placeholder="{% if b.has_registry_token %}••••••••••••{% else %}ghp_... or registry password{% endif %}"
+              class="input py-1.5 font-mono text-xs"
+            />
+          </label>
+        </div>
+      </details>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <span class="font-mono text-[10px] text-zinc-500">
+          Builds target <code class="text-zinc-300">{{ b.target_platform }}</code> &middot; pushes to registry &middot; zero-downtime blue/green pull
+        </span>
+        <button type="submit" class="btn-secondary px-3 py-1.5 text-xs">Save Build Settings</button>
+      </div>
+    </form>
+  {% endif %}
+</div>

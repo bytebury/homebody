@@ -27,7 +27,12 @@ use axum::routing::{get, post};
 use serde_json::json;
 
 pub fn webhook_routes() -> Router<SharedState> {
-    Router::new().route("/api/webhooks/github/{id}", post(github_webhook))
+    Router::new()
+        .route("/api/webhooks/github/{id}", post(github_webhook))
+        .route(
+            "/api/webhooks/builds/{service_id}",
+            post(homebody_builds_webhook),
+        )
 }
 
 pub fn routes() -> Router<SharedState> {
@@ -87,6 +92,10 @@ pub fn routes() -> Router<SharedState> {
         .route(
             "/projects/{id}/services/{service_id}/telemetry",
             post(toggle_service_telemetry),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/builds",
+            post(toggle_service_builds),
         )
         .route(
             "/projects/{id}/services/{service_id}/stop",
@@ -619,6 +628,21 @@ async fn show_project(
                     s.telemetry_attached_ids().into_iter().collect(),
                 )
             });
+    let active_builds: Option<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
+        raw_services
+            .iter()
+            .find(|s| {
+                s.is_builds_plugin()
+                    && s.status
+                        == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+            })
+            .map(|s| {
+                (
+                    s.id,
+                    s.slug.to_string(),
+                    s.builds_attached_ids().into_iter().collect(),
+                )
+            });
 
     let services: Vec<CanvasServiceCard> = raw_services
         .into_iter()
@@ -643,6 +667,21 @@ async fn show_project(
                 }
                 if !linked_slugs.iter().any(|s| s == tel_slug) {
                     linked_slugs.push(tel_slug.clone());
+                }
+            }
+            if let Some((builds_id, ref builds_slug, ref attached_ids)) = active_builds
+                && service.id != builds_id
+                && attached_ids.contains(&service.id)
+            {
+                let pair = format!("{builds_slug}:serverless build");
+                if link_labels.is_empty() {
+                    link_labels = pair;
+                } else {
+                    link_labels.push(';');
+                    link_labels.push_str(&pair);
+                }
+                if !linked_slugs.iter().any(|s| s == builds_slug) {
+                    linked_slugs.push(builds_slug.clone());
                 }
             }
             CanvasServiceCard {
@@ -1078,6 +1117,14 @@ struct TelemetryTargetOption {
     is_attached: bool,
 }
 
+struct BuildsTargetOption {
+    service_id: PrimaryKey,
+    name: String,
+    git_repo: String,
+    webhook_url: String,
+    is_attached: bool,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_inspect_service.html")]
 struct InspectServiceModal {
@@ -1086,6 +1133,11 @@ struct InspectServiceModal {
     update_notice: Option<PluginUpdateNotice>,
     auto_upgrade_policies: &'static [AutoUpgradePolicy],
     telemetry_targets: Vec<TelemetryTargetOption>,
+    builds_targets: Vec<BuildsTargetOption>,
+    builds_attached: bool,
+    builds_target_platform: String,
+    builds_backend_label: String,
+    builds_webhook_url: String,
     deployments: Vec<FormattedDeployment>,
     runtime_log_lines: Vec<FormattedLogLine>,
     env_text: String,
@@ -1160,7 +1212,7 @@ async fn load_inspect_modal(
             service.telemetry_attached_ids().into_iter().collect();
         siblings
             .iter()
-            .filter(|s| s.id != service.id && !s.is_telemetry_plugin())
+            .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
             .map(|s| TelemetryTargetOption {
                 service_id: s.id,
                 name: s.name.clone(),
@@ -1171,6 +1223,40 @@ async fn load_inspect_modal(
     } else {
         Vec::new()
     };
+    let builds_cfg = crate::infra::builds::load_config(state.db.as_ref())
+        .await
+        .unwrap_or_default();
+    let builds_target_platform = crate::infra::builds::detect_target_platform().await;
+    let builds_backend_label = builds_cfg.backend.label().to_string();
+    let builds_base_url = connect_client
+        .as_ref()
+        .map(|hc| hc.dashboard_url.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| origin::resolve(None).trim_end_matches('/').to_string());
+    let builds_targets: Vec<BuildsTargetOption> = if service.is_builds_plugin() {
+        let attached_set: std::collections::HashSet<PrimaryKey> =
+            service.builds_attached_ids().into_iter().collect();
+        siblings
+            .iter()
+            .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
+            .map(|s| BuildsTargetOption {
+                service_id: s.id,
+                name: s.name.clone(),
+                git_repo: s.git_repo.clone(),
+                webhook_url: format!("{builds_base_url}/api/webhooks/builds/{}", s.id),
+                is_attached: attached_set.contains(&s.id),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let builds_attached = if !service.is_native_builtin_plugin() {
+        Service::is_service_builds_attached(state.db.as_ref(), service.environment_id, service.id)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let builds_webhook_url = format!("{builds_base_url}/api/webhooks/builds/{}", service.id);
     let env_text = service.env_vars_text();
     Ok(InspectServiceModal {
         project,
@@ -1178,6 +1264,11 @@ async fn load_inspect_modal(
         update_notice,
         auto_upgrade_policies: AutoUpgradePolicy::ALL,
         telemetry_targets,
+        builds_targets,
+        builds_attached,
+        builds_target_platform,
+        builds_backend_label,
+        builds_webhook_url,
         deployments,
         runtime_log_lines,
         env_text,
@@ -1397,6 +1488,191 @@ async fn toggle_service_telemetry(
         ],
         modal,
     ))
+}
+
+async fn toggle_service_builds(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let attach = matches!(
+        form.attached.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    state
+        .orchestrator
+        .set_builds_attachment(
+            &user,
+            project.id,
+            service.environment_id,
+            form.target_service_id,
+            attach,
+        )
+        .await?;
+    let tab = if form.return_tab == "settings" {
+        "settings"
+    } else {
+        "logs"
+    };
+    let modal = load_inspect_modal(&state, &user, project, service.id, tab, None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct BuildsWebhookPayload {
+    image: String,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    branch: String,
+}
+
+/// Signed webhook invoked by serverless build pipelines (e.g. GitHub Actions
+/// `homebody-build.yml`) to push a freshly built Docker image directly into a
+/// service that has the **Homebody Builds** plugin configured.
+async fn homebody_builds_webhook(
+    State(state): State<SharedState>,
+    Path(service_id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if connect::is_relay_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Homebody Builds webhooks are handled by self-hosted nodes." })),
+        );
+    }
+
+    let db = state.db.as_ref();
+    let service = match Service::find_by_id(db, service_id).await {
+        Ok(s) => s,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Service not found." })),
+            );
+        }
+    };
+    let project = match Project::find_by_id(db, service.project_id).await {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Project not found." })),
+            );
+        }
+    };
+
+    let secret = project.decrypted_webhook_secret();
+    let sig = headers
+        .get("x-homebody-builds-signature")
+        .or_else(|| headers.get("x-hub-signature-256"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if secret.is_empty() || !Project::verify_github_signature(&secret, &body, sig) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid Homebody Builds webhook signature." })),
+        );
+    }
+
+    let builds_attached =
+        Service::is_service_builds_attached(db, service.environment_id, service.id)
+            .await
+            .unwrap_or(false);
+    if !builds_attached {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Homebody Builds plugin is not attached to this service.",
+                "service_id": service.id,
+            })),
+        );
+    }
+
+    let payload: BuildsWebhookPayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({ "error": "Invalid JSON payload; expected {\"image\": \"ghcr.io/...:tag\"}." }),
+                ),
+            );
+        }
+    };
+
+    let builds_cfg = crate::infra::builds::load_config(db)
+        .await
+        .unwrap_or_default();
+    let valid_image = match crate::infra::builds::validate_pushed_image_for_service(
+        &service,
+        &builds_cfg,
+        &payload.image,
+    ) {
+        Ok(img) => img,
+        Err(reason) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason })));
+        }
+    };
+
+    if !payload.branch.trim().is_empty()
+        && !service.git_branch.trim().is_empty()
+        && payload.branch.trim() != service.git_branch.trim()
+    {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ignored",
+                "reason": format!("branch '{}' does not match '{}'", payload.branch.trim(), service.git_branch.trim()),
+            })),
+        );
+    }
+
+    let owner = match crate::domain::user::User::find_by_id(db, project.user_id).await {
+        Ok(u) => u,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Project owner not found." })),
+            );
+        }
+    };
+
+    match state
+        .orchestrator
+        .deploy_service_with_prebuilt_image(&owner, service.id, valid_image.clone())
+        .await
+    {
+        Ok(dep) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "deploying",
+                "deployment_id": dep.id,
+                "service_id": service.id,
+                "image": valid_image,
+                "sha": payload.sha,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": err.to_string() })),
+        ),
+    }
 }
 
 async fn stop_service(

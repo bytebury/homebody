@@ -167,9 +167,28 @@ impl Service {
                 && self.slug.as_str().contains("telemetry"))
     }
 
+    pub fn is_builds_plugin(&self) -> bool {
+        self.runtime_id == "builtin:builds"
+            || (self.source_kind == ServiceSourceKind::Plugin
+                && self.image.trim().is_empty()
+                && self.slug.as_str().contains("homebody-builds"))
+    }
+
+    pub fn is_native_builtin_plugin(&self) -> bool {
+        self.is_telemetry_plugin() || self.is_builds_plugin()
+    }
+
     /// Returns the list of sibling service IDs explicitly attached to this
-    /// Telemetry plugin service (stored in `plugin_config_json`).
+    /// Telemetry or Homebody Builds plugin service (stored in `plugin_config_json`).
     pub fn telemetry_attached_ids(&self) -> Vec<PrimaryKey> {
+        self.attached_service_ids()
+    }
+
+    pub fn builds_attached_ids(&self) -> Vec<PrimaryKey> {
+        self.attached_service_ids()
+    }
+
+    fn attached_service_ids(&self) -> Vec<PrimaryKey> {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&self.plugin_config_json) else {
             return Vec::new();
         };
@@ -187,6 +206,14 @@ impl Service {
     }
 
     pub fn encode_telemetry_attached_ids(ids: &[PrimaryKey]) -> String {
+        Self::encode_attached_service_ids(ids)
+    }
+
+    pub fn encode_builds_attached_ids(ids: &[PrimaryKey]) -> String {
+        Self::encode_attached_service_ids(ids)
+    }
+
+    fn encode_attached_service_ids(ids: &[PrimaryKey]) -> String {
         let mut clean: Vec<PrimaryKey> = ids.to_vec();
         clean.sort_unstable();
         clean.dedup();
@@ -223,6 +250,8 @@ impl Service {
             "cloudflare-tunnel"
         } else if slug.contains("telemetry") || self.runtime_id == "builtin:telemetry" {
             "telemetry"
+        } else if slug.contains("homebody-builds") || self.runtime_id == "builtin:builds" {
+            "homebody-builds"
         } else {
             ""
         }
@@ -487,6 +516,94 @@ impl Service {
             return Ok(false);
         };
         Ok(tel.telemetry_attached_ids().contains(&service_id))
+    }
+
+    /// Finds the active (`running`) `homebody-builds` plugin service in `environment_id`.
+    pub async fn find_active_builds_for_environment<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<Option<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+                   s.plugin_version,
+                   s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   s.name, s.slug as "slug: Slug",
+                   s.source_kind as "source_kind: ServiceSourceKind",
+                   s.image, s.git_repo, s.git_branch, s.start_command,
+                   s.internal_port, s.public_domain, s.local_url, s.replicas,
+                   s.status as "status: ServiceStatus",
+                   s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.created_at, s.updated_at
+              FROM services s
+              JOIN plugins p ON p.id = s.plugin_id
+             WHERE s.environment_id = $1
+               AND p.slug = 'homebody-builds'
+               AND s.status = 'running'
+             ORDER BY s.id ASC
+             LIMIT 1
+            "#,
+            environment_id
+        )
+        .fetch_optional(exec)
+        .await?;
+        row.map(ServiceRow::decrypt).transpose()
+    }
+
+    /// Finds any `homebody-builds` plugin service in `environment_id` (running or stopped).
+    pub async fn find_builds_for_environment<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<Option<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+                   s.plugin_version,
+                   s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   s.name, s.slug as "slug: Slug",
+                   s.source_kind as "source_kind: ServiceSourceKind",
+                   s.image, s.git_repo, s.git_branch, s.start_command,
+                   s.internal_port, s.public_domain, s.local_url, s.replicas,
+                   s.status as "status: ServiceStatus",
+                   s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.created_at, s.updated_at
+              FROM services s
+              JOIN plugins p ON p.id = s.plugin_id
+             WHERE s.environment_id = $1
+               AND p.slug = 'homebody-builds'
+             ORDER BY s.id ASC
+             LIMIT 1
+            "#,
+            environment_id
+        )
+        .fetch_optional(exec)
+        .await?;
+        row.map(ServiceRow::decrypt).transpose()
+    }
+
+    /// True if `service_id` is explicitly attached to an active (`running`)
+    /// Homebody Builds plugin in `environment_id`.
+    pub async fn is_service_builds_attached<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+        service_id: PrimaryKey,
+    ) -> Result<bool>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let Some(builds) = Self::find_active_builds_for_environment(exec, environment_id).await?
+        else {
+            return Ok(false);
+        };
+        Ok(builds.builds_attached_ids().contains(&service_id))
     }
 
     pub async fn update_plugin_config_json<'e, E>(

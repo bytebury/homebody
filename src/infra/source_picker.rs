@@ -37,6 +37,101 @@ pub fn cached_github_token() -> Option<String> {
         .clone()
 }
 
+/// Resolves the best available GitHub OAuth token from the in-memory cache,
+/// Postgres `github_auth`, or host `gh` CLI (hydrating the cache if found).
+pub async fn resolve_github_token(db: &PgPool) -> Option<String> {
+    if let Some(tok) = cached_github_token() {
+        return Some(tok);
+    }
+    if let Some((_, tok)) = load_github_auth(db).await {
+        *GITHUB_TOKEN_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
+        return Some(tok);
+    }
+    if let Some(tok) = read_gh_cli_token().await {
+        *GITHUB_TOKEN_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
+        return Some(tok);
+    }
+    None
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GitHubAuthScopes {
+    pub authenticated: bool,
+    pub account: Option<String>,
+    pub has_workflow_scope: bool,
+    pub has_packages_scope: bool,
+    pub scopes: Vec<String>,
+}
+
+/// Queries GitHub's `/user` endpoint once to verify the active account and
+/// inspect `X-OAuth-Scopes` (e.g., whether `workflow` and `read:packages` are granted).
+pub async fn inspect_github_scopes(db: &PgPool) -> GitHubAuthScopes {
+    let mut info = GitHubAuthScopes::default();
+    let Some(token) = resolve_github_token(db).await else {
+        return info;
+    };
+    info.authenticated = true;
+    if let Some((acct, _)) = load_github_auth(db).await
+        && !acct.trim().is_empty()
+    {
+        info.account = Some(acct);
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent("homebody/0.1")
+        .build()
+    else {
+        return info;
+    };
+
+    if let Ok(resp) = client
+        .get("https://api.github.com/user")
+        .bearer_auth(&token)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            info.authenticated = false;
+            return info;
+        }
+        if let Some(raw_scopes) = resp
+            .headers()
+            .get("x-oauth-scopes")
+            .and_then(|v| v.to_str().ok())
+        {
+            let scopes: Vec<String> = raw_scopes
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            info.has_workflow_scope = scopes.iter().any(|s| s == "workflow");
+            info.has_packages_scope = scopes
+                .iter()
+                .any(|s| s == "read:packages" || s == "write:packages");
+            info.scopes = scopes;
+        } else {
+            // Fine-grained PATs omit X-OAuth-Scopes; optimistically allow attempt.
+            info.has_workflow_scope = true;
+            info.has_packages_scope = true;
+        }
+        if info.account.is_none()
+            && let Ok(v) = resp.json::<serde_json::Value>().await
+            && let Some(login) = v.get("login").and_then(|s| s.as_str())
+            && !login.is_empty()
+        {
+            info.account = Some(login.to_string());
+        }
+    }
+
+    info
+}
+
 async fn load_github_auth(db: &PgPool) -> Option<(String, String)> {
     let row = sqlx::query!("SELECT account, token_encrypted FROM github_auth WHERE id = 1")
         .fetch_optional(db)
@@ -595,7 +690,7 @@ pub async fn start_github_device_login(db: PgPool) -> Result<GitHubLoginChalleng
             "https",
             "--web",
             "--scopes",
-            "repo,read:org,read:packages",
+            "repo,read:org,read:packages,workflow",
         ])
         .env("BROWSER", "true")
         .stdin(Stdio::piped())
