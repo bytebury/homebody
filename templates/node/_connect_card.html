@@ -16,7 +16,7 @@
           <div class="flex flex-wrap items-center gap-2">
             <span class="led {% if cloudflared_running %}led-running{% else %}led-building{% endif %}" aria-hidden="true"></span>
             <h3 class="text-sm font-semibold text-zinc-100">Homebody Connect</h3>
-            <span class="badge-success">connected &middot; *.{{ hc.domain }}</span>
+            <span class="badge-success">connected</span>
             {% if !cloudflared_running %}
               <span class="badge-warning">tunnel stopped</span>
             {% endif %}
