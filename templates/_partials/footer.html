@@ -13,12 +13,14 @@
 
     <nav class="footer-col" aria-labelledby="footer_product">
       <h2 class="footer-heading" id="footer_product">Orchestrator</h2>
-      {% if shared.user.is_some() %}
+      {% if shared.can_manage_local_host() %}
         <a href="/projects" class="footer-link">Projects</a>
+        <a href="/providers" class="footer-link">Providers</a>
+        <a href="/node" class="footer-link">Node &amp; Security</a>
+      {% else %}
+        <a href="/connect" class="footer-link">Self-Host &amp; Servers</a>
       {% endif %}
       <a href="/plugins" class="footer-link">Plugins</a>
-      <a href="/providers" class="footer-link">Providers</a>
-      <a href="/node" class="footer-link">Node &amp; Security</a>
       <a href="/releases" class="footer-link">Releases</a>
     </nav>
 

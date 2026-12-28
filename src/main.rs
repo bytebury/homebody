@@ -270,7 +270,7 @@ async fn run_server() {
         ));
 
     let pool_for_shutdown = state.db.clone();
-    let app = api::routes()
+    let app = api::routes(state.clone())
         .merge(serve_static)
         .fallback(not_found_handler)
         .layer(axum::middleware::from_fn(csrf::protect))

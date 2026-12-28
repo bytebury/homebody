@@ -24,14 +24,16 @@
     </p>
 
     <div class="mt-7 flex flex-wrap items-center justify-center gap-3">
-      {% match shared.user %}
-        {% when Some with (_user) %}
-          <a href="/projects" class="btn-primary px-5 py-2">Open projects</a>
-          <a href="/plugins" class="btn-secondary px-4 py-2">Browse plugins</a>
-        {% when None %}
-          <a href="/sign-up" class="btn-primary px-5 py-2">Start a project</a>
-          <a href="/plugins" class="btn-secondary px-4 py-2">Browse plugins</a>
-      {% endmatch %}
+      {% if shared.can_manage_local_host() %}
+        <a href="/projects" class="btn-primary px-5 py-2">Open projects</a>
+        <a href="/plugins" class="btn-secondary px-4 py-2">Browse plugins</a>
+      {% else if shared.user.is_some() %}
+        <a href="/connect" class="btn-primary px-5 py-2">Set up in-house</a>
+        <a href="/plugins" class="btn-secondary px-4 py-2">Browse plugins</a>
+      {% else %}
+        <a href="/connect" class="btn-primary px-5 py-2">Self-host for free</a>
+        <a href="/plugins" class="btn-secondary px-4 py-2">Browse plugins</a>
+      {% endif %}
     </div>
 
     <div class="terminal-box mt-6 inline-flex max-w-full items-center gap-2.5 px-3.5 py-2 text-xs text-zinc-300">
@@ -185,7 +187,11 @@
       </p>
       <div class="flex items-center gap-3 pt-1">
         <a href="/plugins" class="btn-secondary">Explore Plugin Hub</a>
-        <a href="/providers" class="btn-ghost">Providers &rarr;</a>
+        {% if shared.can_manage_local_host() %}
+          <a href="/providers" class="btn-ghost">Providers &rarr;</a>
+        {% else %}
+          <a href="/connect" class="btn-ghost">Self-host guide &rarr;</a>
+        {% endif %}
       </div>
     </div>
 

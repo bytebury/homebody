@@ -37,7 +37,11 @@
               Send test push
             </button>
           {% endif %}
-          <a href="/node" class="btn-ghost">Remote HTTPS setup &rarr;</a>
+          {% if shared.can_manage_local_host() %}
+            <a href="/node" class="btn-ghost">Remote HTTPS setup &rarr;</a>
+          {% else %}
+            <a href="/connect" class="btn-ghost">My Home Servers &rarr;</a>
+          {% endif %}
         </div>
 
         <div class="terminal-box px-3.5 py-2.5 text-[11px] leading-relaxed text-zinc-400">

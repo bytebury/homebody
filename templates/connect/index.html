@@ -1,27 +1,32 @@
 {% extends "_layouts/base.html" %}
 {% import "_macros/logos.html" as logos %}
+{% import "_macros/mascot.html" as mascot %}
 
 {% block content %}
 <div class="mx-auto max-w-4xl space-y-6">
   <div class="page-header">
     <div>
-      <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Homebody Connect</div>
-      <h1 class="page-title">Connected Home Servers</h1>
+      <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Homebody Connect &middot; Self-Host</div>
+      <h1 class="page-title">{% if nodes.is_empty() %}Run Homebody In-House{% else %}Connected Home Servers{% endif %}</h1>
       <p class="page-subtitle">
-        Zero-config HTTPS tunnels on <code class="text-zinc-200">*.{{ domain }}</code> &mdash; no Cloudflare account or open router ports required.
+        Host projects privately on your own hardware for $0, then link your machine here for instant <code class="text-zinc-200">*.{{ domain }}</code> HTTPS &mdash; zero open router ports.
       </p>
     </div>
-    <a href="/node" class="btn-secondary">Local Node Setup</a>
+    {% if shared.can_manage_local_host() %}
+      <a href="/node" class="btn-secondary">Local Node Setup</a>
+    {% endif %}
   </div>
 
   {% if !relay_enabled %}
     <section class="card space-y-3 p-6">
-      <h2 class="text-sm font-semibold text-zinc-100">Relay Mode Is Off on This Host</h2>
+      <h2 class="text-sm font-semibold text-zinc-100">Running as a Self-Hosted Home Server</h2>
       <p class="text-xs leading-relaxed text-zinc-400">
-        This Homebody instance is running as a home server node. To connect this machine for 1-click <code class="text-emerald-300">*.{{ domain }}</code> HTTPS, open <a href="/node" class="text-emerald-400 underline">/node</a> or run <code class="text-zinc-200">homebody connect</code>.
-      </p>
-      <p class="font-mono text-[11px] text-zinc-500">
-        Hosting the relay yourself? Set <code>HOMEBODY_CONNECT_CF_API_TOKEN</code> (with Tunnel Edit + DNS Edit + Zone Read for <code>{{ domain }}</code>).
+        This Homebody instance is running locally as a home server node.
+        {% if shared.can_manage_local_host() %}
+          To connect this machine for 1-click <code class="text-emerald-300">*.{{ domain }}</code> HTTPS, open <a href="/node" class="text-emerald-400 underline">/node</a> or run <code class="text-zinc-200">homebody connect</code>.
+        {% else %}
+          Ask your local node administrator to connect this server from <code class="text-zinc-200">/node</code>.
+        {% endif %}
       </p>
     </section>
   {% else %}
@@ -46,17 +51,17 @@
 
         <section class="space-y-3">
           <div class="flex items-center justify-between gap-2">
-            <h2 class="text-sm font-semibold text-zinc-100">Your Nodes ({{ nodes.len() }}/{{ max_nodes }})</h2>
+            <h2 class="text-sm font-semibold text-zinc-100">Your Home Servers ({{ nodes.len() }}/{{ max_nodes }})</h2>
             <span class="font-mono text-[11px] text-zinc-500">automatic HTTPS via *.{{ domain }}</span>
           </div>
 
           {% if nodes.is_empty() %}
-            <div class="card flex flex-col items-center gap-3 p-8 text-center">
+            <div class="card flex flex-col items-center gap-3 p-7 text-center">
               {% call logos::connect_logo("h-10 w-10") %}{% endcall %}
               <div class="space-y-1">
                 <h3 class="text-sm font-semibold text-zinc-100">No home servers connected yet</h3>
                 <p class="max-w-md text-xs text-zinc-400">
-                  On your home server, click <strong>Connect Home Server</strong> on <code class="text-zinc-200">/node</code> or run <code class="text-emerald-300">homebody connect</code>.
+                  Start Homebody on your own machine below, then click <strong>Connect Home Server</strong> (or run <code class="text-emerald-300">homebody connect</code>) to pair it here.
                 </p>
               </div>
             </div>
@@ -110,17 +115,84 @@
           {% endif %}
         </section>
       {% when None %}
-        <section class="card flex flex-col items-center gap-4 p-8 text-center">
+        <section class="card flex flex-col items-center gap-4 p-7 text-center">
           {% call logos::connect_logo("h-10 w-10") %}{% endcall %}
           <div class="space-y-1">
-            <h2 class="text-base font-semibold text-zinc-100">Sign in to manage your Homebody nodes</h2>
+            <h2 class="text-base font-semibold text-zinc-100">Sign in to pair your home servers</h2>
             <p class="max-w-md text-xs text-zinc-400">
-              Approve your home servers in one click to get instant HTTPS on <code class="text-zinc-200">*.{{ domain }}</code> for your dashboard and deployed apps.
+              Approve your in-house servers in one click for instant HTTPS on <code class="text-zinc-200">*.{{ domain }}</code>, mobile PWA push alerts, and 1-click app domains.
             </p>
           </div>
           <a href="/sign-in" class="btn-primary">Sign in</a>
         </section>
     {% endmatch %}
+
+    {# Guided 3-step In-House Setup #}
+    <section class="card">
+      <div class="card-header">
+        <div class="flex items-center gap-2.5">
+          {% call mascot::server_buddy("h-5 w-5") %}{% endcall %}
+          <h2 class="card-title">Set Up Your Own Homebody Server In-House</h2>
+        </div>
+        <span class="badge-success">$0 &middot; self-hosted</span>
+      </div>
+      <div class="card-body space-y-5">
+        <p class="text-xs leading-relaxed text-zinc-400">
+          Projects, databases, and node security run directly on your own machine (Mac, Linux PC, mini PC, or Raspberry Pi). Your server binds strictly to <code class="text-zinc-200">127.0.0.1</code> by default and never exposes home router ports.
+        </p>
+
+        <div class="grid gap-4 md:grid-cols-3">
+          <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
+            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">01 &middot; Start locally</div>
+            <h3 class="text-sm font-medium text-zinc-100">Run Homebody on your box</h3>
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Launch Homebody alongside Docker Engine and Postgres on your own machine. Sign in as your local admin to unlock Projects, Providers, and Node Security.
+            </p>
+            <div class="terminal-box px-2.5 py-2 text-[11px] text-zinc-200">
+              <code>homebody serve</code>
+            </div>
+          </div>
+
+          <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
+            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">02 &middot; Pair with cloud</div>
+            <h3 class="text-sm font-medium text-zinc-100">Connect in one click</h3>
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Open <code class="text-zinc-200">/node</code> on your local server and click <strong>Connect Home Server</strong>, or run the CLI command below to get a pairing code.
+            </p>
+            <div class="terminal-box px-2.5 py-2 text-[11px] text-emerald-300">
+              <code>homebody connect</code>
+            </div>
+          </div>
+
+          <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
+            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">03 &middot; Ship apps</div>
+            <h3 class="text-sm font-medium text-zinc-100">Access from anywhere</h3>
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Approve the code here and your home server immediately gets <code class="text-zinc-200">https://your-node.{{ domain }}</code> plus 1-click domains for every app you deploy.
+            </p>
+            <div class="terminal-box px-2.5 py-2 text-[11px] text-zinc-300">
+              <code>https://home.{{ domain }}</code>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    {# Hosted Cloud Compute Roadmap Teaser #}
+    <section class="card border-zinc-800/90 bg-[#0e0e14] p-5">
+      <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-sm font-semibold text-zinc-100">Managed Homebody Cloud</h2>
+            <span class="badge-neutral">coming soon</span>
+          </div>
+          <p class="max-w-2xl text-xs leading-relaxed text-zinc-400">
+            Don't want to run your own hardware? Hosted compute powered directly by Homebody &mdash; including a free starter tier and Pro plans &mdash; is on the roadmap.
+          </p>
+        </div>
+        <a href="/plugins" class="btn-secondary shrink-0 text-xs">Explore Plugin Hub &rarr;</a>
+      </div>
+    </section>
   {% endif %}
 </div>
 {% endblock %}

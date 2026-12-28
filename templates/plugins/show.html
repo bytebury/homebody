@@ -128,40 +128,39 @@
           <h2 class="card-title">Install Into Project</h2>
         </div>
         <div class="card-body space-y-4">
-          {% match shared.user %}
-            {% when Some with (_user) %}
-              {% if projects.is_empty() %}
-                <p class="text-xs leading-relaxed text-zinc-400">
-                  Create a project first, then drop <strong class="text-zinc-200">{{ plugin.name }}</strong> onto its canvas in one click.
-                </p>
-                <a href="/projects" class="btn-primary w-full">Go to Projects</a>
-              {% else if !plugin.enabled %}
-                <p class="text-xs text-rose-400">This plugin is currently disabled.</p>
-              {% else %}
-                <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="space-y-4">
-                  <label class="block">
-                    <span class="label">Target Project</span>
-                    <select name="project_id" class="input mt-1.5" required>
-                      {% for proj in projects %}
-                        <option value="{{ proj.id }}">{{ proj.name }} ({{ proj.slug }})</option>
-                      {% endfor %}
-                    </select>
-                  </label>
-
-                  <label class="block">
-                    <span class="label">Service Name (optional)</span>
-                    <input name="service_name" type="text" placeholder="{{ plugin.name }}" class="input mt-1.5" />
-                  </label>
-
-                  <button type="submit" class="btn-primary w-full">Install Plugin</button>
-                </form>
-              {% endif %}
-            {% when None %}
+          {% if shared.can_manage_local_host() %}
+            {% if projects.is_empty() %}
               <p class="text-xs leading-relaxed text-zinc-400">
-                Sign in to install <strong class="text-zinc-200">{{ plugin.name }}</strong> onto your self-hosted, AWS, or GCP project canvas.
+                Create a project first, then drop <strong class="text-zinc-200">{{ plugin.name }}</strong> onto its canvas in one click.
               </p>
-              <a href="/sign-in" class="btn-primary w-full">Sign in to Install</a>
-          {% endmatch %}
+              <a href="/projects" class="btn-primary w-full">Go to Projects</a>
+            {% else if !plugin.enabled %}
+              <p class="text-xs text-rose-400">This plugin is currently disabled.</p>
+            {% else %}
+              <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="space-y-4">
+                <label class="block">
+                  <span class="label">Target Project</span>
+                  <select name="project_id" class="input mt-1.5" required>
+                    {% for proj in projects %}
+                      <option value="{{ proj.id }}">{{ proj.name }} ({{ proj.slug }})</option>
+                    {% endfor %}
+                  </select>
+                </label>
+
+                <label class="block">
+                  <span class="label">Service Name (optional)</span>
+                  <input name="service_name" type="text" placeholder="{{ plugin.name }}" class="input mt-1.5" />
+                </label>
+
+                <button type="submit" class="btn-primary w-full">Install Plugin</button>
+              </form>
+            {% endif %}
+          {% else %}
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Install <strong class="text-zinc-200">{{ plugin.name }}</strong> in one click from your own self-hosted Homebody server.
+            </p>
+            <a href="/connect" class="btn-primary w-full">Set Up Homebody In-House &rarr;</a>
+          {% endif %}
         </div>
       </div>
 

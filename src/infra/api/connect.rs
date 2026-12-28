@@ -248,12 +248,22 @@ async fn connect_dashboard(
         None => (Vec::new(), 3),
     };
 
+    let meta = if user.is_some() {
+        PageMeta::private("My Home Servers")
+    } else {
+        PageMeta::new()
+            .title("Self-Host Homebody In-House")
+            .description(
+                "Run Homebody privately on your own hardware for $0 and pair it here for instant *.homebody.nexus HTTPS.",
+            )
+    };
+
     Ok(ConnectDashboardTemplate {
         shared: SharedContext::new(&state)
             .await
             .with_user(user)
             .with_canonical_path("/connect")
-            .with_meta(PageMeta::private("Homebody Connect")),
+            .with_meta(meta),
         relay_enabled,
         domain,
         nodes,

@@ -111,15 +111,49 @@ async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoRespon
 
 async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse {
     let web_app = &state.web_app;
+    let is_cloud = crate::infra::connect::is_relay_enabled();
+    let start_url = if is_cloud { "/connect" } else { "/projects" };
     let icon_svg = state.assets.url("/assets/images/app-icon.svg");
     let icon_192 = state.assets.url("/assets/images/app-icon-192.png");
     let icon_512 = state.assets.url("/assets/images/app-icon-512.png");
     let icon_maskable_512 = state.assets.url("/assets/images/app-icon-maskable-512.png");
+    let shortcuts = if is_cloud {
+        serde_json::json!([
+            {
+                "name": "My Home Servers",
+                "short_name": "Servers",
+                "url": "/connect"
+            },
+            {
+                "name": "Plugin Hub",
+                "short_name": "Plugins",
+                "url": "/plugins"
+            }
+        ])
+    } else {
+        serde_json::json!([
+            {
+                "name": "Projects",
+                "short_name": "Projects",
+                "url": "/projects"
+            },
+            {
+                "name": "Node Security",
+                "short_name": "Node",
+                "url": "/node"
+            },
+            {
+                "name": "Plugin Hub",
+                "short_name": "Plugins",
+                "url": "/plugins"
+            }
+        ])
+    };
     let manifest = serde_json::json!({
         "name": web_app.name,
         "short_name": web_app.short_name,
         "description": "Zero-exposure self-hosted cloud orchestrator for Docker, AWS, GCP, and community plugins.",
-        "start_url": "/projects",
+        "start_url": start_url,
         "scope": "/",
         "display": web_app.display,
         "orientation": "portrait-primary",
@@ -151,23 +185,7 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
                 "purpose": "any"
             }
         ],
-        "shortcuts": [
-            {
-                "name": "Projects",
-                "short_name": "Projects",
-                "url": "/projects"
-            },
-            {
-                "name": "Node Security",
-                "short_name": "Node",
-                "url": "/node"
-            },
-            {
-                "name": "Plugin Hub",
-                "short_name": "Plugins",
-                "url": "/plugins"
-            }
-        ]
+        "shortcuts": shortcuts
     });
     (
         [
@@ -180,12 +198,17 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
 
 async fn service_worker_js(State(state): State<SharedState>) -> impl IntoResponse {
     let icon_url = state.assets.url("/assets/images/app-icon-192.png");
+    let default_url = if crate::infra::connect::is_relay_enabled() {
+        "/connect"
+    } else {
+        "/projects"
+    };
     let body = format!(
         r#"self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
 self.addEventListener("push", (event) => {{
-  let data = {{ title: "Homebody", body: "New home server update.", url: "/projects", tag: "homebody" }};
+  let data = {{ title: "Homebody", body: "New home server update.", url: "{default_url}", tag: "homebody" }};
   if (event.data) {{
     try {{
       const parsed = event.data.json();
@@ -201,14 +224,14 @@ self.addEventListener("push", (event) => {{
       badge: "{icon_url}",
       tag: data.tag || "homebody",
       renotify: true,
-      data: {{ url: data.url || "/projects" }},
+      data: {{ url: data.url || "{default_url}" }},
     }})
   );
 }});
 
 self.addEventListener("notificationclick", (event) => {{
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || "/projects";
+  const target = (event.notification.data && event.notification.data.url) || "{default_url}";
   event.waitUntil(
     self.clients.matchAll({{ type: "window", includeUncontrolled: true }}).then((clients) => {{
       for (const client of clients) {{

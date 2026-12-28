@@ -3,13 +3,20 @@
   class="fixed inset-x-0 bottom-0 z-40 border-t border-zinc-800 bg-[#0a0a0d]/95 backdrop-blur-md md:hidden"
   aria-label="Mobile navigation"
 >
-  <div class="mx-auto grid max-w-md {% if shared.user.is_some() %}grid-cols-4{% else %}grid-cols-4{% endif %} font-mono text-[11px]">
-    {% if shared.user.is_some() %}
+  <div class="mx-auto grid max-w-md grid-cols-4 font-mono text-[11px]">
+    {% if shared.can_manage_local_host() %}
       <a href="/projects" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
         <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
           <path fill="currentColor" d="M1 1h4v4H1V1zm6 0h4v4H7V1zM1 7h4v4H1V7zm6 0h4v4H7V7z" />
         </svg>
         <span>Projects</span>
+      </a>
+    {% else if shared.user.is_some() %}
+      <a href="/connect" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
+        <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+          <path fill="currentColor" d="M1 2h10v3H1V2zm0 5h10v3H1V7z" />
+        </svg>
+        <span>Servers</span>
       </a>
     {% else %}
       <a href="/" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
@@ -27,26 +34,35 @@
       <span>Plugins</span>
     </a>
 
-    <a href="/node" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
-      <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
-        <path fill="currentColor" d="M5 1h2v1h3v4H9v2H7v2H5V8H3V6H2V2h3V1z" />
-      </svg>
-      <span>Node</span>
-    </a>
+    {% if shared.can_manage_local_host() %}
+      <a href="/node" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
+        <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+          <path fill="currentColor" d="M5 1h2v1h3v4H9v2H7v2H5V8H3V6H2V2h3V1z" />
+        </svg>
+        <span>Node</span>
+      </a>
+    {% else %}
+      <a href="/releases" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
+        <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+          <path fill="currentColor" d="M2 1h8v10H2V1zm2 2v1h4V3H4zm0 2v1h4V5H4zm0 2v1h3V7H4z" />
+        </svg>
+        <span>Releases</span>
+      </a>
+    {% endif %}
 
     {% if shared.user.is_some() %}
       <a href="/settings" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
         <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
           <path fill="currentColor" d="M5 1h2v2h2v2h2v2H9v2H7v2H5V9H3V7H1V5h2V3h2V1zm0 4v2h2V5H5z" />
         </svg>
-        <span>Alerts</span>
+        <span>Settings</span>
       </a>
     {% else %}
-      <a href="/providers" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
+      <a href="/connect" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
         <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
           <path fill="currentColor" d="M1 2h10v3H1V2zm0 5h10v3H1V7z" />
         </svg>
-        <span>Compute</span>
+        <span>Self-Host</span>
       </a>
     {% endif %}
   </div>

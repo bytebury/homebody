@@ -181,8 +181,10 @@ async fn show_plugin(
     let manifest = plugin.parsed_manifest()?;
     let can_manage = user.as_ref().is_some_and(|u| u.can_write(&plugin));
     let projects = match &user {
-        Some(u) => Project::list_for_user(state.db.as_ref(), u.id).await?,
-        None => Vec::new(),
+        Some(u) if crate::infra::api::ensure_local_host_admin(u).is_ok() => {
+            Project::list_for_user(state.db.as_ref(), u.id).await?
+        }
+        _ => Vec::new(),
     };
 
     let title = format!("{} Plugin", plugin.name);
@@ -227,6 +229,7 @@ async fn install_plugin(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<InstallPluginForm>,
 ) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_local_host_admin(&user)?;
     let env_id = form.environment_id.trim().parse::<PrimaryKey>().ok();
     let svc = state
         .orchestrator

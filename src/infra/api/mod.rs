@@ -1,3 +1,4 @@
+use crate::AppError;
 use crate::SharedState;
 use crate::domain::feature_toggle::Feature;
 use crate::domain::user::User;
@@ -6,6 +7,7 @@ use crate::infra::origin;
 use crate::infra::security;
 use crate::infra::seo::{PageMeta, SeoConfig, WebAppConfig};
 use crate::infra::site::SiteSnapshot;
+use crate::prelude::Result;
 use axum::Router;
 use chrono::Datelike;
 use std::sync::Arc;
@@ -107,7 +109,16 @@ pub mod releases;
 pub mod settings;
 pub mod users;
 
-pub fn routes() -> Router<SharedState> {
+pub fn routes(state: SharedState) -> Router<SharedState> {
+    let local_host_routes = Router::new()
+        .merge(projects::routes())
+        .merge(providers::routes())
+        .merge(node::routes())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state,
+            require_local_host_admin,
+        ));
+
     let router = Router::new()
         .merge(core::routes())
         .merge(admin::routes())
@@ -120,17 +131,77 @@ pub fn routes() -> Router<SharedState> {
         .merge(releases::routes())
         .merge(avatars::routes())
         .merge(payments::routes())
-        .merge(projects::routes())
-        .merge(providers::routes())
         .merge(plugins::routes())
-        .merge(node::routes())
-        .merge(connect::routes());
+        .merge(connect::routes())
+        .merge(local_host_routes);
 
     if auth_test::is_enabled() {
         tracing::warn!("Test auth shim is enabled. Never enable this in production.");
         return router.merge(auth_test::routes());
     }
     router
+}
+
+/// Ensures the caller is an admin on a self-hosted Homebody installation
+/// (never on the hosted `homebody.cloud` Connect hub).
+pub(crate) fn ensure_local_host_admin(user: &User) -> Result<()> {
+    if crate::infra::connect::is_relay_enabled() {
+        return Err(AppError::Forbidden(
+            "In-house orchestration is only available on self-hosted Homebody installations."
+                .into(),
+        ));
+    }
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Only local administrators can manage projects, providers, and node settings.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Guards `/projects`, `/providers`, and `/node`:
+/// - On the hosted `homebody.cloud` hub (`connect::is_relay_enabled()`), GET
+///   visits to the top-level pages redirect cleanly to `/connect` (the
+///   in-house setup & connected servers hub), while all sub-routes and
+///   mutations return `403 Forbidden`.
+/// - On self-hosted installations, only signed-in administrators may access
+///   local orchestration and host security controls.
+async fn require_local_host_admin(
+    axum::extract::State(state): axum::extract::State<SharedState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    use axum::response::IntoResponse;
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let headers = req.headers().clone();
+
+    if crate::infra::connect::is_relay_enabled() {
+        if method == Method::GET && matches!(path.as_str(), "/projects" | "/providers" | "/node") {
+            return redirect!("/connect", &headers).into_response();
+        }
+        return AppError::Forbidden(
+            "In-house orchestration is only available on self-hosted Homebody installations."
+                .into(),
+        )
+        .into_response();
+    }
+
+    let (mut parts, body) = req.into_parts();
+    match extract::session_user(&mut parts, &state).await {
+        Ok(Some(user)) if user.is_admin() => {
+            next.run(axum::extract::Request::from_parts(parts, body))
+                .await
+        }
+        Ok(Some(_)) => AppError::Forbidden(
+            "Only local administrators can manage projects, providers, and node settings.".into(),
+        )
+        .into_response(),
+        Ok(None) => AppError::Unauthorized.into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
 pub struct SharedContext {
@@ -181,6 +252,19 @@ impl SharedContext {
 
     pub fn app_name(&self) -> &str {
         &self.state.app_name
+    }
+
+    /// Whether this server is running as the hosted `homebody.cloud` Connect
+    /// hub rather than a user's self-hosted home server.
+    pub fn is_cloud_hub(&self) -> bool {
+        crate::infra::connect::is_relay_enabled()
+    }
+
+    /// Whether the current visitor can manage local host orchestration
+    /// (`/projects`, `/providers`, `/node`): only true on self-hosted
+    /// installations for signed-in administrators.
+    pub fn can_manage_local_host(&self) -> bool {
+        !self.is_cloud_hub() && self.user.as_ref().is_some_and(|u| u.is_admin())
     }
 
     /// Whether this request is a local development session (debug build on
