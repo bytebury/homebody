@@ -8,7 +8,7 @@
   <div class="page-header">
     <div>
       <h1 class="page-title">Compute Providers</h1>
-      <p class="page-subtitle">Run completely in-house on Docker Engine, or attach AWS and GCP targets behind Homebody's unified driver trait.</p>
+      <p class="page-subtitle">Run completely in-house on Docker Engine, or attach DigitalOcean, AWS, and GCP targets behind Homebody's unified driver trait.</p>
     </div>
     {% match shared.user %}
       {% when Some with (_user) %}
@@ -27,7 +27,7 @@
           {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
           <div class="space-y-1">
             <h2 class="text-sm font-semibold text-zinc-100">No compute providers connected</h2>
-            <p class="text-xs text-zinc-400">Add your local Docker Engine in one click, or connect AWS / Google Cloud.</p>
+            <p class="text-xs text-zinc-400">Add your local Docker Engine in one click, or connect DigitalOcean, AWS, or Google Cloud.</p>
           </div>
           <div class="flex flex-wrap items-center justify-center gap-2.5">
             <form hx-post="/providers" hx-swap="none">

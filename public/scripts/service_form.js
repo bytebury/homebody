@@ -265,13 +265,14 @@
     const nameInput = root.querySelector("input[name='name']");
     const defaults = {
       self_hosted: "In-House Docker",
+      digitalocean: "DigitalOcean",
       aws: "AWS Production",
       gcp: "Google Cloud",
     };
     const activeCls =
-      "flex cursor-pointer flex-col items-center gap-2 border border-emerald-400 bg-emerald-500/10 p-3.5 text-center shadow-[2px_2px_0_#34d399] transition-colors";
+      "flex cursor-pointer flex-col items-center gap-2 border border-emerald-400 bg-emerald-500/10 p-3 text-center shadow-[2px_2px_0_#34d399] transition-colors";
     const idleCls =
-      "flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3.5 text-center transition-colors hover:border-zinc-600";
+      "flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3 text-center transition-colors hover:border-zinc-600";
 
     function selectKind(kind) {
       for (const card of cards) {
@@ -297,9 +298,16 @@
     }
 
     for (const card of cards) {
+      const kind = card.getAttribute("data-provider-card") || "self_hosted";
       card.addEventListener("click", function () {
-        selectKind(card.getAttribute("data-provider-card") || "self_hosted");
+        selectKind(kind);
       });
+      const radio = card.querySelector("input[type='radio']");
+      if (radio) {
+        radio.addEventListener("change", function () {
+          if (radio.checked) selectKind(kind);
+        });
+      }
     }
     selectKind("self_hosted");
   }
@@ -312,5 +320,6 @@
   }
 
   document.addEventListener("htmx:afterSwap", wireAll);
+  document.addEventListener("htmx:afterSettle", wireAll);
   wireAll();
 })();

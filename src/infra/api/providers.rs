@@ -81,6 +81,10 @@ struct CreateProviderForm {
     aws_secret_access_key: String,
     #[serde(default)]
     aws_cluster: String,
+    #[serde(default)]
+    do_api_token: String,
+    #[serde(default)]
+    do_project: String,
 }
 
 impl Validate for CreateProviderForm {
@@ -100,6 +104,7 @@ async fn create_provider(
     let name = if form.name.trim().is_empty() {
         match kind {
             ProviderKind::SelfHosted => "In-House Docker".to_string(),
+            ProviderKind::DigitalOcean => "DigitalOcean".to_string(),
             ProviderKind::Aws => "AWS".to_string(),
             ProviderKind::Gcp => "Google Cloud".to_string(),
         }
@@ -109,13 +114,32 @@ async fn create_provider(
     let region = if form.region.trim().is_empty() {
         match kind {
             ProviderKind::SelfHosted => "local".to_string(),
+            ProviderKind::DigitalOcean => "nyc3".to_string(),
             ProviderKind::Aws => "us-east-1".to_string(),
             ProviderKind::Gcp => "us-central1".to_string(),
         }
     } else {
         form.region.trim().to_string()
     };
-    let credentials_json = if kind == ProviderKind::Aws
+    let credentials_json = if kind == ProviderKind::DigitalOcean
+        && form.credentials_json.trim().is_empty()
+        && (!form.do_api_token.trim().is_empty() || !form.do_project.trim().is_empty())
+    {
+        let mut obj = serde_json::Map::new();
+        if !form.do_api_token.trim().is_empty() {
+            obj.insert(
+                "api_token".to_string(),
+                serde_json::Value::String(form.do_api_token.trim().to_string()),
+            );
+        }
+        if !form.do_project.trim().is_empty() {
+            obj.insert(
+                "project".to_string(),
+                serde_json::Value::String(form.do_project.trim().to_string()),
+            );
+        }
+        serde_json::Value::Object(obj).to_string()
+    } else if kind == ProviderKind::Aws
         && form.credentials_json.trim().is_empty()
         && (!form.aws_access_key_id.trim().is_empty()
             || !form.aws_secret_access_key.trim().is_empty())

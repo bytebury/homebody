@@ -5,6 +5,7 @@ use crate::prelude::*;
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     SelfHosted,
+    DigitalOcean,
     Aws,
     Gcp,
 }
@@ -13,6 +14,7 @@ impl ProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SelfHosted => "self_hosted",
+            Self::DigitalOcean => "digitalocean",
             Self::Aws => "aws",
             Self::Gcp => "gcp",
         }
@@ -21,6 +23,7 @@ impl ProviderKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::SelfHosted => "Self-Hosted (Docker)",
+            Self::DigitalOcean => "DigitalOcean (App / Droplets)",
             Self::Aws => "AWS (ECS / EC2)",
             Self::Gcp => "GCP (Cloud Run / GCE)",
         }
@@ -29,6 +32,7 @@ impl ProviderKind {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::SelfHosted => "IN-HOUSE",
+            Self::DigitalOcean => "DO",
             Self::Aws => "AWS",
             Self::Gcp => "GCP",
         }
@@ -37,10 +41,11 @@ impl ProviderKind {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "self_hosted" | "self-hosted" | "docker" | "local" => Ok(Self::SelfHosted),
+            "digitalocean" | "digital_ocean" | "digital-ocean" | "do" => Ok(Self::DigitalOcean),
             "aws" => Ok(Self::Aws),
             "gcp" => Ok(Self::Gcp),
             _ => Err(AppError::BadRequest(
-                "Provider kind must be self_hosted, aws, or gcp.".to_string(),
+                "Provider kind must be self_hosted, digitalocean, aws, or gcp.".to_string(),
             )),
         }
     }

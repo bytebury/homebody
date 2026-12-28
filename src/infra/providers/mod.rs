@@ -1,4 +1,5 @@
 pub mod aws;
+pub mod digitalocean;
 pub mod docker;
 pub mod gcp;
 
@@ -90,6 +91,7 @@ pub trait ComputeDriver: Send + Sync {
 #[derive(Clone)]
 pub struct DriverRegistry {
     docker: Arc<dyn ComputeDriver>,
+    digitalocean: Arc<dyn ComputeDriver>,
     aws: Arc<dyn ComputeDriver>,
     gcp: Arc<dyn ComputeDriver>,
 }
@@ -104,6 +106,7 @@ impl DriverRegistry {
     pub fn new() -> Self {
         Self {
             docker: Arc::new(docker::DockerDriver),
+            digitalocean: Arc::new(digitalocean::DigitalOceanDriver),
             aws: Arc::new(aws::AwsDriver),
             gcp: Arc::new(gcp::GcpDriver),
         }
@@ -112,6 +115,7 @@ impl DriverRegistry {
     pub fn driver_for(&self, kind: ProviderKind) -> Arc<dyn ComputeDriver> {
         match kind {
             ProviderKind::SelfHosted => self.docker.clone(),
+            ProviderKind::DigitalOcean => self.digitalocean.clone(),
             ProviderKind::Aws => self.aws.clone(),
             ProviderKind::Gcp => self.gcp.clone(),
         }

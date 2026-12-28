@@ -9,17 +9,17 @@
   </div>
 
   <form hx-post="/providers" hx-swap="none" class="space-y-4">
-    {# Step 1: 3 Clickable Pixel-Logo Radio Cards #}
+    {# Step 1: 4 Clickable Pixel-Logo Radio Cards #}
     <div class="space-y-2">
       <span class="label">1. Choose Backend</span>
-      <div class="grid grid-cols-3 gap-2.5" role="radiogroup" aria-label="Compute backend">
+      <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4" role="radiogroup" aria-label="Compute backend">
         <label
           data-provider-card="self_hosted"
-          class="flex cursor-pointer flex-col items-center gap-2 border border-emerald-400 bg-emerald-500/10 p-3.5 text-center shadow-[2px_2px_0_#34d399] transition-colors"
+          class="flex cursor-pointer flex-col items-center gap-2 border border-emerald-400 bg-emerald-500/10 p-3 text-center shadow-[2px_2px_0_#34d399] transition-colors"
         >
           <input type="radio" name="kind" value="self_hosted" class="sr-only" checked />
-          <div class="flex h-11 w-11 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
-            {% call logos::provider_logo("self_hosted", "h-7 w-7") %}{% endcall %}
+          <div class="flex h-10 w-10 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+            {% call logos::provider_logo("self_hosted", "h-6 w-6") %}{% endcall %}
           </div>
           <div>
             <div class="font-mono text-xs font-semibold text-zinc-100">In-House</div>
@@ -28,12 +28,26 @@
         </label>
 
         <label
+          data-provider-card="digitalocean"
+          class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3 text-center transition-colors hover:border-zinc-600"
+        >
+          <input type="radio" name="kind" value="digitalocean" class="sr-only" />
+          <div class="flex h-10 w-10 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+            {% call logos::provider_logo("digitalocean", "h-6 w-6") %}{% endcall %}
+          </div>
+          <div>
+            <div class="font-mono text-xs font-semibold text-zinc-100">DigitalOcean</div>
+            <div class="font-mono text-[10px] text-zinc-400">App / Droplets</div>
+          </div>
+        </label>
+
+        <label
           data-provider-card="aws"
-          class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3.5 text-center transition-colors hover:border-zinc-600"
+          class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3 text-center transition-colors hover:border-zinc-600"
         >
           <input type="radio" name="kind" value="aws" class="sr-only" />
-          <div class="flex h-11 w-11 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
-            {% call logos::provider_logo("aws", "h-7 w-7") %}{% endcall %}
+          <div class="flex h-10 w-10 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+            {% call logos::provider_logo("aws", "h-6 w-6") %}{% endcall %}
           </div>
           <div>
             <div class="font-mono text-xs font-semibold text-zinc-100">AWS</div>
@@ -43,11 +57,11 @@
 
         <label
           data-provider-card="gcp"
-          class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3.5 text-center transition-colors hover:border-zinc-600"
+          class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3 text-center transition-colors hover:border-zinc-600"
         >
           <input type="radio" name="kind" value="gcp" class="sr-only" />
-          <div class="flex h-11 w-11 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
-            {% call logos::provider_logo("gcp", "h-7 w-7") %}{% endcall %}
+          <div class="flex h-10 w-10 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+            {% call logos::provider_logo("gcp", "h-6 w-6") %}{% endcall %}
           </div>
           <div>
             <div class="font-mono text-xs font-semibold text-zinc-100">Google Cloud</div>
@@ -81,6 +95,27 @@
           </label>
         </div>
       </details>
+    </div>
+
+    {# DigitalOcean: Personal Access Token + Region + optional Project #}
+    <div data-provider-panel="digitalocean" class="space-y-3" hidden>
+      <label class="block">
+        <span class="label">DigitalOcean Personal Access Token</span>
+        <input name="do_api_token" type="password" autocomplete="off" placeholder="dop_v1_... (AES-256-GCM encrypted)" class="input mt-1 font-mono text-xs" disabled />
+        <span class="mt-1 block font-mono text-[10px] text-zinc-500">
+          Create a token in DigitalOcean &rarr; API &rarr; Personal Access Tokens. Verified live against your account on save.
+        </span>
+      </label>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <label class="block">
+          <span class="label">Region</span>
+          <input name="region" type="text" value="nyc3" placeholder="nyc3" class="input mt-1 font-mono text-xs" data-provider-region="digitalocean" disabled />
+        </label>
+        <label class="block">
+          <span class="label">Project / Tag (optional)</span>
+          <input name="do_project" type="text" placeholder="homebody-prod" class="input mt-1 font-mono text-xs" disabled />
+        </label>
+      </div>
     </div>
 
     {# AWS: Clean key fields instead of raw JSON #}
