@@ -100,6 +100,12 @@ async fn action_modal(
     })
 }
 
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_tailscale_login.html")]
+struct TailscaleLoginModal {
+    login_url: String,
+}
+
 async fn run_node_action(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
@@ -122,7 +128,7 @@ async fn run_node_action(
 
     match node::execute_action(action, pw.as_deref()).await {
         ActionOutcome::Succeeded(_) => {
-            if action == NodeAction::FixDocker
+            if matches!(action, NodeAction::FixDocker | NodeAction::RunFullSetup)
                 && let Ok(providers) =
                     ComputeProvider::list_for_user(state.db.as_ref(), user.id).await
             {
@@ -134,6 +140,14 @@ async fn run_node_action(
                 }
             }
             Ok(refresh!(&headers))
+        }
+        ActionOutcome::OpenLoginUrl { url } => {
+            let modal = TailscaleLoginModal { login_url: url };
+            Ok((
+                [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+                modal,
+            )
+                .into_response())
         }
         ActionOutcome::NeedsPassword => {
             let os_user = node::current_os_user().await;

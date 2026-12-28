@@ -117,7 +117,10 @@ pub struct PostureCheck {
 /// Never accepts arbitrary shell commands from user input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeAction {
+    RunFullSetup,
     FixDocker,
+    InstallTailscale,
+    ConnectTailscale,
     EnableTailscaleServe,
     LockdownFirewall,
     EnableBoot,
@@ -126,7 +129,10 @@ pub enum NodeAction {
 impl NodeAction {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
+            "full-setup" => Some(Self::RunFullSetup),
             "fix-docker" => Some(Self::FixDocker),
+            "install-tailscale" => Some(Self::InstallTailscale),
+            "connect-tailscale" => Some(Self::ConnectTailscale),
             "tailscale-serve" => Some(Self::EnableTailscaleServe),
             "lockdown-firewall" => Some(Self::LockdownFirewall),
             "enable-boot" => Some(Self::EnableBoot),
@@ -136,7 +142,10 @@ impl NodeAction {
 
     pub fn slug(self) -> &'static str {
         match self {
+            Self::RunFullSetup => "full-setup",
             Self::FixDocker => "fix-docker",
+            Self::InstallTailscale => "install-tailscale",
+            Self::ConnectTailscale => "connect-tailscale",
             Self::EnableTailscaleServe => "tailscale-serve",
             Self::LockdownFirewall => "lockdown-firewall",
             Self::EnableBoot => "enable-boot",
@@ -145,7 +154,10 @@ impl NodeAction {
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::RunFullSetup => "Run Full Home Server Setup",
             Self::FixDocker => "Fix Docker Engine Access",
+            Self::InstallTailscale => "Install Tailscale",
+            Self::ConnectTailscale => "Sign In to Tailscale",
             Self::EnableTailscaleServe => "Enable Tailscale Private HTTPS",
             Self::LockdownFirewall => "Lock Down Host Firewall",
             Self::EnableBoot => "Enable Auto-Start on Boot",
@@ -154,8 +166,17 @@ impl NodeAction {
 
     pub fn description(self) -> &'static str {
         match self {
+            Self::RunFullSetup => {
+                "One-click setup: ensures Docker is running & accessible immediately, installs Tailscale, enables auto-start on boot, and locks down the UFW + DOCKER-USER firewall."
+            }
             Self::FixDocker => {
-                "Starts & enables Docker on boot, adds your user to the docker group, and grants immediate /var/run/docker.sock access without needing to log out."
+                "Installs (if needed), starts & enables Docker on boot, adds your user to the docker group, and grants immediate /var/run/docker.sock access without needing to log out."
+            }
+            Self::InstallTailscale => {
+                "Installs Tailscale via the official installer, enables tailscaled on boot, and sets your user as operator for passwordless private HTTPS."
+            }
+            Self::ConnectTailscale => {
+                "Starts Tailscale authentication and opens your private Tailscale login link so this home server joins your tailnet with zero open router ports."
             }
             Self::EnableTailscaleServe => {
                 "Configures Tailscale Serve to expose Homebody privately over HTTPS inside your tailnet with zero open router ports."
@@ -171,14 +192,23 @@ impl NodeAction {
 
     pub fn preview_command(self, port: &str, user: &str) -> String {
         match self {
+            Self::RunFullSetup => format!(
+                "docker + tailscale + systemd auto-boot + UFW/DOCKER-USER lockdown (user={user}, port={port})"
+            ),
             Self::FixDocker => format!(
                 "systemctl enable --now docker && usermod -aG docker {user} && setfacl -m u:{user}:rw /var/run/docker.sock"
             ),
+            Self::InstallTailscale => format!(
+                "curl -fsSL https://tailscale.com/install.sh | sh && systemctl enable --now tailscaled && tailscale set --operator={user}"
+            ),
+            Self::ConnectTailscale => format!("tailscale set --operator={user} && tailscale up"),
             Self::EnableTailscaleServe => {
                 format!("tailscale serve --bg http://127.0.0.1:{port}")
             }
             Self::LockdownFirewall => {
-                format!("sudo PORT={port} bash scripts/lockdown-firewall.sh")
+                format!(
+                    "ufw default deny incoming + tailscale0 allow + DOCKER-USER guard (port={port})"
+                )
             }
             Self::EnableBoot => {
                 "systemctl daemon-reload && systemctl enable docker.service homebody.service"
@@ -186,11 +216,20 @@ impl NodeAction {
             }
         }
     }
+
+    fn timeout(self) -> Duration {
+        match self {
+            Self::RunFullSetup => Duration::from_secs(240),
+            Self::InstallTailscale | Self::FixDocker => Duration::from_secs(180),
+            _ => ACTION_TIMEOUT,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum ActionOutcome {
     Succeeded(String),
+    OpenLoginUrl { url: String },
     NeedsPassword,
     Failed(String),
 }
@@ -328,12 +367,12 @@ pub async fn inspect_node() -> NodePosture {
             title: "Tailscale Private HTTPS (Web & Mobile)",
             status: CheckStatus::Warn,
             summary: "Tailscale installed but not signed in".to_string(),
-            detail: "Authenticate this home server to your tailnet so you can open Homebody securely on mobile without port forwarding.".to_string(),
+            detail: "Click once to generate your private Tailscale sign-in link so you can reach Homebody from mobile with zero port forwarding.".to_string(),
             fix_command: Some(format!(
                 "sudo tailscale up && tailscale serve --bg http://127.0.0.1:{port}"
             )),
-            action_slug: None,
-            action_label: None,
+            action_slug: Some(NodeAction::ConnectTailscale.slug()),
+            action_label: Some("Sign in to Tailscale"),
         }
     } else {
         PostureCheck {
@@ -341,10 +380,10 @@ pub async fn inspect_node() -> NodePosture {
             title: "Tailscale Private HTTPS (Web & Mobile)",
             status: CheckStatus::Warn,
             summary: "Tailscale not detected on this host".to_string(),
-            detail: "Install Tailscale to reach your home server from web & mobile with zero open router ports and automatic HTTPS for PWA push alerts.".to_string(),
+            detail: "Install Tailscale in one click to reach your home server from web & mobile with zero open router ports and automatic HTTPS for PWA push alerts.".to_string(),
             fix_command: Some("curl -fsSL https://tailscale.com/install.sh | sh".to_string()),
-            action_slug: None,
-            action_label: None,
+            action_slug: Some(NodeAction::InstallTailscale.slug()),
+            action_label: Some("Install Tailscale"),
         }
     };
     checks.push(ts_check);
@@ -771,11 +810,64 @@ pub async fn execute_action(action: NodeAction, sudo_password: Option<&str>) -> 
     }
 
     let (program, args): (&str, Vec<String>) = match action {
+        NodeAction::RunFullSetup => {
+            let unit = render_systemd_unit(&port, &configured_bind_host());
+            let fw_script = render_firewall_script(&port);
+            (
+                "bash",
+                vec![
+                    "-c".to_string(),
+                    r#"set -euo pipefail
+# 1. Docker Engine + immediate socket access
+if ! command -v docker >/dev/null 2>&1; then
+  curl -fsSL https://get.docker.com | sh
+fi
+systemctl enable --now docker
+usermod -aG docker "$1" || true
+if [ -S /var/run/docker.sock ]; then
+  if command -v setfacl >/dev/null 2>&1; then
+    setfacl -m "u:$1:rw" /var/run/docker.sock
+  else
+    chgrp docker /var/run/docker.sock
+    chmod g+rw /var/run/docker.sock
+  fi
+fi
+
+# 2. Tailscale private mesh
+if ! command -v tailscale >/dev/null 2>&1; then
+  curl -fsSL https://tailscale.com/install.sh | sh
+fi
+systemctl enable --now tailscaled || true
+tailscale set --operator="$1" || true
+
+# 3. Auto-start on boot (systemd)
+if [ ! -f /etc/systemd/system/homebody.service ]; then
+  printf '%s' "$2" > /etc/systemd/system/homebody.service
+fi
+systemctl daemon-reload
+systemctl enable docker.service homebody.service
+
+# 4. Firewall lockdown (UFW + DOCKER-USER)
+if command -v ufw >/dev/null 2>&1; then
+  bash -c "$3"
+fi
+"#
+                    .to_string(),
+                    "--".to_string(),
+                    user,
+                    unit,
+                    fw_script,
+                ],
+            )
+        }
         NodeAction::FixDocker => (
             "bash",
             vec![
                 "-c".to_string(),
                 r#"set -euo pipefail
+if ! command -v docker >/dev/null 2>&1; then
+  curl -fsSL https://get.docker.com | sh
+fi
 systemctl enable --now docker
 usermod -aG docker "$1"
 if [ -S /var/run/docker.sock ]; then
@@ -786,6 +878,34 @@ if [ -S /var/run/docker.sock ]; then
     chmod g+rw /var/run/docker.sock
   fi
 fi
+"#
+                .to_string(),
+                "--".to_string(),
+                user,
+            ],
+        ),
+        NodeAction::InstallTailscale => (
+            "bash",
+            vec![
+                "-c".to_string(),
+                r#"set -euo pipefail
+curl -fsSL https://tailscale.com/install.sh | sh
+systemctl enable --now tailscaled || true
+tailscale set --operator="$1" || true
+"#
+                .to_string(),
+                "--".to_string(),
+                user,
+            ],
+        ),
+        NodeAction::ConnectTailscale => (
+            "bash",
+            vec![
+                "-c".to_string(),
+                r#"set -euo pipefail
+systemctl enable --now tailscaled || true
+tailscale set --operator="$1" || true
+tailscale up --timeout=5s 2>&1 || true
 "#
                 .to_string(),
                 "--".to_string(),
@@ -825,13 +945,42 @@ systemctl enable docker.service homebody.service
         }
     };
 
-    run_elevated(program, &args, sudo_password).await
+    let outcome = run_elevated(program, &args, sudo_password, action.timeout()).await;
+    if action == NodeAction::ConnectTailscale
+        && let ActionOutcome::Succeeded(ref raw_out) = outcome
+    {
+        if let Some(url) = extract_tailscale_login_url(raw_out) {
+            return ActionOutcome::OpenLoginUrl { url };
+        }
+        if let Some((true, status_json)) = run_cmd("tailscale", &["status", "--json"]).await
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&status_json)
+            && let Some(url) = v
+                .get("AuthURL")
+                .and_then(|u| u.as_str())
+                .filter(|u| u.starts_with("https://"))
+        {
+            return ActionOutcome::OpenLoginUrl {
+                url: url.to_string(),
+            };
+        }
+    }
+    outcome
+}
+
+fn extract_tailscale_login_url(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .find(|tok| tok.starts_with("https://login.tailscale.com/"))
+        .map(|s| {
+            s.trim_end_matches(&['.', ',', ')', '"', '\''][..])
+                .to_string()
+        })
 }
 
 async fn run_elevated(
     program: &str,
     args: &[String],
     sudo_password: Option<&str>,
+    timeout: Duration,
 ) -> ActionOutcome {
     let mut cmd = Command::new("sudo");
     let has_pw = sudo_password.is_some_and(|p| !p.is_empty());
@@ -860,14 +1009,24 @@ async fn run_elevated(
         let _ = stdin.shutdown().await;
     }
 
-    let output = match tokio::time::timeout(ACTION_TIMEOUT, child.wait_with_output()).await {
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => return ActionOutcome::Failed(format!("Host action failed: {err}")),
-        Err(_) => return ActionOutcome::Failed("Host action timed out after 30s.".to_string()),
+        Err(_) => {
+            return ActionOutcome::Failed(format!(
+                "Host action timed out after {}s.",
+                timeout.as_secs()
+            ));
+        }
     };
 
     if output.status.success() {
-        return ActionOutcome::Succeeded("Host configuration updated.".to_string());
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return ActionOutcome::Succeeded(if stdout.is_empty() {
+            "Host configuration updated.".to_string()
+        } else {
+            stdout
+        });
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -934,10 +1093,25 @@ mod tests {
     fn node_action_allowlist_and_username_validation() {
         assert_eq!(NodeAction::parse("fix-docker"), Some(NodeAction::FixDocker));
         assert_eq!(
+            NodeAction::parse("install-tailscale"),
+            Some(NodeAction::InstallTailscale)
+        );
+        assert_eq!(
+            NodeAction::parse("connect-tailscale"),
+            Some(NodeAction::ConnectTailscale)
+        );
+        assert_eq!(
             NodeAction::parse("lockdown-firewall"),
             Some(NodeAction::LockdownFirewall)
         );
         assert_eq!(NodeAction::parse("rm -rf /"), None);
+
+        assert_eq!(
+            extract_tailscale_login_url(
+                "To authenticate, visit:\n\thttps://login.tailscale.com/a/1234abcd\n"
+            ),
+            Some("https://login.tailscale.com/a/1234abcd".to_string())
+        );
 
         assert!(is_safe_username("marcello"));
         assert!(is_safe_username("homebody-svc_1"));

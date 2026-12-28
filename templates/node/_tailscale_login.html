@@ -1,0 +1,30 @@
+{% import "_macros/logos.html" as logos %}
+<div class="space-y-5">
+  <div class="flex items-start justify-between gap-3 border-b border-zinc-800 pb-4">
+    <div class="flex items-center gap-3">
+      <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+        {% call logos::plugin_logo("tailscale", "networking", "h-6 w-6") %}{% endcall %}
+      </div>
+      <div>
+        <h2 class="text-base font-semibold text-zinc-100">Complete Tailscale Sign-In</h2>
+        <p class="mt-0.5 font-mono text-[11px] text-zinc-400">One-click device authorization &middot; zero open ports</p>
+      </div>
+    </div>
+    <button type="button" class="btn-ghost px-2 py-1" data-close-modal aria-label="Close">&times;</button>
+  </div>
+
+  <p class="text-xs leading-relaxed text-zinc-300">
+    Click the button below to approve this home server in your Tailscale account. Once approved, come back here and click <strong>Refresh Status</strong> to enable private HTTPS.
+  </p>
+
+  <div class="terminal-box truncate px-3 py-2 text-[11px] text-emerald-300">
+    {{ login_url }}
+  </div>
+
+  <div class="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+    <a href="/node" class="btn-secondary">I've signed in &mdash; Refresh</a>
+    <a href="{{ login_url }}" target="_blank" rel="noopener noreferrer" class="btn-primary">
+      Open Tailscale Login &rarr;
+    </a>
+  </div>
+</div>

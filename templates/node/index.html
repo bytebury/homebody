@@ -12,10 +12,20 @@
       </p>
     </div>
     {% match shared.user %}
-      {% when Some with (_user) %}
+      {% when Some with (u) %}
         <div class="flex flex-wrap items-center gap-2">
-          <a href="/node/download/homebody.service" class="btn-secondary">Download systemd unit</a>
-          <a href="/node/download/lockdown-firewall.sh" class="btn-primary">Download firewall script</a>
+          {% if u.is_admin() %}
+            <button
+              type="button"
+              hx-post="/node/actions/full-setup"
+              hx-swap="none"
+              hx-disabled-elt="this"
+              class="btn-primary"
+            >
+              One-Click Full Setup
+            </button>
+          {% endif %}
+          <a href="/settings#push-notifications" class="btn-secondary">Mobile Push Alerts</a>
         </div>
       {% when None %}
         <a href="/sign-in" class="btn-primary">Sign in to inspect host</a>
@@ -119,12 +129,25 @@
               {% endif %}
             </div>
           {% endif %}
-          <div class="space-y-1.5">
-            <div class="font-mono text-[11px] text-zinc-300">1. Enable private HTTPS proxy on this server:</div>
-            <div class="terminal-box overflow-x-auto px-3 py-2 text-[11px] text-emerald-300">
-              <code>$ {{ p.tailscale_serve_command() }}</code>
-            </div>
-            <div class="font-mono text-[11px] text-zinc-300">2. Open the <code class="text-zinc-200">https://*.ts.net</code> URL on your phone &rarr; <strong>Add to Home Screen</strong> &rarr; enable Push Alerts in Settings.</div>
+          <div class="space-y-2">
+            {% if is_admin %}
+              <div class="flex flex-wrap items-center gap-2 pt-1">
+                {% if !p.tailscale.installed %}
+                  <button type="button" hx-post="/node/actions/install-tailscale" hx-swap="none" hx-disabled-elt="this" class="btn-primary">
+                    Install Tailscale
+                  </button>
+                {% else if !p.tailscale.running %}
+                  <button type="button" hx-post="/node/actions/connect-tailscale" hx-swap="none" hx-disabled-elt="this" class="btn-primary">
+                    Sign in to Tailscale
+                  </button>
+                {% else if !p.tailscale.serve_active %}
+                  <button type="button" hx-post="/node/actions/tailscale-serve" hx-swap="none" hx-disabled-elt="this" class="btn-primary">
+                    Enable Private HTTPS
+                  </button>
+                {% endif %}
+              </div>
+            {% endif %}
+            <div class="font-mono text-[11px] text-zinc-300">Then open your <code class="text-zinc-200">https://*.ts.net</code> URL on your phone &rarr; <strong>Add to Home Screen</strong> &rarr; enable Push Alerts in Settings.</div>
           </div>
         </div>
       </div>
@@ -134,19 +157,29 @@
           <h2 class="card-title">One-Click Boot &amp; Firewall Setup</h2>
           <span class="badge-neutral">linux / systemd</span>
         </div>
-        <div class="card-body space-y-3 text-xs text-zinc-400">
+        <div class="card-body space-y-4 text-xs text-zinc-400">
           <p class="leading-relaxed">
-            Run the bundled installer once on your home server (mini-PC, Raspberry Pi, or Linux box) to configure Docker, auto-start on boot, UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall lockdown, and Tailscale Serve automatically.
+            Configure Docker, Tailscale, systemd boot recovery, and UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall lockdown with a single click—no terminal required.
           </p>
-          <div class="terminal-box space-y-1.5 overflow-x-auto px-3.5 py-3 text-[11px] text-emerald-300">
-            <div><span class="text-zinc-500"># One-click full setup (boot + firewall + loopback + tailscale)</span></div>
-            <div>$ sudo PORT={{ p.port }} bash scripts/install.sh</div>
-            <div class="pt-1"><span class="text-zinc-500"># Or lock down firewall only</span></div>
-            <div>$ sudo PORT={{ p.port }} bash scripts/lockdown-firewall.sh</div>
-          </div>
-          <div class="flex flex-wrap items-center gap-2 pt-1">
-            <a href="/node/download/homebody.service" class="btn-secondary">homebody.service</a>
-            <a href="/node/download/lockdown-firewall.sh" class="btn-secondary">lockdown-firewall.sh</a>
+          {% if is_admin %}
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" hx-post="/node/actions/full-setup" hx-swap="none" hx-disabled-elt="this" class="btn-primary">
+                Run Full One-Click Setup
+              </button>
+              <button type="button" hx-post="/node/actions/enable-boot" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
+                Enable Auto-Start
+              </button>
+              <button type="button" hx-post="/node/actions/lockdown-firewall" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
+                Lock Down Firewall
+              </button>
+            </div>
+          {% else %}
+            <p class="font-mono text-[11px] text-zinc-500">Sign in as an Admin to run one-click host setup actions.</p>
+          {% endif %}
+          <div class="flex flex-wrap items-center gap-3 border-t border-zinc-800/80 pt-3 font-mono text-[11px] text-zinc-500">
+            <span>Export configs:</span>
+            <a href="/node/download/homebody.service" class="btn-link">homebody.service</a>
+            <a href="/node/download/lockdown-firewall.sh" class="btn-link">lockdown-firewall.sh</a>
           </div>
         </div>
       </div>
