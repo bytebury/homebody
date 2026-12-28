@@ -86,7 +86,7 @@
               class="service-node"
               data-service-id="{{ svc.id }}"
               data-service-slug="{{ svc.slug }}"
-              data-service-link-labels="{{ svc.linked_summary_pairs() }}"
+              data-service-link-labels="{{ card.link_labels }}"
             >
               <div class="space-y-3">
                 <div class="flex items-start justify-between gap-2">
@@ -127,11 +127,10 @@
                     <span class="truncate text-emerald-400">{{ svc.runtime_id }}</span>
                   {% endif %}
                 </div>
-                {% let linked_slugs = svc.linked_service_slugs() %}
-                {% if !linked_slugs.is_empty() %}
+                {% if !card.linked_slugs.is_empty() %}
                   <div class="mt-1.5 flex flex-wrap items-center gap-1 border-t border-zinc-800/80 pt-1.5 text-[10px] text-emerald-400">
                     <span class="text-zinc-500">&rarr;</span>
-                    <span>{{ linked_slugs.join(", ") }}</span>
+                    <span>{{ card.linked_slugs.join(", ") }}</span>
                   </div>
                 {% endif %}
                 {% let card_url = svc.primary_url() %}

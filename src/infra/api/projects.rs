@@ -210,6 +210,8 @@ struct ProjectQuery {
 struct CanvasServiceCard {
     service: Service,
     update_notice: Option<PluginUpdateNotice>,
+    link_labels: String,
+    linked_slugs: Vec<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -249,6 +251,14 @@ async fn show_project(
     let raw_services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
     let any_deploying = raw_services.iter().any(|s| s.status.is_in_progress());
     let plugins = Plugin::list_enabled(state.db.as_ref()).await?;
+    let active_telemetry: Option<(PrimaryKey, String)> = raw_services
+        .iter()
+        .find(|s| {
+            s.runtime_id == "builtin:telemetry"
+                && s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+        })
+        .map(|s| (s.id, s.slug.to_string()));
+
     let services: Vec<CanvasServiceCard> = raw_services
         .into_iter()
         .map(|service| {
@@ -256,9 +266,28 @@ async fn show_project(
                 .plugin_id
                 .and_then(|pid| plugins.iter().find(|p| p.id == pid))
                 .and_then(|plugin| service.update_notice(plugin));
+            let mut link_labels = service.linked_summary_pairs();
+            let mut linked_slugs = service.linked_service_slugs();
+            if let Some((tel_id, ref tel_slug)) = active_telemetry
+                && service.id != tel_id
+                && service.public_domain.starts_with("https://")
+            {
+                let pair = format!("{tel_slug}:HTTP telemetry");
+                if link_labels.is_empty() {
+                    link_labels = pair;
+                } else {
+                    link_labels.push(';');
+                    link_labels.push_str(&pair);
+                }
+                if !linked_slugs.iter().any(|s| s == tel_slug) {
+                    linked_slugs.push(tel_slug.clone());
+                }
+            }
             CanvasServiceCard {
                 service,
                 update_notice,
+                link_labels,
+                linked_slugs,
             }
         })
         .collect();
