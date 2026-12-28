@@ -190,6 +190,13 @@ pub struct InstantConnectResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayRenameResponse {
+    pub node_slug: String,
+    pub domain: String,
+    pub dashboard_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishedConnectRoute {
     pub hostname: String,
     pub url: String,
@@ -1174,6 +1181,81 @@ pub async fn relay_register_anonymous_node(
     })
 }
 
+/// Live-renames a connected node's `*.homebody.nexus` dashboard subdomain
+/// without restarting `cloudflared` (creates new CNAME, pushes remote tunnel
+/// ingress keeping all app routes, deletes old CNAME).
+pub async fn relay_rename_node(
+    db: &PgPool,
+    node: &ConnectNodeRow,
+    desired_subdomain: &str,
+) -> Result<RelayRenameResponse> {
+    let cf = relay_cloudflare().await?;
+    let new_slug = validate_single_level_label(desired_subdomain)?;
+    let new_hostname = format!("{new_slug}.{}", cf.domain);
+
+    if new_hostname.eq_ignore_ascii_case(&node.dashboard_hostname) {
+        return Ok(RelayRenameResponse {
+            node_slug: node.slug.clone(),
+            domain: cf.domain.clone(),
+            dashboard_url: format!("https://{}", node.dashboard_hostname),
+        });
+    }
+
+    if is_hostname_taken(db, &new_hostname, Some(node.id)).await? {
+        return Err(AppError::BadRequest(format!(
+            "`{new_hostname}` is already taken. Try a different subdomain."
+        )));
+    }
+
+    let routes = node.routes();
+    let client = http_client()?;
+    cf_upsert_cname(&client, cf, &new_hostname, &node.tunnel_id).await?;
+    if let Err(err) = cf_push_node_ingress(
+        &client,
+        cf,
+        &node.tunnel_id,
+        &new_hostname,
+        node.local_port,
+        &routes,
+    )
+    .await
+    {
+        let _ = cf_delete_cname(&client, cf, &new_hostname, &node.tunnel_id).await;
+        return Err(err);
+    }
+
+    let _ = cf_delete_cname(&client, cf, &node.dashboard_hostname, &node.tunnel_id).await;
+
+    sqlx::query!(
+        r#"
+        UPDATE connect_nodes
+        SET slug = $1,
+            dashboard_hostname = $2,
+            updated_at = NOW(),
+            last_seen_at = NOW()
+        WHERE id = $3
+        "#,
+        new_slug,
+        new_hostname,
+        node.id,
+    )
+    .execute(db)
+    .await?;
+
+    info!(
+        node_id = node.id,
+        old = %node.dashboard_hostname,
+        new = %new_hostname,
+        "renamed Homebody Connect node subdomain"
+    );
+
+    Ok(RelayRenameResponse {
+        node_slug: new_slug,
+        domain: cf.domain.clone(),
+        dashboard_url: format!("https://{new_hostname}"),
+    })
+}
+
 pub async fn relay_poll_device_challenge(
     db: &PgPool,
     device_code: &str,
@@ -2022,6 +2104,56 @@ pub async fn sync_app_route(
         .map_err(|e| AppError::BadRequest(format!("Homebody Connect sync failed: {e}")))?;
 
     Ok(resp.status().is_success())
+}
+
+pub async fn rename_client_subdomain(
+    db: &PgPool,
+    new_subdomain: &str,
+) -> Result<ConnectClientConfig> {
+    let mut config = load_client(db)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Connect Home Server first.".into()))?;
+    let clean = validate_single_level_label(new_subdomain)?;
+
+    let client = http_client()?;
+    let resp = client
+        .put(format!("{}/api/connect/node/subdomain", config.relay_url))
+        .bearer_auth(&config.node_token)
+        .json(&json!({ "subdomain": clean }))
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Homebody Connect request failed: {e}")))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Could not rename Homebody Connect URL",
+        ));
+    }
+
+    let renamed: RelayRenameResponse = serde_json::from_str(&text)
+        .map_err(|e| AppError::BadRequest(format!("Invalid relay response: {e}")))?;
+
+    sqlx::query!(
+        r#"
+        UPDATE homebody_connect_client
+        SET node_slug = $1,
+            dashboard_url = $2,
+            updated_at = NOW()
+        WHERE id = 1
+        "#,
+        renamed.node_slug,
+        renamed.dashboard_url,
+    )
+    .execute(db)
+    .await?;
+
+    config.node_slug = renamed.node_slug;
+    config.dashboard_url = renamed.dashboard_url;
+    Ok(config)
 }
 
 pub async fn remove_app_route(db: &PgPool, hostname: &str) -> Result<()> {

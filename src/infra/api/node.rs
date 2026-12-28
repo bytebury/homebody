@@ -26,6 +26,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/node/connect/start", post(start_node_connect))
         .route("/node/connect/poll", get(poll_node_connect))
         .route("/node/connect/cancel", post(cancel_node_connect))
+        .route("/node/connect/rename", post(rename_node_connect))
         .route("/node/connect/restart", post(restart_node_connect))
         .route("/node/connect/disconnect", post(disconnect_node_connect))
         .route("/node/cloudflare/connect", post(connect_node_cloudflare))
@@ -228,6 +229,28 @@ async fn cancel_node_connect(
     }
     let _ = connect::cancel_pending(state.db.as_ref()).await;
     Ok(build_connect_card(&state, true, None).await)
+}
+
+#[derive(Deserialize)]
+struct RenameConnectForm {
+    subdomain: String,
+}
+
+async fn rename_node_connect(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    axum::Form(form): axum::Form<RenameConnectForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to rename the Homebody Connect URL.".into(),
+        ));
+    }
+    let err = match connect::rename_client_subdomain(state.db.as_ref(), &form.subdomain).await {
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    Ok(build_connect_card(&state, true, err).await)
 }
 
 async fn restart_node_connect(

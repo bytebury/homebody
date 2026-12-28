@@ -37,6 +37,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/routes", put(api_upsert_route))
         .route("/api/connect/node/routes/sync", post(api_sync_route))
         .route("/api/connect/node/routes", delete(api_remove_route))
+        .route("/api/connect/node/subdomain", put(api_rename_node))
         .route("/api/connect/node", delete(api_disconnect_node))
         .route("/connect", get(connect_dashboard))
         .route("/connect/approve", get(approve_page).post(approve_submit))
@@ -220,6 +221,30 @@ async fn api_remove_route(
     };
     match connect::relay_remove_node_route(state.db.as_ref(), &node, &payload.hostname).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "removed": true }))).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenameNodeRequest {
+    subdomain: String,
+}
+
+async fn api_rename_node(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(payload): Json<RenameNodeRequest>,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_rename_node(state.db.as_ref(), &node, &payload.subdomain).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => json_err(err),
     }
 }
