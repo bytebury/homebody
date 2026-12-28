@@ -46,9 +46,13 @@
             hx-target="#homebody_connect_card"
             hx-swap="outerHTML"
             hx-disabled-elt="this"
-            class="btn-secondary px-3 py-1.5 text-xs"
+            data-tooltip="{% if cloudflared_running %}Restart tunnel{% else %}Start tunnel{% endif %}"
+            aria-label="{% if cloudflared_running %}Restart tunnel{% else %}Start tunnel{% endif %}"
+            class="btn-secondary p-1.5"
           >
-            {% if cloudflared_running %}Restart Tunnel{% else %}Start Tunnel{% endif %}
+            <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+              <path fill="currentColor" d="M4 1h5v1h1v2H8V3H4v1H3v4h1v1h4V8h1v1H8v1H4v-1H2V8H1V4h1V2h2V1zm5 0h2v4H7V4h2V1z" />
+            </svg>
           </button>
           <button
             type="button"
