@@ -39,6 +39,7 @@ pub struct ProxyTarget {
     pub project_id: PrimaryKey,
     pub environment_id: PrimaryKey,
     pub upstream_url: String,
+    pub telemetry_enabled: bool,
 }
 
 static ROUTES: LazyLock<RwLock<HashMap<String, ProxyTarget>>> =
@@ -128,7 +129,8 @@ pub async fn resolve_upstream_for_service(
         SELECT p.slug AS project_slug,
                e.slug AS env_slug,
                s.slug AS service_slug,
-               s.internal_port
+               s.internal_port,
+               s.runtime_id
           FROM services s
           JOIN projects p ON p.id = s.project_id
           JOIN environments e ON e.id = s.environment_id
@@ -147,11 +149,13 @@ pub async fn resolve_upstream_for_service(
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(service_id, network);
+        let runtime_id = (!r.runtime_id.trim().is_empty()).then_some(r.runtime_id.as_str());
         if let Some(target) = crate::infra::providers::docker::resolve_container_proxy_target(
             &r.project_slug,
             &r.env_slug,
             &r.service_slug,
             r.internal_port,
+            runtime_id,
         )
         .await
         {
@@ -168,6 +172,7 @@ pub fn register_route(
     project_id: PrimaryKey,
     environment_id: PrimaryKey,
     upstream_url: &str,
+    telemetry_enabled: bool,
 ) {
     let Some(host) = cloudflare::hostname_from_url(public_domain) else {
         return;
@@ -188,6 +193,7 @@ pub fn register_route(
             project_id,
             environment_id,
             upstream_url: clean_upstream,
+            telemetry_enabled,
         },
     );
 }
@@ -214,9 +220,10 @@ pub fn clear_zone(zone_domain: &str) {
     map.retain(|host, _| !host.ends_with(&suffix));
 }
 
-/// Hydrates the in-memory proxy route table from Postgres on startup for
-/// environments that have the `telemetry` plugin active, and ensures tunnel
-/// ingress rules route through Homebody's proxy.
+/// Hydrates the in-memory proxy route table from Postgres on startup for ALL
+/// published local services so every app gets zero-downtime blue/green atomic
+/// cutovers, stale keep-alive retry, and CDN caching controls, while recording
+/// traffic/latency telemetry only for services attached to the `telemetry` plugin.
 pub async fn init_from_db(db: &PgPool) {
     if let Ok(projects) = sqlx::query!("SELECT id, cdn_caching FROM projects")
         .fetch_all(db)
@@ -230,20 +237,40 @@ pub async fn init_from_db(db: &PgPool) {
         }
     }
 
-    let Ok(rows) = Service::list_published_for_telemetry_proxy(db).await else {
+    let telemetry_attached: std::collections::HashSet<PrimaryKey> =
+        Service::list_published_for_telemetry_proxy(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(service_id, _, _, _, _)| service_id)
+            .collect();
+
+    let Ok(rows) = sqlx::query!(
+        r#"
+        SELECT id, project_id, environment_id, public_domain, local_url
+          FROM services
+         WHERE public_domain LIKE 'https://%'
+           AND local_url LIKE 'http://127.0.0.1:%'
+        "#
+    )
+    .fetch_all(db)
+    .await
+    else {
         return;
     };
+
     let mut domains = Vec::with_capacity(rows.len());
-    for (service_id, project_id, environment_id, public_domain, local_url) in rows {
-        let upstream = resolve_upstream_for_service(db, service_id, &local_url).await;
+    for row in rows {
+        let upstream = resolve_upstream_for_service(db, row.id, &row.local_url).await;
         register_route(
-            &public_domain,
-            service_id,
-            project_id,
-            environment_id,
+            &row.public_domain,
+            row.id,
+            row.project_id,
+            row.environment_id,
             &upstream,
+            telemetry_attached.contains(&row.id),
         );
-        domains.push(public_domain);
+        domains.push(row.public_domain);
     }
 
     if !domains.is_empty() && !crate::infra::connect::is_relay_enabled() {
@@ -257,9 +284,9 @@ pub async fn init_from_db(db: &PgPool) {
     }
 }
 
-/// Reconciles proxy routes and Cloudflare Tunnel ingress targets for every
-/// published service in `environment_id` based on which specific services are
-/// attached to the active `telemetry` plugin.
+/// Reconciles telemetry flags and proxy routes for every published service in
+/// `environment_id` while keeping zero-downtime proxy routing active for all
+/// published local apps.
 pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey) {
     let attached: std::collections::HashSet<PrimaryKey> =
         match Service::find_active_telemetry_for_environment(db, environment_id).await {
@@ -277,20 +304,16 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
         {
             continue;
         }
-        if attached.contains(&svc.id) {
-            let upstream = resolve_upstream_for_service(db, svc.id, &svc.local_url).await;
-            register_route(
-                &svc.public_domain,
-                svc.id,
-                svc.project_id,
-                svc.environment_id,
-                &upstream,
-            );
-            let _ = cloudflare::sync_hostname_target(db, &svc.public_domain, &proxy_target).await;
-        } else {
-            remove_route(&svc.public_domain);
-            let _ = cloudflare::sync_hostname_target(db, &svc.public_domain, &svc.local_url).await;
-        }
+        let upstream = resolve_upstream_for_service(db, svc.id, &svc.local_url).await;
+        register_route(
+            &svc.public_domain,
+            svc.id,
+            svc.project_id,
+            svc.environment_id,
+            &upstream,
+            attached.contains(&svc.id),
+        );
+        let _ = cloudflare::sync_hostname_target(db, &svc.public_domain, &proxy_target).await;
     }
 }
 
@@ -432,14 +455,16 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
             match build_upstream_request(true).send().await {
                 Ok(r) => r,
                 Err(err) => {
-                    let latency_ms = started.elapsed().as_millis() as u64;
-                    project_metrics::record_user_request(
-                        target.project_id,
-                        target.environment_id,
-                        target.service_id,
-                        StatusCode::BAD_GATEWAY.as_u16(),
-                        latency_ms,
-                    );
+                    if target.telemetry_enabled {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        project_metrics::record_user_request(
+                            target.project_id,
+                            target.environment_id,
+                            target.service_id,
+                            StatusCode::BAD_GATEWAY.as_u16(),
+                            latency_ms,
+                        );
+                    }
                     warn!(
                         service_id = target.service_id,
                         host = %host,
@@ -455,14 +480,16 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
             }
         }
         Err(err) => {
-            let latency_ms = started.elapsed().as_millis() as u64;
-            project_metrics::record_user_request(
-                target.project_id,
-                target.environment_id,
-                target.service_id,
-                StatusCode::BAD_GATEWAY.as_u16(),
-                latency_ms,
-            );
+            if target.telemetry_enabled {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                project_metrics::record_user_request(
+                    target.project_id,
+                    target.environment_id,
+                    target.service_id,
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    latency_ms,
+                );
+            }
             warn!(
                 service_id = target.service_id,
                 host = %host,
@@ -478,14 +505,16 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
     };
 
     let status_u16 = upstream_resp.status().as_u16();
-    let latency_ms = started.elapsed().as_millis() as u64;
-    project_metrics::record_user_request(
-        target.project_id,
-        target.environment_id,
-        target.service_id,
-        status_u16,
-        latency_ms,
-    );
+    if target.telemetry_enabled {
+        let latency_ms = started.elapsed().as_millis() as u64;
+        project_metrics::record_user_request(
+            target.project_id,
+            target.environment_id,
+            target.service_id,
+            status_u16,
+            latency_ms,
+        );
+    }
 
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
     let cdn_caching = is_project_cdn_caching_enabled(target.project_id);
@@ -636,6 +665,7 @@ async fn reconcile_published_service_ports(db: &PgPool) {
                s.environment_id,
                s.public_domain,
                s.local_url,
+               s.runtime_id,
                p.slug AS project_slug,
                e.slug AS env_slug,
                s.slug AS service_slug
@@ -666,10 +696,12 @@ async fn reconcile_published_service_ports(db: &PgPool) {
             .collect();
 
     for row in rows {
+        let runtime_id = (!row.runtime_id.trim().is_empty()).then_some(row.runtime_id.as_str());
         let Some(live_url) = crate::infra::providers::docker::inspect_live_loopback_url(
             &row.project_slug,
             &row.env_slug,
             &row.service_slug,
+            runtime_id,
         )
         .await
         else {
@@ -694,21 +726,17 @@ async fn reconcile_published_service_ports(db: &PgPool) {
             .execute(db)
             .await;
 
-            if is_telemetry {
-                let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
-                register_route(
-                    &row.public_domain,
-                    row.id,
-                    row.project_id,
-                    row.environment_id,
-                    &upstream,
-                );
-            } else {
-                let _ = cloudflare::sync_hostname_target(db, &row.public_domain, &live_url).await;
-            }
-        } else if is_telemetry
-            && cloudflare::hostname_from_url(&row.public_domain)
-                .is_some_and(|h| lookup_target(&h).is_none())
+            let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
+            register_route(
+                &row.public_domain,
+                row.id,
+                row.project_id,
+                row.environment_id,
+                &upstream,
+                is_telemetry,
+            );
+        } else if cloudflare::hostname_from_url(&row.public_domain)
+            .is_some_and(|h| lookup_target(&h).is_none())
         {
             let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
             register_route(
@@ -717,6 +745,7 @@ async fn reconcile_published_service_ports(db: &PgPool) {
                 row.project_id,
                 row.environment_id,
                 &upstream,
+                is_telemetry,
             );
         }
     }
@@ -774,20 +803,24 @@ mod tests {
             1,
             2,
             "http://127.0.0.1:39999",
+            false,
         );
         let found = lookup_target("demo-proxy-test.homebody.nexus").unwrap();
         assert_eq!(found.service_id, 42);
         assert_eq!(found.upstream_url, "http://127.0.0.1:39999");
+        assert!(!found.telemetry_enabled);
 
         register_route(
             "https://demo-proxy-test.homebody.nexus",
             42,
             1,
             2,
-            "http://hb-demo-prod-web:80",
+            "http://hb-demo-prod-web-green:80",
+            true,
         );
         let found = lookup_target("demo-proxy-test.homebody.nexus").unwrap();
-        assert_eq!(found.upstream_url, "http://hb-demo-prod-web:80");
+        assert_eq!(found.upstream_url, "http://hb-demo-prod-web-green:80");
+        assert!(found.telemetry_enabled);
 
         remove_route("https://demo-proxy-test.homebody.nexus");
         assert!(lookup_target("demo-proxy-test.homebody.nexus").is_none());

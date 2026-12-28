@@ -1040,7 +1040,14 @@ impl OrchestratorUseCases {
                 .deploy_with_logs(&provider, &spec, Some(log_tx.clone()))
                 .await;
 
-            let (succeeded, runtime_ref, summary, access_url) = match driver_res {
+            let (
+                succeeded,
+                runtime_ref,
+                summary,
+                access_url,
+                retiring_runtime_id,
+                preserve_existing_on_failure,
+            ) = match driver_res {
                 Ok(mut outcome) => {
                     full_logs.push_str(&outcome.logs);
                     if outcome.succeeded
@@ -1065,7 +1072,15 @@ impl OrchestratorUseCases {
                         }
                     }
                     let url = outcome.access_url.take();
-                    (outcome.succeeded, outcome.runtime_ref, outcome.summary, url)
+                    let retiring = outcome.retiring_runtime_id.take();
+                    (
+                        outcome.succeeded,
+                        outcome.runtime_ref,
+                        outcome.summary,
+                        url,
+                        retiring,
+                        outcome.preserve_existing_on_failure,
+                    )
                 }
                 Err(err) => {
                     let msg = format!("[homebody] deployment error: {err}\n");
@@ -1076,6 +1091,8 @@ impl OrchestratorUseCases {
                         String::new(),
                         "Deployment execution failed".to_string(),
                         None,
+                        None,
+                        false,
                     )
                 }
             };
@@ -1083,47 +1100,68 @@ impl OrchestratorUseCases {
             drop(log_tx);
             let _ = flusher.await;
 
-            let (service_status, deploy_status) = if succeeded {
-                (ServiceStatus::Running, DeploymentStatus::Succeeded)
+            let deploy_status = if succeeded {
+                DeploymentStatus::Succeeded
             } else {
-                (ServiceStatus::Failed, DeploymentStatus::Failed)
+                DeploymentStatus::Failed
             };
 
-            let _ = Service::update_runtime_state(
-                db.as_ref(),
-                service.id,
-                service_status,
-                &runtime_ref,
-                true,
-            )
-            .await;
+            // If a blue/green rollout failed its health check and rolled back
+            // automatically, keep the previous container's Running status and
+            // runtime_ref untouched so the live app stays green.
+            if succeeded {
+                let _ = Service::update_runtime_state(
+                    db.as_ref(),
+                    service.id,
+                    ServiceStatus::Running,
+                    &runtime_ref,
+                    true,
+                )
+                .await;
+            } else if preserve_existing_on_failure {
+                let _ = Service::update_runtime_state(
+                    db.as_ref(),
+                    service.id,
+                    ServiceStatus::Running,
+                    &service.runtime_id,
+                    false,
+                )
+                .await;
+            } else {
+                let _ = Service::update_runtime_state(
+                    db.as_ref(),
+                    service.id,
+                    ServiceStatus::Failed,
+                    &runtime_ref,
+                    true,
+                )
+                .await;
+            }
 
-            if let Some(ref url) = access_url {
+            if succeeded && let Some(ref url) = access_url {
                 let _ = Service::update_local_url(db.as_ref(), service.id, url).await;
                 if service.public_domain.starts_with("https://") {
                     let telemetry_active =
                         Service::is_service_telemetry_attached(db.as_ref(), env.id, service.id)
                             .await
                             .unwrap_or(false);
-                    let tunnel_target = if telemetry_active {
-                        let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
-                            db.as_ref(),
-                            service.id,
-                            url,
-                        )
-                        .await;
-                        crate::infra::app_proxy::register_route(
-                            &service.public_domain,
-                            service.id,
-                            project.id,
-                            env.id,
-                            &upstream,
-                        );
-                        crate::infra::app_proxy::proxy_target_url()
-                    } else {
-                        crate::infra::app_proxy::remove_route(&service.public_domain);
-                        url.clone()
-                    };
+                    let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
+                        db.as_ref(),
+                        service.id,
+                        url,
+                    )
+                    .await;
+                    // Atomic <1ms cutover in Homebody's built-in proxy BEFORE
+                    // draining the old container slot.
+                    crate::infra::app_proxy::register_route(
+                        &service.public_domain,
+                        service.id,
+                        project.id,
+                        env.id,
+                        &upstream,
+                        telemetry_active,
+                    );
+                    let tunnel_target = crate::infra::app_proxy::proxy_target_url();
                     if let Ok(true) = crate::infra::cloudflare::sync_hostname_target(
                         db.as_ref(),
                         &service.public_domain,
@@ -1132,11 +1170,24 @@ impl OrchestratorUseCases {
                     .await
                     {
                         full_logs.push_str(&format!(
-                            "[cloudflare] synced {} -> {tunnel_target}\n",
+                            "[cloudflare] synced {} -> {tunnel_target} (zero-downtime proxy -> {upstream})\n",
                             service.public_domain
                         ));
                     }
                 }
+            }
+
+            // Gracefully drain and remove the superseded blue/green slot in the
+            // background now that live traffic has atomically switched over.
+            if succeeded && let Some(old_container) = retiring_runtime_id {
+                let drivers_drain = drivers.clone();
+                let provider_drain = provider.clone();
+                tokio::spawn(async move {
+                    let _ = drivers_drain
+                        .driver_for(provider_drain.kind)
+                        .retire_container(&provider_drain, &old_container)
+                        .await;
+                });
             }
 
             let _ = Deployment::finish(

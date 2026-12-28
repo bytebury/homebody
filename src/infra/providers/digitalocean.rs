@@ -139,6 +139,8 @@ impl ComputeDriver for DigitalOceanDriver {
                 summary: "DigitalOcean provider not configured".to_string(),
                 logs: format!("[digitalocean] preflight failed: {}\n", health.message),
                 access_url: None,
+                retiring_runtime_id: None,
+                preserve_existing_on_failure: false,
             });
         }
 
@@ -177,6 +179,8 @@ impl ComputeDriver for DigitalOceanDriver {
             summary: format!("Planned DigitalOcean deployment in {}", provider.region),
             logs,
             access_url: None,
+            retiring_runtime_id: None,
+            preserve_existing_on_failure: false,
         })
     }
 

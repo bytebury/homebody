@@ -1778,18 +1778,18 @@ async fn publish_service_domain(
     )
     .await
     .unwrap_or(false);
-    let tunnel_target =
-        if telemetry_active && cloudflare::is_valid_loopback_target(&service.local_url) {
-            crate::infra::app_proxy::proxy_target_url()
-        } else {
-            service.local_url.clone()
-        };
+    let use_app_proxy = cloudflare::is_valid_loopback_target(&service.local_url);
+    let tunnel_target = if use_app_proxy {
+        crate::infra::app_proxy::proxy_target_url()
+    } else {
+        service.local_url.clone()
+    };
 
     let err = if connect::load_client(state.db.as_ref()).await?.is_some() {
         match connect::publish_app_route(state.db.as_ref(), &form.subdomain, &tunnel_target).await {
             Ok(https_url) => {
                 Service::update_public_domain(state.db.as_ref(), service.id, &https_url).await?;
-                if telemetry_active {
+                if use_app_proxy {
                     let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
                         state.db.as_ref(),
                         service.id,
@@ -1802,6 +1802,7 @@ async fn publish_service_domain(
                         project.id,
                         service.environment_id,
                         &upstream,
+                        telemetry_active,
                     );
                 }
                 None
@@ -1830,7 +1831,7 @@ async fn publish_service_domain(
                                     &https_url,
                                 )
                                 .await?;
-                                if telemetry_active {
+                                if use_app_proxy {
                                     let upstream =
                                         crate::infra::app_proxy::resolve_upstream_for_service(
                                             state.db.as_ref(),
@@ -1844,6 +1845,7 @@ async fn publish_service_domain(
                                         project.id,
                                         service.environment_id,
                                         &upstream,
+                                        telemetry_active,
                                     );
                                 }
                                 None

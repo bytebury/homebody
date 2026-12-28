@@ -69,6 +69,8 @@ impl ComputeDriver for AwsDriver {
                 summary: "AWS provider not configured".to_string(),
                 logs: format!("[aws] preflight failed: {}\n", health.message),
                 access_url: None,
+                retiring_runtime_id: None,
+                preserve_existing_on_failure: false,
             });
         }
 
@@ -108,6 +110,8 @@ impl ComputeDriver for AwsDriver {
             summary: format!("Planned AWS ECS deployment in {}", provider.region),
             logs,
             access_url: None,
+            retiring_runtime_id: None,
+            preserve_existing_on_failure: false,
         })
     }
 

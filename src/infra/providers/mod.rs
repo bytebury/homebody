@@ -41,6 +41,12 @@ pub struct DeployOutcome {
     pub summary: String,
     pub logs: String,
     pub access_url: Option<String>,
+    /// Previous healthy container/revision to gracefully drain and remove
+    /// AFTER live traffic has atomically switched to the new deployment.
+    pub retiring_runtime_id: Option<String>,
+    /// True when a blue/green rollout failed its readiness check and rolled
+    /// back automatically, leaving the previously running slot healthy & live.
+    pub preserve_existing_on_failure: bool,
 }
 
 pub type LogSender = tokio::sync::mpsc::UnboundedSender<String>;
@@ -98,6 +104,11 @@ pub trait ComputeDriver: Send + Sync {
         _service_slug: &str,
         _runtime_id: &str,
     ) -> Result<()> {
+        Ok(())
+    }
+    /// Gracefully drains and removes a superseded blue/green container after
+    /// live traffic has switched to the new slot.
+    async fn retire_container(&self, _provider: &ComputeProvider, _runtime_id: &str) -> Result<()> {
         Ok(())
     }
     /// Removes an environment's isolated bridge network once all of its

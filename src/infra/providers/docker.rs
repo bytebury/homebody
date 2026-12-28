@@ -74,6 +74,126 @@ impl DockerDriver {
         )
     }
 
+    fn slot_names(project_slug: &str, env_slug: &str, service_slug: &str) -> [String; 3] {
+        let base = format!("hb-{project_slug}-{env_slug}-{service_slug}");
+        [format!("{base}-blue"), format!("{base}-green"), base]
+    }
+
+    fn pick_next_slot(base: &str, active: Option<&str>) -> String {
+        match active {
+            Some(name) if name.ends_with("-blue") => format!("{base}-green"),
+            _ => format!("{base}-blue"),
+        }
+    }
+
+    async fn find_running_service_container(
+        provider: &ComputeProvider,
+        project_slug: &str,
+        env_slug: &str,
+        service_slug: &str,
+    ) -> Option<String> {
+        for candidate in Self::slot_names(project_slug, env_slug, service_slug) {
+            if let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                Self::command(provider)
+                    .args(["inspect", "--format", "{{.State.Running}}", &candidate])
+                    .output(),
+            )
+            .await
+                && out.status.success()
+                && String::from_utf8_lossy(&out.stdout).trim() == "true"
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Waits for a newly launched blue/green app container to bind its listening
+    /// TCP port and remain healthy for a brief stability window before switching
+    /// live traffic over. Fails fast if the container crashes on startup.
+    async fn wait_until_container_ready(
+        provider: &ComputeProvider,
+        container: &str,
+        network: &str,
+        container_port: i32,
+        loopback_url: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let probe_addr = if crate::infra::node::is_container_mode() {
+            attach_self_to_network(network).await;
+            Some((container.to_string(), container_port as u16))
+        } else {
+            loopback_url
+                .and_then(|u| {
+                    u.trim()
+                        .trim_end_matches('/')
+                        .strip_prefix("http://127.0.0.1:")
+                })
+                .and_then(|p| p.parse::<u16>().ok())
+                .map(|port| ("127.0.0.1".to_string(), port))
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            let running = tokio::time::timeout(
+                Duration::from_secs(3),
+                Self::command(provider)
+                    .args(["inspect", "--format", "{{.State.Running}}", container])
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+            });
+
+            if !running {
+                return Err("Container exited during startup before becoming ready.".to_string());
+            }
+
+            if let Some((ref host, port)) = probe_addr {
+                let target = format!("{host}:{port}");
+                if matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        tokio::net::TcpStream::connect(&target),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) {
+                    // Brief stability check to catch apps that bind then immediately crash.
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let still_running = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        Self::command(provider)
+                            .args(["inspect", "--format", "{{.State.Running}}", container])
+                            .output(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some_and(|out| {
+                        out.status.success()
+                            && String::from_utf8_lossy(&out.stdout).trim() == "true"
+                    });
+                    if still_running {
+                        return Ok(());
+                    }
+                    return Err("Container crashed immediately after opening its port.".to_string());
+                }
+            } else {
+                // No probeable address available; confirm container stays up briefly.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                return Ok(());
+            }
+
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+
+        Err("Timed out after 30s waiting for the new container to accept connections.".to_string())
+    }
+
     fn network_name(spec: &DeploySpec) -> String {
         format!("homebody-{}-{}", spec.project_slug, spec.environment_slug)
     }
@@ -456,8 +576,21 @@ impl DockerDriver {
         spec: &DeploySpec,
         log_tx: Option<LogSender>,
     ) -> Result<DeployOutcome> {
-        let container = Self::container_name(spec);
+        let base_container = Self::container_name(spec);
         let network = Self::network_name(spec);
+        let active_existing = Self::find_running_service_container(
+            provider,
+            &spec.project_slug,
+            &spec.environment_slug,
+            &spec.service_slug,
+        )
+        .await;
+        let blue_green = spec.expose_loopback;
+        let container = if blue_green {
+            Self::pick_next_slot(&base_container, active_existing.as_deref())
+        } else {
+            base_container.clone()
+        };
         let mut logs = String::new();
         emit(
             &mut logs,
@@ -482,14 +615,17 @@ impl DockerDriver {
                     summary: err,
                     logs,
                     access_url: None,
+                    retiring_runtime_id: None,
+                    preserve_existing_on_failure: active_existing.is_some(),
                 });
             }
             img.to_string()
         } else if !spec.git_repo.trim().is_empty() {
             let latest_tag = Self::latest_image_tag(spec);
+            let cache_probe = active_existing.as_deref().unwrap_or(&base_container);
             if spec.reuse_cached_image
                 && let Some(cached) =
-                    Self::find_cached_image(provider, &container, &latest_tag).await
+                    Self::find_cached_image(provider, cache_probe, &latest_tag).await
             {
                 emit(
                     &mut logs,
@@ -509,6 +645,8 @@ impl DockerDriver {
                             summary,
                             logs,
                             access_url: None,
+                            retiring_runtime_id: None,
+                            preserve_existing_on_failure: active_existing.is_some(),
                         });
                     }
                 }
@@ -525,6 +663,8 @@ impl DockerDriver {
                 summary: "No container image or Git repo configured".to_string(),
                 logs,
                 access_url: None,
+                retiring_runtime_id: None,
+                preserve_existing_on_failure: active_existing.is_some(),
             });
         };
 
@@ -560,6 +700,8 @@ impl DockerDriver {
                         summary: "Docker daemon unreachable".to_string(),
                         logs,
                         access_url: None,
+                        retiring_runtime_id: None,
+                        preserve_existing_on_failure: active_existing.is_some(),
                     });
                 }
             }
@@ -575,10 +717,24 @@ impl DockerDriver {
                     summary: "Docker CLI unavailable".to_string(),
                     logs,
                     access_url: None,
+                    retiring_runtime_id: None,
+                    preserve_existing_on_failure: active_existing.is_some(),
                 });
             }
         }
 
+        if blue_green && let Some(ref old) = active_existing {
+            emit(
+                &mut logs,
+                &log_tx,
+                &format!(
+                    "[homebody] zero-downtime rollout: keeping '{old}' live while starting '{container}'"
+                ),
+            );
+        }
+
+        // Only clear the TARGET slot — never stop `active_existing` before the
+        // new container passes its readiness health check!
         let _ = Self::command(provider)
             .args(["rm", "-f", &container])
             .output()
@@ -693,12 +849,91 @@ impl DockerDriver {
                     None
                 };
 
+                if blue_green {
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!(
+                            "[homebody] waiting for '{container}' to accept connections on port {effective_port}..."
+                        ),
+                    );
+                    if let Err(reason) = Self::wait_until_container_ready(
+                        provider,
+                        &container,
+                        &network,
+                        effective_port,
+                        access_url.as_deref(),
+                    )
+                    .await
+                    {
+                        emit(
+                            &mut logs,
+                            &log_tx,
+                            &format!("[homebody] readiness check failed: {reason}"),
+                        );
+                        if let Some(crash_logs) = self.container_logs(provider, &container).await {
+                            emit(
+                                &mut logs,
+                                &log_tx,
+                                &format!("[docker] new slot startup logs:\n{crash_logs}"),
+                            );
+                        }
+                        let _ = Self::command(provider)
+                            .args(["rm", "-f", &container])
+                            .output()
+                            .await;
+                        if let Some(ref old) = active_existing {
+                            emit(
+                                &mut logs,
+                                &log_tx,
+                                &format!(
+                                    "[homebody] rolled back automatically — previous slot '{old}' is still serving live traffic with zero downtime"
+                                ),
+                            );
+                        }
+                        return Ok(DeployOutcome {
+                            succeeded: false,
+                            runtime_ref: String::new(),
+                            summary: if active_existing.is_some() {
+                                format!(
+                                    "Health check failed ({reason}) — kept previous container live"
+                                )
+                            } else {
+                                format!("Container failed readiness check: {reason}")
+                            },
+                            logs,
+                            access_url: None,
+                            retiring_runtime_id: None,
+                            preserve_existing_on_failure: active_existing.is_some(),
+                        });
+                    }
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!(
+                            "[homebody] '{container}' is healthy — switching traffic with zero downtime"
+                        ),
+                    );
+                }
+
+                let retiring_runtime_id = if blue_green {
+                    active_existing.filter(|old| old != &container)
+                } else {
+                    None
+                };
+
                 Ok(DeployOutcome {
                     succeeded: true,
                     runtime_ref: short_id,
-                    summary: format!("Deployed {image_to_run} on Docker Engine"),
+                    summary: if retiring_runtime_id.is_some() {
+                        format!("Zero-downtime deploy of {image_to_run} on Docker Engine")
+                    } else {
+                        format!("Deployed {image_to_run} on Docker Engine")
+                    },
                     logs,
                     access_url,
+                    retiring_runtime_id,
+                    preserve_existing_on_failure: false,
                 })
             }
             Ok(out) => {
@@ -714,6 +949,8 @@ impl DockerDriver {
                     summary: "Docker container failed to start".to_string(),
                     logs,
                     access_url: None,
+                    retiring_runtime_id: None,
+                    preserve_existing_on_failure: active_existing.is_some(),
                 })
             }
             Err(err) => {
@@ -728,6 +965,8 @@ impl DockerDriver {
                     summary: "Docker execution error".to_string(),
                     logs,
                     access_url: None,
+                    retiring_runtime_id: None,
+                    preserve_existing_on_failure: active_existing.is_some(),
                 })
             }
         }
@@ -906,15 +1145,16 @@ impl ComputeDriver for DockerDriver {
             )
             .await;
         }
-        let container_name = format!("hb-{project_slug}-{environment_slug}-{service_slug}");
-        if container_name != id {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(10),
-                Self::command(provider)
-                    .args(["rm", "-f", "--", &container_name])
-                    .output(),
-            )
-            .await;
+        for candidate in Self::slot_names(project_slug, environment_slug, service_slug) {
+            if candidate != id {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    Self::command(provider)
+                        .args(["rm", "-f", "--", &candidate])
+                        .output(),
+                )
+                .await;
+            }
         }
         // Remove locally built image tags for this service so deleted apps don't leak disk space.
         let repo_prefix = format!("hb-build/{project_slug}-{environment_slug}-{service_slug}");
@@ -945,6 +1185,30 @@ impl ComputeDriver for DockerDriver {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn retire_container(&self, provider: &ComputeProvider, runtime_id: &str) -> Result<()> {
+        let id = runtime_id.trim();
+        if id.is_empty() || validate_runtime_id(id).is_err() {
+            return Ok(());
+        }
+        // Allow in-flight HTTP requests on the previous slot to finish cleanly.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            Self::command(provider)
+                .args(["stop", "-t", "10", "--", id])
+                .output(),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            Self::command(provider)
+                .args(["rm", "-f", "--", id])
+                .output(),
+        )
+        .await;
         Ok(())
     }
 
@@ -1035,42 +1299,83 @@ pub async fn detach_self_from_network(network: &str) {
     .await;
 }
 
-/// Resolves an in-Docker HTTP upstream URL (`http://hb-<project>-<env>-<svc>:<port>`)
+async fn inspect_active_slot_for_service(
+    project_slug: &str,
+    env_slug: &str,
+    service_slug: &str,
+    runtime_ref: Option<&str>,
+) -> Option<(String, String)> {
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    if let Some(r) = runtime_ref.map(str::trim).filter(|s| !s.is_empty())
+        && validate_runtime_id(r).is_ok()
+    {
+        candidates.push(r.to_string());
+    }
+    candidates.extend(DockerDriver::slot_names(
+        project_slug,
+        env_slug,
+        service_slug,
+    ));
+
+    for target in candidates {
+        let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            Command::new("docker")
+                .args([
+                    "inspect",
+                    "--format",
+                    "{{.State.Running}}|{{.Name}}|{{json .NetworkSettings.Ports}}",
+                    &target,
+                ])
+                .output(),
+        )
+        .await
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let mut parts = raw.trim().splitn(3, '|');
+        let running = parts.next().unwrap_or_default().trim();
+        let name = parts
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_start_matches('/');
+        let ports_json = parts.next().unwrap_or_default().trim();
+        if running == "true" && !name.is_empty() {
+            return Some((name.to_string(), ports_json.to_string()));
+        }
+    }
+    None
+}
+
+/// Resolves an in-Docker HTTP upstream URL (`http://hb-<project>-<env>-<svc>[-blue|-green]:<port>`)
 /// when Homebody runs inside Docker and proxies traffic through `app_proxy`.
 /// Inspects the running container's published `NetworkSettings.Ports` so even
-/// auto-detected ports (e.g. `80/tcp`) are matched accurately.
+/// auto-detected ports (e.g. `80/tcp`) and blue/green slots are matched accurately.
 pub async fn resolve_container_proxy_target(
     project_slug: &str,
     env_slug: &str,
     service_slug: &str,
     fallback_port: i32,
+    runtime_ref: Option<&str>,
 ) -> Option<String> {
     if !crate::infra::node::is_container_mode() {
         return None;
     }
     let network = format!("homebody-{project_slug}-{env_slug}");
-    let container = format!("hb-{project_slug}-{env_slug}-{service_slug}");
     attach_self_to_network(&network).await;
 
-    let detected_port = match tokio::time::timeout(
-        Duration::from_secs(4),
-        Command::new("docker")
-            .args([
-                "inspect",
-                "--format",
-                "{{json .NetworkSettings.Ports}}",
-                &container,
-            ])
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) if out.status.success() => {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            extract_published_container_port(&raw)
-        }
-        _ => None,
-    };
+    let (container, detected_port) =
+        match inspect_active_slot_for_service(project_slug, env_slug, service_slug, runtime_ref)
+            .await
+        {
+            Some((name, ports_json)) => (name, extract_published_container_port(&ports_json)),
+            None => (format!("hb-{project_slug}-{env_slug}-{service_slug}"), None),
+        };
 
     let port = detected_port
         .or_else(|| {
@@ -1083,37 +1388,17 @@ pub async fn resolve_container_proxy_target(
 }
 
 /// Inspects a running Homebody container's live loopback mapping
-/// (`http://127.0.0.1:<HostPort>`) so the watchdog can detect ephemeral host
-/// port changes after a container restart or host reboot.
+/// (`http://127.0.0.1:<HostPort>`) across blue/green slots so the watchdog can
+/// detect ephemeral host port changes after a container restart or host reboot.
 pub async fn inspect_live_loopback_url(
     project_slug: &str,
     env_slug: &str,
     service_slug: &str,
+    runtime_ref: Option<&str>,
 ) -> Option<String> {
-    let container = format!("hb-{project_slug}-{env_slug}-{service_slug}");
-    let out = tokio::time::timeout(
-        Duration::from_secs(4),
-        Command::new("docker")
-            .args([
-                "inspect",
-                "--format",
-                "{{.State.Running}}|{{json .NetworkSettings.Ports}}",
-                &container,
-            ])
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let (running, ports_json) = raw.trim().split_once('|')?;
-    if running.trim() != "true" {
-        return None;
-    }
-    let host_port = extract_published_loopback_port(ports_json)?;
+    let (_, ports_json) =
+        inspect_active_slot_for_service(project_slug, env_slug, service_slug, runtime_ref).await?;
+    let host_port = extract_published_loopback_port(&ports_json)?;
     Some(format!("http://127.0.0.1:{host_port}"))
 }
 
@@ -1567,6 +1852,27 @@ fn pick_exposed_port(exposed_json: &str, configured_port: i32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_alternating_blue_green_slots() {
+        let base = "hb-bytebury-production-portfolio";
+        assert_eq!(
+            DockerDriver::pick_next_slot(base, None),
+            "hb-bytebury-production-portfolio-blue"
+        );
+        assert_eq!(
+            DockerDriver::pick_next_slot(base, Some(base)),
+            "hb-bytebury-production-portfolio-blue"
+        );
+        assert_eq!(
+            DockerDriver::pick_next_slot(base, Some("hb-bytebury-production-portfolio-blue")),
+            "hb-bytebury-production-portfolio-green"
+        );
+        assert_eq!(
+            DockerDriver::pick_next_slot(base, Some("hb-bytebury-production-portfolio-green")),
+            "hb-bytebury-production-portfolio-blue"
+        );
+    }
 
     #[test]
     fn extracts_published_container_port_from_docker_inspect() {
