@@ -17,6 +17,7 @@
 //!    or cloud BuildKit endpoint) and pushes to the configured registry prefix.
 
 use crate::domain::service::Service;
+use crate::infra::build_worker::{self, BuildWorkerInfo};
 use crate::infra::encryption;
 use crate::infra::providers::docker::validate_container_image;
 use crate::infra::providers::{DeploySpec, LogSender};
@@ -114,6 +115,8 @@ pub struct BuildsStatusView {
     pub is_small_host: bool,
     pub host_ram_mib: u64,
     pub github: GitHubAuthScopes,
+    pub workers: Vec<BuildWorkerInfo>,
+    pub online_workers: usize,
     pub ready: bool,
     pub status_label: String,
     pub status_badge_class: &'static str,
@@ -274,30 +277,37 @@ pub fn is_small_host() -> bool {
 
 /// Computes the rich status view shown in the `/node` Homebody Builds card.
 pub async fn inspect_status(db: &PgPool, error: Option<String>) -> BuildsStatusView {
-    let (config, target_platform, github) = tokio::join!(
+    let (config, target_platform, github, workers) = tokio::join!(
         async { load_config(db).await.unwrap_or_default() },
         detect_target_platform(),
         source_picker::inspect_github_scopes(db),
+        build_worker::list_workers(db),
     );
     let ram_bytes = host_total_ram_bytes();
     let host_ram_mib = ram_bytes / (1024 * 1024);
     let small = ram_bytes > 0 && ram_bytes < SMALL_HOST_RAM_BYTES;
     let has_registry_token = !config.registry_token.is_empty();
+    let online_workers = workers.iter().filter(|w| w.is_online).count();
 
-    let (ready, status_label, status_badge_class) = match config.backend {
-        BuildsBackend::GithubActions => {
-            if !github.authenticated || !github.has_workflow_scope {
-                (false, "setup needed".to_string(), "badge-warning")
-            } else {
-                (true, "active".to_string(), "badge-success")
+    let (ready, status_label, status_badge_class) = if online_workers > 0 {
+        (true, "active".to_string(), "badge-success")
+    } else {
+        match config.backend {
+            BuildsBackend::GithubActions => {
+                if !github.authenticated || !github.has_workflow_scope {
+                    (false, "setup needed".to_string(), "badge-warning")
+                } else {
+                    (true, "active".to_string(), "badge-success")
+                }
             }
-        }
-        BuildsBackend::RemoteBuildkit => {
-            if config.remote_builder_endpoint.is_empty() || config.remote_registry_prefix.is_empty()
-            {
-                (false, "setup needed".to_string(), "badge-warning")
-            } else {
-                (true, "active".to_string(), "badge-success")
+            BuildsBackend::RemoteBuildkit => {
+                if config.remote_builder_endpoint.is_empty()
+                    || config.remote_registry_prefix.is_empty()
+                {
+                    (false, "setup needed".to_string(), "badge-warning")
+                } else {
+                    (true, "active".to_string(), "badge-success")
+                }
             }
         }
     };
@@ -308,6 +318,8 @@ pub async fn inspect_status(db: &PgPool, error: Option<String>) -> BuildsStatusV
         is_small_host: small,
         host_ram_mib,
         github,
+        workers,
+        online_workers,
         ready,
         status_label,
         status_badge_class,
@@ -610,6 +622,9 @@ pub async fn should_offload_build(
     if !config.auto_offload_small_host || !is_small_host() {
         return false;
     }
+    if !service.git_repo.starts_with('/') && build_worker::has_online_worker(db).await {
+        return true;
+    }
     match config.backend {
         BuildsBackend::GithubActions => {
             parse_github_owner_repo(&service.git_repo).is_some()
@@ -623,8 +638,8 @@ pub async fn should_offload_build(
 }
 
 /// Executes a serverless / remote Docker build and returns the built container
-/// image reference (`ghcr.io/...:<tag>` or `<registry>/<slug>:<tag>`) ready for
-/// `DockerDriver` to pull and blue/green swap.
+/// image reference (`hb-remote/...:<tag>`, `ghcr.io/...:<tag>`, or
+/// `<registry>/<slug>:<tag>`) ready for `DockerDriver` to run and blue/green swap.
 pub async fn run_offloaded_build(
     db: &PgPool,
     config: &HomebodyBuildsConfig,
@@ -640,6 +655,28 @@ pub async fn run_offloaded_build(
     };
 
     let platform = detect_target_platform().await;
+
+    // Prefer an online paired Build Machine first (fast, unlimited, zero registry
+    // needed) unless the user explicitly selected Custom Remote BuildKit.
+    if config.backend != BuildsBackend::RemoteBuildkit
+        && !spec.git_repo.starts_with('/')
+        && build_worker::has_online_worker(db).await
+    {
+        emit(&format!(
+            "[homebody:builds] using online paired Build Machine (target_platform={platform})"
+        ));
+        let image = build_worker::run_paired_worker_build(
+            db,
+            service,
+            spec,
+            &platform,
+            &mut full_logs,
+            log_tx,
+        )
+        .await?;
+        return Ok((image, full_logs));
+    }
+
     emit(&format!(
         "[homebody:builds] serverless build enabled (backend={}, target_platform={platform})",
         config.backend.as_str()

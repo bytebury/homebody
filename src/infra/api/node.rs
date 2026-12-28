@@ -28,6 +28,12 @@ pub fn routes() -> Router<SharedState> {
         .route("/node/builds/config", post(update_node_builds_config))
         .route("/node/builds/github-login", post(start_builds_github_login))
         .route("/node/builds/poll-github", get(poll_builds_github_login))
+        .route("/node/builds/workers", post(pair_build_worker))
+        .route("/node/builds/workers/{id}/poll", get(poll_build_worker))
+        .route(
+            "/node/builds/workers/{id}/delete",
+            post(delete_build_worker),
+        )
         .route("/node/inspect/{section}", get(inspect_section_modal))
         .route("/node/connect/start", post(start_node_connect))
         .route("/node/connect/poll", get(poll_node_connect))
@@ -107,6 +113,12 @@ struct BuildsCardTemplate {
 #[template(path = "node/_builds_github_login.html")]
 struct BuildsGitHubLoginTemplate {
     challenge: crate::infra::source_picker::GitHubLoginChallenge,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_builds_pair_worker.html")]
+struct BuildsPairWorkerTemplate {
+    pairing: crate::infra::build_worker::CreatedWorkerPairing,
 }
 
 #[derive(Template, WebTemplate)]
@@ -286,6 +298,80 @@ async fn poll_builds_github_login(
         return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
     }
     Ok(BuildsCardTemplate { b, is_admin: true }.into_response())
+}
+
+#[derive(Deserialize)]
+struct PairBuildWorkerForm {
+    #[serde(default)]
+    name: String,
+}
+
+impl Validate for PairBuildWorkerForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn pair_build_worker(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<PairBuildWorkerForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to pair a Build Machine.".into(),
+        ));
+    }
+    let server_url = if let Some(hc) = connect::load_client(state.db.as_ref()).await.ok().flatten()
+    {
+        hc.dashboard_url
+    } else {
+        crate::infra::origin::resolve(Some(&headers))
+    };
+    let pairing = crate::infra::build_worker::create_worker_pairing(
+        state.db.as_ref(),
+        &form.name,
+        &server_url,
+    )
+    .await?;
+    Ok(BuildsPairWorkerTemplate { pairing })
+}
+
+async fn poll_build_worker(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(worker_id): Path<PrimaryKey>,
+) -> Result<axum::response::Response> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to inspect Build Machines.".into(),
+        ));
+    }
+    let workers = crate::infra::build_worker::list_workers(state.db.as_ref()).await;
+    let connected = workers
+        .iter()
+        .any(|w| w.id == worker_id && w.last_seen_at.is_some());
+    if !connected {
+        return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+    }
+    let b = builds::inspect_status(state.db.as_ref(), None).await;
+    Ok(BuildsCardTemplate { b, is_admin: true }.into_response())
+}
+
+async fn delete_build_worker(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(worker_id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to remove Build Machines.".into(),
+        ));
+    }
+    let _ = crate::infra::build_worker::delete_worker(state.db.as_ref(), worker_id).await;
+    let b = builds::inspect_status(state.db.as_ref(), None).await;
+    Ok(BuildsCardTemplate { b, is_admin: true })
 }
 
 async fn check_node_update(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {

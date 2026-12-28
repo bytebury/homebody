@@ -1,0 +1,33 @@
+<div
+  class="space-y-3 border border-emerald-500/30 bg-[#0d0d11] p-3.5"
+  hx-get="/node/builds/workers/{{ pairing.worker_id }}/poll"
+  hx-trigger="every 3s"
+  hx-target="#homebody_builds_card"
+  hx-swap="outerHTML"
+>
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <span class="font-mono text-xs font-medium text-emerald-300">
+      Pair &ldquo;{{ pairing.name }}&rdquo;
+    </span>
+    <span class="badge-warning">waiting for machine...</span>
+  </div>
+
+  <p class="text-xs leading-relaxed text-zinc-300">
+    Paste this command on any fast Linux, Mac, or Windows (WSL) computer running Docker. Works behind any router &mdash; zero port forwarding or SSH keys needed.
+  </p>
+
+  <div class="flex flex-col gap-2 border border-zinc-800 bg-[#08080b] p-2.5 sm:flex-row sm:items-center sm:justify-between">
+    <code class="min-w-0 break-all font-mono text-[11px] text-emerald-300 select-all">{{ pairing.install_command }}</code>
+    <button
+      type="button"
+      data-copy-text="{{ pairing.install_command }}"
+      class="btn-primary shrink-0 px-3 py-1.5 text-xs"
+    >
+      Copy Command
+    </button>
+  </div>
+
+  <div class="font-mono text-[10px] text-zinc-500">
+    This token is shown once. This card updates automatically as soon as your machine connects.
+  </div>
+</div>

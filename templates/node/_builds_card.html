@@ -20,10 +20,12 @@
 
         {% if b.ready %}
           <p class="text-xs leading-relaxed text-zinc-300">
-            You&rsquo;re all set &mdash; hit <strong class="text-zinc-100">Deploy</strong> on any GitHub app and Homebody will build it in the cloud
-            {% if b.config.backend.as_str() == "github_actions" %}
+            You&rsquo;re all set &mdash; hit <strong class="text-zinc-100">Deploy</strong> on any GitHub app and Homebody will build it off-box
+            {% if b.online_workers > 0 %}
+              (using your paired Build Machine{% if b.github.authenticated && b.github.has_workflow_scope %}, with GitHub Cloud as backup{% endif %})
+            {% else if b.config.backend.as_str() == "github_actions" %}
               {% if let Some(acct) = b.github.account %}
-                (via <span class="font-mono text-emerald-400">@{{ acct }}</span>)
+                (via GitHub <span class="font-mono text-emerald-400">@{{ acct }}</span>)
               {% endif %}
             {% else %}
               (via your remote builder)
@@ -32,7 +34,7 @@
           </p>
         {% else %}
           <p class="text-xs leading-relaxed text-zinc-300">
-            Builds your apps in the cloud for free so this server doesn&rsquo;t run out of memory or disk.
+            Builds your apps in the cloud or on a faster computer you own so this server doesn&rsquo;t run out of memory or disk.
             {% if b.is_small_host && b.host_ram_mib > 0 %}
               <span class="text-amber-300">Recommended for this server ({{ b.host_ram_mib }} MiB RAM).</span>
             {% endif %}
@@ -40,9 +42,9 @@
           {% if b.config.backend.as_str() == "github_actions" %}
             <p class="text-[11px] text-zinc-400">
               {% if b.github.authenticated %}
-                One quick approval on GitHub{% if let Some(acct) = b.github.account %} (<span class="font-mono text-zinc-200">@{{ acct }}</span>){% endif %} lets Homebody run cloud builds automatically.
+                Enable free GitHub Cloud builds (<span class="font-mono text-zinc-200">@{% if let Some(acct) = b.github.account %}{{ acct }}{% endif %}</span>), or pair a faster PC/Mac/VPS below.
               {% else %}
-                Sign in to GitHub once to turn on automatic cloud builds.
+                Connect GitHub for free cloud builds, or pair a faster PC/Mac/VPS below.
               {% endif %}
             </p>
           {% endif %}
@@ -50,12 +52,12 @@
       </div>
     </div>
 
-    {% if is_admin && b.config.backend.as_str() == "github_actions" && !b.ready %}
+    {% if is_admin && b.config.backend.as_str() == "github_actions" && (!b.github.authenticated || !b.github.has_workflow_scope) %}
       <div class="flex shrink-0 flex-wrap items-center gap-2">
         <button
           type="button"
           hx-post="/node/builds/github-login"
-          hx-target="#builds-github-login-slot"
+          hx-target="#builds-action-slot"
           hx-swap="innerHTML"
           hx-disabled-elt="this"
           class="btn-primary px-3.5 py-2 text-xs"
@@ -74,7 +76,7 @@
     </div>
     <div class="flex items-center gap-2 border border-zinc-800/80 bg-[#0d0d11] px-2.5 py-2 text-[11px]">
       <span class="font-mono text-amber-400">2.</span>
-      <span class="text-zinc-300">Built in the cloud (not here)</span>
+      <span class="text-zinc-300">Built off-box (fast &amp; safe)</span>
     </div>
     <div class="flex items-center gap-2 border border-zinc-800/80 bg-[#0d0d11] px-2.5 py-2 text-[11px]">
       <span class="font-mono text-sky-400">3.</span>
@@ -82,7 +84,80 @@
     </div>
   </div>
 
-  <div id="builds-github-login-slot" class="mt-3 empty:hidden"></div>
+  <div id="builds-action-slot" class="mt-3 empty:hidden"></div>
+
+  {# Paired Build Machines (1-command outbound worker on any PC / Mac / bigger VPS) #}
+  <div class="mt-4 space-y-2.5 border-t border-zinc-800/80 pt-3.5">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <div class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+          Your Build Machines
+          {% if b.online_workers > 0 %}
+            &middot; <span class="text-emerald-400">{{ b.online_workers }} online</span>
+          {% endif %}
+        </div>
+        <p class="mt-0.5 text-[11px] text-zinc-500">
+          Use your desktop PC, Mac, or a bigger VPS to build apps fast &mdash; 1 command, zero open ports.
+        </p>
+      </div>
+    </div>
+
+    {% if !b.workers.is_empty() %}
+      <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+        {% for w in b.workers %}
+          <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="led {% if w.is_online %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+                <span class="truncate text-xs font-medium text-zinc-100">{{ w.name }}</span>
+                {% if w.is_online %}
+                  <span class="badge-success text-[10px]">online</span>
+                {% else %}
+                  <span class="badge-neutral text-[10px]">offline</span>
+                {% endif %}
+              </div>
+              <div class="mt-0.5 truncate font-mono text-[10px] text-zinc-500">
+                {{ w.specs_summary() }}
+              </div>
+            </div>
+            {% if is_admin %}
+              <form
+                hx-post="/node/builds/workers/{{ w.id }}/delete"
+                hx-target="#homebody_builds_card"
+                hx-swap="outerHTML"
+                hx-confirm="Revoke and remove build machine '{{ w.name }}'?"
+              >
+                <button type="submit" class="btn-ghost px-2 py-1 font-mono text-[11px] text-zinc-400 hover:text-rose-300">
+                  Remove
+                </button>
+              </form>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+
+    {% if is_admin %}
+      <form
+        hx-post="/node/builds/workers"
+        hx-target="#builds-action-slot"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button[type='submit']"
+        class="flex flex-wrap items-center gap-2"
+      >
+        <input
+          type="text"
+          name="name"
+          maxlength="60"
+          placeholder="Machine name (e.g. Gaming PC or Mac Mini)"
+          class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
+        />
+        <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">
+          + Pair a Build Machine
+        </button>
+      </form>
+    {% endif %}
+  </div>
 
   {% if is_admin %}
     <details
@@ -106,7 +181,7 @@
       >
         <div class="grid gap-3 md:grid-cols-2">
           <label class="block space-y-1">
-            <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">Where builds run</span>
+            <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">Cloud / fallback builder</span>
             <select name="backend" class="input py-1.5 font-mono text-xs">
               <option value="github_actions" {% if b.config.backend.as_str() == "github_actions" %}selected{% endif %}>
                 GitHub Cloud (Free &middot; Default)
@@ -127,7 +202,7 @@
             />
             <span class="leading-snug">
               <span class="font-medium text-zinc-100">Automatic on small servers (&lt; 2 GB RAM)</span>
-              <span class="mt-0.5 block text-[11px] text-zinc-500">Uncheck to only use cloud builds when you add the Homebody Builds plugin to a project.</span>
+              <span class="mt-0.5 block text-[11px] text-zinc-500">Uncheck to only offload when you add the Homebody Builds plugin to a project.</span>
             </span>
           </label>
         </div>

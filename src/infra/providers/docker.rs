@@ -711,40 +711,48 @@ impl DockerDriver {
                     preserve_existing_on_failure: active_existing.is_some(),
                 });
             }
-            if img.starts_with("ghcr.io/")
-                && let Some(token) = resolve_github_token(&spec.env_vars).await
-            {
-                let _ = docker_login_ghcr(provider, &token).await;
-            }
-            emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
-            let pull = tokio::time::timeout(
-                Duration::from_secs(180),
-                Self::command(provider).args(["pull", "--", img]).output(),
-            )
-            .await;
-            if let Ok(Ok(out)) = pull
-                && !out.status.success()
-                && !Self::image_exists_locally(provider, img).await
-            {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let first = stderr
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("failed to pull image");
+            if img.starts_with("hb-remote/") && Self::image_exists_locally(provider, img).await {
                 emit(
                     &mut logs,
                     &log_tx,
-                    &format!("[docker] pull failed: {first}"),
+                    &format!("[docker] using image '{img}' loaded from paired Build Machine"),
                 );
-                return Ok(DeployOutcome {
-                    succeeded: false,
-                    runtime_ref: String::new(),
-                    summary: format!("Failed to pull image: {first}"),
-                    logs,
-                    access_url: None,
-                    retiring_runtime_id: None,
-                    preserve_existing_on_failure: active_existing.is_some(),
-                });
+            } else {
+                if img.starts_with("ghcr.io/")
+                    && let Some(token) = resolve_github_token(&spec.env_vars).await
+                {
+                    let _ = docker_login_ghcr(provider, &token).await;
+                }
+                emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
+                let pull = tokio::time::timeout(
+                    Duration::from_secs(180),
+                    Self::command(provider).args(["pull", "--", img]).output(),
+                )
+                .await;
+                if let Ok(Ok(out)) = pull
+                    && !out.status.success()
+                    && !Self::image_exists_locally(provider, img).await
+                {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let first = stderr
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("failed to pull image");
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!("[docker] pull failed: {first}"),
+                    );
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary: format!("Failed to pull image: {first}"),
+                        logs,
+                        access_url: None,
+                        retiring_runtime_id: None,
+                        preserve_existing_on_failure: active_existing.is_some(),
+                    });
+                }
             }
             img.to_string()
         } else if !spec.git_repo.trim().is_empty() {

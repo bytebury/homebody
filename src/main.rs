@@ -19,6 +19,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 enum CliCommand {
     Serve,
+    BuilderWorker,
     Connect {
         name: Option<String>,
         port: Option<u16>,
@@ -34,6 +35,7 @@ fn parse_cli() -> CliCommand {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("serve") => CliCommand::Serve,
+        Some("builder-worker") => CliCommand::BuilderWorker,
         Some("connect") => {
             let mut name = None;
             let mut port = None;
@@ -75,8 +77,9 @@ USAGE:
     homebody [COMMAND]
 
 COMMANDS:
-    serve         Start the Homebody server (default)
-    connect       Connect this server to Homebody Cloud for 1-click *.homebody.nexus HTTPS
+    serve           Start the Homebody server (default)
+    builder-worker  Run this machine as a paired Homebody Builds worker (needs HOMEBODY_SERVER_URL & HOMEBODY_BUILD_TOKEN)
+    connect         Connect this server to Homebody Cloud for 1-click *.homebody.nexus HTTPS
                     --name <NAME>    Friendly server name (defaults to host name)
                     --port <PORT>    Local Homebody port (defaults to PORT or 8080)
                     --relay <URL>    Override relay URL (defaults to https://homebody.cloud)
@@ -91,6 +94,18 @@ fn main() {
     let command = parse_cli();
     if matches!(command, CliCommand::Help) {
         print_help();
+        return;
+    }
+
+    if matches!(command, CliCommand::BuilderWorker) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Failed to start Tokio runtime");
+        if let Err(err) = runtime.block_on(homebody::infra::build_worker::run_worker_cli()) {
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -114,6 +129,7 @@ fn main() {
 
     match command {
         CliCommand::Serve => runtime.block_on(run_server()),
+        CliCommand::BuilderWorker => unreachable!(),
         CliCommand::Connect { name, port, relay } => {
             if let Err(err) = runtime.block_on(run_connect(name, port, relay)) {
                 eprintln!("Error: {err}");

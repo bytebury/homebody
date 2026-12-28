@@ -1,0 +1,1299 @@
+//! Homebody Build Workers: 1-command paired build machines (desktop PC, Mac, NAS,
+//! or bigger VPS) that connect **outbound over HTTPS** to a small Homebody server.
+//!
+//! Zero open ports, zero SSH keys, zero external Docker registry required:
+//! - The fast build machine runs `ghcr.io/bytebury/homebody:latest ./app builder-worker`
+//! - It polls `POST /api/builds/worker/claim` every 3s with its CPU/RAM/Docker specs
+//! - When a deploy starts, it builds the Docker image for the server's exact CPU
+//!   architecture (`linux/amd64` / `linux/arm64`), streams live logs back, compresses
+//!   the final runtime image (`docker save | gzip`), uploads it in 12 MB chunks
+//!   (Cloudflare-Tunnel-safe), and the small Homebody box runs `docker load` + a
+//!   zero-downtime blue/green swap.
+
+use crate::domain::service::Service;
+use crate::infra::encryption;
+use crate::infra::providers::{DeploySpec, LogSender};
+use crate::infra::source_picker;
+use crate::prelude::*;
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
+use rand::RngExt;
+use reqwest::Client;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+pub const WORKER_IMAGE: &str = "ghcr.io/bytebury/homebody:latest";
+pub const WORKER_ONLINE_WINDOW_SECS: i64 = 45;
+pub const MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+const UPLOAD_CHUNK_BYTES: usize = 12 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES: u64 = 1500 * 1024 * 1024;
+const MAX_JOB_LOGS_BYTES: usize = 256 * 1024;
+const WORKER_BUILD_MAX_WAIT: Duration = Duration::from_secs(25 * 60);
+const WORKER_CLAIM_WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildWorkerInfo {
+    pub id: PrimaryKey,
+    pub name: String,
+    pub token_prefix: String,
+    pub hostname: String,
+    pub arch: String,
+    pub cpu_cores: i32,
+    pub ram_mib: i64,
+    pub docker_version: String,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub is_online: bool,
+}
+
+impl BuildWorkerInfo {
+    pub fn specs_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.cpu_cores > 0 {
+            parts.push(format!("{} cores", self.cpu_cores));
+        }
+        if self.ram_mib >= 1024 {
+            parts.push(format!("{:.1} GB RAM", self.ram_mib as f64 / 1024.0));
+        } else if self.ram_mib > 0 {
+            parts.push(format!("{} MiB RAM", self.ram_mib));
+        }
+        if !self.arch.is_empty() {
+            parts.push(self.arch.clone());
+        }
+        if parts.is_empty() {
+            "waiting for first connection...".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedWorkerPairing {
+    pub worker_id: PrimaryKey,
+    pub name: String,
+    pub token: String,
+    pub install_command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerHeartbeat {
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub cpu_cores: i32,
+    #[serde(default)]
+    pub ram_mib: i64,
+    #[serde(default)]
+    pub docker_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimedBuildJob {
+    pub id: PrimaryKey,
+    pub git_repo: String,
+    pub git_branch: String,
+    pub target_platform: String,
+    pub image_tag: String,
+    #[serde(default)]
+    pub github_token: Option<String>,
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn generate_worker_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    format!("hbb_{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+pub fn artifact_temp_path(job_id: PrimaryKey) -> PathBuf {
+    std::env::temp_dir().join(format!("homebody-build-job-{job_id}.tar.gz"))
+}
+
+pub fn build_install_command(server_url: &str, token: &str) -> String {
+    let base = server_url.trim().trim_end_matches('/');
+    format!(
+        "curl -fsSL {base}/api/builds/worker.sh | HOMEBODY_SERVER_URL={base} HOMEBODY_BUILD_TOKEN={token} sh"
+    )
+}
+
+/// Generates a new paired build machine token (stored SHA-256 hashed) and
+/// returns the copy-paste 1-line Docker installer command.
+pub async fn create_worker_pairing(
+    db: &PgPool,
+    raw_name: &str,
+    server_url: &str,
+) -> Result<CreatedWorkerPairing> {
+    let clean_name = raw_name.trim();
+    let name = if clean_name.is_empty() {
+        "Build Machine".to_string()
+    } else {
+        clean_name.chars().take(60).collect()
+    };
+
+    let token = generate_worker_token();
+    let token_hash = sha256_hex(&token);
+    let token_prefix: String = token.chars().take(12).collect();
+
+    let row = sqlx::query!(
+        r#"
+        INSERT INTO homebody_build_workers (name, token_hash, token_prefix)
+        VALUES ($1, $2, $3)
+        RETURNING id
+        "#,
+        name,
+        token_hash,
+        token_prefix,
+    )
+    .fetch_one(db)
+    .await?;
+
+    Ok(CreatedWorkerPairing {
+        worker_id: row.id,
+        name,
+        install_command: build_install_command(server_url, &token),
+        token,
+    })
+}
+
+pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
+    let Ok(rows) = sqlx::query!(
+        r#"
+        SELECT id, name, token_prefix, hostname, arch, cpu_cores, ram_mib,
+               docker_version, last_seen_at, created_at
+          FROM homebody_build_workers
+         ORDER BY last_seen_at DESC NULLS LAST, id DESC
+        "#
+    )
+    .fetch_all(db)
+    .await
+    else {
+        return Vec::new();
+    };
+
+    let now = Utc::now();
+    rows.into_iter()
+        .map(|r| {
+            let is_online = r
+                .last_seen_at
+                .is_some_and(|ts| (now - ts).num_seconds() <= WORKER_ONLINE_WINDOW_SECS);
+            BuildWorkerInfo {
+                id: r.id,
+                name: r.name,
+                token_prefix: r.token_prefix,
+                hostname: r.hostname,
+                arch: r.arch,
+                cpu_cores: r.cpu_cores,
+                ram_mib: r.ram_mib,
+                docker_version: r.docker_version,
+                last_seen_at: r.last_seen_at,
+                created_at: r.created_at,
+                is_online,
+            }
+        })
+        .collect()
+}
+
+pub async fn has_online_worker(db: &PgPool) -> bool {
+    list_workers(db).await.iter().any(|w| w.is_online)
+}
+
+pub async fn delete_worker(db: &PgPool, worker_id: PrimaryKey) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM homebody_build_workers WHERE id = $1",
+        worker_id
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn authenticate_worker(db: &PgPool, bearer_token: &str) -> Option<PrimaryKey> {
+    let token = bearer_token.trim();
+    if !token.starts_with("hbb_") || token.len() < 24 {
+        return None;
+    }
+    let hash = sha256_hex(token);
+    sqlx::query_scalar!(
+        "SELECT id FROM homebody_build_workers WHERE token_hash = $1",
+        hash
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Updates worker heartbeat/specs and atomically claims the oldest queued build job.
+pub async fn heartbeat_and_claim_job(
+    db: &PgPool,
+    worker_id: PrimaryKey,
+    hb: &WorkerHeartbeat,
+) -> Result<Option<ClaimedBuildJob>> {
+    let hostname: String = hb.hostname.trim().chars().take(120).collect();
+    let arch: String = hb.arch.trim().chars().take(40).collect();
+    let docker_version: String = hb.docker_version.trim().chars().take(40).collect();
+
+    sqlx::query!(
+        r#"
+        UPDATE homebody_build_workers
+           SET hostname = CASE WHEN $2 <> '' THEN $2 ELSE hostname END,
+               arch = CASE WHEN $3 <> '' THEN $3 ELSE arch END,
+               cpu_cores = CASE WHEN $4 > 0 THEN $4 ELSE cpu_cores END,
+               ram_mib = CASE WHEN $5::bigint > 0 THEN $5::bigint ELSE ram_mib END,
+               docker_version = CASE WHEN $6 <> '' THEN $6 ELSE docker_version END,
+               last_seen_at = NOW()
+         WHERE id = $1
+        "#,
+        worker_id,
+        hostname,
+        arch,
+        hb.cpu_cores,
+        hb.ram_mib,
+        docker_version,
+    )
+    .execute(db)
+    .await?;
+
+    let claimed = sqlx::query!(
+        r#"
+        UPDATE homebody_build_jobs
+           SET status = 'building',
+               worker_id = $1,
+               updated_at = NOW()
+         WHERE id = (
+             SELECT id
+               FROM homebody_build_jobs
+              WHERE status = 'queued'
+              ORDER BY id ASC
+              LIMIT 1
+                FOR UPDATE SKIP LOCKED
+         )
+        RETURNING id, git_repo, git_branch, target_platform, image_tag, github_token_encrypted
+        "#,
+        worker_id,
+    )
+    .fetch_optional(db)
+    .await?;
+
+    let Some(row) = claimed else {
+        return Ok(None);
+    };
+
+    let github_token = if row.github_token_encrypted.is_empty() {
+        None
+    } else {
+        encryption::decrypt(&row.github_token_encrypted).ok()
+    };
+
+    Ok(Some(ClaimedBuildJob {
+        id: row.id,
+        git_repo: row.git_repo,
+        git_branch: row.git_branch,
+        target_platform: row.target_platform,
+        image_tag: row.image_tag,
+        github_token,
+    }))
+}
+
+pub async fn append_job_logs(
+    db: &PgPool,
+    worker_id: PrimaryKey,
+    job_id: PrimaryKey,
+    chunk: &str,
+) -> Result<()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let clipped: String = chunk.chars().take(32_768).collect();
+    sqlx::query!(
+        r#"
+        UPDATE homebody_build_jobs
+           SET logs = RIGHT(logs || $3, $4),
+               updated_at = NOW()
+         WHERE id = $1 AND worker_id = $2
+        "#,
+        job_id,
+        worker_id,
+        clipped,
+        MAX_JOB_LOGS_BYTES as i32,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn write_job_artifact_chunk(
+    db: &PgPool,
+    worker_id: PrimaryKey,
+    job_id: PrimaryKey,
+    part: u32,
+    bytes: &[u8],
+) -> Result<()> {
+    let owned = sqlx::query_scalar!(
+        "SELECT id FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
+        job_id,
+        worker_id
+    )
+    .fetch_optional(db)
+    .await?;
+    if owned.is_none() {
+        return Err(AppError::Forbidden(
+            "Build job not found or not owned by this worker.".into(),
+        ));
+    }
+    if bytes.len() > MAX_CHUNK_BYTES {
+        return Err(AppError::BadRequest(
+            "Artifact chunk exceeds 16 MB limit.".into(),
+        ));
+    }
+
+    let path = artifact_temp_path(job_id);
+    if part == 0 {
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    let existing_len = tokio::fs::metadata(&path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if existing_len.saturating_add(bytes.len() as u64) > MAX_ARTIFACT_BYTES {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(AppError::BadRequest(
+            "Built image archive exceeds 1.5 GB maximum size.".into(),
+        ));
+    }
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to write build artifact: {e}")))?;
+    file.write_all(bytes)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to append build artifact: {e}")))?;
+    file.flush()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to flush build artifact: {e}")))?;
+
+    sqlx::query!(
+        "UPDATE homebody_build_jobs SET status = 'uploading', updated_at = NOW() WHERE id = $1 AND worker_id = $2",
+        job_id,
+        worker_id
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn complete_job(
+    db: &PgPool,
+    worker_id: PrimaryKey,
+    job_id: PrimaryKey,
+    succeeded: bool,
+    error_message: &str,
+) -> Result<()> {
+    let row = sqlx::query!(
+        "SELECT id, image_tag FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2",
+        job_id,
+        worker_id
+    )
+    .fetch_optional(db)
+    .await?;
+    let Some(job) = row else {
+        return Err(AppError::Forbidden(
+            "Build job not found or not owned by this worker.".into(),
+        ));
+    };
+
+    let artifact_path = artifact_temp_path(job_id);
+
+    if !succeeded {
+        let _ = tokio::fs::remove_file(&artifact_path).await;
+        let err_clean: String = error_message.trim().chars().take(500).collect();
+        sqlx::query!(
+            r#"
+            UPDATE homebody_build_jobs
+               SET status = 'failed',
+                   error_message = $3,
+                   github_token_encrypted = '',
+                   updated_at = NOW()
+             WHERE id = $1 AND worker_id = $2
+            "#,
+            job_id,
+            worker_id,
+            err_clean,
+        )
+        .execute(db)
+        .await?;
+        return Ok(());
+    }
+
+    sqlx::query!(
+        "UPDATE homebody_build_jobs SET status = 'loading', updated_at = NOW() WHERE id = $1 AND worker_id = $2",
+        job_id,
+        worker_id
+    )
+    .execute(db)
+    .await?;
+
+    // Stream the compressed tarball straight into the local Docker Engine.
+    let load_out = tokio::time::timeout(
+        Duration::from_secs(180),
+        Command::new("docker")
+            .args(["load", "-i"])
+            .arg(&artifact_path)
+            .output(),
+    )
+    .await;
+    let _ = tokio::fs::remove_file(&artifact_path).await;
+
+    match load_out {
+        Ok(Ok(out)) if out.status.success() => {
+            let note = format!(
+                "[homebody:builds] ✓ loaded image '{}' into local Docker Engine\n",
+                job.image_tag
+            );
+            sqlx::query!(
+                r#"
+                UPDATE homebody_build_jobs
+                   SET status = 'succeeded',
+                       logs = RIGHT(logs || $3, $4),
+                       github_token_encrypted = '',
+                       updated_at = NOW()
+                 WHERE id = $1 AND worker_id = $2
+                "#,
+                job_id,
+                worker_id,
+                note,
+                MAX_JOB_LOGS_BYTES as i32,
+            )
+            .execute(db)
+            .await?;
+            Ok(())
+        }
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let err = if stderr.is_empty() {
+                "docker load failed on Homebody server".to_string()
+            } else {
+                format!("docker load failed: {stderr}")
+            };
+            sqlx::query!(
+                r#"
+                UPDATE homebody_build_jobs
+                   SET status = 'failed',
+                       error_message = $3,
+                       github_token_encrypted = '',
+                       updated_at = NOW()
+                 WHERE id = $1 AND worker_id = $2
+                "#,
+                job_id,
+                worker_id,
+                err,
+            )
+            .execute(db)
+            .await?;
+            Err(AppError::Internal(err))
+        }
+        _ => {
+            let err = "Timed out loading built image into local Docker Engine.".to_string();
+            sqlx::query!(
+                r#"
+                UPDATE homebody_build_jobs
+                   SET status = 'failed',
+                       error_message = $3,
+                       github_token_encrypted = '',
+                       updated_at = NOW()
+                 WHERE id = $1 AND worker_id = $2
+                "#,
+                job_id,
+                worker_id,
+                err,
+            )
+            .execute(db)
+            .await?;
+            Err(AppError::Internal(err))
+        }
+    }
+}
+
+/// Enqueues a build job for an online paired Build Machine, streams its live
+/// output back into `log_tx`, and returns the loaded local `hb-remote/...` tag.
+pub async fn run_paired_worker_build(
+    db: &PgPool,
+    service: &Service,
+    spec: &DeploySpec,
+    platform: &str,
+    full_logs: &mut String,
+    log_tx: &Option<LogSender>,
+) -> std::result::Result<String, String> {
+    let emit = |buf: &mut String, line: &str| {
+        buf.push_str(line);
+        if !line.ends_with('\n') {
+            buf.push('\n');
+        }
+        if let Some(tx) = log_tx {
+            let mut s = line.to_string();
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            let _ = tx.send(s);
+        }
+    };
+
+    let branch = if spec.git_branch.trim().is_empty() {
+        "main"
+    } else {
+        spec.git_branch.trim()
+    };
+    let image_tag = format!(
+        "hb-remote/{}-{}-{}:hb-{}",
+        spec.project_slug,
+        spec.environment_slug,
+        spec.service_slug,
+        Utc::now().timestamp()
+    );
+
+    let token_opt = spec
+        .env_vars
+        .get("GITHUB_TOKEN")
+        .or_else(|| spec.env_vars.get("GH_TOKEN"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(source_picker::cached_github_token)
+        .or(source_picker::resolve_github_token(db).await);
+
+    let token_encrypted = match token_opt {
+        Some(t) => encryption::encrypt(&t).unwrap_or_default(),
+        None => String::new(),
+    };
+
+    let job_id = sqlx::query_scalar!(
+        r#"
+        INSERT INTO homebody_build_jobs (
+            service_id, git_repo, git_branch, target_platform, image_tag, github_token_encrypted
+        )
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING id
+        "#,
+        service.id,
+        spec.git_repo.trim(),
+        branch,
+        platform,
+        image_tag,
+        token_encrypted,
+    )
+    .fetch_one(db)
+    .await
+    .map_err(|e| format!("Failed to enqueue paired build job: {e}"))?;
+
+    emit(
+        full_logs,
+        &format!(
+            "[homebody:builds] queued build job #{job_id} for paired Build Machine (target={platform})..."
+        ),
+    );
+
+    let started = tokio::time::Instant::now();
+    let mut streamed_bytes: usize = 0;
+    let mut last_status = "queued".to_string();
+
+    loop {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let row = sqlx::query!(
+            r#"
+            SELECT j.status, j.logs, j.error_message, w.name as "worker_name?"
+              FROM homebody_build_jobs j
+              LEFT JOIN homebody_build_workers w ON w.id = j.worker_id
+             WHERE j.id = $1
+            "#,
+            job_id
+        )
+        .fetch_optional(db)
+        .await
+        .map_err(|e| format!("Failed to poll paired build job: {e}"))?;
+
+        let Some(r) = row else {
+            return Err("Paired build job disappeared unexpectedly.".to_string());
+        };
+
+        if r.status != last_status {
+            let worker_label = r.worker_name.as_deref().unwrap_or("Build Machine");
+            match r.status.as_str() {
+                "building" => emit(
+                    full_logs,
+                    &format!(
+                        "[homebody:builds] ▶ claimed by '{worker_label}' — compiling Docker image..."
+                    ),
+                ),
+                "uploading" => emit(
+                    full_logs,
+                    &format!(
+                        "[homebody:builds] ↑ '{worker_label}' is transferring compressed image to this server..."
+                    ),
+                ),
+                "loading" => emit(
+                    full_logs,
+                    "[homebody:builds] loading image into local Docker Engine...",
+                ),
+                _ => {}
+            }
+            last_status = r.status.clone();
+        }
+
+        if r.logs.len() > streamed_bytes {
+            let delta = &r.logs[streamed_bytes..];
+            full_logs.push_str(delta);
+            if let Some(tx) = log_tx {
+                let _ = tx.send(delta.to_string());
+            }
+            streamed_bytes = r.logs.len();
+        }
+
+        match r.status.as_str() {
+            "succeeded" => return Ok(image_tag),
+            "failed" => {
+                let msg = if r.error_message.trim().is_empty() {
+                    "Build failed on paired Build Machine (see logs)".to_string()
+                } else {
+                    r.error_message
+                };
+                return Err(msg);
+            }
+            "queued" if started.elapsed() > WORKER_CLAIM_WAIT => {
+                let _ = sqlx::query!(
+                    "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'No online Build Machine picked up the job within 60s', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
+                    job_id
+                )
+                .execute(db)
+                .await;
+                return Err(
+                    "Paired Build Machine did not respond within 60s — check that it is powered on."
+                        .to_string(),
+                );
+            }
+            _ if started.elapsed() > WORKER_BUILD_MAX_WAIT => {
+                let _ = sqlx::query!(
+                    "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
+                    job_id
+                )
+                .execute(db)
+                .await;
+                return Err("Paired Build Machine build timed out after 25m.".to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Renders the hardened, POSIX-compliant 1-command installer script served at
+/// `GET /api/builds/worker.sh` (zero secrets baked into the script itself).
+pub fn render_worker_install_script(default_server_url: &str) -> String {
+    let safe_default = default_server_url.trim().trim_end_matches('/');
+    format!(
+        r##"#!/bin/sh
+set -eu
+
+SERVER_URL="${{HOMEBODY_SERVER_URL:-{safe_default}}}"
+BUILD_TOKEN="${{HOMEBODY_BUILD_TOKEN:-}}"
+IMAGE="${{HOMEBODY_WORKER_IMAGE:-{WORKER_IMAGE}}}"
+CONTAINER_NAME="homebody-build-worker"
+
+if [ -z "$SERVER_URL" ] || [ -z "$BUILD_TOKEN" ]; then
+  echo "Error: HOMEBODY_SERVER_URL and HOMEBODY_BUILD_TOKEN are required." >&2
+  echo "Copy the full pairing command from your Homebody /node page." >&2
+  exit 1
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "Error: Docker is required on your Build Machine. Install Docker Desktop or Docker Engine first." >&2
+  exit 1
+fi
+
+if ! docker info >/dev/null 2>&1; then
+  echo "Error: Cannot talk to Docker daemon. Make sure Docker is running (or run with sudo / docker group)." >&2
+  exit 1
+fi
+
+DOCKER_SOCK="/var/run/docker.sock"
+DOCKER_GID=""
+if [ -S "$DOCKER_SOCK" ]; then
+  DOCKER_GID="$(stat -c '%g' "$DOCKER_SOCK" 2>/dev/null || stat -f '%g' "$DOCKER_SOCK" 2>/dev/null || true)"
+fi
+
+echo "==> Pulling Homebody Build Worker ($IMAGE)..."
+docker pull "$IMAGE"
+
+if docker ps -a --format '{{{{.Names}}}}' | grep -qx "$CONTAINER_NAME"; then
+  echo "==> Replacing existing $CONTAINER_NAME container..."
+  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+fi
+
+echo "==> Starting $CONTAINER_NAME connected to $SERVER_URL..."
+if [ -n "$DOCKER_GID" ]; then
+  docker run -d \
+    --name "$CONTAINER_NAME" \
+    --restart unless-stopped \
+    --security-opt no-new-privileges:true \
+    --group-add "$DOCKER_GID" \
+    -v "$DOCKER_SOCK:/var/run/docker.sock" \
+    -e "HOMEBODY_SERVER_URL=$SERVER_URL" \
+    -e "HOMEBODY_BUILD_TOKEN=$BUILD_TOKEN" \
+    "$IMAGE" ./app builder-worker >/dev/null
+else
+  docker run -d \
+    --name "$CONTAINER_NAME" \
+    --restart unless-stopped \
+    --security-opt no-new-privileges:true \
+    -v "$DOCKER_SOCK:/var/run/docker.sock" \
+    -e "HOMEBODY_SERVER_URL=$SERVER_URL" \
+    -e "HOMEBODY_BUILD_TOKEN=$BUILD_TOKEN" \
+    "$IMAGE" ./app builder-worker >/dev/null
+fi
+
+echo ""
+echo "✓ Homebody Build Machine is now running!"
+echo "  Connected to: $SERVER_URL"
+echo "  Logs:         docker logs -f $CONTAINER_NAME"
+echo "  Stop/Remove:  docker rm -f $CONTAINER_NAME"
+"##
+    )
+}
+
+/// Entrypoint for `./app builder-worker` running on a paired fast machine.
+/// Requires ONLY `HOMEBODY_SERVER_URL` and `HOMEBODY_BUILD_TOKEN` (no Postgres,
+/// no encryption key, no open ports).
+pub async fn run_worker_cli() -> Result<()> {
+    let server_url = std::env::var("HOMEBODY_SERVER_URL")
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let token = std::env::var("HOMEBODY_BUILD_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    if server_url.is_empty() || token.is_empty() {
+        return Err(AppError::BadRequest(
+            "Set HOMEBODY_SERVER_URL and HOMEBODY_BUILD_TOKEN to start the Homebody build worker."
+                .into(),
+        ));
+    }
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(60))
+        .user_agent("homebody-build-worker/0.1")
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client init failed: {e}")))?;
+
+    let upload_client = Client::builder()
+        .timeout(Duration::from_secs(180))
+        .user_agent("homebody-build-worker/0.1")
+        .build()
+        .map_err(|e| AppError::Internal(format!("Upload HTTP client init failed: {e}")))?;
+
+    let heartbeat = detect_local_worker_specs().await;
+    println!(
+        "[homebody-worker] online as '{}' ({} cores, {} MiB RAM, {}, Docker {})",
+        heartbeat.hostname,
+        heartbeat.cpu_cores,
+        heartbeat.ram_mib,
+        heartbeat.arch,
+        heartbeat.docker_version
+    );
+    println!("[homebody-worker] polling {server_url} for build jobs...");
+
+    let claim_url = format!("{server_url}/api/builds/worker/claim");
+    let mut consecutive_errors: u32 = 0;
+
+    loop {
+        match client
+            .post(&claim_url)
+            .bearer_auth(&token)
+            .json(&heartbeat)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                consecutive_errors = 0;
+                if let Ok(val) = resp.json::<Value>().await
+                    && let Some(job_val) = val.get("job")
+                    && !job_val.is_null()
+                    && let Ok(job) = serde_json::from_value::<ClaimedBuildJob>(job_val.clone())
+                {
+                    println!(
+                        "[homebody-worker] claimed job #{} -> {} ({})",
+                        job.id, job.image_tag, job.target_platform
+                    );
+                    execute_worker_job(&client, &upload_client, &server_url, &token, &job).await;
+                }
+            }
+            Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                eprintln!(
+                    "[homebody-worker] authentication rejected (401) — token may have been revoked on /node. Retrying in 15s..."
+                );
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                continue;
+            }
+            Ok(resp) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                if consecutive_errors == 1 || consecutive_errors.is_multiple_of(10) {
+                    eprintln!(
+                        "[homebody-worker] server returned HTTP {} — retrying...",
+                        resp.status().as_u16()
+                    );
+                }
+            }
+            Err(err) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                if consecutive_errors == 1 || consecutive_errors.is_multiple_of(10) {
+                    eprintln!("[homebody-worker] could not reach {server_url}: {err}");
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn detect_local_worker_specs() -> WorkerHeartbeat {
+    let mut hb = WorkerHeartbeat {
+        hostname: std::env::var("HOSTNAME").unwrap_or_else(|_| "build-machine".to_string()),
+        arch: std::env::consts::ARCH.to_string(),
+        cpu_cores: std::thread::available_parallelism()
+            .map(|n| n.get() as i32)
+            .unwrap_or(0),
+        ram_mib: 0,
+        docker_version: String::new(),
+    };
+
+    if let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("docker")
+            .args([
+                "info",
+                "--format",
+                "{{.Name}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}|{{.ServerVersion}}",
+            ])
+            .output(),
+    )
+    .await
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let parts: Vec<&str> = raw.trim().split('|').collect();
+        if parts.len() >= 5 {
+            if !parts[0].trim().is_empty() {
+                hb.hostname = parts[0].trim().to_string();
+            }
+            if !parts[1].trim().is_empty() {
+                hb.arch = parts[1].trim().to_string();
+            }
+            if let Ok(cores) = parts[2].trim().parse::<i32>()
+                && cores > 0
+            {
+                hb.cpu_cores = cores;
+            }
+            if let Ok(mem_bytes) = parts[3].trim().parse::<u64>()
+                && mem_bytes > 0
+            {
+                hb.ram_mib = (mem_bytes / (1024 * 1024)) as i64;
+            }
+            if !parts[4].trim().is_empty() {
+                hb.docker_version = parts[4].trim().to_string();
+            }
+        }
+    }
+    hb
+}
+
+async fn execute_worker_job(
+    client: &Client,
+    upload_client: &Client,
+    server_url: &str,
+    token: &str,
+    job: &ClaimedBuildJob,
+) {
+    let logs_url = format!("{server_url}/api/builds/worker/jobs/{}/logs", job.id);
+    let complete_url = format!("{server_url}/api/builds/worker/jobs/{}/complete", job.id);
+
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let flush_client = client.clone();
+    let flush_token = token.to_string();
+    let flush_url = logs_url.clone();
+    let flusher = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(1200));
+        loop {
+            tokio::select! {
+                maybe = log_rx.recv() => {
+                    match maybe {
+                        Some(line) => {
+                            buf.push_str(&line);
+                            if buf.len() >= 4096 {
+                                let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": buf })).send().await;
+                                buf.clear();
+                            }
+                        }
+                        None => {
+                            if !buf.is_empty() {
+                                let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": buf })).send().await;
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if !buf.is_empty() {
+                        let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": buf })).send().await;
+                        buf.clear();
+                    }
+                }
+            }
+        }
+    });
+
+    let result = run_job_steps(upload_client, server_url, token, job, &log_tx).await;
+    drop(log_tx);
+    let _ = flusher.await;
+
+    let (succeeded, error) = match result {
+        Ok(()) => (true, String::new()),
+        Err(err) => (false, err),
+    };
+
+    let _ = client
+        .post(&complete_url)
+        .bearer_auth(token)
+        .json(&json!({ "succeeded": succeeded, "error": error }))
+        .send()
+        .await;
+
+    // Tidy up temporary image tag on the worker while keeping BuildKit layer cache warm.
+    let _ = Command::new("docker")
+        .args(["rmi", "--", &job.image_tag])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+async fn run_job_steps(
+    upload_client: &Client,
+    server_url: &str,
+    token: &str,
+    job: &ClaimedBuildJob,
+    log_tx: &tokio::sync::mpsc::UnboundedSender<String>,
+) -> std::result::Result<(), String> {
+    let emit = |msg: &str| {
+        let mut s = msg.to_string();
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+        let _ = log_tx.send(s);
+    };
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "hb-worker-job-{}-{}",
+        job.id,
+        Utc::now().timestamp()
+    ));
+    tokio::fs::create_dir_all(&work_dir)
+        .await
+        .map_err(|e| format!("Failed to create worker temp dir: {e}"))?;
+
+    let outcome =
+        run_job_steps_in_dir(upload_client, server_url, token, job, &work_dir, &emit).await;
+
+    let _ = tokio::fs::remove_dir_all(&work_dir).await;
+    outcome
+}
+
+async fn run_job_steps_in_dir<F: Fn(&str)>(
+    upload_client: &Client,
+    server_url: &str,
+    token: &str,
+    job: &ClaimedBuildJob,
+    work_dir: &Path,
+    emit: &F,
+) -> std::result::Result<(), String> {
+    let repo_dir = work_dir.join("src");
+    emit(&format!(
+        "[worker] cloning {} (branch '{}')...",
+        job.git_repo, job.git_branch
+    ));
+
+    let mut git = Command::new("git");
+    git.env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(ref gh_tok) = job.github_token
+        && job.git_repo.starts_with("https://github.com/")
+        && !job.git_repo.contains('@')
+    {
+        let basic = BASE64.encode(format!("x-access-token:{gh_tok}"));
+        git.arg("-c").arg(format!(
+            "http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"
+        ));
+    }
+
+    let clone_out = tokio::time::timeout(
+        Duration::from_secs(120),
+        git.args([
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            &job.git_branch,
+            "--single-branch",
+            "--",
+            &job.git_repo,
+        ])
+        .arg(&repo_dir)
+        .output(),
+    )
+    .await
+    .map_err(|_| "Git clone timed out after 120s".to_string())?
+    .map_err(|e| format!("Failed to run git clone: {e}"))?;
+
+    if !clone_out.status.success() {
+        let stderr = String::from_utf8_lossy(&clone_out.stderr);
+        emit(&format!("[worker] git clone failed:\n{}", stderr.trim()));
+        return Err("Git clone failed on Build Machine".to_string());
+    }
+
+    // Auto-generate a lightweight static Dockerfile if the repo has index.html without one.
+    if !repo_dir.join("Dockerfile").is_file() && repo_dir.join("index.html").is_file() {
+        let _ = tokio::fs::write(
+            repo_dir.join("Dockerfile"),
+            "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nEXPOSE 80\n",
+        )
+        .await;
+        emit("[worker] generated static nginx:alpine Dockerfile");
+    }
+
+    emit(&format!(
+        "[worker] building {} for {}...",
+        job.image_tag, job.target_platform
+    ));
+
+    let mut build = Command::new("docker");
+    build
+        .args([
+            "buildx",
+            "build",
+            "--platform",
+            &job.target_platform,
+            "--load",
+            "--progress=plain",
+            "-t",
+            &job.image_tag,
+            ".",
+        ])
+        .current_dir(&repo_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = build
+        .spawn()
+        .map_err(|e| format!("Failed to start docker buildx: {e}"))?;
+
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if let Some(out) = child.stdout.take() {
+        let tx = line_tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                let _ = tx.send(l);
+            }
+        });
+    }
+    if let Some(err) = child.stderr.take() {
+        let tx = line_tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                let _ = tx.send(l);
+            }
+        });
+    }
+    drop(line_tx);
+
+    while let Some(line) = line_rx.recv().await {
+        emit(&line);
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("docker buildx wait error: {e}"))?;
+    if !status.success() {
+        return Err("Docker build failed on Build Machine (see logs)".to_string());
+    }
+
+    // Export and gzip-compress the built runtime image.
+    let tar_gz_path = work_dir.join("image.tar.gz");
+    emit("[worker] packaging & compressing built image...");
+    let save_status = tokio::time::timeout(
+        Duration::from_secs(180),
+        Command::new("sh")
+            .args(["-c", r#"docker save -- "$1" | gzip -1 > "$2""#, "_"])
+            .arg(&job.image_tag)
+            .arg(&tar_gz_path)
+            .status(),
+    )
+    .await
+    .map_err(|_| "Timed out exporting built Docker image".to_string())?
+    .map_err(|e| format!("Failed to export built Docker image: {e}"))?;
+
+    if !save_status.success() {
+        return Err("Failed to export built Docker image via docker save".to_string());
+    }
+
+    let total_bytes = tokio::fs::metadata(&tar_gz_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mb = total_bytes as f64 / (1024.0 * 1024.0);
+    emit(&format!(
+        "[worker] uploading compressed image ({mb:.1} MB) to Homebody server..."
+    ));
+
+    let mut file = tokio::fs::File::open(&tar_gz_path)
+        .await
+        .map_err(|e| format!("Failed to read exported image archive: {e}"))?;
+    let mut part: u32 = 0;
+    let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
+
+    loop {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = file
+                .read(&mut buf[filled..])
+                .await
+                .map_err(|e| format!("Read error on image archive: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+
+        let chunk = buf[..filled].to_vec();
+        let url = format!(
+            "{server_url}/api/builds/worker/jobs/{}/artifact/{part}",
+            job.id
+        );
+        let mut uploaded = false;
+        let mut last_err = String::new();
+        for attempt in 1..=3 {
+            match upload_client
+                .put(&url)
+                .bearer_auth(token)
+                .header("Content-Type", "application/octet-stream")
+                .body(chunk.clone())
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    uploaded = true;
+                    break;
+                }
+                Ok(resp) => {
+                    last_err = format!("HTTP {}", resp.status().as_u16());
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+            if attempt < 3 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        if !uploaded {
+            return Err(format!("Failed uploading image chunk #{part}: {last_err}"));
+        }
+        part += 1;
+    }
+
+    emit(&format!(
+        "[worker] ✓ uploaded {mb:.1} MB in {part} chunk(s) — loading onto server..."
+    ));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_clean_one_line_pairing_command_without_token_in_url() {
+        let cmd = build_install_command("https://demo.homebody.nexus/", "hbb_secret123");
+        assert!(cmd.starts_with("curl -fsSL https://demo.homebody.nexus/api/builds/worker.sh | "));
+        assert!(cmd.contains("HOMEBODY_SERVER_URL=https://demo.homebody.nexus"));
+        assert!(cmd.contains("HOMEBODY_BUILD_TOKEN=hbb_secret123"));
+        assert!(!cmd.contains("?token="));
+    }
+
+    #[test]
+    fn worker_install_script_is_valid_posix_sh() {
+        let script = render_worker_install_script("https://demo.homebody.nexus");
+        assert!(script.contains("./app builder-worker"));
+        assert!(script.contains("--security-opt no-new-privileges:true"));
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", &script])
+            .output()
+            .expect("sh -n should execute");
+        assert!(
+            out.status.success(),
+            "worker.sh syntax error: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn hashes_tokens_deterministically_and_formats_specs() {
+        let h1 = sha256_hex("hbb_test_token");
+        let h2 = sha256_hex("hbb_test_token");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+
+        let w = BuildWorkerInfo {
+            id: 1,
+            name: "Gaming PC".to_string(),
+            token_prefix: "hbb_1234".to_string(),
+            hostname: "desktop".to_string(),
+            arch: "x86_64".to_string(),
+            cpu_cores: 16,
+            ram_mib: 32768,
+            docker_version: "27.5.1".to_string(),
+            last_seen_at: Some(Utc::now()),
+            created_at: Utc::now(),
+            is_online: true,
+        };
+        assert_eq!(w.specs_summary(), "16 cores · 32.0 GB RAM · x86_64");
+    }
+}

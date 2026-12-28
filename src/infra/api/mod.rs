@@ -95,6 +95,7 @@ pub mod announcements;
 pub mod auth;
 pub mod auth_test;
 pub mod avatars;
+pub mod builds_worker;
 pub mod connect;
 pub mod core;
 pub mod countries;
@@ -135,6 +136,7 @@ pub fn routes(state: SharedState) -> Router<SharedState> {
         .merge(plugins::routes())
         .merge(teams::routes())
         .merge(projects::webhook_routes())
+        .merge(builds_worker::routes())
         .merge(connect::routes())
         .merge(local_host_routes);
 
