@@ -133,6 +133,71 @@
         animation: buddy-io-b 1.3s steps(1, end) infinite;
     }
 
+    /* Homepage Hero Buddy: waving arm + periodic morph into a beating pixel heart */
+    .hero-buddy-svg {
+        display: inline-block;
+        flex-shrink: 0;
+        overflow: visible;
+    }
+    .hero-wave-arm {
+        transform-box: fill-box;
+        transform-origin: left bottom;
+        animation: hero-wave 1.1s steps(1, end) infinite;
+    }
+    .hero-buddy-form {
+        animation: hero-show-buddy 7.2s steps(1, end) infinite;
+    }
+    .hero-heart-form {
+        opacity: 0;
+        animation: hero-show-heart 7.2s steps(1, end) infinite;
+    }
+    .hero-heart-beat {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: hero-heart-pulse 0.75s steps(1, end) infinite;
+    }
+    .hero-morph-poof {
+        opacity: 0;
+        animation: hero-poof-flash 7.2s steps(1, end) infinite;
+    }
+    /* Hovering immediately shows the beating pixel heart! */
+    .buddy-stage:hover .hero-buddy-form {
+        animation: none;
+        opacity: 0;
+    }
+    .buddy-stage:hover .hero-heart-form {
+        animation: none;
+        opacity: 1;
+    }
+    @keyframes hero-wave {
+        0%, 49%   { transform: translate(0, 0); }
+        50%, 100% { transform: translate(0, -1px); }
+    }
+    @keyframes hero-show-buddy {
+        0%, 62%   { opacity: 1; }
+        63%, 93%  { opacity: 0; }
+        94%, 100% { opacity: 1; }
+    }
+    @keyframes hero-show-heart {
+        0%, 65%   { opacity: 0; }
+        66%, 90%  { opacity: 1; }
+        91%, 100% { opacity: 0; }
+    }
+    @keyframes hero-poof-flash {
+        0%, 61%   { opacity: 0; }
+        62%, 66%  { opacity: 1; }
+        67%, 89%  { opacity: 0; }
+        90%, 94%  { opacity: 1; }
+        95%, 100% { opacity: 0; }
+    }
+    @keyframes hero-heart-pulse {
+        0%, 35%   { transform: scale(1) translateY(0); }
+        36%, 55%  { transform: scale(1.1) translateY(-1px); }
+        56%, 72%  { transform: scale(1) translateY(0); }
+        73%, 88%  { transform: scale(1.06) translateY(-1px); }
+        89%, 100% { transform: scale(1) translateY(0); }
+    }
+
     /* Animated Homebody Connect pixel beacon tower */
     .connect-wave-1 {
         animation: connect-wave-1 1.6s steps(1, end) infinite;

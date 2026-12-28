@@ -49,3 +49,99 @@
   </g>
 </svg>
 {% endmacro %}
+
+{# Homepage Hero Edition Server Buddy: wearing cozy headphones, waving hello, and morphing into a beating pixel heart! #}
+{% macro hero_buddy(class = "h-16 w-16") %}
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 20 17"
+  shape-rendering="crispEdges"
+  class="pixel-art hero-buddy-svg {{ class }}"
+  aria-hidden="true"
+>
+  {# Ground pixel shadow #}
+  <rect class="buddy-shadow" x="6" y="16" width="8" height="1" fill="#23232e" />
+
+  {# Form 1: Cozy Waving Server Buddy with Headphones #}
+  <g class="hero-buddy-form">
+    {# Tippy-tap feet #}
+    <rect class="buddy-foot-l" x="7" y="14" width="2" height="1" fill="#f3f3f6" />
+    <rect class="buddy-foot-r" x="11" y="14" width="2" height="1" fill="#f3f3f6" />
+
+    <g class="buddy-body">
+      {# Cozy pixel headphones band + earcups #}
+      <rect x="6" y="3" width="8" height="1" fill="#34d399" />
+      <rect x="5" y="4" width="1" height="2" fill="#34d399" />
+      <rect x="14" y="4" width="1" height="2" fill="#34d399" />
+      <rect x="4" y="6" width="1" height="4" fill="#38bdf8" />
+      <rect x="15" y="6" width="1" height="4" fill="#38bdf8" />
+
+      {# Little emerald antenna peeking above headphones #}
+      <rect x="9" y="2" width="1" height="1" fill="#f3f3f6" />
+      <rect class="buddy-antenna" x="9" y="1" width="2" height="1" fill="#34d399" />
+
+      {# Server chassis #}
+      <path fill="#f3f3f6" d="M6 5h8v1h1v6h-1v1H6v-1H5V6h1V5z" />
+
+      {# Visor screen #}
+      <rect x="7" y="7" width="6" height="3" fill="#0a0a0d" />
+
+      {# Expressive eyes #}
+      <g class="buddy-eyes">
+        <rect class="buddy-eye" x="8" y="8" width="1" height="1" fill="#f3f3f6" />
+        <rect class="buddy-eye" x="11" y="8" width="1" height="1" fill="#f3f3f6" />
+      </g>
+
+      {# Happy pixel smile #}
+      <rect class="buddy-smile" x="9" y="9" width="2" height="1" fill="#34d399" />
+
+      {# Front vent + chattering I/O LEDs #}
+      <rect x="7" y="11" width="2" height="1" fill="#0a0a0d" />
+      <rect class="buddy-led-a" x="10" y="11" width="1" height="1" fill="#34d399" />
+      <rect class="buddy-led-b" x="12" y="11" width="1" height="1" fill="#38bdf8" />
+
+      {# Cute waving pixel hand #}
+      <g class="hero-wave-arm">
+        <rect x="16" y="9" width="1" height="1" fill="#d4d4de" />
+        <rect x="17" y="7" width="2" height="2" fill="#f3f3f6" />
+        <rect x="17" y="6" width="1" height="1" fill="#34d399" />
+      </g>
+    </g>
+  </g>
+
+  {# Form 2: Beating Pixel Heart Transformation #}
+  <g class="hero-heart-form">
+    <g class="hero-heart-beat">
+      {# Top lobes #}
+      <rect x="5" y="4" width="3" height="1" fill="#fb7185" />
+      <rect x="12" y="4" width="3" height="1" fill="#fb7185" />
+      <rect x="4" y="5" width="5" height="1" fill="#f43f5e" />
+      <rect x="11" y="5" width="5" height="1" fill="#f43f5e" />
+      {# Main heart body #}
+      <rect x="4" y="6" width="12" height="2" fill="#f43f5e" />
+      <rect x="5" y="8" width="10" height="1" fill="#e11d48" />
+      <rect x="6" y="9" width="8" height="1" fill="#e11d48" />
+      <rect x="7" y="10" width="6" height="1" fill="#be123c" />
+      <rect x="8" y="11" width="4" height="1" fill="#be123c" />
+      <rect x="9" y="12" width="2" height="1" fill="#9f1239" />
+      {# Cute pixel gloss highlight #}
+      <rect x="6" y="5" width="2" height="1" fill="#fda4af" />
+      <rect x="6" y="6" width="1" height="2" fill="#ffe4e6" />
+      <rect x="7" y="6" width="1" height="1" fill="#fda4af" />
+      {# Little pixel sparkles beside the heart #}
+      <rect x="2" y="3" width="1" height="1" fill="#34d399" />
+      <rect x="17" y="3" width="1" height="1" fill="#34d399" />
+      <rect x="17" y="10" width="1" height="1" fill="#fbbf24" />
+    </g>
+  </g>
+
+  {# Pixel sparkle burst during morph frames #}
+  <g class="hero-morph-poof">
+    <rect x="3" y="2" width="2" height="2" fill="#34d399" />
+    <rect x="15" y="2" width="2" height="2" fill="#fbbf24" />
+    <rect x="2" y="11" width="2" height="2" fill="#38bdf8" />
+    <rect x="16" y="11" width="2" height="2" fill="#fb7185" />
+    <rect x="9" y="7" width="2" height="2" fill="#f3f3f6" />
+  </g>
+</svg>
+{% endmacro %}
