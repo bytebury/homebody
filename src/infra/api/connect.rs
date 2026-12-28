@@ -514,11 +514,37 @@ async fn approve_submit(
     }
 }
 
+#[derive(Deserialize)]
+struct ClaimQuery {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    local_host: Option<String>,
+    #[serde(default)]
+    local_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct OpenNodeQuery {
+    #[serde(default)]
+    local_host: Option<String>,
+    #[serde(default)]
+    local_port: Option<u16>,
+}
+
+fn sign_in_redirect_with_next(next_path: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(next_path.as_bytes()).collect();
+    format!("/sign-in?next={encoded}")
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "connect/claim.html")]
 struct ConnectClaimTemplate {
     shared: SharedContext,
     code_input: String,
+    local_host: String,
+    local_port: String,
+    sign_in_href: String,
     node_name: Option<String>,
     dashboard_hostname: Option<String>,
     claimed_node: Option<ConnectNodeSummary>,
@@ -528,10 +554,23 @@ struct ConnectClaimTemplate {
 async fn claim_page(
     MaybeCurrentUser(user): MaybeCurrentUser,
     State(state): State<SharedState>,
-    Query(query): Query<ApproveQuery>,
+    Query(query): Query<ClaimQuery>,
 ) -> Result<impl IntoResponse> {
     let relay_enabled = connect::is_relay_enabled();
     let code_input = connect::normalize_user_code(&query.code);
+    let local_return =
+        connect::LocalReturnTarget::parse(query.local_host.as_deref(), query.local_port);
+    let (local_host, local_port) = match local_return {
+        Some(t) => (t.host.to_string(), t.port.to_string()),
+        None => (String::new(), String::new()),
+    };
+
+    let mut next_path = format!("/connect/claim?code={code_input}");
+    if let Some(t) = local_return {
+        next_path.push_str(&format!("&local_host={}&local_port={}", t.host, t.port));
+    }
+    let sign_in_href = sign_in_redirect_with_next(&next_path);
+
     let lookup = if relay_enabled && !code_input.is_empty() {
         connect::relay_lookup_node_claim(state.db.as_ref(), &code_input).await?
     } else {
@@ -549,6 +588,9 @@ async fn claim_page(
             .with_canonical_path("/connect/claim")
             .with_meta(PageMeta::private("Link Home Server")),
         code_input,
+        local_host,
+        local_port,
+        sign_in_href,
         node_name,
         dashboard_hostname,
         claimed_node: None,
@@ -559,27 +601,56 @@ async fn claim_page(
 #[derive(Deserialize)]
 struct ClaimSubmitForm {
     code: String,
+    #[serde(default)]
+    local_host: String,
+    #[serde(default)]
+    local_port: String,
 }
 
 async fn claim_submit(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
+    headers: HeaderMap,
     axum::Form(form): axum::Form<ClaimSubmitForm>,
 ) -> Result<impl IntoResponse> {
     let code_input = connect::normalize_user_code(&form.code);
+    let parsed_port = form.local_port.trim().parse::<u16>().ok();
+    let local_return = connect::LocalReturnTarget::parse(Some(&form.local_host), parsed_port);
+    let (local_host, local_port) = match local_return {
+        Some(t) => (t.host.to_string(), t.port.to_string()),
+        None => (String::new(), String::new()),
+    };
+
     match connect::relay_complete_node_claim(state.db.as_ref(), &user, &code_input).await {
-        Ok(node) => Ok(ConnectClaimTemplate {
-            shared: SharedContext::new(&state)
+        Ok(node) => {
+            if let Some(target) = local_return
+                && let Ok(sso_url) = connect::relay_create_sso_handoff(
+                    state.db.as_ref(),
+                    &user,
+                    node.id,
+                    Some(target),
+                )
                 .await
-                .with_user(Some(user))
-                .with_canonical_path("/connect/claim")
-                .with_meta(PageMeta::private("Home Server Linked")),
-            code_input,
-            node_name: Some(node.name.clone()),
-            dashboard_hostname: Some(node.dashboard_hostname.clone()),
-            claimed_node: Some(node),
-            error: None,
-        }),
+            {
+                return Ok(redirect!(&sso_url, &headers));
+            }
+            Ok(ConnectClaimTemplate {
+                shared: SharedContext::new(&state)
+                    .await
+                    .with_user(Some(user))
+                    .with_canonical_path("/connect/claim")
+                    .with_meta(PageMeta::private("Home Server Linked")),
+                code_input,
+                local_host,
+                local_port,
+                sign_in_href: "/sign-in".to_string(),
+                node_name: Some(node.name.clone()),
+                dashboard_hostname: Some(node.dashboard_hostname.clone()),
+                claimed_node: Some(node),
+                error: None,
+            }
+            .into_response())
+        }
         Err(err) => Ok(ConnectClaimTemplate {
             shared: SharedContext::new(&state)
                 .await
@@ -587,11 +658,15 @@ async fn claim_submit(
                 .with_canonical_path("/connect/claim")
                 .with_meta(PageMeta::private("Link Home Server")),
             code_input,
+            local_host,
+            local_port,
+            sign_in_href: "/sign-in".to_string(),
             node_name: None,
             dashboard_hostname: None,
             claimed_node: None,
             error: Some(err.to_string()),
-        }),
+        }
+        .into_response()),
     }
 }
 
@@ -599,12 +674,20 @@ async fn open_node_sso(
     MaybeCurrentUser(user): MaybeCurrentUser,
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
+    Query(query): Query<OpenNodeQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
+    let local_return =
+        connect::LocalReturnTarget::parse(query.local_host.as_deref(), query.local_port);
     let Some(user) = user else {
-        return Ok(redirect!("/sign-in", &headers));
+        let mut next_path = format!("/connect/nodes/{id}/open");
+        if let Some(t) = local_return {
+            next_path.push_str(&format!("?local_host={}&local_port={}", t.host, t.port));
+        }
+        let target = sign_in_redirect_with_next(&next_path);
+        return Ok(redirect!(&target, &headers));
     };
-    let url = connect::relay_create_sso_handoff(state.db.as_ref(), &user, id).await?;
+    let url = connect::relay_create_sso_handoff(state.db.as_ref(), &user, id, local_return).await?;
     Ok(axum::response::Redirect::temporary(&url).into_response())
 }
 

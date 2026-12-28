@@ -300,7 +300,6 @@ const DOCKER_COMPOSE_TEMPLATE: &str = r#"services:
     environment:
       DATABASE_URL: postgres://homebody:${POSTGRES_PASSWORD}@postgres:5432/homebody
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
-      ADMIN_EMAILS: ${ADMIN_EMAILS}
       HOMEBODY_BIND: 0.0.0.0
       HOMEBODY_CONTAINER: "1"
       PORT: "8080"
@@ -380,18 +379,8 @@ chmod 700 "$HOMEBODY_DIR"
 ENV_FILE="$HOMEBODY_DIR/.env"
 COMPOSE_FILE="$HOMEBODY_DIR/docker-compose.yml"
 
-# 3. Ask for admin email on first install
+# 3. Generate encrypted local configuration on first install
 if [ ! -f "$ENV_FILE" ]; then
-  ADMIN_EMAIL="${{HOMEBODY_ADMIN_EMAIL:-}}"
-  if [ -z "$ADMIN_EMAIL" ] && [ -r /dev/tty ]; then
-    printf 'Admin email (unlocks Projects, Providers & Node Security): ' > /dev/tty
-    IFS= read -r ADMIN_EMAIL < /dev/tty || true
-  fi
-  if [ -z "$ADMIN_EMAIL" ]; then
-    ADMIN_EMAIL="admin@homebody.local"
-    echo "Using default admin email: $ADMIN_EMAIL (edit $ENV_FILE to change anytime)"
-  fi
-
   ENC_KEY="$(rand_hex 32)"
   PG_PASS="$(rand_hex 20)"
   DOCKER_GID="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock 2>/dev/null || echo 0)"
@@ -400,7 +389,6 @@ if [ ! -f "$ENV_FILE" ]; then
   cat > "$ENV_FILE" <<EOF
 POSTGRES_PASSWORD=$PG_PASS
 ENCRYPTION_KEY=$ENC_KEY
-ADMIN_EMAILS=$ADMIN_EMAIL
 HOMEBODY_PORT=$HOMEBODY_PORT
 HOMEBODY_IMAGE=$HOMEBODY_IMAGE
 DOCKER_GID=$DOCKER_GID
@@ -424,10 +412,9 @@ docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
 printf '\n  Homebody is running!\n'
 printf '  --------------------\n'
 printf '  1. Open:       http://127.0.0.1:%s\n' "$HOMEBODY_PORT"
-printf '  2. Sign in:    Enter your admin email, then read your 6-digit login code:\n'
-printf '                 docker compose -f %s logs --tail 20 homebody\n' "$COMPOSE_FILE"
-printf '  3. Go remote:  Open /node and click "Connect Home Server" to claim\n'
-printf '                 https://your-node.homebody.nexus (0 open router ports).\n\n'
+printf '  2. Sign in:    Click "Sign in with homebody.cloud" — this links your home\n'
+printf '                 server, provisions https://your-node.homebody.nexus (0 open\n'
+printf '                 router ports), and signs you in as admin.\n\n'
 "#,
         compose = DOCKER_COMPOSE_TEMPLATE
     );

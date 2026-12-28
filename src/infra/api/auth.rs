@@ -27,6 +27,7 @@ use std::net::{IpAddr, SocketAddr};
 
 const OAUTH_NONCE_COOKIE: &str = "oauth_nonce";
 const OAUTH_PKCE_COOKIE: &str = "oauth_pkce";
+const SIGN_IN_NEXT_COOKIE: &str = "sign_in_next";
 const OAUTH_COOKIE_MINUTES: i64 = 15;
 
 #[derive(Template, WebTemplate)]
@@ -51,12 +52,9 @@ struct SignInTemplate {
     ttl_minutes: i64,
     /// Shows the quick local dev sign-in panel on localhost in debug builds.
     show_dev_sign_in: bool,
-    /// Shows 1-click "Sign in with homebody.cloud" on linked self-hosted nodes.
+    /// True when this self-hosted node is already linked to a `homebody.cloud` account.
     show_cloud_sso: bool,
-    /// Shows local Argon2id password sign-in when configured on a self-hosted node.
-    show_password_sign_in: bool,
-    /// True when accessing a self-hosted Homebody server remotely (not localhost),
-    /// hiding Google OAuth and email OTP in favor of `homebody.cloud` SSO.
+    /// True when accessing a self-hosted Homebody server remotely (not localhost).
     remote_self_hosted: bool,
 }
 
@@ -72,13 +70,6 @@ impl SignInTemplate {
                 .flatten()
                 .is_some_and(|c| c.is_linked_to_cloud())
         };
-        let show_password_sign_in = if is_cloud || remote_self_hosted {
-            false
-        } else {
-            local_auth::any_local_password_configured(state.db.as_ref())
-                .await
-                .unwrap_or(false)
-        };
         Self {
             shared: SharedContext::new(state)
                 .await
@@ -92,7 +83,6 @@ impl SignInTemplate {
             ttl_minutes: one_time_passcode::TTL_MINUTES,
             show_dev_sign_in,
             show_cloud_sso,
-            show_password_sign_in,
             remote_self_hosted,
         }
     }
@@ -152,6 +142,12 @@ struct VerifyCodeForm {
 struct AuthRequest {
     code: String,
     state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignInQuery {
+    #[serde(default)]
+    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,69 +225,108 @@ fn is_remote_self_hosted(headers: &HeaderMap) -> bool {
     !connect::is_relay_enabled() && !origin::is_local_request(headers)
 }
 
-fn ensure_not_remote_self_hosted(headers: &HeaderMap) -> Result<()> {
-    if is_remote_self_hosted(headers) {
+/// Self-hosted Homebody servers have no outbound mailer or Google OAuth client,
+/// so email OTP, sign-up, and Google OAuth are only served on `homebody.cloud`.
+fn ensure_cloud_hub() -> Result<()> {
+    if !connect::is_relay_enabled() {
         return Err(AppError::Forbidden(
-            "Remote sign-in on self-hosted servers requires Sign in with homebody.cloud.".into(),
+            "Self-hosted Homebody servers sign in through homebody.cloud.".into(),
         ));
     }
     Ok(())
+}
+
+/// Extracts `("localhost" | "127.0.0.1", port)` strictly when the request arrived
+/// over a local loopback `Host` header, so `homebody.cloud` can bounce first-time
+/// setup straight back to `http://localhost:<port>/auth/cloud-sso?token=...`.
+fn extract_local_return_params(headers: &HeaderMap) -> Option<(&'static str, u16)> {
+    if !origin::is_local_request(headers) {
+        return None;
+    }
+    let last = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next_back())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let host = last("x-forwarded-host").or_else(|| last("host"))?;
+    let (bare, port_str) = match host.rsplit_once(':') {
+        Some((h, p)) if !host.starts_with('[') => (h, Some(p)),
+        _ => (host, None),
+    };
+    let normalized_host = if bare.eq_ignore_ascii_case("localhost") {
+        "localhost"
+    } else if bare == "127.0.0.1" {
+        "127.0.0.1"
+    } else {
+        return None;
+    };
+    let port = match port_str {
+        Some(p) => p.parse::<u16>().ok().filter(|&n| n > 0)?,
+        None => 80,
+    };
+    Some((normalized_host, port))
+}
+
+fn consume_sign_in_next(cookies: CookieJar, headers: &HeaderMap) -> (CookieJar, String) {
+    let next = cookies
+        .get(SIGN_IN_NEXT_COOKIE)
+        .map(|c| c.value().to_string())
+        .filter(|path| is_local_path(path))
+        .unwrap_or_else(|| "/".to_string());
+    let secure = origin::is_https(Some(headers));
+    let cookies = cookies.remove(
+        Cookie::build(SIGN_IN_NEXT_COOKIE)
+            .path("/")
+            .http_only(true)
+            .same_site(cookie::SameSite::Lax)
+            .secure(secure),
+    );
+    (cookies, next)
 }
 
 async fn sign_in_page(
     State(state): State<SharedState>,
     MaybeCurrentUser(user): MaybeCurrentUser,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<SignInQuery>,
     headers: HeaderMap,
+    mut cookies: CookieJar,
 ) -> impl IntoResponse {
+    let valid_next = query.next.filter(|p| is_local_path(p));
     if user.is_some() {
-        return redirect!("/", &headers);
+        let dest = valid_next.unwrap_or_else(|| "/".to_string());
+        return redirect!(&dest, &headers);
+    }
+    if let Some(next) = valid_next {
+        let secure = origin::is_https(Some(&headers));
+        let cookie = Cookie::build((SIGN_IN_NEXT_COOKIE, next))
+            .path("/")
+            .max_age(::cookie::time::Duration::minutes(OAUTH_COOKIE_MINUTES))
+            .http_only(true)
+            .same_site(cookie::SameSite::Lax)
+            .secure(secure);
+        cookies = cookies.add(cookie);
     }
     let remote = is_remote_self_hosted(&headers);
     let show_dev = !remote && is_local_dev_sign_in_allowed(&headers, peer);
-    SignInTemplate::new(&state, show_dev, remote)
-        .await
-        .into_response()
+    (cookies, SignInTemplate::new(&state, show_dev, remote).await).into_response()
 }
 
 #[derive(Debug, Deserialize)]
 struct PasswordSignInForm {
+    #[allow(dead_code)]
     email: String,
+    #[allow(dead_code)]
     password: String,
 }
 
-async fn sign_in_with_password(
-    State(state): State<SharedState>,
-    RealIp(ip): RealIp,
-    headers: HeaderMap,
-    cookies: CookieJar,
-    Form(form): Form<PasswordSignInForm>,
-) -> Result<impl IntoResponse> {
-    use crate::domain::sign_in::SignIn;
-
-    if connect::is_relay_enabled() {
-        return Err(AppError::Forbidden(
-            "Local password sign-in is only enabled on self-hosted Homebody servers.".into(),
-        ));
-    }
-    ensure_not_remote_self_hosted(&headers)?;
-
-    let db = state.db.as_ref();
-    let user = match local_auth::authenticate_password(db, &form.email, &form.password).await {
-        Ok(u) => u,
-        Err(err) => {
-            let mut tpl = SignInTemplate::new(&state, false, false).await;
-            tpl.email = form.email;
-            tpl.error_message = Some(err.to_string());
-            return Ok(tpl.into_response());
-        }
-    };
-
-    let sign_in = CreateUser::from_existing(&user, ip);
-    let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
-    SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
-    let dest = if user.is_admin() { "/projects" } else { "/" };
-    Ok((cookies.add(auth_cookie(&user)?), redirect!(dest, &headers)).into_response())
+async fn sign_in_with_password(Form(_form): Form<PasswordSignInForm>) -> Result<impl IntoResponse> {
+    Err::<axum::response::Response, _>(AppError::Forbidden(
+        "Self-hosted Homebody servers sign in through homebody.cloud.".into(),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,16 +335,71 @@ struct TokenQuery {
     token: String,
 }
 
-/// Starts 1-click federated SSO from a linked self-hosted home server by
-/// bouncing through `homebody.cloud/connect/nodes/{id}/open`.
+/// Starts 1-click federated SSO via `homebody.cloud`.
+/// - If already linked: bounces through `homebody.cloud/connect/nodes/{id}/open`.
+/// - On first-time localhost setup (not yet connected/linked): registers this
+///   home server with `homebody.cloud` and sends the user straight to the
+///   1-click Link & Sign In page so setup completes in one step with zero
+///   local mailer or `ADMIN_EMAILS` configuration.
 async fn start_cloud_sso(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let Some(cfg) = connect::load_client(state.db.as_ref()).await? else {
+    if connect::is_relay_enabled() {
+        return Ok(redirect!("/sign-in", &headers));
+    }
+
+    let db = state.db.as_ref();
+    let local_return = extract_local_return_params(&headers);
+    let show_dev = local_return.is_some() && is_local_dev_sign_in_allowed(&headers, peer);
+
+    let mut cfg = connect::load_client(db).await?;
+    if cfg.as_ref().is_some_and(|c| !c.is_linked_to_cloud()) {
+        let _ = connect::sync_client_link_status(db).await;
+        cfg = connect::load_client(db).await?;
+    }
+
+    if let Some(cfg) = cfg.as_ref().filter(|c| c.is_linked_to_cloud()) {
+        let mut url = format!("{}/connect/nodes/{}/open", cfg.relay_url, cfg.node_id);
+        if let Some((host, port)) = local_return {
+            url.push_str(&format!("?local_host={host}&local_port={port}"));
+        }
+        return Ok(axum::response::Redirect::temporary(&url).into_response());
+    }
+
+    // Security: only someone physically on localhost can initialize and claim
+    // an unlinked home server.
+    let Some((local_host, local_port)) = local_return else {
         return Ok(redirect!("/sign-in", &headers));
     };
-    let url = format!("{}/connect/nodes/{}/open", cfg.relay_url, cfg.node_id);
+
+    if cfg.is_none()
+        && let Err(err) = connect::instant_client_connect(db, None, None, Some(local_port)).await
+    {
+        let mut tpl = SignInTemplate::new(&state, show_dev, false).await;
+        tpl.error_message = Some(err.to_string());
+        return Ok(tpl.into_response());
+    }
+
+    let claim = match connect::start_client_link(db).await {
+        Ok(c) => c,
+        Err(err) => {
+            let mut tpl = SignInTemplate::new(&state, show_dev, false).await;
+            tpl.error_message = Some(err.to_string());
+            return Ok(tpl.into_response());
+        }
+    };
+
+    let sep = if claim.claim_url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    let url = format!(
+        "{}{sep}local_host={local_host}&local_port={local_port}",
+        claim.claim_url
+    );
     Ok(axum::response::Redirect::temporary(&url).into_response())
 }
 
@@ -419,7 +509,7 @@ async fn sign_up_page(
     if user.is_some() {
         return redirect!("/", &headers);
     }
-    if is_remote_self_hosted(&headers) {
+    if !connect::is_relay_enabled() {
         return redirect!("/sign-in", &headers);
     }
     SignUpTemplate::new(&state).await.into_response()
@@ -496,7 +586,8 @@ async fn dev_sign_in(
     SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
     info!(user_id = user.id, role = %role, "local dev sign-in");
 
-    Ok((cookies.add(auth_cookie(&user)?), redirect!("/", &headers)))
+    let (cookies, next) = consume_sign_in_next(cookies, &headers);
+    Ok((cookies.add(auth_cookie(&user)?), redirect!(&next, &headers)))
 }
 
 /// Switches the signed-in user's tier in-place: debug builds on loopback only.
@@ -562,7 +653,7 @@ async fn sign_up_with_email(
     headers: HeaderMap,
     Form(form): Form<SignUpForm>,
 ) -> Result<impl IntoResponse> {
-    ensure_not_remote_self_hosted(&headers)?;
+    ensure_cloud_hub()?;
     if state
         .user_use_cases
         .register
@@ -615,7 +706,7 @@ async fn send_sign_in_code(
     cookies: CookieJar,
     Form(form): Form<SendCodeForm>,
 ) -> Result<impl IntoResponse> {
-    ensure_not_remote_self_hosted(&headers)?;
+    ensure_cloud_hub()?;
     let show_dev = is_local_dev_sign_in_allowed(&headers, peer);
     let page = SignInTemplate {
         email: form.email.trim().to_string(),
@@ -644,7 +735,8 @@ async fn send_sign_in_code(
         .execute(&email, &ip_addr)
         .await?
     {
-        return Ok((cookies.add(auth_cookie(&user)?), redirect!("/", &headers)).into_response());
+        let (cookies, next) = consume_sign_in_next(cookies, &headers);
+        return Ok((cookies.add(auth_cookie(&user)?), redirect!(&next, &headers)).into_response());
     }
 
     state
@@ -670,7 +762,7 @@ async fn verify_sign_in_code(
     cookies: CookieJar,
     Form(form): Form<VerifyCodeForm>,
 ) -> Result<impl IntoResponse> {
-    ensure_not_remote_self_hosted(&headers)?;
+    ensure_cloud_hub()?;
     let verified = match Email::parse(&form.email) {
         Ok(email) => {
             state
@@ -710,11 +802,12 @@ async fn verify_sign_in_code(
         return Ok(redirect!("/", &headers));
     }
 
-    Ok((cookies.add(auth_cookie(&user)?), redirect!("/", &headers)).into_response())
+    let (cookies, next) = consume_sign_in_next(cookies, &headers);
+    Ok((cookies.add(auth_cookie(&user)?), redirect!(&next, &headers)).into_response())
 }
 
 async fn sign_in_with_google(headers: HeaderMap, cookies: CookieJar) -> Result<impl IntoResponse> {
-    ensure_not_remote_self_hosted(&headers)?;
+    ensure_cloud_hub()?;
     google::ensure_configured()?;
     let origin = origin::resolve(Some(&headers));
     let nonce = OAuthState::new_nonce();
@@ -751,7 +844,7 @@ async fn sign_in_with_google_callback(
     headers: HeaderMap,
     cookies: CookieJar,
 ) -> Result<impl IntoResponse> {
-    ensure_not_remote_self_hosted(&headers)?;
+    ensure_cloud_hub()?;
     google::ensure_configured()?;
     let oauth_state = OAuthState::verify(&params.state)
         .map_err(|_| AppError::BadRequest("Invalid or expired OAuth state.".to_string()))?;
@@ -854,9 +947,10 @@ async fn sign_in_with_google_callback(
         return Ok((clear_oauth_cookies(cookies), redirect!(target, &headers)).into_response());
     }
 
-    let cookies = clear_oauth_cookies(cookies).add(auth_cookie(&user)?);
+    let (cookies, next) = consume_sign_in_next(clear_oauth_cookies(cookies), &headers);
+    let cookies = cookies.add(auth_cookie(&user)?);
 
-    Ok((cookies, redirect!("/", &headers)).into_response())
+    Ok((cookies, redirect!(&next, &headers)).into_response())
 }
 
 /// Whether `target` stays on this site and is safe as an HTTP `Location`
@@ -915,7 +1009,7 @@ async fn sign_out(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_local_dev_sign_in_allowed, is_local_path};
+    use super::{extract_local_return_params, is_local_dev_sign_in_allowed, is_local_path};
     use axum::http::HeaderMap;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -925,6 +1019,29 @@ mod tests {
             map.insert(*name, value.parse().unwrap());
         }
         map
+    }
+
+    #[test]
+    fn extract_local_return_params_only_accepts_loopback_hosts() {
+        assert_eq!(
+            extract_local_return_params(&headers(&[("host", "localhost:9090")])),
+            Some(("localhost", 9090))
+        );
+        assert_eq!(
+            extract_local_return_params(&headers(&[("host", "127.0.0.1:8080")])),
+            Some(("127.0.0.1", 8080))
+        );
+        assert_eq!(
+            extract_local_return_params(&headers(&[("host", "omarchy.homebody.nexus")])),
+            None
+        );
+        assert_eq!(
+            extract_local_return_params(&headers(&[
+                ("host", "localhost:8080"),
+                ("x-forwarded-host", "omarchy.homebody.nexus"),
+            ])),
+            None
+        );
     }
 
     #[test]

@@ -1622,6 +1622,32 @@ pub async fn relay_node_linked_email(db: &PgPool, node: &ConnectNodeRow) -> Resu
     }
 }
 
+/// Verified loopback return target (`http://localhost:<port>` or
+/// `http://127.0.0.1:<port>`) passed by a self-hosted Homebody box when a user
+/// starts "Sign in with homebody.cloud" from localhost. The SSO token is still
+/// bound to `node_id` + `node_token`, and returning to localhost lets first-time
+/// setup sign the user in immediately without waiting for `cloudflared` or DNS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalReturnTarget {
+    pub host: &'static str,
+    pub port: u16,
+}
+
+impl LocalReturnTarget {
+    pub fn parse(host: Option<&str>, port: Option<u16>) -> Option<Self> {
+        let port = port.filter(|&p| p > 0)?;
+        let normalized = match host?.trim().to_ascii_lowercase().as_str() {
+            "localhost" => "localhost",
+            "127.0.0.1" => "127.0.0.1",
+            _ => return None,
+        };
+        Some(Self {
+            host: normalized,
+            port,
+        })
+    }
+}
+
 /// Mints a single-use 60-second federated SSO token allowing the owner of
 /// `node_id` on `homebody.cloud` to jump straight into their linked home server
 /// dashboard without needing Google OAuth or an email mailer at home.
@@ -1629,6 +1655,7 @@ pub async fn relay_create_sso_handoff(
     db: &PgPool,
     user: &User,
     node_id: PrimaryKey,
+    local_return: Option<LocalReturnTarget>,
 ) -> Result<String> {
     let node = relay_find_node_by_id(db, node_id).await?;
     if node.user_id != Some(user.id) {
@@ -1658,6 +1685,13 @@ pub async fn relay_create_sso_handoff(
     )
     .execute(db)
     .await?;
+
+    if let Some(target) = local_return {
+        return Ok(format!(
+            "http://{}:{}/auth/cloud-sso?token={}",
+            target.host, target.port, raw_token
+        ));
+    }
 
     Ok(format!(
         "https://{}/auth/cloud-sso?token={}",
@@ -2660,6 +2694,31 @@ mod tests {
         assert_eq!(normalize_user_code("hb-7k4m-9p2q"), "HB-7K4M-9P2Q");
         assert_eq!(normalize_user_code("7k4m9p2q"), "HB-7K4M-9P2Q");
         assert_eq!(normalize_user_code("  HB 7K4M 9P2Q "), "HB-7K4M-9P2Q");
+    }
+
+    #[test]
+    fn local_return_target_only_allows_loopback_hosts_and_valid_ports() {
+        assert_eq!(
+            LocalReturnTarget::parse(Some("localhost"), Some(8080)),
+            Some(LocalReturnTarget {
+                host: "localhost",
+                port: 8080
+            })
+        );
+        assert_eq!(
+            LocalReturnTarget::parse(Some("127.0.0.1"), Some(9090)),
+            Some(LocalReturnTarget {
+                host: "127.0.0.1",
+                port: 9090
+            })
+        );
+        assert_eq!(LocalReturnTarget::parse(Some("evil.com"), Some(8080)), None);
+        assert_eq!(
+            LocalReturnTarget::parse(Some("localhost.evil.com"), Some(8080)),
+            None
+        );
+        assert_eq!(LocalReturnTarget::parse(Some("localhost"), Some(0)), None);
+        assert_eq!(LocalReturnTarget::parse(None, Some(8080)), None);
     }
 
     #[test]

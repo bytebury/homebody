@@ -8,7 +8,7 @@
       <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Homebody &middot; Self-Host</div>
       <h1 class="page-title">Run Homebody In-House</h1>
       <p class="page-subtitle">
-        Host projects privately on your own hardware for $0, then click <strong>Connect Home Server</strong> for instant <code class="text-zinc-200">*.{{ domain }}</code> HTTPS &mdash; zero open router ports, zero account required.
+        Host projects privately on your own hardware for $0, then sign in with <code class="text-zinc-200">homebody.cloud</code> to link your box and get instant <code class="text-zinc-200">*.{{ domain }}</code> HTTPS &mdash; zero open router ports, zero local mailer config.
       </p>
     </div>
     {% if shared.can_manage_local_host() %}
@@ -51,13 +51,13 @@
           </div>
           <ol class="grid gap-2 border-t border-zinc-800/80 pt-3 font-mono text-[11px] text-zinc-400 sm:grid-cols-3">
             <li class="border border-zinc-800/80 bg-[#0d0d11] px-3 py-2">
-              <span class="text-emerald-400">1.</span> Run Homebody in-house on your own machine.
+              <span class="text-emerald-400">1.</span> Run the 1-line installer on your own machine.
             </li>
             <li class="border border-zinc-800/80 bg-[#0d0d11] px-3 py-2">
-              <span class="text-emerald-400">2.</span> Open <code class="text-zinc-200">/node</code> and click <span class="text-zinc-200">Connect Home Server</span>.
+              <span class="text-emerald-400">2.</span> Open <code class="text-zinc-200">http://127.0.0.1:8080</code> and click <span class="text-emerald-300">Sign in with homebody.cloud</span>.
             </li>
             <li class="border border-zinc-800/80 bg-[#0d0d11] px-3 py-2">
-              <span class="text-emerald-400">3.</span> Click <span class="text-emerald-300">Link to homebody.cloud &rarr;</span> to manage it here.
+              <span class="text-emerald-400">3.</span> Approve the link &mdash; your server appears here with live <code class="text-zinc-200">*.{{ domain }}</code> HTTPS.
             </li>
           </ol>
         </article>
@@ -195,7 +195,7 @@
                 </button>
               </div>
               <p class="font-mono text-[11px] text-zinc-500">
-                Set <code>POSTGRES_PASSWORD</code>, <code>ENCRYPTION_KEY</code> (64 hex chars), and <code>ADMIN_EMAILS</code> in <code>.env</code>, then run <code>docker compose up -d</code>.
+                Set <code>POSTGRES_PASSWORD</code> and <code>ENCRYPTION_KEY</code> (64 hex chars) in <code>.env</code>, then run <code>docker compose up -d</code>.
               </p>
             </div>
           </details>
@@ -209,48 +209,29 @@
               <p>Requires Rust 1.88+, Postgres 16+, and Docker Engine:</p>
               <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] leading-relaxed text-zinc-200"><code>export DATABASE_URL=postgres:///homebody
 export ENCRYPTION_KEY=$(openssl rand -hex 32)
-export ADMIN_EMAILS=you@example.com
 cargo run --release</code></pre>
             </div>
           </details>
         </div>
 
-        {# Steps 2 & 3: Sign In + Connect to homebody.nexus #}
-        <div class="grid gap-4 border-t border-zinc-800/80 pt-5 md:grid-cols-3">
+        {# Steps 2 & 3: Sign In + Go Live #}
+        <div class="grid gap-4 border-t border-zinc-800/80 pt-5 md:grid-cols-2">
           <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
-            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 2 &middot; First Sign-In</div>
-            <h3 class="text-sm font-medium text-zinc-100">Open localhost:8080</h3>
+            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 2 &middot; Link &amp; Sign In</div>
+            <h3 class="text-sm font-medium text-zinc-100">Sign in with homebody.cloud</h3>
             <p class="text-xs leading-relaxed text-zinc-400">
-              Sign in with the admin email you entered. With no external mailer needed, your 6-digit code prints straight to your local container logs:
-            </p>
-            <div class="terminal-box flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]">
-              <code class="overflow-x-auto whitespace-nowrap text-zinc-200">docker compose -f ~/.homebody/docker-compose.yml logs --tail 20 homebody</code>
-              <button
-                type="button"
-                data-copy-text="docker compose -f ~/.homebody/docker-compose.yml logs --tail 20 homebody"
-                class="btn-ghost shrink-0 px-1.5 py-0.5 text-[10px]"
-              >
-                Copy
-              </button>
-            </div>
-          </div>
-
-          <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
-            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 3 &middot; Go Remote</div>
-            <h3 class="text-sm font-medium text-zinc-100">Connect in One Click</h3>
-            <p class="text-xs leading-relaxed text-zinc-400">
-              In your local Homebody, open <code class="text-zinc-200">/node</code> and click <strong>Connect Home Server</strong> (or run <code class="text-emerald-300">homebody connect</code>) &mdash; no <code class="text-zinc-200">homebody.cloud</code> account required.
+              Open your local server and click <strong class="text-emerald-300">Sign in with homebody.cloud</strong>. In one step, it links your server, starts its encrypted tunnel, and signs you in as admin &mdash; no mailer or OAuth setup needed.
             </p>
             <div class="terminal-box px-2.5 py-2 text-[11px] text-emerald-300">
-              <code>http://127.0.0.1:8080/node</code>
+              <code>http://127.0.0.1:8080/sign-in</code>
             </div>
           </div>
 
           <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
-            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 4 &middot; Ship Anywhere</div>
+            <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 3 &middot; Ship Anywhere</div>
             <h3 class="text-sm font-medium text-zinc-100">Instant *.{{ domain }}</h3>
             <p class="text-xs leading-relaxed text-zinc-400">
-              Your home server immediately starts its encrypted tunnel and goes live on <code class="text-zinc-200">https://your-node.{{ domain }}</code> with mobile PWA push alerts and 1-click app domains.
+              Your home server goes live on <code class="text-zinc-200">https://your-node.{{ domain }}</code> and shows up right here on <code class="text-zinc-200">homebody.cloud</code> for 1-click access from your phone or laptop.
             </p>
             <div class="terminal-box px-2.5 py-2 text-[11px] text-zinc-300">
               <code>https://your-node.{{ domain }}</code>

@@ -195,54 +195,6 @@
       </div>
     </section>
 
-    {% if !shared.is_cloud_hub() %}
-      <section class="card">
-        <div class="card-header">
-          <h2 class="card-title">Local Password Sign-In</h2>
-          {% if has_local_password %}
-            <span class="badge-success">enabled</span>
-          {% else %}
-            <span class="badge-neutral">not set</span>
-          {% endif %}
-        </div>
-        <div class="card-body space-y-4">
-          <p class="text-xs leading-relaxed text-zinc-400">
-            Set a local password (Argon2id hashed in your Postgres DB) so you can sign in to this home server from any phone or browser without an outbound email mailer or Google OAuth.
-          </p>
-          <form hx-post="/settings/password" hx-swap="none" hx-disabled-elt="find button" class="space-y-3">
-            <div class="grid gap-3 sm:grid-cols-2">
-              <label class="block">
-                <span class="label">{% if has_local_password %}New password{% else %}Password{% endif %}</span>
-                <input name="password" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="At least 8 characters" class="input mt-1" required />
-              </label>
-              <label class="block">
-                <span class="label">Confirm password</span>
-                <input name="confirm_password" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="Repeat password" class="input mt-1" required />
-              </label>
-            </div>
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              {% if has_local_password %}
-                <button
-                  type="button"
-                  hx-delete="/settings/password"
-                  hx-swap="none"
-                  hx-confirm="Remove your local password?"
-                  class="btn-danger px-3 py-1.5 text-xs"
-                >
-                  Remove password
-                </button>
-              {% else %}
-                <span></span>
-              {% endif %}
-              <button type="submit" class="btn-primary">
-                {% if has_local_password %}Update password{% else %}Set local password{% endif %}
-              </button>
-            </div>
-          </form>
-        </div>
-      </section>
-    {% endif %}
-
     <section class="card">
       <div class="card-header">
         <h2 class="card-title">Plan</h2>

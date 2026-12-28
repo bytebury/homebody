@@ -53,7 +53,6 @@ struct SettingsTemplate {
     vapid_public_key: &'static str,
     push_subscriptions: Vec<PushSubscription>,
     pixel_avatars: &'static [AvatarChoice],
-    has_local_password: bool,
 }
 
 async fn settings_page(
@@ -61,9 +60,6 @@ async fn settings_page(
     CurrentUser(user): CurrentUser,
 ) -> Result<impl IntoResponse> {
     let push_subscriptions = PushSubscription::list_for_user(state.db.as_ref(), user.id).await?;
-    let has_local_password = local_auth::user_has_password(state.db.as_ref(), user.id)
-        .await
-        .unwrap_or(false);
     let shared = SharedContext::new(&state)
         .await
         .with_user(Some(user.clone()))
@@ -75,7 +71,6 @@ async fn settings_page(
         vapid_public_key: push::public_vapid_key(),
         push_subscriptions,
         pixel_avatars: &PIXEL_AVATARS,
-        has_local_password,
     })
 }
 

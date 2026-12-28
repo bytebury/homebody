@@ -63,20 +63,24 @@
 
             <form hx-post="/connect/claim" hx-target="#main" hx-select="#main" hx-swap="outerHTML" hx-disabled-elt="find button" class="flex items-center justify-end gap-2">
               <input type="hidden" name="code" value="{{ code_input }}" />
+              {% if !local_host.is_empty() && !local_port.is_empty() %}
+                <input type="hidden" name="local_host" value="{{ local_host }}" />
+                <input type="hidden" name="local_port" value="{{ local_port }}" />
+              {% endif %}
               <a href="/connect" class="btn-ghost">Cancel</a>
-              <button type="submit" class="btn-primary">Link Home Server</button>
+              <button type="submit" class="btn-primary">Link &amp; Sign In</button>
             </form>
           {% else %}
             <p class="text-xs leading-relaxed text-zinc-400">
-              This link code is missing or expired. Open <code class="text-zinc-200">/node</code> on your home server and click <strong>Link to homebody.cloud</strong> to generate a fresh link.
+              This link code is missing or expired. Click <strong>Sign in with homebody.cloud</strong> again on your home server to generate a fresh link.
             </p>
             <a href="/connect" class="btn-secondary">Back to Self-Host Hub</a>
           {% endif %}
         {% when None %}
           <p class="text-xs leading-relaxed text-zinc-400">
-            Sign in to your <code class="text-zinc-200">homebody.cloud</code> account to link this home server for 1-click phone and remote access.
+            Sign in to your <code class="text-zinc-200">homebody.cloud</code> account to link this home server and sign in as admin.
           </p>
-          <a href="/sign-in" class="btn-primary w-full justify-center">Sign in to homebody.cloud</a>
+          <a href="{{ sign_in_href }}" class="btn-primary w-full justify-center">Sign in to homebody.cloud</a>
       {% endmatch %}
     {% endif %}
   </section>
