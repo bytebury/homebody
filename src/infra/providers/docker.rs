@@ -390,6 +390,36 @@ impl DockerDriver {
         }
     }
 
+    /// Inspects an image's `EXPOSE` ports so repo Dockerfiles that listen on
+    /// e.g. port 80 (Nginx/Apache) or 3000 (Node) automatically route instead
+    /// of 502'ing when the service still has the default port 8080.
+    async fn detect_exposed_port(
+        provider: &ComputeProvider,
+        image: &str,
+        configured_port: i32,
+    ) -> Option<i32> {
+        let out = tokio::time::timeout(
+            Duration::from_secs(4),
+            Self::command(provider)
+                .args([
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{json .Config.ExposedPorts}}",
+                    image,
+                ])
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        pick_exposed_port(&raw, configured_port)
+    }
+
     async fn resolve_loopback_url(
         provider: &ComputeProvider,
         container: &str,
@@ -583,14 +613,32 @@ impl DockerDriver {
             &format!("homebody.service={}", spec.service_slug),
         ]);
 
+        let effective_port = if spec.expose_loopback && !spec.env_vars.contains_key("PORT") {
+            match Self::detect_exposed_port(provider, &image_to_run, spec.internal_port).await {
+                Some(detected) if detected != spec.internal_port => {
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!(
+                            "[docker] detected image EXPOSE port {detected} (routing {detected} instead of default {})",
+                            spec.internal_port
+                        ),
+                    );
+                    detected
+                }
+                _ => spec.internal_port,
+            }
+        } else {
+            spec.internal_port
+        };
+
         if spec.expose_loopback {
-            run.arg("-p")
-                .arg(format!("127.0.0.1::{}", spec.internal_port));
+            run.arg("-p").arg(format!("127.0.0.1::{}", effective_port));
             // Host side stays strictly locked to 127.0.0.1, while inside the isolated
             // container the app must listen on all container interfaces (0.0.0.0) so
             // Docker's loopback port forwarder can reach it.
             if !spec.env_vars.contains_key("PORT") {
-                run.arg("-e").arg(format!("PORT={}", spec.internal_port));
+                run.arg("-e").arg(format!("PORT={}", effective_port));
             }
             if !spec.env_vars.contains_key("HOST") {
                 run.arg("-e").arg("HOST=0.0.0.0");
@@ -616,7 +664,7 @@ impl DockerDriver {
             &log_tx,
             &format!(
                 "[docker] launching '{}' from image '{}' on internal port {}",
-                container, image_to_run, spec.internal_port
+                container, image_to_run, effective_port
             ),
         );
 
@@ -632,7 +680,7 @@ impl DockerDriver {
 
                 let access_url = if spec.expose_loopback {
                     let url =
-                        Self::resolve_loopback_url(provider, &container, spec.internal_port).await;
+                        Self::resolve_loopback_url(provider, &container, effective_port).await;
                     if let Some(ref u) = url {
                         emit(
                             &mut logs,
@@ -1275,9 +1323,66 @@ fn detect_static_root(repo_dir: &Path) -> Option<&'static str> {
     None
 }
 
+fn pick_exposed_port(exposed_json: &str, configured_port: i32) -> Option<i32> {
+    let parsed: serde_json::Value = serde_json::from_str(exposed_json.trim()).ok()?;
+    let obj = parsed.as_object()?;
+    let mut tcp_ports: Vec<i32> = obj
+        .keys()
+        .filter_map(|key| {
+            let (port_str, proto) = key.split_once('/').unwrap_or((key, "tcp"));
+            if !proto.eq_ignore_ascii_case("tcp") {
+                return None;
+            }
+            port_str
+                .parse::<i32>()
+                .ok()
+                .filter(|&p| (1..=65535).contains(&p))
+        })
+        .collect();
+    if tcp_ports.is_empty() {
+        return None;
+    }
+    tcp_ports.sort_unstable();
+    tcp_ports.dedup();
+
+    // Respect the configured port whenever the image exposes it, or when the
+    // user explicitly picked a non-default port.
+    if tcp_ports.contains(&configured_port) || configured_port != 8080 {
+        return Some(configured_port);
+    }
+
+    for preferred in [80, 3000, 5000, 4000, 8000, 5173, 4321, 8080] {
+        if tcp_ports.contains(&preferred) {
+            return Some(preferred);
+        }
+    }
+    tcp_ports
+        .iter()
+        .copied()
+        .find(|&p| p != 443)
+        .or_else(|| tcp_ports.first().copied())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_exposed_http_port_when_default_8080_is_not_exposed() {
+        assert_eq!(pick_exposed_port(r#"{"80/tcp":{}}"#, 8080), Some(80));
+        assert_eq!(
+            pick_exposed_port(r#"{"443/tcp":{},"80/tcp":{}}"#, 8080),
+            Some(80)
+        );
+        assert_eq!(pick_exposed_port(r#"{"3000/tcp":{}}"#, 8080), Some(3000));
+        assert_eq!(
+            pick_exposed_port(r#"{"80/tcp":{},"8080/tcp":{}}"#, 8080),
+            Some(8080)
+        );
+        // Explicit custom port is preserved even if the image exposes something else.
+        assert_eq!(pick_exposed_port(r#"{"80/tcp":{}}"#, 9000), Some(9000));
+        assert_eq!(pick_exposed_port("null", 8080), None);
+    }
 
     #[test]
     fn validates_git_sources_and_scrubs_tokens() {
