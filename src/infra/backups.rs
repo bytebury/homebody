@@ -1046,14 +1046,12 @@ async fn dump_postgres(
         .args([
             "exec",
             container,
-            "pg_dump",
-            "-U",
+            "sh",
+            "-c",
+            r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec pg_dump -h 127.0.0.1 -U "$1" -d "$2" --format=custom --no-owner --no-acl"#,
+            "--",
             pg_user,
-            "-d",
             pg_db,
-            "--format=custom",
-            "--no-owner",
-            "--no-acl",
         ])
         .output()
         .await
@@ -1088,15 +1086,12 @@ async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8])
             "exec",
             "-i",
             container,
-            "pg_restore",
-            "-U",
+            "sh",
+            "-c",
+            r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec pg_restore -h 127.0.0.1 -U "$1" -d "$2" --clean --if-exists --no-owner --no-acl"#,
+            "--",
             pg_user,
-            "-d",
             pg_db,
-            "--clean",
-            "--if-exists",
-            "--no-owner",
-            "--no-acl",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1221,21 +1216,21 @@ mv "$TMP" "$DB"
     Ok(())
 }
 
-async fn dump_redis(container: &str, service: &Service, logs: &mut Vec<String>) -> Result<Vec<u8>> {
-    let password = service
-        .env_vars
-        .get("REDIS_PASSWORD")
-        .map(String::as_str)
-        .unwrap_or("");
+async fn dump_redis(
+    container: &str,
+    _service: &Service,
+    logs: &mut Vec<String>,
+) -> Result<Vec<u8>> {
     logs.push("[homebody:backups] triggering Redis SAVE and capturing /data/dump.rdb".into());
 
-    let mut save_cmd = Command::new("docker");
-    save_cmd.args(["exec", container, "redis-cli"]);
-    if !password.is_empty() {
-        save_cmd.args(["-a", password, "--no-auth-warning"]);
-    }
-    save_cmd.arg("SAVE");
-    let save_out = save_cmd
+    let save_out = Command::new("docker")
+        .args([
+            "exec",
+            container,
+            "sh",
+            "-c",
+            r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" exec redis-cli --no-auth-warning SAVE"#,
+        ])
         .output()
         .await
         .map_err(|e| AppError::Internal(format!("Failed to run redis-cli SAVE: {e}")))?;
