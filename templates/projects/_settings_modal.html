@@ -202,16 +202,49 @@
     </div>
   </form>
 
-  {# GitHub Webhook Integration (for Auto-Deploy & PR Previews) #}
+  {# GitHub Webhook Integration (Automatic + Manual Fallback) #}
   <details class="border border-zinc-800 bg-[#0d0d11]">
     <summary class="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 font-mono text-xs text-zinc-300 hover:text-zinc-100 [&::-webkit-details-marker]:hidden">
       <span>GitHub Webhook (Auto-Deploy &amp; PR Previews)</span>
-      <span class="text-[10px] text-emerald-400">HMAC-SHA256</span>
+      {% if webhook_sync.all_synced() %}
+        <span class="text-[10px] text-emerald-400">Auto-Synced</span>
+      {% else %}
+        <span class="text-[10px] text-zinc-400">Automatic</span>
+      {% endif %}
     </summary>
     <div class="space-y-3 border-t border-zinc-800 p-3.5 text-xs">
-      <p class="text-[11px] leading-relaxed text-zinc-400">
-        Add this webhook in GitHub &rarr; Repo Settings &rarr; Webhooks with content type <code class="text-zinc-200">application/json</code> and select <strong>Pushes</strong> &amp; <strong>Pull requests</strong>.
-      </p>
+      {% if !webhook_sync.results.is_empty() %}
+        <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0a0a0d]">
+          {% for item in webhook_sync.results %}
+            <div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2">
+              <div class="flex min-w-0 items-center gap-2">
+                <span class="led {% if item.ok %}led-running{% else %}led-failed{% endif %} shrink-0" aria-hidden="true"></span>
+                <code class="truncate text-[11px] text-zinc-100">{{ item.repo }}</code>
+              </div>
+              <span class="font-mono text-[10px] {% if item.ok %}text-emerald-400{% else %}text-amber-300{% endif %}">
+                {{ item.detail }}
+              </span>
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="text-[11px] leading-relaxed text-zinc-400">
+          Homebody registers Pushes &amp; Pull requests webhooks on GitHub automatically when GitHub is connected on <a href="/settings?tab=github" class="text-emerald-400 underline">Settings &rarr; GitHub</a>.
+        </p>
+      {% endif %}
+
+      <div class="flex justify-end">
+        <button
+          type="button"
+          hx-post="/projects/{{ project.id }}/webhook/sync"
+          hx-target="#modal"
+          hx-swap="innerHTML"
+          hx-disabled-elt="this"
+          class="btn-secondary px-2.5 py-1 text-[11px]"
+        >
+          Sync on GitHub Now
+        </button>
+      </div>
 
       <div class="space-y-1">
         <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Payload URL</div>
@@ -229,7 +262,7 @@
             hx-post="/projects/{{ project.id }}/webhook/rotate"
             hx-target="#modal"
             hx-swap="innerHTML"
-            hx-confirm="Rotate webhook secret? You'll need to update it in GitHub."
+            hx-confirm="Rotate webhook secret? Homebody will also update connected GitHub repos automatically."
             class="font-mono text-[10px] text-zinc-400 underline hover:text-zinc-200"
           >
             Rotate secret

@@ -15,7 +15,9 @@ use crate::infra::log_format::{self, FormattedLogLine};
 use crate::infra::origin;
 use crate::infra::project_metrics::{self, HostDiskStats, ProjectUsageSnapshot, ServiceUsageRow};
 use crate::infra::seo::PageMeta;
-use crate::infra::source_picker::{self, DirListing, GitHubLoginChallenge, GitHubReposState};
+use crate::infra::source_picker::{
+    self, DirListing, GitHubLoginChallenge, GitHubReposState, ProjectWebhookSyncReport,
+};
 use crate::prelude::*;
 use axum::Json;
 use axum::Router;
@@ -66,6 +68,7 @@ pub fn routes() -> Router<SharedState> {
             "/projects/{id}/webhook/rotate",
             post(rotate_project_webhook),
         )
+        .route("/projects/{id}/webhook/sync", post(sync_project_webhook))
         .route("/projects/{id}/usage", get(project_usage_partial))
         .route(
             "/projects/{id}/environments/new",
@@ -439,6 +442,60 @@ struct ProjectSettingsModal {
     can_create_teams: bool,
     webhook_url: String,
     webhook_secret: String,
+    webhook_sync: ProjectWebhookSyncReport,
+}
+
+async fn resolve_project_webhook_url(
+    db: &crate::infra::db::DbPool,
+    project_id: PrimaryKey,
+    headers: &HeaderMap,
+) -> String {
+    let base_url = if let Ok(Some(cfg)) = connect::load_client(db).await
+        && !cfg.dashboard_url.trim().is_empty()
+    {
+        cfg.dashboard_url
+    } else {
+        origin::resolve(Some(headers))
+    };
+    format!(
+        "{}/api/webhooks/github/{}",
+        base_url.trim_end_matches('/'),
+        project_id
+    )
+}
+
+fn spawn_project_webhook_sync(
+    db: crate::infra::db::SharedDatabase,
+    project_id: PrimaryKey,
+    webhook_url: String,
+    force_update: bool,
+) {
+    tokio::spawn(async move {
+        let Ok(project) = Project::find_by_id(db.as_ref(), project_id).await else {
+            return;
+        };
+        if !force_update && !project.auto_deploy && !project.pr_environments {
+            return;
+        }
+        let Ok(secret) = Project::ensure_webhook_secret(db.as_ref(), &project).await else {
+            return;
+        };
+        let report = source_picker::sync_project_github_webhooks(
+            db.as_ref(),
+            project.id,
+            &webhook_url,
+            &secret,
+            force_update,
+        )
+        .await;
+        for r in report.results {
+            if r.ok {
+                tracing::info!(project_id, repo = %r.repo, detail = %r.detail, "GitHub project webhook synced");
+            } else {
+                tracing::warn!(project_id, repo = %r.repo, detail = %r.detail, "GitHub project webhook sync skipped");
+            }
+        }
+    });
 }
 
 async fn render_project_settings_modal(
@@ -451,16 +508,15 @@ async fn render_project_settings_modal(
     let providers = state.orchestrator.ensure_default_provider(user).await?;
     let teams = Team::list_for_user(db, user).await?;
     let webhook_secret = Project::ensure_webhook_secret(db, &project).await?;
-    let base_url = if let Some(cfg) = connect::load_client(db).await? {
-        cfg.dashboard_url
-    } else {
-        origin::resolve(Some(headers))
-    };
-    let webhook_url = format!(
-        "{}/api/webhooks/github/{}",
-        base_url.trim_end_matches('/'),
-        project.id
-    );
+    let webhook_url = resolve_project_webhook_url(db, project.id, headers).await;
+    let webhook_sync = source_picker::sync_project_github_webhooks(
+        db,
+        project.id,
+        &webhook_url,
+        &webhook_secret,
+        false,
+    )
+    .await;
     Ok(ProjectSettingsModal {
         project,
         providers,
@@ -469,6 +525,7 @@ async fn render_project_settings_modal(
         can_create_teams: user.can_create_teams(),
         webhook_url,
         webhook_secret,
+        webhook_sync,
     })
 }
 
@@ -537,6 +594,10 @@ async fn update_project_settings(
             },
         )
         .await?;
+    if form.auto_deploy.is_some() || form.pr_environments.is_some() {
+        let webhook_url = resolve_project_webhook_url(state.db.as_ref(), id, &headers).await;
+        spawn_project_webhook_sync(state.db.clone(), id, webhook_url, false);
+    }
     Ok(refresh!(&headers))
 }
 
@@ -549,7 +610,45 @@ async fn rotate_project_webhook(
     let db = state.db.as_ref();
     let project = Project::find_by_id(db, id).await?;
     Project::ensure_user_access(db, &user, &project).await?;
-    let _ = Project::rotate_webhook_secret(db, project.id).await?;
+    let new_secret = Project::rotate_webhook_secret(db, project.id).await?;
+    let webhook_url = resolve_project_webhook_url(db, project.id, &headers).await;
+    let _ = source_picker::sync_project_github_webhooks(
+        db,
+        project.id,
+        &webhook_url,
+        &new_secret,
+        true,
+    )
+    .await;
+    if headers
+        .get("HX-Target")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t == "modal" || t == "#modal")
+    {
+        let refreshed = Project::find_by_id(db, project.id).await?;
+        return Ok(
+            render_project_settings_modal(&state, &user, refreshed, &headers)
+                .await?
+                .into_response(),
+        );
+    }
+    Ok(refresh!(&headers))
+}
+
+async fn sync_project_webhook(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, id).await?;
+    Project::ensure_user_access(db, &user, &project).await?;
+    let secret = Project::ensure_webhook_secret(db, &project).await?;
+    let webhook_url = resolve_project_webhook_url(db, project.id, &headers).await;
+    let _ =
+        source_picker::sync_project_github_webhooks(db, project.id, &webhook_url, &secret, true)
+            .await;
     if headers
         .get("HX-Target")
         .and_then(|v| v.to_str().ok())
@@ -1361,6 +1460,13 @@ async fn create_service(
             &form.env_vars,
         )
         .await?;
+
+    if source_kind == ServiceSourceKind::Git
+        && source_picker::parse_github_owner_repo(&form.git_repo).is_some()
+    {
+        let webhook_url = resolve_project_webhook_url(state.db.as_ref(), id, &headers).await;
+        spawn_project_webhook_sync(state.db.clone(), id, webhook_url, false);
+    }
 
     let url = format!("/projects/{}?env={}", id, form.environment_id);
     Ok(redirect!(&url, &headers))

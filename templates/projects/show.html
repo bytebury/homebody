@@ -581,40 +581,91 @@
         {# GitHub Webhook Integration #}
         <section class="card">
           <div class="card-header">
-            <h2 class="card-title">GitHub Webhook</h2>
-            <span class="badge-success text-[10px]">HMAC-SHA256</span>
+            <div class="flex items-center gap-2">
+              <h2 class="card-title">GitHub Webhook</h2>
+              {% if s.webhook_sync.all_synced() %}
+                <span class="badge-success text-[10px]">Auto-Synced</span>
+              {% else if s.webhook_sync.any_failed() %}
+                <span class="badge-warning text-[10px]">Action Needed</span>
+              {% else %}
+                <span class="badge-neutral text-[10px]">Automatic</span>
+              {% endif %}
+            </div>
+            <button
+              type="button"
+              hx-post="/projects/{{ project.id }}/webhook/sync"
+              hx-swap="none"
+              hx-disabled-elt="this"
+              class="btn-secondary px-2.5 py-1 text-[11px]"
+            >
+              Sync Now
+            </button>
           </div>
           <div class="card-body space-y-3 text-xs">
-            <p class="text-xs leading-relaxed text-zinc-400">
-              Add this webhook in GitHub &rarr; Repo Settings &rarr; Webhooks with content type <code class="text-zinc-200">application/json</code> and select <strong>Pushes</strong> &amp; <strong>Pull requests</strong>.
-            </p>
+            {% if !s.webhook_sync.results.is_empty() %}
+              <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+                {% for item in s.webhook_sync.results %}
+                  <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                    <div class="flex min-w-0 items-center gap-2">
+                      <span class="led {% if item.ok %}led-running{% else %}led-failed{% endif %} shrink-0" aria-hidden="true"></span>
+                      <code class="truncate text-xs text-zinc-100">{{ item.repo }}</code>
+                    </div>
+                    <span class="font-mono text-[11px] {% if item.ok %}text-emerald-400{% else %}text-amber-300{% endif %}">
+                      {{ item.detail }}
+                    </span>
+                  </div>
+                {% endfor %}
+              </div>
+              <p class="text-[11px] leading-relaxed text-zinc-400">
+                Homebody automatically installs and updates the <strong class="text-zinc-200">Pushes</strong> &amp; <strong class="text-zinc-200">Pull requests</strong> webhook (HMAC-SHA256 verified) whenever you add a GitHub service or rotate the secret.
+              </p>
+            {% else if !s.webhook_sync.webhook_url_public %}
+              <div class="terminal-box px-3 py-2.5 text-[11px] text-zinc-400">
+                Connect a public HTTPS domain on <a href="/node" class="text-emerald-400 underline">/node</a> (Homebody Connect) so GitHub can deliver push &amp; PR webhooks automatically.
+              </div>
+            {% else if !s.webhook_sync.github_connected %}
+              <div class="terminal-box px-3 py-2.5 text-[11px] text-zinc-400">
+                Sign in to GitHub on <a href="/settings?tab=github" class="text-emerald-400 underline">Settings &rarr; GitHub</a> to configure repository webhooks automatically, or use the manual details below.
+              </div>
+            {% else %}
+              <p class="text-[11px] leading-relaxed text-zinc-400">
+                Webhooks are registered automatically on GitHub as soon as you add a GitHub repository service to this project.
+              </p>
+            {% endif %}
 
-            <div class="space-y-1">
-              <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Payload URL</div>
-              <div class="terminal-box flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
-                <code class="min-w-0 truncate text-emerald-300">{{ s.webhook_url }}</code>
-                <button type="button" data-copy-text="{{ s.webhook_url }}" class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]">Copy</button>
-              </div>
-            </div>
+            <details class="border border-zinc-800/80 bg-[#0a0a0d] p-3">
+              <summary class="cursor-pointer font-mono text-[11px] text-zinc-400 hover:text-zinc-200">
+                Manual webhook details &amp; secret
+              </summary>
+              <div class="mt-3 space-y-3">
+                <div class="space-y-1">
+                  <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Payload URL</div>
+                  <div class="terminal-box flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                    <code class="min-w-0 truncate text-emerald-300">{{ s.webhook_url }}</code>
+                    <button type="button" data-copy-text="{{ s.webhook_url }}" class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]">Copy</button>
+                  </div>
+                </div>
 
-            <div class="space-y-1">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Webhook Secret</span>
-                <button
-                  type="button"
-                  hx-post="/projects/{{ project.id }}/webhook/rotate"
-                  hx-swap="none"
-                  hx-confirm="Rotate webhook secret? You'll need to update it in GitHub."
-                  class="font-mono text-[10px] text-zinc-400 underline hover:text-zinc-200"
-                >
-                  Rotate secret
-                </button>
+                <div class="space-y-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Webhook Secret</span>
+                    <button
+                      type="button"
+                      hx-post="/projects/{{ project.id }}/webhook/rotate"
+                      hx-swap="none"
+                      hx-confirm="Rotate webhook secret? Homebody will also update connected GitHub repos automatically."
+                      class="font-mono text-[10px] text-zinc-400 underline hover:text-zinc-200"
+                    >
+                      Rotate secret
+                    </button>
+                  </div>
+                  <div class="terminal-box flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                    <code class="min-w-0 truncate text-zinc-200">{{ s.webhook_secret }}</code>
+                    <button type="button" data-copy-text="{{ s.webhook_secret }}" class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]">Copy</button>
+                  </div>
+                </div>
               </div>
-              <div class="terminal-box flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
-                <code class="min-w-0 truncate text-zinc-200">{{ s.webhook_secret }}</code>
-                <button type="button" data-copy-text="{{ s.webhook_secret }}" class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]">Copy</button>
-              </div>
-            </div>
+            </details>
           </div>
         </section>
 

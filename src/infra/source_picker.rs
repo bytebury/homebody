@@ -690,7 +690,7 @@ pub async fn start_github_device_login(db: PgPool) -> Result<GitHubLoginChalleng
             "https",
             "--web",
             "--scopes",
-            "repo,read:org,read:packages,workflow",
+            "repo,admin:repo_hook,read:org,read:packages,workflow",
         ])
         .env("BROWSER", "true")
         .stdin(Stdio::piped())
@@ -797,9 +797,360 @@ fn extract_device_code(line: &str) -> Option<String> {
     None
 }
 
+/// Extracts `(owner, repo)` from a GitHub HTTPS, SSH, or `owner/repo` reference.
+pub fn parse_github_owner_repo(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        rest
+    } else if let Some(rest) = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("https://www.github.com/"))
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+    {
+        rest
+    } else if !trimmed.contains("://") && !trimmed.contains('@') && trimmed.contains('/') {
+        trimmed
+    } else {
+        return None;
+    };
+
+    let path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path)
+        .trim_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or(path.trim_matches('/'));
+
+    let mut parts = path.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    let valid_seg = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !valid_seg(owner) || !valid_seg(repo) {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoWebhookSyncStatus {
+    pub repo: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProjectWebhookSyncReport {
+    pub github_connected: bool,
+    pub webhook_url_public: bool,
+    pub results: Vec<RepoWebhookSyncStatus>,
+}
+
+impl ProjectWebhookSyncReport {
+    pub fn all_synced(&self) -> bool {
+        !self.results.is_empty() && self.results.iter().all(|r| r.ok)
+    }
+
+    pub fn any_failed(&self) -> bool {
+        self.results.iter().any(|r| !r.ok)
+    }
+}
+
+async fn sync_single_repo_webhook(
+    client: &reqwest::Client,
+    token: &str,
+    owner: &str,
+    repo: &str,
+    webhook_url: &str,
+    webhook_secret: &str,
+    force_update: bool,
+) -> RepoWebhookSyncStatus {
+    let full = format!("{owner}/{repo}");
+    let list_url = format!("https://api.github.com/repos/{owner}/{repo}/hooks?per_page=100");
+    let list_resp = match client
+        .get(&list_url)
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return RepoWebhookSyncStatus {
+                repo: full,
+                ok: false,
+                detail: format!("Could not reach GitHub API ({err})"),
+            };
+        }
+    };
+
+    if list_resp.status() == reqwest::StatusCode::FORBIDDEN
+        || list_resp.status() == reqwest::StatusCode::NOT_FOUND
+    {
+        return RepoWebhookSyncStatus {
+            repo: full,
+            ok: false,
+            detail: "Needs repo admin/webhook permission — reconnect GitHub in Settings or add manually."
+                .into(),
+        };
+    }
+    if !list_resp.status().is_success() {
+        return RepoWebhookSyncStatus {
+            repo: full,
+            ok: false,
+            detail: format!("GitHub API returned HTTP {}", list_resp.status().as_u16()),
+        };
+    }
+
+    let hooks: Vec<serde_json::Value> = list_resp.json().await.unwrap_or_default();
+    let existing = hooks.iter().find(|h| {
+        h.get("config")
+            .and_then(|c| c.get("url"))
+            .and_then(|u| u.as_str())
+            .is_some_and(|u| u.trim_end_matches('/') == webhook_url.trim_end_matches('/'))
+    });
+
+    if let Some(hook) = existing {
+        let hook_id = hook.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let active = hook
+            .get("active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let events: Vec<&str> = hook
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|e| e.as_str()).collect())
+            .unwrap_or_default();
+        let has_push = events.contains(&"push") || events.contains(&"*");
+        let has_pr = events.contains(&"pull_request") || events.contains(&"*");
+
+        if !force_update && active && has_push && has_pr {
+            return RepoWebhookSyncStatus {
+                repo: full,
+                ok: true,
+                detail: "Synced automatically".into(),
+            };
+        }
+
+        if hook_id > 0 {
+            let patch_url = format!("https://api.github.com/repos/{owner}/{repo}/hooks/{hook_id}");
+            let body = serde_json::json!({
+                "active": true,
+                "events": ["push", "pull_request"],
+                "config": {
+                    "url": webhook_url,
+                    "content_type": "json",
+                    "secret": webhook_secret,
+                    "insecure_ssl": "0"
+                }
+            });
+            match client
+                .patch(&patch_url)
+                .bearer_auth(token)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    return RepoWebhookSyncStatus {
+                        repo: full,
+                        ok: true,
+                        detail: "Updated automatically".into(),
+                    };
+                }
+                Ok(resp) => {
+                    return RepoWebhookSyncStatus {
+                        repo: full,
+                        ok: false,
+                        detail: format!(
+                            "Could not update webhook (HTTP {}) — reconnect GitHub or update manually.",
+                            resp.status().as_u16()
+                        ),
+                    };
+                }
+                Err(err) => {
+                    return RepoWebhookSyncStatus {
+                        repo: full,
+                        ok: false,
+                        detail: format!("Webhook update failed ({err})"),
+                    };
+                }
+            }
+        }
+    }
+
+    let create_url = format!("https://api.github.com/repos/{owner}/{repo}/hooks");
+    let body = serde_json::json!({
+        "name": "web",
+        "active": true,
+        "events": ["push", "pull_request"],
+        "config": {
+            "url": webhook_url,
+            "content_type": "json",
+            "secret": webhook_secret,
+            "insecure_ssl": "0"
+        }
+    });
+    match client
+        .post(&create_url)
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => RepoWebhookSyncStatus {
+            repo: full,
+            ok: true,
+            detail: "Installed automatically".into(),
+        },
+        Ok(resp) if resp.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+            RepoWebhookSyncStatus {
+                repo: full,
+                ok: true,
+                detail: "Synced automatically".into(),
+            }
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::FORBIDDEN || resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            RepoWebhookSyncStatus {
+                repo: full,
+                ok: false,
+                detail: "Needs repo admin/webhook permission — reconnect GitHub in Settings or add manually."
+                    .into(),
+            }
+        }
+        Ok(resp) => RepoWebhookSyncStatus {
+            repo: full,
+            ok: false,
+            detail: format!("GitHub webhook install failed (HTTP {})", resp.status().as_u16()),
+        },
+        Err(err) => RepoWebhookSyncStatus {
+            repo: full,
+            ok: false,
+            detail: format!("Could not reach GitHub API ({err})"),
+        },
+    }
+}
+
+/// Automatically ensures the project's GitHub webhook (`push` + `pull_request`
+/// with HMAC-SHA256 secret) is installed on every GitHub repository attached to
+/// active services in `project_id`.
+pub async fn sync_project_github_webhooks(
+    db: &PgPool,
+    project_id: PrimaryKey,
+    webhook_url: &str,
+    webhook_secret: &str,
+    force_update: bool,
+) -> ProjectWebhookSyncReport {
+    let mut report = ProjectWebhookSyncReport {
+        github_connected: false,
+        webhook_url_public: webhook_url.starts_with("https://"),
+        results: Vec::new(),
+    };
+
+    let git_urls: Vec<String> = sqlx::query_scalar!(
+        r#"
+        SELECT DISTINCT git_repo
+          FROM services
+         WHERE project_id = $1
+           AND source_kind = 'git'
+           AND scheduled_delete_at IS NULL
+           AND git_repo <> ''
+        "#,
+        project_id
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+
+    let mut repos: Vec<(String, String)> = Vec::new();
+    for raw in git_urls {
+        if let Some(pair) = parse_github_owner_repo(&raw)
+            && !repos
+                .iter()
+                .any(|(o, r)| o.eq_ignore_ascii_case(&pair.0) && r.eq_ignore_ascii_case(&pair.1))
+        {
+            repos.push(pair);
+        }
+    }
+
+    let token = resolve_github_token(db).await;
+    report.github_connected = token.is_some();
+
+    if repos.is_empty() || !report.webhook_url_public {
+        return report;
+    }
+    let Some(token) = token else {
+        return report;
+    };
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .user_agent("homebody/0.1")
+        .build()
+    else {
+        return report;
+    };
+
+    for (owner, repo) in repos {
+        let status = sync_single_repo_webhook(
+            &client,
+            &token,
+            &owner,
+            &repo,
+            webhook_url,
+            webhook_secret,
+            force_update,
+        )
+        .await;
+        report.results.push(status);
+    }
+
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_github_owner_repo_variants() {
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/bytebury/homebody"),
+            Some(("bytebury".into(), "homebody".into()))
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/bytebury/homebody.git"),
+            Some(("bytebury".into(), "homebody".into()))
+        );
+        assert_eq!(
+            parse_github_owner_repo("git@github.com:bytebury/bibby.git"),
+            Some(("bytebury".into(), "bibby".into()))
+        );
+        assert_eq!(
+            parse_github_owner_repo("bytebury/bibby"),
+            Some(("bytebury".into(), "bibby".into()))
+        );
+        assert_eq!(parse_github_owner_repo("https://gitlab.com/a/b"), None);
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/a/b/tree/main"),
+            None
+        );
+    }
 
     #[test]
     fn extracts_github_device_code() {
