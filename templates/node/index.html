@@ -17,15 +17,19 @@
           {% if u.is_admin() %}
             {% if let Some(p) = posture %}
               {% if !p.in_container %}
-                <button
-                  type="button"
-                  hx-post="/node/actions/full-setup"
-                  hx-swap="none"
-                  hx-disabled-elt="this"
-                  class="btn-primary"
-                >
-                  One-Click Full Setup
-                </button>
+                {% if p.docker_ready && p.systemd_enabled && p.firewall_active && p.docker_user_guarded %}
+                  <span class="badge-success px-3 py-1.5 font-mono text-xs">&#10003; Host Setup Complete</span>
+                {% else %}
+                  <button
+                    type="button"
+                    hx-post="/node/actions/full-setup"
+                    hx-swap="none"
+                    hx-disabled-elt="this"
+                    class="btn-primary"
+                  >
+                    One-Click Full Setup
+                  </button>
+                {% endif %}
               {% endif %}
             {% endif %}
           {% endif %}
@@ -399,16 +403,31 @@
     </section>
 
     {# One-Click Host Boot & Firewall Card #}
-    <section class="card">
+    {% let firewall_locked = p.firewall_active && p.docker_user_guarded %}
+    {% let boot_and_fw_done = !p.in_container && p.systemd_enabled && firewall_locked %}
+    <section class="card {% if boot_and_fw_done %}border-emerald-500/30{% endif %}">
       <div class="card-header">
-        <h2 class="card-title">{% if p.in_container %}Host Firewall &amp; Boot Scripts{% else %}One-Click Boot &amp; Firewall Lockdown{% endif %}</h2>
-        <span class="badge-neutral">{% if p.in_container %}docker &middot; host optional{% else %}linux / systemd{% endif %}</span>
+        <div class="flex items-center gap-2">
+          {% if boot_and_fw_done %}
+            <span class="led led-running" aria-hidden="true"></span>
+          {% endif %}
+          <h2 class="card-title">{% if p.in_container %}Host Firewall &amp; Boot Scripts{% else %}One-Click Boot &amp; Firewall Lockdown{% endif %}</h2>
+        </div>
+        {% if p.in_container %}
+          <span class="badge-neutral">docker &middot; host optional</span>
+        {% else if boot_and_fw_done %}
+          <span class="badge-success">all configured</span>
+        {% else %}
+          <span class="badge-neutral">linux / systemd</span>
+        {% endif %}
       </div>
       <div class="card-body flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div class="space-y-1 text-xs text-zinc-400">
           <p class="leading-relaxed">
             {% if p.in_container %}
               Docker already binds Homebody strictly to <code class="text-zinc-200">127.0.0.1:{{ p.port }}</code> with <code class="text-zinc-200">restart: unless-stopped</code>. Download these scripts if you also want UFW + <code class="text-zinc-200">DOCKER-USER</code> rules on your Linux host.
+            {% else if boot_and_fw_done %}
+              Both systemd auto-start on boot and UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall lockdown are already active on this host.
             {% else %}
               Configure Docker, systemd boot recovery, and UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall isolation with one click—no terminal required.
             {% endif %}
@@ -421,12 +440,37 @@
         </div>
         {% if is_admin && !p.in_container %}
           <div class="flex shrink-0 flex-wrap items-center gap-2">
-            <button type="button" hx-post="/node/actions/enable-boot" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
-              Enable Auto-Start
-            </button>
-            <button type="button" hx-post="/node/actions/lockdown-firewall" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
-              Lock Down Firewall
-            </button>
+            {% if p.systemd_enabled %}
+              <button
+                type="button"
+                hx-get="/node/inspect/boot"
+                hx-target="#modal"
+                hx-swap="innerHTML"
+                class="badge-success cursor-pointer px-3 py-1.5 font-mono text-xs hover:opacity-85"
+              >
+                &#10003; Auto-Start Enabled
+              </button>
+            {% else %}
+              <button type="button" hx-post="/node/actions/enable-boot" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
+                Enable Auto-Start
+              </button>
+            {% endif %}
+
+            {% if firewall_locked %}
+              <button
+                type="button"
+                hx-get="/node/inspect/firewall"
+                hx-target="#modal"
+                hx-swap="innerHTML"
+                class="badge-success cursor-pointer px-3 py-1.5 font-mono text-xs hover:opacity-85"
+              >
+                &#10003; Firewall Locked Down
+              </button>
+            {% else %}
+              <button type="button" hx-post="/node/actions/lockdown-firewall" hx-swap="none" hx-disabled-elt="this" class="btn-secondary">
+                {% if p.firewall_active %}Add DOCKER-USER Guard{% else %}Lock Down Firewall{% endif %}
+              </button>
+            {% endif %}
           </div>
         {% endif %}
       </div>
