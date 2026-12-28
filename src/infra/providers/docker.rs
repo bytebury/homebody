@@ -1628,12 +1628,13 @@ fn parse_df_root_output(raw: &str) -> Option<(u64, u8)> {
 }
 
 /// Automatic background disk hygiene for small VPSes & Raspberry Pis.
-/// - When `only_if_tight` is true: prunes BuildKit cache (`--keep-storage=256MB`)
-///   and dangling images ONLY when `< 2.5 GiB` is free or disk usage `>= 85%`.
-/// - When `only_if_tight` is false: gently prunes BuildKit cache older than 7 days
-///   and dangling images even when disk space is healthy.
+/// - When `only_if_tight` is true: immediately prunes BuildKit cache
+///   (`--keep-storage=256MB`), unused images, and exited containers ONLY when
+///   `< 2.5 GiB` is free or disk usage `>= 85%`.
+/// - When `only_if_tight` is false (daily scheduled cleanup): aggressively
+///   prunes BuildKit cache, unused images, and stopped containers older than 24h.
 ///
-/// Never touches running containers or named database volumes.
+/// Never touches running containers, their active images, or named DB volumes.
 pub async fn auto_reclaim_disk_if_needed(only_if_tight: bool) -> bool {
     let tight = disk_usage_root()
         .await
@@ -1644,7 +1645,7 @@ pub async fn auto_reclaim_disk_if_needed(only_if_tight: bool) -> bool {
     }
 
     if tight {
-        info!("low disk pressure detected — running automatic Docker cache & dangling image prune");
+        info!("low disk pressure detected — running aggressive automatic Docker cleanup");
         let _ = tokio::time::timeout(
             Duration::from_secs(30),
             Command::new("docker")
@@ -1652,23 +1653,44 @@ pub async fn auto_reclaim_disk_if_needed(only_if_tight: bool) -> bool {
                 .output(),
         )
         .await;
-    } else {
         let _ = tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(30),
             Command::new("docker")
-                .args(["builder", "prune", "-f", "--filter", "until=168h"])
+                .args(["image", "prune", "-af"])
+                .output(),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            Command::new("docker")
+                .args(["container", "prune", "-f"])
+                .output(),
+        )
+        .await;
+    } else {
+        info!("running daily automatic Docker disk cleanup (unused artifacts >24h)");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30),
+            Command::new("docker")
+                .args(["builder", "prune", "-af", "--filter", "until=24h"])
+                .output(),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30),
+            Command::new("docker")
+                .args(["image", "prune", "-af", "--filter", "until=24h"])
+                .output(),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            Command::new("docker")
+                .args(["container", "prune", "-f", "--filter", "until=24h"])
                 .output(),
         )
         .await;
     }
-
-    let _ = tokio::time::timeout(
-        Duration::from_secs(20),
-        Command::new("docker")
-            .args(["image", "prune", "-f"])
-            .output(),
-    )
-    .await;
 
     true
 }

@@ -686,12 +686,16 @@ pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
                 reconcile_published_service_ports(&db).await;
             }
 
-            // Automatic zero-click disk hygiene: check for tight disk every 15m
-            // (and once on startup), plus gentle >7d cache trim every 6h.
-            if tick_count == 1 || tick_count.is_multiple_of(30) {
-                let _ = crate::infra::providers::docker::auto_reclaim_disk_if_needed(true).await;
-            } else if tick_count.is_multiple_of(720) {
+            // Automatic zero-click disk hygiene:
+            // - Once every 24h (2880 * 30s), aggressively prune unused build cache,
+            //   unused images, and stopped containers older than 24h (running
+            //   containers, active images, and named DB volumes are never touched).
+            // - On startup and every 15m, check for tight disk (<2 GB free or >82%
+            //   used) and immediately reclaim space if needed.
+            if tick_count.is_multiple_of(2880) {
                 let _ = crate::infra::providers::docker::auto_reclaim_disk_if_needed(false).await;
+            } else if tick_count == 1 || tick_count.is_multiple_of(30) {
+                let _ = crate::infra::providers::docker::auto_reclaim_disk_if_needed(true).await;
             }
         }
     });

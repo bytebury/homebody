@@ -8,6 +8,7 @@ use std::env;
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -2419,6 +2420,641 @@ async fn inspect_section_inner(section: &str, posture: NodePosture) -> Option<No
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct HostTelemetry {
+    pub hostname: String,
+    pub os_name: String,
+    pub kernel: String,
+    pub arch: String,
+    pub cpu_model: String,
+    pub cpu_cores: u32,
+    pub gpu_name: String,
+    pub gpu_detail: Option<String>,
+    pub uptime: String,
+    pub cpu_pct: u8,
+    pub load_1m: String,
+    pub load_5m: String,
+    pub load_15m: String,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub mem_pct: u8,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_pct: u8,
+    pub disk_used_bytes: u64,
+    pub disk_total_bytes: u64,
+    pub disk_avail_bytes: u64,
+    pub disk_pct: u8,
+    pub cpu_temp_c: Option<f64>,
+}
+
+impl HostTelemetry {
+    pub fn fmt_bytes(bytes: u64) -> String {
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        const MIB: f64 = 1024.0 * 1024.0;
+        let b = bytes as f64;
+        if b >= GIB {
+            format!("{:.1} GiB", b / GIB)
+        } else if b >= MIB {
+            format!("{:.0} MiB", b / MIB)
+        } else {
+            format!("{} KiB", bytes / 1024)
+        }
+    }
+
+    pub fn mem_used_label(&self) -> String {
+        Self::fmt_bytes(self.mem_used_bytes)
+    }
+
+    pub fn mem_total_label(&self) -> String {
+        Self::fmt_bytes(self.mem_total_bytes)
+    }
+
+    pub fn swap_label(&self) -> String {
+        if self.swap_total_bytes == 0 {
+            "none".to_string()
+        } else {
+            format!(
+                "{} / {}",
+                Self::fmt_bytes(self.swap_used_bytes),
+                Self::fmt_bytes(self.swap_total_bytes)
+            )
+        }
+    }
+
+    pub fn disk_used_label(&self) -> String {
+        Self::fmt_bytes(self.disk_used_bytes)
+    }
+
+    pub fn disk_total_label(&self) -> String {
+        Self::fmt_bytes(self.disk_total_bytes)
+    }
+
+    pub fn disk_avail_label(&self) -> String {
+        Self::fmt_bytes(self.disk_avail_bytes)
+    }
+
+    pub fn temp_c_label(&self) -> Option<String> {
+        self.cpu_temp_c.map(|c| format!("{c:.1}°C"))
+    }
+
+    pub fn temp_f_label(&self) -> Option<String> {
+        self.cpu_temp_c
+            .map(|c| format!("{:.0}°F", (c * 9.0 / 5.0) + 32.0))
+    }
+
+    pub fn temp_bar_pct(&self) -> u8 {
+        match self.cpu_temp_c {
+            Some(c) => ((c / 100.0) * 100.0).clamp(0.0, 100.0).round() as u8,
+            None => 0,
+        }
+    }
+
+    pub fn temp_fill(&self) -> &'static str {
+        match self.cpu_temp_c {
+            Some(c) if c >= 85.0 => "#fb7185",
+            Some(c) if c >= 70.0 => "#fbbf24",
+            Some(_) => "#34d399",
+            None => "#52525b",
+        }
+    }
+
+    pub fn bar_fill(pct: u8) -> &'static str {
+        if pct >= 90 {
+            "#fb7185"
+        } else if pct >= 75 {
+            "#fbbf24"
+        } else {
+            "#34d399"
+        }
+    }
+
+    pub fn cpu_fill(&self) -> &'static str {
+        Self::bar_fill(self.cpu_pct)
+    }
+
+    pub fn mem_fill(&self) -> &'static str {
+        Self::bar_fill(self.mem_pct)
+    }
+
+    pub fn disk_fill(&self) -> &'static str {
+        Self::bar_fill(self.disk_pct)
+    }
+
+    pub fn health_status(&self) -> CheckStatus {
+        let hot = self.cpu_temp_c.is_some_and(|c| c >= 85.0);
+        let warm = self.cpu_temp_c.is_some_and(|c| c >= 72.0);
+        if self.mem_pct >= 92 || self.disk_pct >= 92 || hot {
+            CheckStatus::Fail
+        } else if self.mem_pct >= 80 || self.disk_pct >= 82 || self.cpu_pct >= 85 || warm {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Pass
+        }
+    }
+
+    pub fn health_label(&self) -> &'static str {
+        match self.health_status() {
+            CheckStatus::Pass => "healthy",
+            CheckStatus::Warn => "elevated",
+            CheckStatus::Fail => "under pressure",
+        }
+    }
+}
+
+static LAST_CPU_SAMPLE: LazyLock<Mutex<Option<(u64, u64)>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Collects real host hardware specs (OS, kernel, CPU, GPU) and live health
+/// metrics (CPU %, load avg, RAM/swap, disk, temperature, uptime). Works both
+/// on bare-metal Linux hosts and inside Homebody's Docker container by reading
+/// host info from Docker Engine + kernel `/proc` & `/sys`.
+pub async fn inspect_host_telemetry() -> HostTelemetry {
+    let (docker_host, disk, gpu, cpu_pct) = tokio::join!(
+        inspect_docker_host_info(),
+        inspect_root_disk(),
+        inspect_gpu(),
+        sample_host_cpu_pct(),
+    );
+
+    let (hostname, os_name, kernel, arch, docker_cpus, docker_mem) =
+        docker_host.unwrap_or_else(|| {
+            (
+                read_local_hostname(),
+                read_os_release_pretty().unwrap_or_else(|| std::env::consts::OS.to_string()),
+                read_kernel_release().unwrap_or_else(|| "unknown".to_string()),
+                std::env::consts::ARCH.to_string(),
+                0,
+                0,
+            )
+        });
+
+    let (cpu_model, proc_cores) = read_cpu_info();
+    let cpu_cores = if docker_cpus > 0 {
+        docker_cpus
+    } else if proc_cores > 0 {
+        proc_cores
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1)
+    };
+
+    let (mem_total_kb, mem_avail_kb, swap_total_kb, swap_free_kb) = read_meminfo();
+    let mem_total_bytes = if mem_total_kb > 0 {
+        mem_total_kb.saturating_mul(1024)
+    } else {
+        docker_mem
+    };
+    let mem_avail_bytes = mem_avail_kb.saturating_mul(1024).min(mem_total_bytes);
+    let mem_used_bytes = mem_total_bytes.saturating_sub(mem_avail_bytes);
+    let mem_pct = pct_u8(mem_used_bytes, mem_total_bytes);
+
+    let swap_total_bytes = swap_total_kb.saturating_mul(1024);
+    let swap_free_bytes = swap_free_kb.saturating_mul(1024).min(swap_total_bytes);
+    let swap_used_bytes = swap_total_bytes.saturating_sub(swap_free_bytes);
+    let swap_pct = pct_u8(swap_used_bytes, swap_total_bytes);
+
+    let (disk_total_bytes, disk_used_bytes, disk_avail_bytes, disk_pct) =
+        disk.unwrap_or((0, 0, 0, 0));
+    let (load_1m, load_5m, load_15m) = read_loadavg();
+    let uptime = read_uptime();
+    let cpu_temp_c = read_cpu_temperature_c();
+
+    let (gpu_name, gpu_detail) = refine_gpu_label(gpu, &cpu_model);
+
+    HostTelemetry {
+        hostname,
+        os_name,
+        kernel,
+        arch,
+        cpu_model,
+        cpu_cores,
+        gpu_name,
+        gpu_detail,
+        uptime,
+        cpu_pct,
+        load_1m,
+        load_5m,
+        load_15m,
+        mem_used_bytes,
+        mem_total_bytes,
+        mem_pct,
+        swap_used_bytes,
+        swap_total_bytes,
+        swap_pct,
+        disk_used_bytes,
+        disk_total_bytes,
+        disk_avail_bytes,
+        disk_pct,
+        cpu_temp_c,
+    }
+}
+
+fn pct_u8(used: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    ((used as f64 / total as f64) * 100.0)
+        .clamp(0.0, 100.0)
+        .round() as u8
+}
+
+async fn inspect_docker_host_info() -> Option<(String, String, String, String, u32, u64)> {
+    let (ok, out) = run_cmd(
+        "docker",
+        &[
+            "info",
+            "--format",
+            "{{.Name}}|{{.OperatingSystem}}|{{.KernelVersion}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}",
+        ],
+    )
+    .await?;
+    if !ok || out.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = out.split('|').collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let hostname = parts[0].trim().to_string();
+    let os_name = parts[1].trim().to_string();
+    let kernel = parts[2].trim().to_string();
+    let arch = parts[3].trim().to_string();
+    let ncpu = parts[4].trim().parse::<u32>().unwrap_or(0);
+    let mem_total = parts[5].trim().parse::<u64>().unwrap_or(0);
+    if os_name.is_empty() {
+        return None;
+    }
+    Some((
+        if hostname.is_empty() {
+            read_local_hostname()
+        } else {
+            hostname
+        },
+        os_name,
+        kernel,
+        arch,
+        ncpu,
+        mem_total,
+    ))
+}
+
+fn read_local_hostname() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "home-server".to_string())
+}
+
+fn read_os_release_pretty() -> Option<String> {
+    let raw = std::fs::read_to_string("/etc/os-release").ok()?;
+    for line in raw.lines() {
+        if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+            return Some(val.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn read_kernel_release() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_cpu_info() -> (String, u32) {
+    let Ok(raw) = std::fs::read_to_string("/proc/cpuinfo") else {
+        return ("Unknown CPU".to_string(), 0);
+    };
+    parse_proc_cpuinfo(&raw)
+}
+
+fn parse_proc_cpuinfo(raw: &str) -> (String, u32) {
+    let mut model: Option<String> = None;
+    let mut hardware: Option<String> = None;
+    let mut cores: u32 = 0;
+    for line in raw.lines() {
+        if let Some((key, val)) = line.split_once(':') {
+            let k = key.trim();
+            let v = val.trim();
+            if k == "processor" {
+                cores = cores.saturating_add(1);
+            } else if model.is_none() && matches!(k, "model name" | "Model") && !v.is_empty() {
+                model = Some(v.to_string());
+            } else if hardware.is_none() && k == "Hardware" && !v.is_empty() {
+                hardware = Some(v.to_string());
+            }
+        }
+    }
+    let name = model
+        .or(hardware)
+        .unwrap_or_else(|| format!("{} CPU", std::env::consts::ARCH));
+    (name, cores)
+}
+
+fn read_meminfo() -> (u64, u64, u64, u64) {
+    let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0, 0, 0);
+    };
+    parse_proc_meminfo(&raw)
+}
+
+fn parse_proc_meminfo(raw: &str) -> (u64, u64, u64, u64) {
+    let mut mem_total = 0u64;
+    let mut mem_avail = 0u64;
+    let mut mem_free = 0u64;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let Some(val_str) = parts.next() else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "MemTotal:" => mem_total = val,
+            "MemAvailable:" => mem_avail = val,
+            "MemFree:" => mem_free = val,
+            "SwapTotal:" => swap_total = val,
+            "SwapFree:" => swap_free = val,
+            _ => {}
+        }
+    }
+    if mem_avail == 0 {
+        mem_avail = mem_free;
+    }
+    (mem_total, mem_avail, swap_total, swap_free)
+}
+
+fn read_proc_stat_totals() -> Option<(u64, u64)> {
+    let raw = std::fs::read_to_string("/proc/stat").ok()?;
+    let first = raw.lines().next()?;
+    if !first.starts_with("cpu ") {
+        return None;
+    }
+    let nums: Vec<u64> = first
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if nums.len() < 4 {
+        return None;
+    }
+    let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
+    let total: u64 = nums.iter().copied().sum();
+    Some((idle, total))
+}
+
+async fn sample_host_cpu_pct() -> u8 {
+    let Some(now) = read_proc_stat_totals() else {
+        return 0;
+    };
+    let prev = {
+        let mut guard = LAST_CPU_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+        let old = *guard;
+        *guard = Some(now);
+        old
+    };
+
+    let (prev_idle, prev_total) = match prev {
+        Some(p) if now.1 > p.1 => p,
+        _ => {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let Some(next) = read_proc_stat_totals() else {
+                return 0;
+            };
+            *LAST_CPU_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+            let total_delta = next.1.saturating_sub(now.1);
+            let idle_delta = next.0.saturating_sub(now.0);
+            if total_delta == 0 {
+                return 0;
+            }
+            let busy = total_delta.saturating_sub(idle_delta);
+            return pct_u8(busy, total_delta);
+        }
+    };
+
+    let total_delta = now.1.saturating_sub(prev_total);
+    let idle_delta = now.0.saturating_sub(prev_idle);
+    if total_delta == 0 {
+        return 0;
+    }
+    let busy = total_delta.saturating_sub(idle_delta);
+    pct_u8(busy, total_delta)
+}
+
+fn read_loadavg() -> (String, String, String) {
+    let Ok(raw) = std::fs::read_to_string("/proc/loadavg") else {
+        return ("0.00".into(), "0.00".into(), "0.00".into());
+    };
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() >= 3 {
+        (
+            parts[0].to_string(),
+            parts[1].to_string(),
+            parts[2].to_string(),
+        )
+    } else {
+        ("0.00".into(), "0.00".into(), "0.00".into())
+    }
+}
+
+fn read_uptime() -> String {
+    let Ok(raw) = std::fs::read_to_string("/proc/uptime") else {
+        return "unknown".to_string();
+    };
+    let secs = raw
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0) as u64;
+    format_uptime_secs(secs)
+}
+
+fn format_uptime_secs(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+async fn inspect_root_disk() -> Option<(u64, u64, u64, u8)> {
+    let (ok, out) = run_cmd("df", &["-Pk", "/"]).await?;
+    if !ok {
+        return None;
+    }
+    let line = out.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 5 {
+        return None;
+    }
+    let total_kb: u64 = cols[1].parse().ok()?;
+    let used_kb: u64 = cols[2].parse().ok()?;
+    let avail_kb: u64 = cols[3].parse().ok()?;
+    let pct: u8 = cols[4].trim_end_matches('%').parse().ok()?;
+    Some((
+        total_kb.saturating_mul(1024),
+        used_kb.saturating_mul(1024),
+        avail_kb.saturating_mul(1024),
+        pct,
+    ))
+}
+
+fn read_cpu_temperature_c() -> Option<f64> {
+    // 1. Prefer named CPU/SoC hwmon sensors (`k10temp`, `coretemp`, `cpu_thermal`, `zenpower`).
+    let mut fallback: Option<f64> = None;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let name = std::fs::read_to_string(dir.join("name"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let is_cpu_hwmon = matches!(
+                name.as_str(),
+                "k10temp" | "coretemp" | "cpu_thermal" | "soc_thermal" | "zenpower" | "acpitz"
+            );
+            if let Ok(raw) = std::fs::read_to_string(dir.join("temp1_input"))
+                && let Ok(milli) = raw.trim().parse::<f64>()
+            {
+                let c = milli / 1000.0;
+                if (5.0..=125.0).contains(&c) {
+                    if is_cpu_hwmon {
+                        return Some(c);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(c);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check `/sys/class/thermal/thermal_zone*` (standard on Raspberry Pi & x86 laptops).
+    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let zone_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            if !zone_name.starts_with("thermal_zone") {
+                continue;
+            }
+            let ztype = std::fs::read_to_string(dir.join("type"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if let Ok(raw) = std::fs::read_to_string(dir.join("temp"))
+                && let Ok(milli) = raw.trim().parse::<f64>()
+            {
+                let c = milli / 1000.0;
+                if (5.0..=125.0).contains(&c) {
+                    if ztype.contains("cpu") || ztype.contains("x86_pkg") || ztype.contains("soc") {
+                        return Some(c);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(c);
+                    }
+                }
+            }
+        }
+    }
+
+    fallback
+}
+
+async fn inspect_gpu() -> Option<(String, Option<String>)> {
+    // 1. NVIDIA GPU with live utilization, VRAM, and temperature via nvidia-smi.
+    if let Some((true, out)) = run_cmd(
+        "nvidia-smi",
+        &[
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ],
+    )
+    .await
+        && let Some(line) = out.lines().next()
+    {
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols.len() >= 5 && !cols[0].is_empty() {
+            let detail = format!(
+                "{}% util · {} / {} MiB · {}°C",
+                cols[1], cols[2], cols[3], cols[4]
+            );
+            return Some((cols[0].to_string(), Some(detail)));
+        }
+    }
+
+    // 2. Linux DRM kernel driver detection (AMD, Intel, Raspberry Pi VideoCore, VirtIO).
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        let mut drivers = Vec::new();
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.starts_with("card") || fname.contains('-') {
+                continue;
+            }
+            if let Ok(uevent) = std::fs::read_to_string(entry.path().join("device/uevent")) {
+                for line in uevent.lines() {
+                    if let Some(drv) = line.strip_prefix("DRIVER=") {
+                        let d = drv.trim().to_string();
+                        if !d.is_empty() && !drivers.contains(&d) {
+                            drivers.push(d);
+                        }
+                    }
+                }
+            }
+        }
+        for drv in &drivers {
+            match drv.as_str() {
+                "amdgpu" | "radeon" => {
+                    return Some(("AMD Radeon GPU".to_string(), Some(drv.clone())));
+                }
+                "i915" | "xe" => {
+                    return Some(("Intel Integrated / Arc GPU".to_string(), Some(drv.clone())));
+                }
+                "vc4" | "v3d" => {
+                    return Some(("Raspberry Pi VideoCore GPU".to_string(), Some(drv.clone())));
+                }
+                "nvidia" | "nouveau" => {
+                    return Some(("NVIDIA GPU".to_string(), Some(drv.clone())));
+                }
+                _ => {}
+            }
+        }
+        if let Some(first) = drivers.first() {
+            return Some(("Virtualized / Headless".to_string(), Some(first.clone())));
+        }
+    }
+
+    None
+}
+
+fn refine_gpu_label(
+    detected: Option<(String, Option<String>)>,
+    cpu_model: &str,
+) -> (String, Option<String>) {
+    match detected {
+        Some((name, detail)) if name == "AMD Radeon GPU" => {
+            if let Some((_, igpu)) = cpu_model.split_once("w/ ") {
+                (igpu.trim().to_string(), detail)
+            } else {
+                (name, detail)
+            }
+        }
+        Some(pair) => pair,
+        None => ("None / Headless".to_string(), None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2494,5 +3130,30 @@ mod tests {
         assert!(is_safe_username("homebody-svc_1"));
         assert!(!is_safe_username(""));
         assert!(!is_safe_username("marcello; id"));
+    }
+
+    #[test]
+    fn parses_host_cpuinfo_meminfo_and_uptime() {
+        let cpuinfo =
+            "processor\t: 0\nmodel name\t: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S\nprocessor\t: 1\n";
+        let (model, cores) = parse_proc_cpuinfo(cpuinfo);
+        assert_eq!(model, "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S");
+        assert_eq!(cores, 2);
+
+        let (gpu, drv) = refine_gpu_label(
+            Some(("AMD Radeon GPU".to_string(), Some("amdgpu".to_string()))),
+            &model,
+        );
+        assert_eq!(gpu, "Radeon 8060S");
+        assert_eq!(drv.as_deref(), Some("amdgpu"));
+
+        let meminfo = "MemTotal:        469000 kB\nMemFree:          13000 kB\nMemAvailable:    101000 kB\nSwapTotal:      2097148 kB\nSwapFree:       1900000 kB\n";
+        assert_eq!(
+            parse_proc_meminfo(meminfo),
+            (469_000, 101_000, 2_097_148, 1_900_000)
+        );
+        assert_eq!(format_uptime_secs(93_780), "1d 2h 3m");
+        assert_eq!(format_uptime_secs(3_720), "1h 2m");
+        assert_eq!(format_uptime_secs(420), "7m");
     }
 }

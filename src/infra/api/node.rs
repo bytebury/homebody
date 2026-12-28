@@ -8,7 +8,7 @@ use crate::infra::cloudflare::{self, CloudflareConfig};
 use crate::infra::connect::{self, ClientPollOutcome, ConnectClientConfig, PendingConnect};
 use crate::infra::log_format::{self, FormattedLogLine};
 use crate::infra::node::{
-    self, ActionInput, ActionOutcome, NodeAction, NodePosture, NodeSectionDetails,
+    self, ActionInput, ActionOutcome, HostTelemetry, NodeAction, NodePosture, NodeSectionDetails,
 };
 use crate::infra::self_update::{self, UpdateStatus};
 use crate::infra::seo::PageMeta;
@@ -23,6 +23,7 @@ use axum::routing::{get, post};
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/node", get(node_page))
+        .route("/node/telemetry", get(node_telemetry_partial))
         .route("/node/inspect/{section}", get(inspect_section_modal))
         .route("/node/connect/start", post(start_node_connect))
         .route("/node/connect/poll", get(poll_node_connect))
@@ -64,6 +65,7 @@ pub fn routes() -> Router<SharedState> {
 struct NodeIndexTemplate {
     shared: SharedContext,
     posture: Option<NodePosture>,
+    host_telemetry: Option<HostTelemetry>,
     cloudflare: Option<CloudflareConfig>,
     connect_client: Option<ConnectClientConfig>,
     connect_pending: Option<PendingConnect>,
@@ -81,6 +83,12 @@ struct NodeIndexTemplate {
 #[template(path = "node/_update_card.html")]
 struct UpdateCardTemplate {
     update_status: UpdateStatus,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_host_telemetry.html")]
+struct HostTelemetryTemplate {
+    t: HostTelemetry,
 }
 
 #[derive(Template, WebTemplate)]
@@ -103,27 +111,33 @@ async fn node_page(
     let port = node::configured_port();
     let is_admin = user.as_ref().is_some_and(|u| u.is_admin());
     let connect_domain = connect::relay_domain();
-    let (posture, cloudflare, connect_client, connect_pending, meta) = match &user {
-        Some(_) => (
-            Some(node::inspect_node().await),
-            cloudflare::load_config(state.db.as_ref())
-                .await
-                .ok()
-                .flatten(),
-            {
-                let _ = connect::sync_client_link_status(state.db.as_ref()).await;
-                connect::load_client(state.db.as_ref())
+    let (posture, host_telemetry, cloudflare, connect_client, connect_pending, meta) = match &user {
+        Some(_) => {
+            let (posture, telemetry) =
+                tokio::join!(node::inspect_node(), node::inspect_host_telemetry());
+            (
+                Some(posture),
+                Some(telemetry),
+                cloudflare::load_config(state.db.as_ref())
                     .await
                     .ok()
-                    .flatten()
-            },
-            connect::load_pending(state.db.as_ref())
-                .await
-                .ok()
-                .flatten(),
-            PageMeta::private("Node & Security"),
-        ),
+                    .flatten(),
+                {
+                    let _ = connect::sync_client_link_status(state.db.as_ref()).await;
+                    connect::load_client(state.db.as_ref())
+                        .await
+                        .ok()
+                        .flatten()
+                },
+                connect::load_pending(state.db.as_ref())
+                    .await
+                    .ok()
+                    .flatten(),
+                PageMeta::private("Node & Security"),
+            )
+        }
         None => (
+            None,
             None,
             None,
             None,
@@ -142,6 +156,7 @@ async fn node_page(
             .with_canonical_path("/node")
             .with_meta(meta),
         posture,
+        host_telemetry,
         cloudflare,
         connect_client,
         connect_pending,
@@ -154,6 +169,16 @@ async fn node_page(
         port,
         is_admin,
     })
+}
+
+async fn node_telemetry_partial(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to view host hardware telemetry.".into(),
+        ));
+    }
+    let t = node::inspect_host_telemetry().await;
+    Ok(HostTelemetryTemplate { t })
 }
 
 async fn check_node_update(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {

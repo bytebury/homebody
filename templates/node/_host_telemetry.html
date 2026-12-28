@@ -1,0 +1,119 @@
+<section
+  id="node-host-telemetry"
+  class="card"
+  hx-get="/node/telemetry"
+  hx-trigger="every 5s"
+  hx-target="#node-host-telemetry"
+  hx-swap="outerHTML"
+>
+  <div class="card-header">
+    <div class="flex items-center gap-2.5">
+      <span class="led {{ t.health_status().led_class() }}" aria-hidden="true"></span>
+      <div>
+        <h2 class="card-title">Server Specs &amp; Live Health</h2>
+        <p class="card-subtitle font-mono text-[11px]">
+          {{ t.hostname }} &middot; {{ t.os_name }} &middot; up {{ t.uptime }}
+        </p>
+      </div>
+    </div>
+    <span class="{{ t.health_status().badge_class() }}">{{ t.health_label() }}</span>
+  </div>
+
+  <div class="card-body space-y-4">
+    {# Live Resource Gauges: CPU, RAM/Swap, Disk, Temperature #}
+    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {# CPU #}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+        <div class="flex items-baseline justify-between gap-2">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">CPU</span>
+          <span class="font-mono text-sm font-semibold text-zinc-100">{{ t.cpu_pct }}%</span>
+        </div>
+        <svg viewBox="0 0 100 6" preserveAspectRatio="none" class="h-1.5 w-full" aria-hidden="true">
+          <rect width="100" height="6" fill="#1e1e28" />
+          <rect width="{{ t.cpu_pct }}" height="6" fill="{{ t.cpu_fill() }}" />
+        </svg>
+        <div class="flex items-center justify-between gap-2 font-mono text-[11px] text-zinc-400">
+          <span>{{ t.cpu_cores }} cores</span>
+          <span class="truncate text-zinc-500">load {{ t.load_1m }} {{ t.load_5m }}</span>
+        </div>
+      </div>
+
+      {# Memory & Swap #}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+        <div class="flex items-baseline justify-between gap-2">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Memory</span>
+          <span class="font-mono text-sm font-semibold text-zinc-100">{{ t.mem_pct }}%</span>
+        </div>
+        <svg viewBox="0 0 100 6" preserveAspectRatio="none" class="h-1.5 w-full" aria-hidden="true">
+          <rect width="100" height="6" fill="#1e1e28" />
+          <rect width="{{ t.mem_pct }}" height="6" fill="{{ t.mem_fill() }}" />
+        </svg>
+        <div class="space-y-0.5 font-mono text-[11px] text-zinc-400">
+          <div>{{ t.mem_used_label() }} / {{ t.mem_total_label() }}</div>
+          <div class="text-[10px] text-zinc-500">swap: {{ t.swap_label() }}</div>
+        </div>
+      </div>
+
+      {# Disk #}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+        <div class="flex items-baseline justify-between gap-2">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Disk (/)</span>
+          <span class="font-mono text-sm font-semibold text-zinc-100">{{ t.disk_pct }}%</span>
+        </div>
+        <svg viewBox="0 0 100 6" preserveAspectRatio="none" class="h-1.5 w-full" aria-hidden="true">
+          <rect width="100" height="6" fill="#1e1e28" />
+          <rect width="{{ t.disk_pct }}" height="6" fill="{{ t.disk_fill() }}" />
+        </svg>
+        <div class="space-y-0.5 font-mono text-[11px] text-zinc-400">
+          <div>{{ t.disk_used_label() }} / {{ t.disk_total_label() }}</div>
+          <div class="text-[10px] text-zinc-500">{{ t.disk_avail_label() }} free</div>
+        </div>
+      </div>
+
+      {# Temperature #}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+        <div class="flex items-baseline justify-between gap-2">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Temp</span>
+          {% if let Some(tc) = t.temp_c_label() %}
+            <span class="font-mono text-sm font-semibold text-zinc-100">{{ tc }}</span>
+          {% else %}
+            <span class="font-mono text-xs text-zinc-500">n/a</span>
+          {% endif %}
+        </div>
+        <svg viewBox="0 0 100 6" preserveAspectRatio="none" class="h-1.5 w-full" aria-hidden="true">
+          <rect width="100" height="6" fill="#1e1e28" />
+          <rect width="{{ t.temp_bar_pct() }}" height="6" fill="{{ t.temp_fill() }}" />
+        </svg>
+        <div class="font-mono text-[11px] text-zinc-400">
+          {% if let Some(tf) = t.temp_f_label() %}
+            <span>{{ tf }} &middot; CPU / SoC</span>
+          {% else %}
+            <span class="text-zinc-500">no host thermal sensor</span>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+
+    {# Hardware Specs Grid #}
+    <dl class="grid grid-cols-1 gap-x-6 gap-y-2.5 border-t border-zinc-800/80 pt-3.5 font-mono text-xs sm:grid-cols-2">
+      <div class="min-w-0">
+        <dt class="text-[10px] uppercase tracking-wider text-zinc-500">OS &amp; Kernel</dt>
+        <dd class="mt-0.5 truncate text-zinc-200">{{ t.os_name }} &middot; {{ t.kernel }} ({{ t.arch }})</dd>
+      </div>
+      <div class="min-w-0">
+        <dt class="text-[10px] uppercase tracking-wider text-zinc-500">Processor</dt>
+        <dd class="mt-0.5 truncate text-zinc-200">{{ t.cpu_model }}</dd>
+      </div>
+      <div class="min-w-0">
+        <dt class="text-[10px] uppercase tracking-wider text-zinc-500">GPU</dt>
+        <dd class="mt-0.5 truncate text-zinc-200">
+          {{ t.gpu_name }}{% if let Some(detail) = t.gpu_detail %} <span class="text-zinc-500">({{ detail }})</span>{% endif %}
+        </dd>
+      </div>
+      <div class="min-w-0">
+        <dt class="text-[10px] uppercase tracking-wider text-zinc-500">Load Average (1m / 5m / 15m)</dt>
+        <dd class="mt-0.5 truncate text-zinc-200">{{ t.load_1m }} &middot; {{ t.load_5m }} &middot; {{ t.load_15m }}</dd>
+      </div>
+    </dl>
+  </div>
+</section>
