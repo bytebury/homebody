@@ -16,16 +16,11 @@
       <label class="block">
         <span class="label">Source Kind</span>
         <select name="source_kind" class="input mt-1.5">
-          <option value="image">Container Image (OCI / Docker)</option>
           <option value="git">Git Repository or Local Folder</option>
+          <option value="image">Container Image (OCI / Docker)</option>
         </select>
       </label>
     </div>
-
-    <label class="block">
-      <span class="label">Container Image</span>
-      <input name="image" type="text" placeholder="ghcr.io/you/api:latest or nginx:alpine" class="input mt-1.5" />
-    </label>
 
     <div class="grid gap-4 sm:grid-cols-3">
       <label class="block sm:col-span-2">
@@ -37,6 +32,11 @@
         <input name="git_branch" type="text" value="main" class="input mt-1.5" />
       </label>
     </div>
+
+    <label class="block">
+      <span class="label">Or Container Image (optional if using Git / Local Folder)</span>
+      <input name="image" type="text" placeholder="ghcr.io/you/api:latest or nginx:alpine" class="input mt-1.5" />
+    </label>
 
     <div class="grid gap-4 sm:grid-cols-3">
       <label class="block">

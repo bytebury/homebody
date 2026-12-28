@@ -267,14 +267,23 @@ impl OrchestratorUseCases {
                 "Internal port must be between 1 and 65535.".to_string(),
             ));
         }
-        if source_kind == ServiceSourceKind::Image && image.trim().is_empty() {
+        let image = image.trim();
+        let git_repo = git_repo.trim();
+
+        // Smart default: auto-infer source kind when the user fills in a Git URL /
+        // local path without changing the dropdown (or vice versa).
+        let source_kind = if image.is_empty() && !git_repo.is_empty() {
+            ServiceSourceKind::Git
+        } else if git_repo.is_empty() && !image.is_empty() {
+            ServiceSourceKind::Image
+        } else {
+            source_kind
+        };
+
+        if image.is_empty() && git_repo.is_empty() {
             return Err(AppError::BadRequest(
-                "Container image is required (e.g. nginx:alpine).".to_string(),
-            ));
-        }
-        if source_kind == ServiceSourceKind::Git && git_repo.trim().is_empty() {
-            return Err(AppError::BadRequest(
-                "Git repository URL is required.".to_string(),
+                "Enter either a Git URL / local folder path or a container image (e.g. nginx:alpine)."
+                    .to_string(),
             ));
         }
 
@@ -290,8 +299,8 @@ impl OrchestratorUseCases {
                 name: name.to_string(),
                 slug,
                 source_kind,
-                image: image.trim().to_string(),
-                git_repo: git_repo.trim().to_string(),
+                image: image.to_string(),
+                git_repo: git_repo.to_string(),
                 git_branch: if git_branch.trim().is_empty() {
                     "main".to_string()
                 } else {
