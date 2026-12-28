@@ -24,19 +24,20 @@
       <form
         hx-post="/projects/{{ project.id }}/logo"
         hx-encoding="multipart/form-data"
+        hx-trigger="change"
         hx-swap="none"
-        hx-disabled-elt="find button"
-        class="flex flex-wrap items-center gap-2"
+        class="inline-flex items-center"
       >
-        <input
-          type="file"
-          name="logo_file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
-          required
-          aria-label="Upload custom project logo"
-          class="max-w-[12rem] cursor-pointer font-mono text-[11px] text-zinc-300 file:mr-2 file:cursor-pointer file:border file:border-zinc-700 file:bg-[#111116] file:px-2 file:py-1 file:font-mono file:text-[10px] file:text-zinc-200"
-        />
-        <button type="submit" class="btn-mint px-2.5 py-1 text-xs">Upload</button>
+        <label class="btn-mint cursor-pointer px-3 py-1 text-xs">
+          <span>{% if project.is_custom_logo() %}Change Logo{% else %}Upload Logo{% endif %}</span>
+          <input
+            type="file"
+            name="logo_file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            aria-label="Upload custom project logo"
+            class="sr-only"
+          />
+        </label>
       </form>
       {% if project.is_custom_logo() %}
         <button
@@ -44,7 +45,7 @@
           hx-delete="/projects/{{ project.id }}/logo"
           hx-swap="none"
           hx-disabled-elt="this"
-          class="btn-ghost border border-zinc-800 px-2 py-1 text-xs text-zinc-400 hover:text-rose-300"
+          class="btn-ghost border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:text-rose-300"
         >
           Remove
         </button>
