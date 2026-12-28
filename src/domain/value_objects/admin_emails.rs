@@ -9,10 +9,18 @@ use crate::prelude::*;
 pub struct AdminEmails(Vec<Email>);
 
 impl AdminEmails {
-    /// Reads `ADMIN_EMAILS`. Without it a fresh deploy would have no way to
-    /// get an admin, so a missing, empty or malformed list stops startup.
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Reads `ADMIN_EMAILS`. Required on the `homebody.cloud` hub so site
+    /// admins are always configured; optional on self-hosted home servers
+    /// where the linked `homebody.cloud` owner becomes local admin via SSO.
     pub fn from_env() -> Self {
         let raw = env::var("ADMIN_EMAILS").unwrap_or_default();
+        if raw.trim().is_empty() && !crate::infra::connect::is_relay_enabled() {
+            return Self::empty();
+        }
         Self::parse(&raw).unwrap_or_else(|e| panic!("ADMIN_EMAILS: {e}"))
     }
 

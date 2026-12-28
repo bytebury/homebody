@@ -54,7 +54,7 @@ pub fn from_env() -> Option<&'static Bibby> {
 pub fn init() -> Bibby {
     from_env().cloned().unwrap_or_else(|| {
         tracing::info!(
-            "BYTEBURY_API_TOKEN is not set; running in standalone self-hosted mode (sign-in codes print to server logs)."
+            "BYTEBURY_API_TOKEN is not set; running in self-hosted mode (sign in via homebody.cloud)."
         );
         Bibby::builder()
             .api_token("homebody-standalone-disabled")
