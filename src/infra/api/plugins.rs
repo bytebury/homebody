@@ -28,6 +28,7 @@ pub fn routes() -> Router<SharedState> {
 #[derive(Deserialize, Default)]
 struct PluginFilterQuery {
     category: Option<String>,
+    q: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -36,6 +37,7 @@ struct PluginsIndexTemplate {
     shared: SharedContext,
     plugins: Vec<Plugin>,
     active_category: String,
+    search_query: String,
     categories: &'static [PluginCategory],
 }
 
@@ -54,6 +56,27 @@ async fn list_plugins(
         plugins.retain(|p| p.category == cat);
     }
 
+    let search_query = query.q.unwrap_or_default().trim().to_string();
+    if !search_query.is_empty() {
+        let terms: Vec<String> = search_query
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        plugins.retain(|p| {
+            let haystack = format!(
+                "{} {} {} {} {}",
+                p.name,
+                p.slug,
+                p.category.as_str(),
+                p.runtime_image(),
+                p.description
+            )
+            .to_ascii_lowercase();
+            terms.iter().all(|t| haystack.contains(t))
+        });
+    }
+
     Ok(PluginsIndexTemplate {
         shared: SharedContext::new(&state)
             .await
@@ -64,6 +87,7 @@ async fn list_plugins(
             )),
         plugins,
         active_category,
+        search_query,
         categories: PluginCategory::ALL,
     })
 }
