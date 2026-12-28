@@ -414,12 +414,24 @@ echo "Starting Homebody on http://127.0.0.1:$HOMEBODY_PORT ..."
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" pull || true
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
 
+# 6. Wait briefly for startup migrations, then auto-connect *.homebody.nexus
+#    and print a clickable homebody.cloud link (works on headless VPS / droplets!)
+i=0
+while [ "$i" -lt 15 ]; do
+  if curl -fsS "http://127.0.0.1:$HOMEBODY_PORT/sign-in" >/dev/null 2>&1; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 1
+done
+
+HOST_NAME="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo home-server)"
 printf '\n  Homebody is running!\n'
 printf '  --------------------\n'
-printf '  1. Open:       http://127.0.0.1:%s\n' "$HOMEBODY_PORT"
-printf '  2. Sign in:    Click "Sign in with homebody.cloud" — this links your home\n'
-printf '                 server, provisions https://your-node.homebody.nexus (0 open\n'
-printf '                 router ports), and signs you in as admin.\n\n'
+printf '  Local URL:  http://127.0.0.1:%s\n\n' "$HOMEBODY_PORT"
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" exec -T homebody ./app connect --name "$HOST_NAME" --port "$HOMEBODY_PORT" || true
+printf '\n  Need a fresh link later? Run:\n'
+printf '  docker compose -f %s exec homebody ./app link\n\n' "$COMPOSE_FILE"
 "#,
         compose = DOCKER_COMPOSE_TEMPLATE
     );

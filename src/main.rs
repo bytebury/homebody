@@ -23,6 +23,7 @@ enum CliCommand {
         port: Option<u16>,
         relay: Option<String>,
     },
+    Link,
     Disconnect,
     Status,
     Help,
@@ -57,6 +58,7 @@ fn parse_cli() -> CliCommand {
             }
             CliCommand::Connect { name, port, relay }
         }
+        Some("link") => CliCommand::Link,
         Some("disconnect") => CliCommand::Disconnect,
         Some("status") => CliCommand::Status,
         _ => CliCommand::Help,
@@ -77,6 +79,7 @@ COMMANDS:
                     --name <NAME>    Friendly server name (defaults to host name)
                     --port <PORT>    Local Homebody port (defaults to PORT or 8080)
                     --relay <URL>    Override relay URL (defaults to https://homebody.cloud)
+    link          Print a fresh 1-click homebody.cloud Link & Sign In URL (for headless servers)
     status        Show Homebody Connect URL and tunnel status
     disconnect    Disconnect from Homebody Connect and tear down the tunnel
     help          Print this message"
@@ -116,6 +119,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        CliCommand::Link => {
+            if let Err(err) = runtime.block_on(run_link()) {
+                eprintln!("Error: {err}");
+                std::process::exit(1);
+            }
+        }
         CliCommand::Disconnect => {
             if let Err(err) = runtime.block_on(run_disconnect()) {
                 eprintln!("Error: {err}");
@@ -138,13 +147,26 @@ async fn run_connect(
     relay: Option<String>,
 ) -> Result<(), AppError> {
     let db = Database::init().await;
-    if let Some(existing) = connect::load_client(&db).await? {
+    let mut existing = connect::load_client(&db).await?;
+    if existing.is_some() {
+        let _ = connect::sync_client_link_status(&db).await;
+        existing = connect::load_client(&db).await?;
+    }
+
+    if let Some(existing) = existing {
         println!("Already connected via Homebody Connect:");
-        println!("  URL:    {}", existing.dashboard_url);
-        println!("  Relay:  {}", existing.relay_url);
-        println!("Restarting tunnel container to ensure it is live...");
-        connect::restart_client_tunnel(&db).await?;
-        println!("Tunnel is running! Open {}", existing.dashboard_url);
+        println!("  Dashboard: {}", existing.dashboard_url);
+        let _ = connect::restart_client_tunnel(&db).await;
+        if existing.is_linked_to_cloud() {
+            println!(
+                "  Linked to: {} (open from {}/connect)",
+                existing.linked_account_email, existing.relay_url
+            );
+        } else if let Ok(claim) = connect::start_client_link(&db).await {
+            println!();
+            println!("  Link & Sign In (open on your phone or computer):");
+            println!("  {}", claim.claim_url);
+        }
         return Ok(());
     }
 
@@ -161,6 +183,31 @@ async fn run_connect(
     } else {
         println!("  Tunnel:    homebody-cloudflared running (zero open router ports)");
     }
+
+    match connect::start_client_link(&db).await {
+        Ok(claim) => {
+            println!();
+            println!("  Link & Sign In (open on your phone or computer):");
+            println!("  {}", claim.claim_url);
+        }
+        Err(err) => {
+            eprintln!("  Note: could not generate link URL ({err})");
+        }
+    }
+    Ok(())
+}
+
+async fn run_link() -> Result<(), AppError> {
+    let db = Database::init().await;
+    let Some(cfg) = connect::load_client(&db).await? else {
+        return Err(AppError::BadRequest(
+            "Not connected yet. Run `homebody connect` first.".to_string(),
+        ));
+    };
+    let claim = connect::start_client_link(&db).await?;
+    println!("Dashboard: {}", cfg.dashboard_url);
+    println!("Link & Sign In (valid 10m, open on your phone or computer):");
+    println!("  {}", claim.claim_url);
     Ok(())
 }
 

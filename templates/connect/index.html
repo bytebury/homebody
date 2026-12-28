@@ -218,12 +218,12 @@ cargo run --release</code></pre>
         <div class="grid gap-4 border-t border-zinc-800/80 pt-5 md:grid-cols-2">
           <div class="space-y-2 border border-zinc-800/90 bg-[#0d0d11] p-4">
             <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 2 &middot; Link &amp; Sign In</div>
-            <h3 class="text-sm font-medium text-zinc-100">Sign in with homebody.cloud</h3>
+            <h3 class="text-sm font-medium text-zinc-100">Open the Link &amp; Sign In URL</h3>
             <p class="text-xs leading-relaxed text-zinc-400">
-              Open your local server and click <strong class="text-emerald-300">Sign in with homebody.cloud</strong>. In one step, it links your server, starts its encrypted tunnel, and signs you in as admin &mdash; no mailer or OAuth setup needed.
+              The installer automatically starts your encrypted <code class="text-zinc-200">*.{{ domain }}</code> tunnel and prints a 1-click <code class="text-emerald-300">homebody.cloud/connect/claim</code> link &mdash; works on headless VPS/Droplets and laptops alike (or open <code class="text-zinc-200">http://127.0.0.1:4480/sign-in</code> locally).
             </p>
             <div class="terminal-box px-2.5 py-2 text-[11px] text-emerald-300">
-              <code>http://127.0.0.1:4480/sign-in</code>
+              <code>https://homebody.cloud/connect/claim?code=...</code>
             </div>
           </div>
 
