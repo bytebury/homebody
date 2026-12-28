@@ -1,0 +1,27 @@
+<div class="space-y-3 border border-emerald-500/30 bg-[#0d0d11] p-3.5">
+  <div class="flex items-center justify-between gap-2">
+    <span class="font-mono text-xs font-medium text-emerald-300">Finish GitHub Sign-In</span>
+    <span class="badge-warning">1-step browser code</span>
+  </div>
+
+  <ol class="list-decimal space-y-1.5 pl-4 text-xs text-zinc-300">
+    <li>Copy this one-time code: <code class="border border-zinc-700 bg-[#08080b] px-2 py-0.5 font-mono text-sm font-semibold text-emerald-300 select-all">{{ challenge.user_code }}</code></li>
+    <li>Open GitHub, paste the code, and authorize Homebody.</li>
+    <li>Come back and click <strong>Load My Repos</strong>.</li>
+  </ol>
+
+  <div class="flex flex-wrap items-center gap-2 pt-1">
+    <a href="{{ challenge.verification_uri }}" target="_blank" rel="noopener noreferrer" class="btn-primary px-3 py-1.5 text-xs">
+      Open GitHub Login &nearr;
+    </a>
+    <button
+      type="button"
+      hx-get="/projects/github/repos"
+      hx-target="closest [data-github-picker-slot]"
+      hx-swap="innerHTML"
+      class="btn-mint px-3 py-1.5 text-xs"
+    >
+      Load My Repos
+    </button>
+  </div>
+</div>

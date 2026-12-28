@@ -22,4 +22,5 @@ pub mod scheduler;
 pub mod security;
 pub mod seo;
 pub mod site;
+pub mod source_picker;
 pub mod webhooks;

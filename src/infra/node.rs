@@ -120,12 +120,20 @@ pub enum NodeAction {
     RunFullSetup,
     FixDocker,
     StartWireGuard,
+    RestartWireGuard,
+    StopWireGuard,
     StartCloudflareTunnel,
+    RestartCloudflareTunnel,
+    StopCloudflareTunnel,
     InstallTailscale,
     ConnectTailscale,
     EnableTailscaleServe,
+    DisableTailscaleServe,
+    DisconnectTailscale,
     LockdownFirewall,
     EnableBoot,
+    RestartBootService,
+    DisableBoot,
 }
 
 impl NodeAction {
@@ -134,12 +142,20 @@ impl NodeAction {
             "full-setup" => Some(Self::RunFullSetup),
             "fix-docker" => Some(Self::FixDocker),
             "start-wireguard" => Some(Self::StartWireGuard),
+            "restart-wireguard" => Some(Self::RestartWireGuard),
+            "stop-wireguard" => Some(Self::StopWireGuard),
             "start-cloudflare-tunnel" => Some(Self::StartCloudflareTunnel),
+            "restart-cloudflare-tunnel" => Some(Self::RestartCloudflareTunnel),
+            "stop-cloudflare-tunnel" => Some(Self::StopCloudflareTunnel),
             "install-tailscale" => Some(Self::InstallTailscale),
             "connect-tailscale" => Some(Self::ConnectTailscale),
             "tailscale-serve" => Some(Self::EnableTailscaleServe),
+            "disable-tailscale-serve" => Some(Self::DisableTailscaleServe),
+            "disconnect-tailscale" => Some(Self::DisconnectTailscale),
             "lockdown-firewall" => Some(Self::LockdownFirewall),
             "enable-boot" => Some(Self::EnableBoot),
+            "restart-boot-service" => Some(Self::RestartBootService),
+            "disable-boot" => Some(Self::DisableBoot),
             _ => None,
         }
     }
@@ -149,12 +165,20 @@ impl NodeAction {
             Self::RunFullSetup => "full-setup",
             Self::FixDocker => "fix-docker",
             Self::StartWireGuard => "start-wireguard",
+            Self::RestartWireGuard => "restart-wireguard",
+            Self::StopWireGuard => "stop-wireguard",
             Self::StartCloudflareTunnel => "start-cloudflare-tunnel",
+            Self::RestartCloudflareTunnel => "restart-cloudflare-tunnel",
+            Self::StopCloudflareTunnel => "stop-cloudflare-tunnel",
             Self::InstallTailscale => "install-tailscale",
             Self::ConnectTailscale => "connect-tailscale",
             Self::EnableTailscaleServe => "tailscale-serve",
+            Self::DisableTailscaleServe => "disable-tailscale-serve",
+            Self::DisconnectTailscale => "disconnect-tailscale",
             Self::LockdownFirewall => "lockdown-firewall",
             Self::EnableBoot => "enable-boot",
+            Self::RestartBootService => "restart-boot-service",
+            Self::DisableBoot => "disable-boot",
         }
     }
 
@@ -163,12 +187,20 @@ impl NodeAction {
             Self::RunFullSetup => "Run Full Home Server Setup",
             Self::FixDocker => "Fix Docker Engine Access",
             Self::StartWireGuard => "Launch WireGuard VPN + QR",
+            Self::RestartWireGuard => "Restart WireGuard VPN",
+            Self::StopWireGuard => "Stop & Remove WireGuard VPN",
             Self::StartCloudflareTunnel => "Connect Cloudflare Tunnel",
+            Self::RestartCloudflareTunnel => "Restart Cloudflare Tunnel",
+            Self::StopCloudflareTunnel => "Stop Cloudflare Tunnel",
             Self::InstallTailscale => "Install Tailscale",
             Self::ConnectTailscale => "Sign In to Tailscale",
             Self::EnableTailscaleServe => "Enable Tailscale Private HTTPS",
+            Self::DisableTailscaleServe => "Disable Tailscale HTTPS Proxy",
+            Self::DisconnectTailscale => "Disconnect Tailscale",
             Self::LockdownFirewall => "Lock Down Host Firewall",
             Self::EnableBoot => "Enable Auto-Start on Boot",
+            Self::RestartBootService => "Restart homebody.service",
+            Self::DisableBoot => "Disable Auto-Start on Boot",
         }
     }
 
@@ -183,8 +215,20 @@ impl NodeAction {
             Self::StartWireGuard => {
                 "Launches a 100% self-hosted $0 WireGuard VPN container (wg-easy) with QR code phone pairing and binds its admin UI strictly to 127.0.0.1:51821."
             }
+            Self::RestartWireGuard => {
+                "Restarts the homebody-wireguard container without losing your paired phone configs."
+            }
+            Self::StopWireGuard => {
+                "Stops and removes the homebody-wireguard container (your config volume is preserved)."
+            }
             Self::StartCloudflareTunnel => {
                 "Launches a $0 outbound cloudflared container with zero open router ports for automatic trusted HTTPS on web & mobile PWA push notifications."
+            }
+            Self::RestartCloudflareTunnel => {
+                "Restarts the homebody-cloudflared container to reconnect cleanly to Cloudflare's edge."
+            }
+            Self::StopCloudflareTunnel => {
+                "Stops and removes the homebody-cloudflared tunnel container immediately."
             }
             Self::InstallTailscale => {
                 "Installs Tailscale via the official installer, enables tailscaled on boot, and sets your user as operator for passwordless private HTTPS."
@@ -195,11 +239,21 @@ impl NodeAction {
             Self::EnableTailscaleServe => {
                 "Configures Tailscale Serve to expose Homebody privately over HTTPS inside your tailnet with zero open router ports."
             }
+            Self::DisableTailscaleServe => {
+                "Clears active Tailscale Serve HTTPS proxy routes on this host."
+            }
+            Self::DisconnectTailscale => {
+                "Disconnects this host from your Tailscale tailnet (`tailscale down`)."
+            }
             Self::LockdownFirewall => {
                 "Enables UFW with default-deny inbound, allows private VPN interfaces (WireGuard / Tailscale), and guards Docker's DOCKER-USER iptables chain."
             }
             Self::EnableBoot => {
                 "Installs Homebody's hardened systemd unit and enables both homebody.service and docker.service to start automatically after reboots."
+            }
+            Self::RestartBootService => "Restarts the homebody.service systemd unit cleanly.",
+            Self::DisableBoot => {
+                "Disables automatic startup of homebody.service on future reboots."
             }
         }
     }
@@ -216,10 +270,14 @@ impl NodeAction {
                 "docker run -d --restart unless-stopped --name homebody-wireguard -p 51820:51820/udp -p 127.0.0.1:51821:51821/tcp ghcr.io/wg-easy/wg-easy:14"
                     .to_string()
             }
+            Self::RestartWireGuard => "docker restart homebody-wireguard".to_string(),
+            Self::StopWireGuard => "docker rm -f homebody-wireguard".to_string(),
             Self::StartCloudflareTunnel => {
                 "docker run -d --restart unless-stopped --network host --name homebody-cloudflared cloudflare/cloudflared:latest tunnel --no-autoupdate run"
                     .to_string()
             }
+            Self::RestartCloudflareTunnel => "docker restart homebody-cloudflared".to_string(),
+            Self::StopCloudflareTunnel => "docker rm -f homebody-cloudflared".to_string(),
             Self::InstallTailscale => format!(
                 "curl -fsSL https://tailscale.com/install.sh | sh && systemctl enable --now tailscaled && tailscale set --operator={user}"
             ),
@@ -227,6 +285,8 @@ impl NodeAction {
             Self::EnableTailscaleServe => {
                 format!("tailscale serve --bg http://127.0.0.1:{port}")
             }
+            Self::DisableTailscaleServe => "tailscale serve reset".to_string(),
+            Self::DisconnectTailscale => "tailscale down".to_string(),
             Self::LockdownFirewall => {
                 format!(
                     "ufw default deny incoming + wg0/tailscale0 allow + DOCKER-USER guard (port={port})"
@@ -236,6 +296,8 @@ impl NodeAction {
                 "systemctl daemon-reload && systemctl enable docker.service homebody.service"
                     .to_string()
             }
+            Self::RestartBootService => "systemctl restart homebody.service".to_string(),
+            Self::DisableBoot => "systemctl disable homebody.service".to_string(),
         }
     }
 
@@ -939,6 +1001,54 @@ pub async fn execute_action(action: NodeAction, input: ActionInput<'_>) -> Actio
         }
     }
 
+    // Direct Docker restart/stop for managed WireGuard & Cloudflare Tunnel containers
+    if sudo_password.is_none() {
+        match action {
+            NodeAction::RestartWireGuard => {
+                if let Some((true, _)) = run_cmd("docker", &["restart", "homebody-wireguard"]).await
+                {
+                    return ActionOutcome::Succeeded("WireGuard container restarted.".to_string());
+                }
+            }
+            NodeAction::StopWireGuard => {
+                if let Some((true, _)) =
+                    run_cmd("docker", &["rm", "-f", "homebody-wireguard"]).await
+                {
+                    return ActionOutcome::Succeeded("WireGuard container stopped.".to_string());
+                }
+            }
+            NodeAction::RestartCloudflareTunnel => {
+                if let Some((true, _)) =
+                    run_cmd("docker", &["restart", "homebody-cloudflared"]).await
+                {
+                    return ActionOutcome::Succeeded(
+                        "Cloudflare Tunnel restarted cleanly.".to_string(),
+                    );
+                }
+            }
+            NodeAction::StopCloudflareTunnel => {
+                if let Some((true, _)) =
+                    run_cmd("docker", &["rm", "-f", "homebody-cloudflared"]).await
+                {
+                    return ActionOutcome::Succeeded("Cloudflare Tunnel stopped.".to_string());
+                }
+            }
+            NodeAction::DisableTailscaleServe => {
+                if let Some((true, _)) = run_cmd("tailscale", &["serve", "reset"]).await {
+                    return ActionOutcome::Succeeded(
+                        "Tailscale Serve HTTPS routes cleared.".to_string(),
+                    );
+                }
+            }
+            NodeAction::DisconnectTailscale => {
+                if let Some((true, _)) = run_cmd("tailscale", &["down"]).await {
+                    return ActionOutcome::Succeeded("Tailscale disconnected.".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Tailscale serve can often succeed without root if the user is a Tailscale operator.
     if action == NodeAction::EnableTailscaleServe && sudo_password.is_none() {
         let target = format!("http://127.0.0.1:{port}");
@@ -1030,6 +1140,18 @@ fi
                 ],
             )
         }
+        NodeAction::RestartWireGuard => (
+            "docker",
+            vec!["restart".to_string(), "homebody-wireguard".to_string()],
+        ),
+        NodeAction::StopWireGuard => (
+            "docker",
+            vec![
+                "rm".to_string(),
+                "-f".to_string(),
+                "homebody-wireguard".to_string(),
+            ],
+        ),
         NodeAction::StartCloudflareTunnel => {
             let token = input.tunnel_token.unwrap_or_default().trim().to_string();
             (
@@ -1052,6 +1174,18 @@ docker run -d \
                 ],
             )
         }
+        NodeAction::RestartCloudflareTunnel => (
+            "docker",
+            vec!["restart".to_string(), "homebody-cloudflared".to_string()],
+        ),
+        NodeAction::StopCloudflareTunnel => (
+            "docker",
+            vec![
+                "rm".to_string(),
+                "-f".to_string(),
+                "homebody-cloudflared".to_string(),
+            ],
+        ),
         NodeAction::FixDocker => (
             "bash",
             vec![
@@ -1112,6 +1246,10 @@ tailscale up --timeout=5s 2>&1 || true
                 format!("http://127.0.0.1:{port}"),
             ],
         ),
+        NodeAction::DisableTailscaleServe => {
+            ("tailscale", vec!["serve".to_string(), "reset".to_string()])
+        }
+        NodeAction::DisconnectTailscale => ("tailscale", vec!["down".to_string()]),
         NodeAction::LockdownFirewall => {
             let script = render_firewall_script(&port);
             ("bash", vec!["-c".to_string(), script])
@@ -1135,6 +1273,14 @@ systemctl enable docker.service homebody.service
                 ],
             )
         }
+        NodeAction::RestartBootService => (
+            "systemctl",
+            vec!["restart".to_string(), "homebody.service".to_string()],
+        ),
+        NodeAction::DisableBoot => (
+            "systemctl",
+            vec!["disable".to_string(), "homebody.service".to_string()],
+        ),
     };
 
     let outcome = run_elevated(program, &args, sudo_password, action.timeout()).await;
@@ -1357,6 +1503,750 @@ async fn run_elevated(
         .unwrap_or("Command exited with a non-zero status.")
         .to_string();
     ActionOutcome::Failed(first_line)
+}
+
+#[derive(Debug, Clone)]
+pub struct DetailFact {
+    pub label: &'static str,
+    pub value: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DetailAction {
+    pub label: &'static str,
+    pub action_slug: &'static str,
+    pub style: &'static str,
+    pub opens_modal: bool,
+    pub confirm: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeSectionDetails {
+    pub section: String,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub status: CheckStatus,
+    pub status_label: &'static str,
+    pub facts: Vec<DetailFact>,
+    pub link_url: Option<String>,
+    pub link_label: Option<&'static str>,
+    pub preview_title: Option<&'static str>,
+    pub preview_text: Option<String>,
+    pub actions: Vec<DetailAction>,
+}
+
+async fn docker_container_logs(name: &str, tail: &str) -> Option<String> {
+    let fut = Command::new("docker")
+        .args(["logs", "--tail", tail, name])
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(3), fut)
+        .await
+        .ok()?
+        .ok()?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let trimmed = combined.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(redact_sensitive_tokens(trimmed))
+    }
+}
+
+async fn docker_container_status(name: &str) -> Option<String> {
+    let (_, out) = run_cmd(
+        "docker",
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            &format!("name=^/{name}$"),
+            "--format",
+            "{{.Status}}",
+        ],
+    )
+    .await?;
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn redact_sensitive_tokens(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if line.contains("TUNNEL_TOKEN=") || line.contains("--token ") {
+                "[redacted token line]".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Inspects live configuration, status, logs, and management controls for a
+/// specific `/node` card so users can view and modify anything they've set up.
+pub async fn inspect_section(section: &str) -> Option<NodeSectionDetails> {
+    let posture = inspect_node().await;
+    let port = posture.port.clone();
+    let bind = posture.bind_host.clone();
+
+    match section.trim() {
+        "bind" => {
+            let status = if is_wildcard_bind(&bind) {
+                CheckStatus::Fail
+            } else if is_private_bind(&bind) {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+            let ss_out = run_cmd("ss", &["-tlnH"]).await.and_then(|(ok, out)| {
+                if !ok {
+                    return None;
+                }
+                let needle = format!(":{port}");
+                let matched: Vec<&str> = out.lines().filter(|l| l.contains(&needle)).collect();
+                if matched.is_empty() {
+                    None
+                } else {
+                    Some(matched.join("\n"))
+                }
+            });
+
+            Some(NodeSectionDetails {
+                section: "bind".to_string(),
+                title: "Zero Public Internet Exposure",
+                subtitle: "Control-plane listener & container network isolation settings.",
+                status,
+                status_label: status.label(),
+                facts: vec![
+                    DetailFact {
+                        label: "Bind Address",
+                        value: format!("{bind}:{port}"),
+                    },
+                    DetailFact {
+                        label: "Exposure Mode",
+                        value: if is_private_bind(&bind) {
+                            "Loopback / private interface only (0 public TCP ports)".to_string()
+                        } else {
+                            "Non-loopback bind — set HOMEBODY_BIND=127.0.0.1".to_string()
+                        },
+                    },
+                    DetailFact {
+                        label: "App Previews",
+                        value: "127.0.0.1 ephemeral loopback ports only".to_string(),
+                    },
+                    DetailFact {
+                        label: "Container Security",
+                        value: "--security-opt no-new-privileges:true".to_string(),
+                    },
+                ],
+                link_url: None,
+                link_label: None,
+                preview_title: Some("Active Listening Sockets"),
+                preview_text: Some(
+                    ss_out.unwrap_or_else(|| format!("Listening privately on {bind}:{port}")),
+                ),
+                actions: vec![DetailAction {
+                    label: "Lock Down Firewall",
+                    action_slug: NodeAction::LockdownFirewall.slug(),
+                    style: "btn-secondary",
+                    opens_modal: false,
+                    confirm: None,
+                }],
+            })
+        }
+        "docker" => {
+            let containers = run_cmd(
+                "docker",
+                &[
+                    "ps",
+                    "-a",
+                    "--format",
+                    "{{.Names}}\t{{.Status}}\t{{.Image}}",
+                ],
+            )
+            .await
+            .and_then(|(ok, out)| {
+                if ok && !out.is_empty() {
+                    Some(out)
+                } else {
+                    None
+                }
+            });
+            let socket_info = run_cmd("ls", &["-l", "/var/run/docker.sock"])
+                .await
+                .map(|(_, o)| o)
+                .filter(|o| !o.is_empty())
+                .unwrap_or_else(|| "/var/run/docker.sock".to_string());
+            let status = if posture.docker_ready {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+            Some(NodeSectionDetails {
+                section: "docker".to_string(),
+                title: "In-House Docker Engine",
+                subtitle: "Local container runtime powering your projects, plugins, and remote tunnels.",
+                status,
+                status_label: if posture.docker_ready {
+                    "connected"
+                } else {
+                    "needs setup"
+                },
+                facts: vec![
+                    DetailFact {
+                        label: "Socket",
+                        value: socket_info,
+                    },
+                    DetailFact {
+                        label: "Status",
+                        value: if posture.docker_ready {
+                            "Reachable without sudo".to_string()
+                        } else {
+                            "Needs socket permission / daemon start".to_string()
+                        },
+                    },
+                ],
+                link_url: Some("/providers".to_string()),
+                link_label: Some("Open Compute Providers"),
+                preview_title: Some("Host Containers (docker ps -a)"),
+                preview_text: Some(containers.unwrap_or_else(|| {
+                    "No containers running yet (or Docker socket not yet accessible).".to_string()
+                })),
+                actions: vec![DetailAction {
+                    label: if posture.docker_ready {
+                        "Re-verify Docker Access"
+                    } else {
+                        "Fix Docker Access"
+                    },
+                    action_slug: NodeAction::FixDocker.slug(),
+                    style: "btn-mint",
+                    opens_modal: false,
+                    confirm: None,
+                }],
+            })
+        }
+        "firewall" => {
+            let status = if posture.firewall_active && posture.docker_user_guarded {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+            let after_rules_snippet = std::fs::read_to_string("/etc/ufw/after.rules")
+                .ok()
+                .and_then(|content| {
+                    let start = content.find("# BEGIN HOMEBODY_FIREWALL_LOCKDOWN")?;
+                    Some(content[start..].trim().to_string())
+                });
+            let preview = after_rules_snippet.unwrap_or_else(|| render_firewall_script(&port));
+            Some(NodeSectionDetails {
+                section: "firewall".to_string(),
+                title: "Host Firewall & Docker Isolation",
+                subtitle: "Default-deny WAN inbound policy + DOCKER-USER iptables isolation.",
+                status,
+                status_label: status.label(),
+                facts: vec![
+                    DetailFact {
+                        label: "Host Firewall",
+                        value: if posture.firewall_active {
+                            "Active (default deny inbound)".to_string()
+                        } else {
+                            "Not confirmed active".to_string()
+                        },
+                    },
+                    DetailFact {
+                        label: "DOCKER-USER Guard",
+                        value: if posture.docker_user_guarded {
+                            "Installed in /etc/ufw/after.rules".to_string()
+                        } else {
+                            "Not yet installed".to_string()
+                        },
+                    },
+                    DetailFact {
+                        label: "Blocked WAN Port",
+                        value: format!("{port}/tcp denied from public interfaces"),
+                    },
+                ],
+                link_url: Some("/node/download/lockdown-firewall.sh".to_string()),
+                link_label: Some("Download lockdown-firewall.sh"),
+                preview_title: Some(if posture.docker_user_guarded {
+                    "Installed DOCKER-USER Isolation Rules"
+                } else {
+                    "Firewall Lockdown Script Preview"
+                }),
+                preview_text: Some(preview),
+                actions: vec![DetailAction {
+                    label: if posture.firewall_active && posture.docker_user_guarded {
+                        "Re-apply Lockdown"
+                    } else {
+                        "Lock Down Firewall"
+                    },
+                    action_slug: NodeAction::LockdownFirewall.slug(),
+                    style: "btn-mint",
+                    opens_modal: false,
+                    confirm: None,
+                }],
+            })
+        }
+        "boot" => {
+            let (hb_enabled, docker_enabled) = inspect_systemd().await;
+            let hb_active = run_cmd("systemctl", &["is-active", "homebody.service"])
+                .await
+                .map(|(_, o)| o)
+                .filter(|o| !o.is_empty())
+                .unwrap_or_else(|| "inactive".to_string());
+            let unit_path = "/etc/systemd/system/homebody.service";
+            let unit_installed = Path::new(unit_path).is_file();
+            let unit_text = std::fs::read_to_string(unit_path)
+                .ok()
+                .unwrap_or_else(|| render_systemd_unit(&port, &bind));
+            let status = if hb_enabled && docker_enabled {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+
+            let mut actions = vec![DetailAction {
+                label: if hb_enabled {
+                    "Re-enable on Boot"
+                } else {
+                    "Enable Auto-Start"
+                },
+                action_slug: NodeAction::EnableBoot.slug(),
+                style: "btn-mint",
+                opens_modal: false,
+                confirm: None,
+            }];
+            if unit_installed {
+                actions.push(DetailAction {
+                    label: "Restart Service",
+                    action_slug: NodeAction::RestartBootService.slug(),
+                    style: "btn-secondary",
+                    opens_modal: false,
+                    confirm: None,
+                });
+            }
+            if hb_enabled {
+                actions.push(DetailAction {
+                    label: "Disable Auto-Start",
+                    action_slug: NodeAction::DisableBoot.slug(),
+                    style: "btn-danger",
+                    opens_modal: false,
+                    confirm: Some("Disable Homebody auto-start on future reboots?"),
+                });
+            }
+
+            Some(NodeSectionDetails {
+                section: "boot".to_string(),
+                title: "Auto-Start on Boot (systemd)",
+                subtitle: "Automatic recovery after power outages and host reboots.",
+                status,
+                status_label: status.label(),
+                facts: vec![
+                    DetailFact {
+                        label: "homebody.service",
+                        value: format!(
+                            "{} ({hb_active})",
+                            if hb_enabled { "enabled" } else { "disabled" }
+                        ),
+                    },
+                    DetailFact {
+                        label: "docker.service",
+                        value: if docker_enabled {
+                            "enabled on boot".to_string()
+                        } else {
+                            "not enabled".to_string()
+                        },
+                    },
+                    DetailFact {
+                        label: "Unit File",
+                        value: if unit_installed {
+                            unit_path.to_string()
+                        } else {
+                            format!("{unit_path} (not installed yet)")
+                        },
+                    },
+                ],
+                link_url: Some("/node/download/homebody.service".to_string()),
+                link_label: Some("Download homebody.service"),
+                preview_title: Some(if unit_installed {
+                    "Installed /etc/systemd/system/homebody.service"
+                } else {
+                    "Generated Systemd Unit Preview"
+                }),
+                preview_text: Some(unit_text),
+                actions,
+            })
+        }
+        "cloudflare-tunnel" => {
+            let status_text = docker_container_status("homebody-cloudflared")
+                .await
+                .unwrap_or_else(|| "not running".to_string());
+            let logs = docker_container_logs("homebody-cloudflared", "25").await;
+            let status = if posture.cloudflared.running {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+
+            let mut actions = vec![DetailAction {
+                label: if posture.cloudflared.running {
+                    "Change Token / Reconnect"
+                } else {
+                    "Connect Tunnel"
+                },
+                action_slug: NodeAction::StartCloudflareTunnel.slug(),
+                style: "btn-primary",
+                opens_modal: true,
+                confirm: None,
+            }];
+            if posture.cloudflared.running {
+                actions.push(DetailAction {
+                    label: "Restart Tunnel",
+                    action_slug: NodeAction::RestartCloudflareTunnel.slug(),
+                    style: "btn-secondary",
+                    opens_modal: false,
+                    confirm: None,
+                });
+                actions.push(DetailAction {
+                    label: "Stop Tunnel",
+                    action_slug: NodeAction::StopCloudflareTunnel.slug(),
+                    style: "btn-danger",
+                    opens_modal: false,
+                    confirm: Some("Stop and remove the Cloudflare Tunnel container?"),
+                });
+            }
+
+            Some(NodeSectionDetails {
+                section: "cloudflare-tunnel".to_string(),
+                title: "Cloudflare Tunnel ($0)",
+                subtitle: "Outbound HTTPS tunnel with zero open router ports — ideal for web & mobile PWA Push.",
+                status,
+                status_label: if posture.cloudflared.running {
+                    "active"
+                } else {
+                    "not running"
+                },
+                facts: vec![
+                    DetailFact {
+                        label: "Container",
+                        value: format!("homebody-cloudflared · {status_text}"),
+                    },
+                    DetailFact {
+                        label: "Local Origin Target",
+                        value: format!("http://127.0.0.1:{port}"),
+                    },
+                    DetailFact {
+                        label: "Open Router Ports",
+                        value: "0 (outbound-only)".to_string(),
+                    },
+                    DetailFact {
+                        label: "Hostname Routing",
+                        value: "Managed in Cloudflare Zero Trust -> Networks -> Tunnels"
+                            .to_string(),
+                    },
+                ],
+                link_url: Some("https://one.dash.cloudflare.com".to_string()),
+                link_label: Some("Open Cloudflare Dashboard ↗"),
+                preview_title: Some("Recent Tunnel Logs (homebody-cloudflared)"),
+                preview_text: Some(logs.unwrap_or_else(|| {
+                    "No tunnel logs yet. Connect your free Cloudflare Tunnel token to start."
+                        .to_string()
+                })),
+                actions,
+            })
+        }
+        "wireguard" => {
+            let status_text = docker_container_status("homebody-wireguard")
+                .await
+                .unwrap_or_else(|| "not running".to_string());
+            let wg_host = run_cmd(
+                "docker",
+                &[
+                    "inspect",
+                    "--format",
+                    "{{range .Config.Env}}{{println .}}{{end}}",
+                    "homebody-wireguard",
+                ],
+            )
+            .await
+            .and_then(|(ok, out)| {
+                if !ok {
+                    return None;
+                }
+                out.lines()
+                    .find_map(|l| l.strip_prefix("WG_HOST="))
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "not configured".to_string());
+            let logs = docker_container_logs("homebody-wireguard", "25").await;
+            let status = if posture.wireguard.running {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+
+            let mut actions = vec![DetailAction {
+                label: if posture.wireguard.running {
+                    "Reconfigure Host"
+                } else {
+                    "Launch WireGuard + QR"
+                },
+                action_slug: NodeAction::StartWireGuard.slug(),
+                style: "btn-primary",
+                opens_modal: true,
+                confirm: None,
+            }];
+            if posture.wireguard.running {
+                actions.push(DetailAction {
+                    label: "Restart WireGuard",
+                    action_slug: NodeAction::RestartWireGuard.slug(),
+                    style: "btn-secondary",
+                    opens_modal: false,
+                    confirm: None,
+                });
+                actions.push(DetailAction {
+                    label: "Stop WireGuard",
+                    action_slug: NodeAction::StopWireGuard.slug(),
+                    style: "btn-danger",
+                    opens_modal: false,
+                    confirm: Some(
+                        "Stop WireGuard VPN? Your paired device configs volume stays saved.",
+                    ),
+                });
+            }
+
+            Some(NodeSectionDetails {
+                section: "wireguard".to_string(),
+                title: "WireGuard VPN + QR ($0 Self-Hosted)",
+                subtitle: "100% self-hosted kernel VPN with loopback-only QR code pairing.",
+                status,
+                status_label: if posture.wireguard.running { "active" } else { "not running" },
+                facts: vec![
+                    DetailFact {
+                        label: "Container",
+                        value: format!("homebody-wireguard · {status_text}"),
+                    },
+                    DetailFact {
+                        label: "Endpoint Host (WG_HOST)",
+                        value: wg_host,
+                    },
+                    DetailFact {
+                        label: "VPN Port",
+                        value: "51820/udp".to_string(),
+                    },
+                    DetailFact {
+                        label: "QR Admin UI",
+                        value: "http://127.0.0.1:51821 (loopback-only)".to_string(),
+                    },
+                ],
+                link_url: posture.wireguard.qr_ui_url.clone(),
+                link_label: Some("Open QR Admin UI ↗"),
+                preview_title: Some("Recent WireGuard Logs"),
+                preview_text: Some(logs.unwrap_or_else(|| {
+                    "WireGuard container is not running yet. Click Launch WireGuard + QR to set it up."
+                        .to_string()
+                })),
+                actions,
+            })
+        }
+        "tailscale" => {
+            let serve_status =
+                run_cmd("tailscale", &["serve", "status"])
+                    .await
+                    .and_then(|(ok, out)| {
+                        if ok && !out.is_empty() {
+                            Some(out)
+                        } else {
+                            None
+                        }
+                    });
+            let status = if posture.tailscale.serve_active {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+
+            let mut actions = Vec::new();
+            if !posture.tailscale.installed {
+                actions.push(DetailAction {
+                    label: "Install Tailscale",
+                    action_slug: NodeAction::InstallTailscale.slug(),
+                    style: "btn-primary",
+                    opens_modal: false,
+                    confirm: None,
+                });
+            } else if !posture.tailscale.running {
+                actions.push(DetailAction {
+                    label: "Sign in to Tailscale",
+                    action_slug: NodeAction::ConnectTailscale.slug(),
+                    style: "btn-primary",
+                    opens_modal: false,
+                    confirm: None,
+                });
+            } else {
+                if !posture.tailscale.serve_active {
+                    actions.push(DetailAction {
+                        label: "Enable Private HTTPS",
+                        action_slug: NodeAction::EnableTailscaleServe.slug(),
+                        style: "btn-mint",
+                        opens_modal: false,
+                        confirm: None,
+                    });
+                } else {
+                    actions.push(DetailAction {
+                        label: "Disable HTTPS Proxy",
+                        action_slug: NodeAction::DisableTailscaleServe.slug(),
+                        style: "btn-secondary",
+                        opens_modal: false,
+                        confirm: Some("Clear active Tailscale Serve HTTPS proxy routes?"),
+                    });
+                }
+                actions.push(DetailAction {
+                    label: "Disconnect Tailscale",
+                    action_slug: NodeAction::DisconnectTailscale.slug(),
+                    style: "btn-danger",
+                    opens_modal: false,
+                    confirm: Some("Disconnect this server from Tailscale?"),
+                });
+            }
+
+            Some(NodeSectionDetails {
+                section: "tailscale".to_string(),
+                title: "Tailscale Mesh ($0 Personal)",
+                subtitle: "Optional zero-port WireGuard mesh with automatic MagicDNS HTTPS.",
+                status,
+                status_label: if posture.tailscale.serve_active {
+                    "https active"
+                } else if posture.tailscale.running {
+                    "connected"
+                } else {
+                    "not connected"
+                },
+                facts: vec![
+                    DetailFact {
+                        label: "CLI Installed",
+                        value: if posture.tailscale.installed {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                        .to_string(),
+                    },
+                    DetailFact {
+                        label: "MagicDNS",
+                        value: posture
+                            .tailscale
+                            .dns_name
+                            .clone()
+                            .unwrap_or_else(|| "not signed in".to_string()),
+                    },
+                    DetailFact {
+                        label: "Tailnet IP",
+                        value: posture
+                            .tailscale
+                            .tailnet_ip
+                            .clone()
+                            .unwrap_or_else(|| "—".to_string()),
+                    },
+                    DetailFact {
+                        label: "Private HTTPS Proxy",
+                        value: if posture.tailscale.serve_active {
+                            format!("Active -> http://127.0.0.1:{port}")
+                        } else {
+                            "Inactive".to_string()
+                        },
+                    },
+                ],
+                link_url: if posture.tailscale.serve_active {
+                    posture.tailscale.https_url.clone()
+                } else {
+                    None
+                },
+                link_label: Some("Open Tailscale HTTPS ↗"),
+                preview_title: Some("Tailscale Serve Routes"),
+                preview_text: Some(
+                    serve_status.unwrap_or_else(|| "No active Tailscale Serve routes.".to_string()),
+                ),
+                actions,
+            })
+        }
+        "remote_access" => {
+            let status = if posture.wireguard.running
+                || posture.cloudflared.running
+                || posture.tailscale.serve_active
+            {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            };
+            Some(NodeSectionDetails {
+                section: "remote_access".to_string(),
+                title: "Private Remote Access Overview",
+                subtitle: "Live status across all $0 remote access transports on this node.",
+                status,
+                status_label: status.label(),
+                facts: vec![
+                    DetailFact {
+                        label: "Cloudflare Tunnel",
+                        value: if posture.cloudflared.running {
+                            "Active (homebody-cloudflared)".to_string()
+                        } else {
+                            "Not configured".to_string()
+                        },
+                    },
+                    DetailFact {
+                        label: "WireGuard VPN (QR)",
+                        value: if posture.wireguard.running {
+                            "Active (http://127.0.0.1:51821)".to_string()
+                        } else {
+                            "Not configured".to_string()
+                        },
+                    },
+                    DetailFact {
+                        label: "Tailscale Mesh",
+                        value: if posture.tailscale.serve_active {
+                            posture
+                                .tailscale
+                                .https_url
+                                .clone()
+                                .unwrap_or_else(|| "Active".to_string())
+                        } else {
+                            "Not configured".to_string()
+                        },
+                    },
+                ],
+                link_url: None,
+                link_label: None,
+                preview_title: None,
+                preview_text: None,
+                actions: vec![
+                    DetailAction {
+                        label: "Configure Cloudflare Tunnel",
+                        action_slug: NodeAction::StartCloudflareTunnel.slug(),
+                        style: "btn-primary",
+                        opens_modal: true,
+                        confirm: None,
+                    },
+                    DetailAction {
+                        label: "Configure WireGuard",
+                        action_slug: NodeAction::StartWireGuard.slug(),
+                        style: "btn-secondary",
+                        opens_modal: true,
+                        confirm: None,
+                    },
+                ],
+            })
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

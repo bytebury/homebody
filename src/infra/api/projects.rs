@@ -9,7 +9,9 @@ use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::seo::PageMeta;
+use crate::infra::source_picker::{self, DirListing, GitHubLoginChallenge, GitHubReposState};
 use crate::prelude::*;
+use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -20,6 +22,10 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/new", get(new_project_modal))
+        .route("/projects/browse-dir", get(browse_dir_partial))
+        .route("/projects/pick-local-folder", post(pick_local_folder))
+        .route("/projects/github/repos", get(github_repos_partial))
+        .route("/projects/github/login", post(github_login_partial))
         .route("/projects/{id}", get(show_project).delete(delete_project))
         .route(
             "/projects/{id}/environments/new",
@@ -301,6 +307,80 @@ async fn new_service_modal(
         environment_id,
         providers,
     })
+}
+
+#[derive(Deserialize, Default)]
+struct BrowseDirQuery {
+    path: Option<String>,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_folder_browser.html")]
+struct FolderBrowserPartial {
+    listing: DirListing,
+}
+
+async fn browse_dir_partial(
+    CurrentUser(user): CurrentUser,
+    Query(query): Query<BrowseDirQuery>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to browse host folders.".to_string(),
+        ));
+    }
+    let listing = source_picker::list_directory(query.path.as_deref())?;
+    Ok(FolderBrowserPartial { listing })
+}
+
+#[derive(Deserialize, Default)]
+struct PickFolderQuery {
+    start: Option<String>,
+}
+
+async fn pick_local_folder(
+    CurrentUser(user): CurrentUser,
+    Query(query): Query<PickFolderQuery>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to open the host file explorer.".to_string(),
+        ));
+    }
+    let outcome = source_picker::pick_native_folder(query.start.as_deref()).await;
+    Ok(Json(outcome))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_github_picker.html")]
+struct GitHubPickerPartial {
+    gh: GitHubReposState,
+}
+
+async fn github_repos_partial(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to access host GitHub sign-in.".to_string(),
+        ));
+    }
+    let gh = source_picker::fetch_github_repos().await;
+    Ok(GitHubPickerPartial { gh })
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_github_login.html")]
+struct GitHubLoginPartial {
+    challenge: GitHubLoginChallenge,
+}
+
+async fn github_login_partial(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to connect host GitHub CLI.".to_string(),
+        ));
+    }
+    let challenge = source_picker::start_github_device_login().await?;
+    Ok(GitHubLoginPartial { challenge })
 }
 
 #[derive(Deserialize)]

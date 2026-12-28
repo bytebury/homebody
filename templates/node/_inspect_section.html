@@ -1,0 +1,88 @@
+<div class="space-y-5">
+  <div class="flex items-start justify-between gap-4 border-b border-zinc-800 pb-3">
+    <div class="min-w-0">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="led {{ details.status.led_class() }}" aria-hidden="true"></span>
+        <h2 class="text-base font-semibold text-zinc-100">{{ details.title }}</h2>
+        <span class="{{ details.status.badge_class() }}">{{ details.status_label }}</span>
+      </div>
+      <p class="mt-1 text-xs text-zinc-400">{{ details.subtitle }}</p>
+    </div>
+    <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
+  </div>
+
+  {# Key-value configuration facts #}
+  <dl class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+    {% for fact in details.facts %}
+      <div class="grid gap-1 px-3.5 py-2.5 sm:grid-cols-12 sm:items-center">
+        <dt class="font-mono text-[11px] uppercase tracking-wider text-zinc-500 sm:col-span-4">{{ fact.label }}</dt>
+        <dd class="break-all font-mono text-xs text-zinc-200 sm:col-span-8">{{ fact.value }}</dd>
+      </div>
+    {% endfor %}
+  </dl>
+
+  {# Live logs / rules / unit preview #}
+  {% if let Some(preview) = details.preview_text %}
+    <div class="space-y-1.5">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+          {% if let Some(t) = details.preview_title %}{{ t }}{% else %}Current Configuration{% endif %}
+        </span>
+        <button
+          type="button"
+          hx-get="/node/inspect/{{ details.section }}"
+          hx-target="#modal"
+          hx-swap="innerHTML"
+          class="btn-link text-[11px]"
+        >
+          refresh
+        </button>
+      </div>
+      <pre class="terminal-box max-h-60 overflow-auto whitespace-pre-wrap break-words p-3 text-[11px] leading-relaxed text-zinc-200">{{ preview }}</pre>
+    </div>
+  {% endif %}
+
+  {# Action buttons to modify, restart, reconfigure, or stop #}
+  <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-3">
+    <div class="flex flex-wrap items-center gap-2">
+      {% if let Some(url) = details.link_url %}
+        <a
+          href="{{ url }}"
+          {% if url.starts_with("http") %}target="_blank" rel="noopener noreferrer"{% endif %}
+          class="btn-secondary px-3 py-1.5 text-xs"
+        >
+          {% if let Some(lbl) = details.link_label %}{{ lbl }}{% else %}Open{% endif %}
+        </a>
+      {% endif %}
+
+      {% if is_admin %}
+        {% for act in details.actions %}
+          {% if act.opens_modal %}
+            <button
+              type="button"
+              hx-get="/node/actions/{{ act.action_slug }}/modal"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+              class="{{ act.style }} px-3 py-1.5 text-xs"
+            >
+              {{ act.label }}
+            </button>
+          {% else %}
+            <button
+              type="button"
+              hx-post="/node/actions/{{ act.action_slug }}"
+              hx-swap="none"
+              hx-disabled-elt="this"
+              {% if let Some(c) = act.confirm %}hx-confirm="{{ c }}"{% endif %}
+              class="{{ act.style }} px-3 py-1.5 text-xs"
+            >
+              {{ act.label }}
+            </button>
+          {% endif %}
+        {% endfor %}
+      {% endif %}
+    </div>
+
+    <button type="button" data-close-modal class="btn-ghost px-3 py-1.5 text-xs">Close</button>
+  </div>
+</div>

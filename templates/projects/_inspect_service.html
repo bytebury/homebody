@@ -71,12 +71,29 @@
     hx-post="/projects/{{ project.id }}/services/{{ service.id }}/source"
     hx-target="#modal"
     hx-swap="innerHTML"
+    data-source-editor
     class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5"
   >
-    <div class="flex items-center justify-between gap-2">
-      <span class="label">Source (Git URL, local Git path, or Docker Image)</span>
-      <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Update Source</button>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <span class="label">Source (Local Folder, Git URL, or Docker Image)</span>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button type="button" data-open-native-folder class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]">
+          Choose Folder...
+        </button>
+        <button
+          type="button"
+          data-open-server-browser
+          hx-get="/projects/browse-dir"
+          hx-target="#inspect-folder-browser-slot"
+          hx-swap="innerHTML"
+          class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]"
+        >
+          Browse
+        </button>
+        <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Update Source</button>
+      </div>
     </div>
+    <div id="inspect-folder-browser-slot" data-folder-browser-slot></div>
     <div class="grid gap-2 sm:grid-cols-12">
       <input
         type="text"

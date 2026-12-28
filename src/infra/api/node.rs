@@ -3,7 +3,9 @@ use crate::domain::value_objects::orchestrator::ProviderKind;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
-use crate::infra::node::{self, ActionInput, ActionOutcome, NodeAction, NodePosture};
+use crate::infra::node::{
+    self, ActionInput, ActionOutcome, NodeAction, NodePosture, NodeSectionDetails,
+};
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
@@ -16,6 +18,7 @@ use axum::routing::{get, post};
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/node", get(node_page))
+        .route("/node/inspect/{section}", get(inspect_section_modal))
         .route("/node/actions/{action}", post(run_node_action))
         .route("/node/actions/{action}/modal", get(action_modal))
         .route(
@@ -97,6 +100,26 @@ struct WireGuardSetupModal {
 #[template(path = "node/_tailscale_login.html")]
 struct TailscaleLoginModal {
     login_url: String,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_inspect_section.html")]
+struct InspectSectionModal {
+    details: NodeSectionDetails,
+    is_admin: bool,
+}
+
+async fn inspect_section_modal(
+    CurrentUser(user): CurrentUser,
+    Path(section): Path<String>,
+) -> Result<impl IntoResponse> {
+    let details = node::inspect_section(&section)
+        .await
+        .ok_or_else(|| AppError::NotFound("Unknown node section.".to_string()))?;
+    Ok(InspectSectionModal {
+        details,
+        is_admin: user.is_admin(),
+    })
 }
 
 async fn action_modal(

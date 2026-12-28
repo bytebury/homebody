@@ -1,0 +1,78 @@
+<div class="space-y-2.5 border border-zinc-700 bg-[#0d0d11] p-3" data-folder-browser>
+  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
+    <div class="min-w-0 flex-1">
+      <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Server Folders</div>
+      <div class="truncate font-mono text-xs text-zinc-100" title="{{ listing.current_path }}">{{ listing.current_path }}</div>
+    </div>
+    <div class="flex shrink-0 items-center gap-1.5">
+      {% if let Some(parent) = listing.encoded_parent_path %}
+        <button
+          type="button"
+          hx-get="/projects/browse-dir?path={{ parent }}"
+          hx-target="closest [data-folder-browser-slot]"
+          hx-swap="innerHTML"
+          class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]"
+        >
+          &uarr; Up
+        </button>
+      {% endif %}
+      <button
+        type="button"
+        hx-get="/projects/browse-dir?path={{ listing.encoded_home_path }}"
+        hx-target="closest [data-folder-browser-slot]"
+        hx-swap="innerHTML"
+        class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]"
+      >
+        Home
+      </button>
+      <button
+        type="button"
+        data-pick-folder-path="{{ listing.current_path }}"
+        data-pick-folder-name="{{ listing.current_name }}"
+        data-pick-folder-tags="{{ listing.current_tags.join(", ") }}"
+        class="btn-mint px-2.5 py-1 text-[11px]"
+      >
+        Select This Folder
+      </button>
+    </div>
+  </div>
+
+  {% if listing.entries.is_empty() %}
+    <div class="py-3 text-center font-mono text-[11px] text-zinc-500">
+      No subfolders here—click <strong>Select This Folder</strong> above to use this directory.
+    </div>
+  {% else %}
+    <div class="max-h-52 divide-y divide-zinc-800/70 overflow-y-auto border border-zinc-800 bg-[#08080b]">
+      {% for entry in listing.entries %}
+        <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-zinc-900/70">
+          <button
+            type="button"
+            hx-get="/projects/browse-dir?path={{ entry.encoded_path }}"
+            hx-target="closest [data-folder-browser-slot]"
+            hx-swap="innerHTML"
+            class="flex min-w-0 flex-1 items-center gap-2 text-left"
+          >
+            <span class="font-mono text-xs {% if entry.is_project %}text-emerald-400{% else %}text-zinc-500{% endif %}">
+              {% if entry.is_project %}&#9635;{% else %}&#9633;{% endif %}
+            </span>
+            <span class="truncate font-mono text-xs {% if entry.is_project %}font-medium text-zinc-100{% else %}text-zinc-300{% endif %}">
+              {{ entry.name }}/
+            </span>
+            {% for tag in entry.stack_tags %}
+              <span class="badge-neutral text-[10px]">{{ tag }}</span>
+            {% endfor %}
+          </button>
+          <button
+            type="button"
+            data-pick-folder-path="{{ entry.path }}"
+            data-pick-folder-name="{{ entry.name }}"
+            data-pick-folder-tags="{{ entry.stack_tags.join(", ") }}"
+            class="{% if entry.is_project %}btn-secondary{% else %}btn-ghost{% endif %} shrink-0 px-2 py-0.5 text-[10px]"
+          >
+            Select
+          </button>
+        </div>
+      {% endfor %}
+    </div>
+  {% endif %}
+</div>

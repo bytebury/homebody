@@ -2,7 +2,7 @@
   <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
     <div>
       <h2 class="text-base font-semibold text-zinc-100">Add Service to {{ project.name }}</h2>
-      <p class="mt-0.5 font-mono text-[11px] text-zinc-500">Pick a source, name it, and deploy—smart defaults handle the rest.</p>
+      <p class="mt-0.5 font-mono text-[11px] text-zinc-500">Pick a local folder, GitHub repo, or Docker image—smart defaults handle the rest.</p>
     </div>
     <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
   </div>
@@ -27,29 +27,68 @@
       </div>
     </div>
 
-    {# Step 2: Name + Source (just 2 clean inputs!) #}
-    <label class="block">
-      <span class="label">2. Service Name</span>
-      <input name="name" type="text" maxlength="80" placeholder="my-app" class="input mt-1.5" autofocus required />
-    </label>
+    {# Step 2: Guided Source Picker #}
+    <div data-source-panel="code" class="space-y-3">
+      {# Local Folder Guided Controls #}
+      <div data-local-controls class="space-y-2.5">
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" data-open-native-folder class="btn-primary px-3 py-1.5 text-xs">
+            Open File Explorer...
+          </button>
+          <button
+            type="button"
+            data-open-server-browser
+            hx-get="/projects/browse-dir"
+            hx-target="#new-service-folder-browser-slot"
+            hx-swap="innerHTML"
+            class="btn-secondary px-3 py-1.5 text-xs"
+          >
+            Browse Server Folders
+          </button>
+          <span data-detected-stack class="badge-success hidden"></span>
+        </div>
+        <div id="new-service-folder-browser-slot" data-folder-browser-slot></div>
+      </div>
 
-    <div data-source-panel="code" class="grid gap-3 sm:grid-cols-3">
-      <label class="block sm:col-span-3" data-repo-wrap>
-        <span class="label" data-repo-label>Local Folder Path</span>
-        <input name="git_repo" type="text" placeholder="/home/marcello/my-app" class="input mt-1.5 font-mono text-xs" />
-      </label>
-      <label class="block sm:col-span-3" data-branch-field hidden>
-        <span class="label">Branch</span>
-        <input name="git_branch" type="text" value="main" class="input mt-1.5 font-mono text-xs" />
-      </label>
+      {# GitHub Guided Picker & Login #}
+      <div data-git-controls class="space-y-2.5" hidden>
+        <div data-github-picker-slot data-github-loaded="false">
+          <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-3 font-mono text-xs text-zinc-500">
+            Checking GitHub sign-in...
+          </div>
+        </div>
+      </div>
+
+      <div class="grid gap-3 sm:grid-cols-12">
+        <label class="block sm:col-span-12" data-repo-wrap>
+          <span class="label" data-repo-label>2. Selected Folder Path</span>
+          <input name="git_repo" type="text" placeholder="Click Open File Explorer or Browse Server Folders above" class="input mt-1.5 font-mono text-xs" />
+        </label>
+        <label class="block sm:col-span-4" data-branch-field hidden>
+          <span class="label">Branch</span>
+          <input name="git_branch" type="text" value="main" class="input mt-1.5 font-mono text-xs" />
+        </label>
+      </div>
     </div>
 
-    <div data-source-panel="image" hidden>
+    <div data-source-panel="image" class="space-y-2.5" hidden>
       <label class="block">
-        <span class="label">Container Image</span>
+        <span class="label">2. Container Image</span>
         <input name="image" type="text" placeholder="nginx:alpine or ghcr.io/you/api:latest" class="input mt-1.5 font-mono text-xs" />
       </label>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="font-mono text-[10px] text-zinc-500">Quick picks:</span>
+        <button type="button" data-pick-image="nginx:alpine" data-pick-image-name="nginx" class="filter-chip py-0.5 text-[11px]">nginx:alpine</button>
+        <button type="button" data-pick-image="caddy:2-alpine" data-pick-image-name="caddy" class="filter-chip py-0.5 text-[11px]">caddy:2-alpine</button>
+        <button type="button" data-pick-image="ghcr.io/gethomepage/homepage:latest" data-pick-image-name="homepage" class="filter-chip py-0.5 text-[11px]">homepage</button>
+      </div>
     </div>
+
+    {# Step 3: Name (auto-filled when you pick a folder or repo!) #}
+    <label class="block">
+      <span class="label">3. Service Name</span>
+      <input name="name" type="text" maxlength="80" placeholder="Auto-filled from folder or repo" class="input mt-1.5" required />
+    </label>
 
     {# Optional Advanced Settings (collapsed by default with smart defaults!) #}
     <details class="border border-zinc-800 bg-[#0d0d11]">

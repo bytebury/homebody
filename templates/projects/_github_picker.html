@@ -1,0 +1,89 @@
+<div class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3" data-github-picker>
+  {% if gh.authenticated %}
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <span class="led led-running" aria-hidden="true"></span>
+        <span class="font-mono text-xs text-zinc-200">
+          GitHub{% if let Some(acct) = gh.account %} &middot; <span class="text-emerald-400">@{{ acct }}</span>{% endif %}
+        </span>
+      </div>
+      <button
+        type="button"
+        hx-get="/projects/github/repos"
+        hx-target="closest [data-github-picker-slot]"
+        hx-swap="innerHTML"
+        class="btn-link text-[11px]"
+      >
+        refresh repos
+      </button>
+    </div>
+
+    {% if let Some(err) = gh.error %}
+      <div class="border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 font-mono text-[11px] text-rose-300">
+        {{ err }}
+      </div>
+    {% endif %}
+
+    {% if !gh.repos.is_empty() %}
+      <input
+        type="search"
+        data-gh-repo-search
+        placeholder="Search your GitHub repositories..."
+        autocomplete="off"
+        class="input py-1.5 font-mono text-xs"
+      />
+      <div class="max-h-52 divide-y divide-zinc-800/70 overflow-y-auto border border-zinc-800 bg-[#08080b]">
+        {% for repo in gh.repos %}
+          <button
+            type="button"
+            data-pick-gh-url="{{ repo.url }}"
+            data-pick-gh-name="{{ repo.name }}"
+            data-pick-gh-branch="{{ repo.default_branch }}"
+            data-gh-repo-haystack="{{ repo.full_name|lower }} {{ repo.description|lower }}"
+            class="flex w-full items-start justify-between gap-3 px-3 py-2 text-left transition-colors hover:bg-zinc-900/80"
+          >
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2">
+                <span class="truncate font-mono text-xs font-medium text-zinc-100">{{ repo.full_name }}</span>
+                {% if repo.is_private %}
+                  <span class="badge-warning text-[10px]">private</span>
+                {% else %}
+                  <span class="badge-neutral text-[10px]">public</span>
+                {% endif %}
+              </div>
+              {% if !repo.description.is_empty() %}
+                <p class="mt-0.5 truncate text-[11px] text-zinc-500">{{ repo.description }}</p>
+              {% endif %}
+            </div>
+            <span class="shrink-0 font-mono text-[10px] text-emerald-400">{{ repo.default_branch }} &rarr;</span>
+          </button>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="font-mono text-[11px] text-zinc-500">No repositories found on this GitHub account. You can paste any Git URL below.</p>
+    {% endif %}
+  {% else %}
+    <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div>
+        <div class="font-mono text-xs font-medium text-zinc-100">Sign in to GitHub to browse your repos</div>
+        <p class="mt-0.5 text-[11px] text-zinc-400">
+          Pick private or public repositories in one click, or just paste any public Git URL below.
+        </p>
+      </div>
+      {% if gh.gh_installed %}
+        <button
+          type="button"
+          hx-post="/projects/github/login"
+          hx-target="closest [data-github-picker-slot]"
+          hx-swap="innerHTML"
+          hx-disabled-elt="this"
+          class="btn-primary shrink-0 px-3 py-1.5 text-xs"
+        >
+          Sign in to GitHub
+        </button>
+      {% else %}
+        <span class="badge-neutral shrink-0">paste public url below</span>
+      {% endif %}
+    </div>
+  {% endif %}
+</div>
