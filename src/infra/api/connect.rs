@@ -1,4 +1,4 @@
-//! HTTP routes for the Homebody Connect relay (`homebody.nexus`):
+//! HTTP routes for the Homebody Connect control plane (`homebody.cloud`):
 //! - `/api/connect/*`: JSON endpoints called by self-hosted Homebody nodes
 //!   (device code handshake + bearer-authenticated tunnel route management).
 //! - `/connect` & `/connect/approve`: browser pages where signed-in users

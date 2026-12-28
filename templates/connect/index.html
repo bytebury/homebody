@@ -18,7 +18,7 @@
     <section class="card space-y-3 p-6">
       <h2 class="text-sm font-semibold text-zinc-100">Relay Mode Is Off on This Host</h2>
       <p class="text-xs leading-relaxed text-zinc-400">
-        This Homebody instance is running as a home server node. To connect this machine to <code class="text-emerald-300">homebody.nexus</code> in one click, open <a href="/node" class="text-emerald-400 underline">/node</a> or run <code class="text-zinc-200">homebody connect</code>.
+        This Homebody instance is running as a home server node. To connect this machine for 1-click <code class="text-emerald-300">*.{{ domain }}</code> HTTPS, open <a href="/node" class="text-emerald-400 underline">/node</a> or run <code class="text-zinc-200">homebody connect</code>.
       </p>
       <p class="font-mono text-[11px] text-zinc-500">
         Hosting the relay yourself? Set <code>HOMEBODY_CONNECT_CF_API_TOKEN</code> (with Tunnel Edit + DNS Edit + Zone Read for <code>{{ domain }}</code>).
@@ -56,7 +56,7 @@
               <div class="space-y-1">
                 <h3 class="text-sm font-semibold text-zinc-100">No home servers connected yet</h3>
                 <p class="max-w-md text-xs text-zinc-400">
-                  On your home server, click <strong>Connect to {{ domain }}</strong> on <code class="text-zinc-200">/node</code> or run <code class="text-emerald-300">homebody connect</code>.
+                  On your home server, click <strong>Connect Home Server</strong> on <code class="text-zinc-200">/node</code> or run <code class="text-emerald-300">homebody connect</code>.
                 </p>
               </div>
             </div>

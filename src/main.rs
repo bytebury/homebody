@@ -72,12 +72,12 @@ USAGE:
 
 COMMANDS:
     serve         Start the Homebody server (default)
-    connect       Connect this server to homebody.nexus in one step (zero Cloudflare setup)
+    connect       Connect this server to Homebody Cloud for 1-click *.homebody.nexus HTTPS
                     --name <NAME>    Friendly server name (defaults to host name)
                     --port <PORT>    Local Homebody port (defaults to PORT or 8080)
-                    --relay <URL>    Override relay URL (defaults to https://homebody.nexus)
+                    --relay <URL>    Override relay URL (defaults to https://homebody.cloud)
     status        Show Homebody Connect URL and tunnel status
-    disconnect    Disconnect from homebody.nexus and tear down the tunnel
+    disconnect    Disconnect from Homebody Connect and tear down the tunnel
     help          Print this message"
     );
 }

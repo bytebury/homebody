@@ -1,14 +1,14 @@
 //! Homebody Connect (`*.homebody.nexus`): zero-config managed Cloudflare Tunnels.
 //!
 //! One binary supports both sides cleanly:
-//! - **Relay side** (active automatically on `homebody.nexus` when
+//! - **Relay side** (active automatically on `homebody.cloud` when
 //!   `HOMEBODY_CONNECT_CF_API_TOKEN` is set): authenticates users, enforces node
 //!   quotas, provisions per-node Cloudflare Tunnels + proxied CNAMEs on
 //!   `*.homebody.nexus`, and returns only a scoped tunnel connector token + node
 //!   bearer token (never exposing Cloudflare credentials to client hosts).
 //! - **Host client side** (the 1-click default on every self-hosted home server):
 //!   runs a device-approval handshake against `HOMEBODY_CONNECT_URL` (default
-//!   `https://homebody.nexus`), stores encrypted node/tunnel tokens in Postgres,
+//!   `https://homebody.cloud`), stores encrypted node/tunnel tokens in Postgres,
 //!   launches `homebody-cloudflared`, and publishes/syncs 1-click HTTPS routes
 //!   for both the Homebody dashboard and deployed apps.
 
@@ -27,7 +27,7 @@ use sqlx::PgPool;
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
-pub const DEFAULT_RELAY_URL: &str = "https://homebody.nexus";
+pub const DEFAULT_RELAY_URL: &str = "https://homebody.cloud";
 pub const DEFAULT_CONNECT_DOMAIN: &str = "homebody.nexus";
 const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 const CHALLENGE_TTL_SECONDS: i64 = 600;
@@ -237,7 +237,7 @@ pub enum ClientPollOutcome {
     Expired,
 }
 
-/// Base URL of the Homebody Connect relay (defaults to `https://homebody.nexus`).
+/// Base URL of the Homebody Connect relay (defaults to `https://homebody.cloud`).
 pub fn relay_url() -> String {
     env::var("HOMEBODY_CONNECT_URL")
         .ok()
@@ -1672,7 +1672,7 @@ pub async fn restart_client_tunnel(db: &PgPool) -> Result<()> {
 pub async fn publish_app_route(db: &PgPool, subdomain: &str, local_target: &str) -> Result<String> {
     let config = load_client(db)
         .await?
-        .ok_or_else(|| AppError::BadRequest("Connect to homebody.nexus first.".into()))?;
+        .ok_or_else(|| AppError::BadRequest("Connect this node to Homebody Cloud first.".into()))?;
     if !local_target.starts_with("http://127.0.0.1:") {
         return Err(AppError::BadRequest(
             "Deploy this service first so it has a running local port to route to.".to_string(),
