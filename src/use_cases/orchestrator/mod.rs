@@ -13,6 +13,7 @@ use crate::domain::value_objects::slug::Slug;
 use crate::infra::db::SharedDatabase;
 use crate::infra::plugins::hooks::{HookDispatcher, HookPayload};
 use crate::infra::providers::{DeploySpec, DriverRegistry};
+use crate::infra::push::{self, PushMessage};
 use crate::prelude::*;
 use std::collections::BTreeMap;
 
@@ -543,6 +544,25 @@ impl OrchestratorUseCases {
             succeeded = outcome.succeeded,
             "service deployment finished"
         );
+
+        let deep_link = format!("/projects/{}?env={}", project.id, env.id);
+        let push_msg = if outcome.succeeded {
+            PushMessage::info(
+                format!("Deployed {}", service.name),
+                format!("{} ({}) is up on {}", project.name, env.name, provider.name),
+                deep_link,
+                format!("deploy-{}", service.id),
+            )
+        } else {
+            PushMessage::alert(
+                format!("Deploy failed: {}", service.name),
+                format!("{} ({}): {}", project.name, env.name, outcome.summary),
+                deep_link,
+                format!("deploy-{}", service.id),
+            )
+        };
+        push::notify_user_background(self.db.clone(), user.id, push_msg);
+
         Ok(deployment)
     }
 

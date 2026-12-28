@@ -240,6 +240,49 @@ default = "http://api.homebody.internal:8080/internal/tick"
 required = true
 description = "Internal URL invoked on every schedule tick."
 "#,
+    r#"[plugin]
+slug = "tailscale"
+name = "Tailscale Private Mesh"
+version = "1.80.0"
+author = "homebody"
+description = "Zero-port private HTTPS remote access to your home server and project services from web and mobile over WireGuard MagicDNS."
+category = "networking"
+icon = "shield"
+repository = "https://github.com/homebody-sh/plugins"
+supports_providers = ["self_hosted", "aws", "gcp"]
+
+[runtime]
+image = "tailscale/tailscale:stable"
+internal_port = 41641
+volumes = ["/var/lib/tailscale"]
+
+[runtime.default_env]
+TS_AUTHKEY = "{{TS_AUTHKEY}}"
+TS_HOSTNAME = "{{TS_HOSTNAME}}"
+TS_STATE_DIR = "/var/lib/tailscale"
+TS_USERSPACE = "true"
+
+[[config]]
+key = "TS_AUTHKEY"
+label = "Tailscale Auth Key"
+field_type = "secret"
+default = ""
+required = true
+description = "Reusable or ephemeral auth key from your Tailscale Admin Console."
+
+[[config]]
+key = "TS_HOSTNAME"
+label = "MagicDNS Hostname"
+field_type = "string"
+default = "homebody-stack"
+required = true
+description = "Private hostname reachable inside your tailnet (e.g. https://homebody-stack.your-tailnet.ts.net)."
+
+[[exports]]
+key = "TAILSCALE_HOST"
+template = "{{TS_HOSTNAME}}.ts.net"
+description = "Private MagicDNS hostname for reaching this environment from web & mobile."
+"#,
 ];
 
 pub fn catalog() -> Vec<UpsertPlugin> {
@@ -273,9 +316,10 @@ mod tests {
     #[test]
     fn all_builtin_plugins_parse_cleanly() {
         let items = catalog();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 7);
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres"));
         assert!(items.iter().any(|p| p.slug.as_str() == "caddy-proxy"));
         assert!(items.iter().any(|p| p.slug.as_str() == "oci-registry"));
+        assert!(items.iter().any(|p| p.slug.as_str() == "tailscale"));
     }
 }

@@ -1,0 +1,188 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/mascot.html" as mascot %}
+{% import "_macros/logos.html" as logos %}
+
+{% block content %}
+<div class="space-y-6">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Home Node &amp; Security</h1>
+      <p class="page-subtitle">
+        Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER lockdown, systemd boot recovery, and private Tailscale HTTPS for mobile PWA.
+      </p>
+    </div>
+    {% match shared.user %}
+      {% when Some with (_user) %}
+        <div class="flex flex-wrap items-center gap-2">
+          <a href="/node/download/homebody.service" class="btn-secondary">Download systemd unit</a>
+          <a href="/node/download/lockdown-firewall.sh" class="btn-primary">Download firewall script</a>
+        </div>
+      {% when None %}
+        <a href="/sign-in" class="btn-primary">Sign in to inspect host</a>
+    {% endmatch %}
+  </div>
+
+  {% if let Some(p) = posture %}
+    {# Overall security posture banner #}
+    <section class="card p-5">
+      <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div class="flex items-center gap-4">
+          <div class="buddy-stage flex h-14 w-14 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+            {% call mascot::server_buddy("h-10 w-10") %}{% endcall %}
+          </div>
+          <div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="led {{ p.overall_status.led_class() }}" aria-hidden="true"></span>
+              <h2 class="text-base font-semibold text-zinc-100">{{ p.overall_label }}</h2>
+              <span class="{{ p.overall_status.badge_class() }}">{{ p.passed_count() }}/{{ p.total_count() }} secured</span>
+            </div>
+            <p class="mt-1 font-mono text-xs text-zinc-400">
+              bind={{ p.bind_host }}:{{ p.port }} &middot; public_wan_ports=0 &middot; containers=no-new-privileges
+            </p>
+          </div>
+        </div>
+        <a href="/settings#push-notifications" class="btn-mint shrink-0">Mobile Push Alerts</a>
+      </div>
+    </section>
+
+    {# Live Security & Readiness Checklist #}
+    <section class="grid gap-4 md:grid-cols-2">
+      {% for check in p.checks %}
+        <article class="card flex flex-col justify-between p-5">
+          <div class="space-y-2.5">
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="led {{ check.status.led_class() }}" aria-hidden="true"></span>
+                <h3 class="text-sm font-semibold text-zinc-100">{{ check.title }}</h3>
+              </div>
+              <span class="{{ check.status.badge_class() }} shrink-0">{{ check.status.label() }}</span>
+            </div>
+
+            <div class="font-mono text-xs text-zinc-200">{{ check.summary }}</div>
+            <p class="text-xs leading-relaxed text-zinc-400">{{ check.detail }}</p>
+          </div>
+
+          {% if let Some(cmd) = check.fix_command %}
+            <div class="terminal-box mt-4 flex items-center gap-2 overflow-x-auto px-3 py-2 text-[11px] text-emerald-300">
+              <span class="select-none text-zinc-500">$</span>
+              <code>{{ cmd }}</code>
+            </div>
+          {% endif %}
+        </article>
+      {% endfor %}
+    </section>
+
+    {# Private Mobile & Web Access (Tailscale HTTPS + PWA) #}
+    <section class="grid gap-4 lg:grid-cols-2">
+      <div class="card">
+        <div class="card-header">
+          <div class="flex items-center gap-2.5">
+            {% call logos::plugin_logo("tailscale", "networking", "h-5 w-5") %}{% endcall %}
+            <h2 class="card-title">Private Mobile &amp; Web Access (Tailscale)</h2>
+          </div>
+          {% if p.tailscale.serve_active %}
+            <span class="badge-success">https active</span>
+          {% else if p.tailscale.running %}
+            <span class="badge-warning">ready to serve</span>
+          {% else %}
+            <span class="badge-neutral">not connected</span>
+          {% endif %}
+        </div>
+        <div class="card-body space-y-3 text-xs text-zinc-400">
+          <p class="leading-relaxed">
+            Never open ports on your home router. Tailscale gives your home server a private WireGuard HTTPS domain reachable only by your own laptop and phone.
+          </p>
+          {% if let Some(url) = p.tailscale.https_url %}
+            <div class="terminal-box space-y-1 px-3.5 py-2.5 text-[11px]">
+              <div><span class="text-zinc-500">tailnet_url:</span> <span class="text-emerald-400">{{ url }}</span></div>
+              {% if let Some(ip) = p.tailscale.tailnet_ip %}
+                <div><span class="text-zinc-500">tailnet_ip:</span> <span class="text-zinc-200">{{ ip }}</span></div>
+              {% endif %}
+            </div>
+          {% endif %}
+          <div class="space-y-1.5">
+            <div class="font-mono text-[11px] text-zinc-300">1. Enable private HTTPS proxy on this server:</div>
+            <div class="terminal-box overflow-x-auto px-3 py-2 text-[11px] text-emerald-300">
+              <code>$ {{ p.tailscale_serve_command() }}</code>
+            </div>
+            <div class="font-mono text-[11px] text-zinc-300">2. Open the <code class="text-zinc-200">https://*.ts.net</code> URL on your phone &rarr; <strong>Add to Home Screen</strong> &rarr; enable Push Alerts in Settings.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">One-Click Boot &amp; Firewall Setup</h2>
+          <span class="badge-neutral">linux / systemd</span>
+        </div>
+        <div class="card-body space-y-3 text-xs text-zinc-400">
+          <p class="leading-relaxed">
+            Run the bundled installer once on your home server (mini-PC, Raspberry Pi, or Linux box) to configure Docker, auto-start on boot, UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall lockdown, and Tailscale Serve automatically.
+          </p>
+          <div class="terminal-box space-y-1.5 overflow-x-auto px-3.5 py-3 text-[11px] text-emerald-300">
+            <div><span class="text-zinc-500"># One-click full setup (boot + firewall + loopback + tailscale)</span></div>
+            <div>$ sudo PORT={{ p.port }} bash scripts/install.sh</div>
+            <div class="pt-1"><span class="text-zinc-500"># Or lock down firewall only</span></div>
+            <div>$ sudo PORT={{ p.port }} bash scripts/lockdown-firewall.sh</div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 pt-1">
+            <a href="/node/download/homebody.service" class="btn-secondary">homebody.service</a>
+            <a href="/node/download/lockdown-firewall.sh" class="btn-secondary">lockdown-firewall.sh</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  {% else %}
+    {# Public zero-exposure architecture showcase for signed-out visitors #}
+    <div class="grid gap-4 md:grid-cols-3">
+      <article class="card space-y-3 p-5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="badge-success">default on</span>
+          <span class="font-mono text-[11px] text-zinc-500">127.0.0.1:{{ port }}</span>
+        </div>
+        <h2 class="text-sm font-semibold text-zinc-100">Zero Internet Exposure</h2>
+        <p class="text-xs leading-relaxed text-zinc-400">
+          Homebody binds strictly to loopback by default, runs containers with <code class="text-zinc-200">no-new-privileges</code>, and ships a one-command UFW + <code class="text-zinc-200">DOCKER-USER</code> firewall lockdown script.
+        </p>
+      </article>
+
+      <article class="card space-y-3 p-5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="badge-success">zero open ports</span>
+          {% call logos::plugin_logo("tailscale", "networking", "h-5 w-5") %}{% endcall %}
+        </div>
+        <h2 class="text-sm font-semibold text-zinc-100">Private Web &amp; Mobile Access</h2>
+        <p class="text-xs leading-relaxed text-zinc-400">
+          Pair with Tailscale Serve in one command to access your home server from your browser or phone PWA over encrypted MagicDNS HTTPS—without touching your home router.
+        </p>
+      </article>
+
+      <article class="card space-y-3 p-5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="badge-success">auto-heal</span>
+          <span class="font-mono text-[11px] text-zinc-500">systemd + pwa</span>
+        </div>
+        <h2 class="text-sm font-semibold text-zinc-100">Auto-Boot &amp; Push Alerts</h2>
+        <p class="text-xs leading-relaxed text-zinc-400">
+          Hardened systemd boot recovery brings Homebody and all containers back after power outages, while native Web Push notifies your phone whenever deploys succeed or fail.
+        </p>
+      </article>
+    </div>
+
+    <section class="card p-6">
+      <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+        <div class="flex items-center gap-4">
+          {% call mascot::server_buddy("h-10 w-10") %}{% endcall %}
+          <div>
+            <h2 class="text-sm font-semibold text-zinc-100">Inspect this host's live security posture</h2>
+            <p class="mt-0.5 text-xs text-zinc-400">
+              Sign in to verify bind isolation, UFW/DOCKER-USER rules, Tailscale HTTPS status, and download ready-to-run systemd &amp; firewall scripts.
+            </p>
+          </div>
+        </div>
+        <a href="/sign-in" class="btn-primary shrink-0">Sign in</a>
+      </div>
+    </section>
+  {% endif %}
+</div>
+{% endblock %}

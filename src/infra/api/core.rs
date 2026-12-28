@@ -111,20 +111,40 @@ async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoRespon
 
 async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse {
     let web_app = &state.web_app;
+    let icon_url = state.assets.url("/assets/images/app-icon.svg");
     let manifest = serde_json::json!({
         "name": web_app.name,
         "short_name": web_app.short_name,
-        "start_url": "/",
+        "description": "Zero-exposure self-hosted cloud orchestrator for Docker, AWS, GCP, and community plugins.",
+        "start_url": "/projects",
         "scope": "/",
         "display": web_app.display,
+        "orientation": "portrait-primary",
         "background_color": web_app.background_color,
         "theme_color": web_app.theme_color,
         "icons": [
             {
-                "src": state.assets.url("/assets/images/app-icon.svg"),
+                "src": icon_url,
                 "sizes": "any",
                 "type": "image/svg+xml",
                 "purpose": "any maskable"
+            }
+        ],
+        "shortcuts": [
+            {
+                "name": "Projects",
+                "short_name": "Projects",
+                "url": "/projects"
+            },
+            {
+                "name": "Node Security",
+                "short_name": "Node",
+                "url": "/node"
+            },
+            {
+                "name": "Plugin Hub",
+                "short_name": "Plugins",
+                "url": "/plugins"
             }
         ]
     });
@@ -137,10 +157,53 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
     )
 }
 
-async fn service_worker_js() -> impl IntoResponse {
-    let body = r#"self.addEventListener("install", () => self.skipWaiting());
+async fn service_worker_js(State(state): State<SharedState>) -> impl IntoResponse {
+    let icon_url = state.assets.url("/assets/images/app-icon.svg");
+    let body = format!(
+        r#"self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
-"#;
+
+self.addEventListener("push", (event) => {{
+  let data = {{ title: "Homebody", body: "New home server update.", url: "/projects", tag: "homebody" }};
+  if (event.data) {{
+    try {{
+      const parsed = event.data.json();
+      data = Object.assign(data, parsed);
+    }} catch (_) {{
+      data.body = event.data.text() || data.body;
+    }}
+  }}
+  event.waitUntil(
+    self.registration.showNotification(data.title, {{
+      body: data.body,
+      icon: "{icon_url}",
+      badge: "{icon_url}",
+      tag: data.tag || "homebody",
+      renotify: true,
+      data: {{ url: data.url || "/projects" }},
+    }})
+  );
+}});
+
+self.addEventListener("notificationclick", (event) => {{
+  event.notification.close();
+  const target = (event.notification.data && event.notification.data.url) || "/projects";
+  event.waitUntil(
+    self.clients.matchAll({{ type: "window", includeUncontrolled: true }}).then((clients) => {{
+      for (const client of clients) {{
+        if ("focus" in client) {{
+          client.navigate(target).catch(() => {{}});
+          return client.focus();
+        }}
+      }}
+      if (self.clients.openWindow) {{
+        return self.clients.openWindow(target);
+      }}
+    }})
+  );
+}});
+"#
+    );
     (
         [
             (CONTENT_TYPE, "text/javascript; charset=utf-8"),

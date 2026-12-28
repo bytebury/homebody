@@ -13,6 +13,7 @@
           <a href="/projects" class="navbar-link hidden md:inline-block">Projects</a>
           <a href="/plugins" class="navbar-link hidden md:inline-block">Plugins</a>
           <a href="/providers" class="navbar-link hidden md:inline-block">Providers</a>
+          <a href="/node" class="navbar-link hidden md:inline-block">Node</a>
           <a href="/releases" class="navbar-link hidden lg:inline-block">Releases</a>
           {% if shared.payments_enabled() && user.is_free() %}
             <a href="/upgrade" class="navbar-link hidden lg:inline-block">Upgrade</a>
@@ -57,6 +58,7 @@
                 <a href="/projects" class="navbar-link flex items-center gap-2">Projects</a>
                 <a href="/plugins" class="navbar-link flex items-center gap-2">Plugins</a>
                 <a href="/providers" class="navbar-link flex items-center gap-2">Providers</a>
+                <a href="/node" class="navbar-link flex items-center gap-2">Node &amp; Security</a>
                 <a href="/releases" class="navbar-link flex items-center gap-2">Releases</a>
               </div>
 
@@ -79,6 +81,7 @@
         {% when None %}
           <a href="/plugins" class="navbar-link hidden sm:inline-block">Plugins</a>
           <a href="/providers" class="navbar-link hidden sm:inline-block">Providers</a>
+          <a href="/node" class="navbar-link hidden sm:inline-block">Node</a>
           <a href="/releases" class="navbar-link hidden sm:inline-block">Releases</a>
           <a href="/sign-in" class="btn-primary ml-2">Sign in</a>
       {% endmatch %}

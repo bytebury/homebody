@@ -68,8 +68,12 @@ impl WebAppConfig {
                 )
             })
             .unwrap_or_else(|| "standalone".to_string());
+        // Smart default: enable the PWA service worker out of the box so users
+        // can install Homebody on mobile and receive Web Push alerts without
+        // extra environment configuration.
         let service_worker_enabled = env_non_empty("WEB_APP_SERVICE_WORKER")
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
         Self {
             name: env_non_empty("WEB_APP_NAME").unwrap_or_else(|| app_name.to_string()),
             short_name: env_non_empty("WEB_APP_SHORT_NAME").unwrap_or_else(|| app_name.to_string()),

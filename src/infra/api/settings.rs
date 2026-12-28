@@ -1,23 +1,22 @@
+use crate::domain::push_subscription::PushSubscription;
 use crate::domain::user::{NameForm, NameUpdate, User};
 use crate::infra::api::SharedContext;
 use crate::infra::api::auth::clear_auth_cookie;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::image_upload::AvatarUpload;
 use crate::infra::images::MAX_IMAGE_BYTES;
+use crate::infra::push::{self, PushMessage};
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
-use axum::Form;
-use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
+use axum::{Form, Json, Router};
 use axum_extra::extract::CookieJar;
 
-// Settings only ever touch the caller's own row: the user comes from the
-// session, never from an id in the request, so there is no entity to check
-// access against.
+// Settings only ever touch the caller's own rows (except delete_push_device,
+// which explicitly enforces `Access<PushSubscription>`).
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/settings", get(settings_page).patch(update_name))
@@ -28,6 +27,12 @@ pub fn routes() -> Router<SharedState> {
                 .delete(remove_photo)
                 .layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES + 64 * 1024)),
         )
+        .route(
+            "/settings/push/subscribe",
+            post(subscribe_push).delete(unsubscribe_push),
+        )
+        .route("/settings/push/test", post(send_test_push))
+        .route("/settings/push/{id}", delete(delete_push_device))
 }
 
 #[derive(Template, WebTemplate)]
@@ -35,18 +40,26 @@ pub fn routes() -> Router<SharedState> {
 struct SettingsTemplate {
     shared: SharedContext,
     user: User,
+    vapid_public_key: &'static str,
+    push_subscriptions: Vec<PushSubscription>,
 }
 
 async fn settings_page(
     State(state): State<SharedState>,
     CurrentUser(user): CurrentUser,
 ) -> Result<impl IntoResponse> {
+    let push_subscriptions = PushSubscription::list_for_user(state.db.as_ref(), user.id).await?;
     let shared = SharedContext::new(&state)
         .await
         .with_user(Some(user.clone()))
         .with_canonical_path("/settings")
         .with_meta(PageMeta::private("Settings"));
-    Ok(SettingsTemplate { shared, user })
+    Ok(SettingsTemplate {
+        shared,
+        user,
+        vapid_public_key: push::public_vapid_key(),
+        push_subscriptions,
+    })
 }
 
 async fn update_name(
@@ -101,4 +114,84 @@ async fn remove_photo(
         .execute(&user, None)
         .await?;
     Ok(refresh!(&headers))
+}
+
+#[derive(Deserialize)]
+struct PushSubscribePayload {
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+    #[serde(default)]
+    device_label: String,
+}
+
+async fn subscribe_push(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Json(payload): Json<PushSubscribePayload>,
+) -> Result<impl IntoResponse> {
+    let sub = PushSubscription::upsert(
+        state.db.as_ref(),
+        user.id,
+        &payload.endpoint,
+        &payload.p256dh,
+        &payload.auth,
+        &payload.device_label,
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "id": sub.id,
+    })))
+}
+
+#[derive(Deserialize)]
+struct PushUnsubscribePayload {
+    endpoint: String,
+}
+
+async fn unsubscribe_push(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Json(payload): Json<PushUnsubscribePayload>,
+) -> Result<impl IntoResponse> {
+    PushSubscription::delete_by_endpoint(state.db.as_ref(), user.id, &payload.endpoint).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn delete_push_device(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let sub = PushSubscription::find_by_id(state.db.as_ref(), id).await?;
+    user.ensure_can_write(&sub)?;
+    PushSubscription::delete_by_id(state.db.as_ref(), sub.id).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn send_test_push(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
+    let report = push::send_to_user(
+        state.db.as_ref(),
+        user.id,
+        &PushMessage::info(
+            "Homebody Server Buddy",
+            "Push alerts are live! You'll get notified when deploys finish or services fail.",
+            "/projects",
+            "homebody-test",
+        ),
+    )
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "attempted": report.attempted,
+        "delivered": report.delivered,
+        "pruned": report.pruned,
+        "failed": report.failed,
+    })))
 }

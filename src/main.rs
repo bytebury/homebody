@@ -4,7 +4,6 @@ use homebody::infra::db::Database;
 use homebody::infra::encryption::Encryption;
 use homebody::infra::{api, assets, bytebury, csrf, monitoring, origin, scheduler, security};
 use homebody::{AppError, AppState};
-use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
@@ -34,8 +33,15 @@ fn main() {
 }
 
 async fn run() {
-    let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
-    let address = format!("0.0.0.0:{}", port);
+    let bind_host = homebody::infra::node::configured_bind_host();
+    let port = homebody::infra::node::configured_port();
+    if homebody::infra::node::is_wildcard_bind(&bind_host) {
+        tracing::warn!(
+            bind_host = %bind_host,
+            "HOMEBODY_BIND is set to a wildcard interface. Keep Homebody bound to 127.0.0.1 and use Tailscale Serve for private remote access instead of exposing ports to the internet."
+        );
+    }
+    let address = format!("{bind_host}:{port}");
     let listener = tokio::net::TcpListener::bind(&address).await.unwrap();
 
     let db = Arc::new(Database::init().await);
@@ -61,7 +67,13 @@ async fn run() {
         .layer(CompressionLayer::new())
         .into_make_service_with_connect_info::<SocketAddr>();
 
-    tracing::info!("listening on http://localhost:{}", port);
+    tracing::info!(
+        bind_host = %bind_host,
+        port = %port,
+        "listening on http://{}:{}",
+        bind_host,
+        port
+    );
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

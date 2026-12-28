@@ -1,0 +1,29 @@
+[Unit]
+Description=Homebody Self-Hosted Cloud Orchestrator
+After=network-online.target docker.service tailscaled.service postgresql.service
+Wants=network-online.target docker.service tailscaled.service
+
+[Service]
+Type=simple
+User=homebody
+Group=homebody
+SupplementaryGroups=docker
+WorkingDirectory=/opt/homebody
+EnvironmentFile=/etc/homebody/env
+Environment=HOMEBODY_BIND=127.0.0.1
+Environment=PORT=9090
+ExecStart=/opt/homebody/homebody
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+# Security hardening (zero public exposure, minimal privileges)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/homebody
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

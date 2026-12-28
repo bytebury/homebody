@@ -149,12 +149,19 @@ impl ComputeDriver for DockerDriver {
             .output()
             .await;
 
+        // Security-first container defaults:
+        // - Never publish host `-p` ports (zero accidental WAN exposure via Docker's iptables rules)
+        // - Always attach to an isolated per-environment bridge network
+        // - Prevent privilege escalation inside containers
+        // - Auto-restart across host reboots / power outages
         let mut run = Self::command(provider);
         run.args([
             "run",
             "-d",
             "--restart",
             "unless-stopped",
+            "--security-opt",
+            "no-new-privileges:true",
             "--name",
             &container,
             "--network",

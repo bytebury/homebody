@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT public_key, private_key FROM push_vapid_keys WHERE id = 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "public_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "push_vapid_keys",
+            "name": "public_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "private_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "push_vapid_keys",
+            "name": "private_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "0f05387f5a6477a1edebedc6be179627929c376bdc56695f660543493c65fd28"
+}

@@ -41,7 +41,7 @@
       <script src="{{ shared.asset("/assets/scripts/service_worker.js") }}" defer></script>
     {% endif %}
   </head>
-  <body class="flex min-h-screen flex-col antialiased">
+  <body class="flex min-h-screen flex-col pb-16 antialiased md:pb-0">
     <a href="#main" class="skip-link">Skip to content</a>
     {#- Rendered with the page, so it doesn't push the content down after it paints. -#}
     {% include "_partials/announcement_banner.html" %}
@@ -50,6 +50,7 @@
       {% block content %}{% endblock %}
     </main>
     {% include "_partials/footer.html" %}
+    {% include "_partials/mobile_nav.html" %}
     <div id="modal_wrapper" class="modal wrapper" hidden>
       <div class="underlay" data-close-modal></div>
       <div id="modal" class="content" role="dialog" aria-modal="true" tabindex="-1"></div>

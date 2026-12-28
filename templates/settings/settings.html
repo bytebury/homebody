@@ -1,5 +1,6 @@
 {% extends "_layouts/base.html" %}
 {% import "_macros/buttons.html" as ui %}
+{% import "_macros/mascot.html" as mascot %}
 
 {% block title %}{{ shared.title_tag() }}{% endblock %}
 
@@ -8,124 +9,186 @@
   <header class="page-header">
     <div>
       <h1 class="page-title">Settings</h1>
-      <p class="page-subtitle">Manage your profile and plan.</p>
+      <p class="page-subtitle">Manage your profile, mobile PWA push notifications, and active sessions.</p>
     </div>
   </header>
 
   <div class="space-y-4">
-  <section class="card">
-    <div class="card-header">
-      <h2 class="card-title">Profile</h2>
-    </div>
-    <div class="card-body space-y-5">
-      {% if shared.can_upload_photo(user) %}
-        <form hx-post="/settings/photo" hx-encoding="multipart/form-data" hx-swap="none"
-              class="avatar-picker-form" data-drop-file="avatar-upload">
-          <input id="avatar-upload" type="file" name="image"
-                 accept="image/png,image/jpeg,image/gif,image/webp"
-                 class="sr-only" data-auto-submit required />
-          <div class="flex items-center gap-4">
-            <label for="avatar-upload" class="avatar-picker group" title="Change profile photo" aria-label="Change profile photo">
-              <img src="{{ user.image_url }}" alt="{{ user.full_name }}" width="72" height="72"
-                   class="avatar-picker-img" data-avatar-preview referrerpolicy="no-referrer" />
-              <span class="avatar-picker-overlay" aria-hidden="true">
-                <svg class="h-5 w-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>
-                  <circle cx="12" cy="13" r="3"/>
-                </svg>
-              </span>
-              <span class="avatar-picker-badge" aria-hidden="true">
-                <svg class="h-3.5 w-3.5 text-gray-700" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>
-                  <circle cx="12" cy="13" r="3"/>
-                </svg>
-              </span>
-              <span class="avatar-picker-spinner" aria-hidden="true"></span>
-            </label>
-            <div class="min-w-0 flex-1">
-              <div class="truncate text-lg font-semibold text-gray-900">{{ user.full_name }}</div>
-              <div class="text-sm text-gray-500">Member since <time data-utc="{{ user.created_at }}" data-format="date"></time></div>
+    {# Mobile PWA & Web Push Notifications #}
+    <section id="push-notifications" class="card" data-push-root data-vapid-key="{{ vapid_public_key }}">
+      <div class="card-header">
+        <div class="flex items-center gap-2.5">
+          {% call mascot::server_buddy("h-5 w-5") %}{% endcall %}
+          <h2 class="card-title">Mobile PWA &amp; Push Alerts</h2>
+        </div>
+        <span class="badge-neutral" data-push-status>checking...</span>
+      </div>
+      <div class="card-body space-y-4">
+        <p class="text-xs leading-relaxed text-zinc-400" data-push-hint>
+          Receive instant push notifications on your phone or desktop when deployments finish, fail, or need attention.
+        </p>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <button type="button" class="btn-primary" data-push-toggle disabled>
+            Enable push alerts
+          </button>
+          {% if !push_subscriptions.is_empty() %}
+            <button type="button" class="btn-secondary" data-push-test>
+              Send test push
+            </button>
+          {% endif %}
+          <a href="/node" class="btn-ghost">Tailscale HTTPS guide &rarr;</a>
+        </div>
+
+        <div class="terminal-box px-3.5 py-2.5 text-[11px] leading-relaxed text-zinc-400">
+          <span class="text-emerald-400">mobile tip:</span> Open your private Tailscale HTTPS URL on iOS or Android, tap <strong>Add to Home Screen</strong>, then launch Homebody from your home screen and enable alerts above.
+        </div>
+
+        {% if !push_subscriptions.is_empty() %}
+          <div class="space-y-2 border-t border-zinc-800/90 pt-4">
+            <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+              Subscribed Devices ({{ push_subscriptions.len() }})
+            </div>
+            <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+              {% for sub in push_subscriptions %}
+                <div class="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="led led-running" aria-hidden="true"></span>
+                      <span class="truncate font-mono text-xs text-zinc-100">{{ sub.display_device() }}</span>
+                    </div>
+                    <div class="mt-0.5 font-mono text-[11px] text-zinc-500">
+                      Added <time data-utc="{{ sub.created_at }}" data-format="date"></time>
+                      {% if let Some(used) = sub.last_used_at %}
+                        &middot; last push <time data-utc="{{ used }}" data-format="relative"></time>
+                      {% endif %}
+                    </div>
+                  </div>
+                  {% let del_url = format!("/settings/push/{}", sub.id) %}
+                  {% call ui::spinner_button("delete", del_url.as_str(), "Remove", "btn-danger px-2.5 py-1 text-xs", "Remove push alerts for this device?") %}{% endcall %}
+                </div>
+              {% endfor %}
             </div>
           </div>
+        {% endif %}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">Profile</h2>
+      </div>
+      <div class="card-body space-y-5">
+        {% if shared.can_upload_photo(user) %}
+          <form hx-post="/settings/photo" hx-encoding="multipart/form-data" hx-swap="none"
+                class="avatar-picker-form" data-drop-file="avatar-upload">
+            <input id="avatar-upload" type="file" name="image"
+                   accept="image/png,image/jpeg,image/gif,image/webp"
+                   class="sr-only" data-auto-submit required />
+            <div class="flex items-center gap-4">
+              <label for="avatar-upload" class="avatar-picker group" title="Change profile photo" aria-label="Change profile photo">
+                <img src="{{ user.image_url }}" alt="{{ user.full_name }}" width="72" height="72"
+                     class="avatar-picker-img" data-avatar-preview referrerpolicy="no-referrer" />
+                <span class="avatar-picker-overlay" aria-hidden="true">
+                  <svg class="h-5 w-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>
+                    <circle cx="12" cy="13" r="3"/>
+                  </svg>
+                </span>
+                <span class="avatar-picker-badge" aria-hidden="true">
+                  <svg class="h-3.5 w-3.5 text-zinc-900" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>
+                    <circle cx="12" cy="13" r="3"/>
+                  </svg>
+                </span>
+                <span class="avatar-picker-spinner" aria-hidden="true"></span>
+              </label>
+              <div class="min-w-0 flex-1">
+                <div class="truncate text-base font-semibold text-zinc-100">{{ user.full_name }}</div>
+                <div class="font-mono text-xs text-zinc-500">Member since <time data-utc="{{ user.created_at }}" data-format="date"></time></div>
+              </div>
+            </div>
+          </form>
+        {% else %}
+          <div class="flex items-center gap-4">
+            <img src="{{ user.image_url }}" alt="{{ user.full_name }}" width="72" height="72"
+                 class="h-16 w-16 shrink-0 border border-zinc-700 bg-zinc-900 object-cover" referrerpolicy="no-referrer" />
+            <div class="min-w-0">
+              <div class="truncate text-base font-semibold text-zinc-100">{{ user.full_name }}</div>
+              <div class="font-mono text-xs text-zinc-500">Member since <time data-utc="{{ user.created_at }}" data-format="date"></time></div>
+            </div>
+          </div>
+        {% endif %}
+
+        <form hx-patch="/settings" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
+          <div class="grid grid-cols-2 gap-3">
+            <label class="block">
+              <span class="label">First name</span>
+              <input name="first_name" type="text" autocomplete="given-name" value="{{ user.first_name }}" maxlength="100" class="input mt-1" required />
+            </label>
+            <label class="block">
+              <span class="label">Last name</span>
+              <input name="last_name" type="text" autocomplete="family-name" value="{% if let Some(last_name) = user.last_name %}{{ last_name }}{% endif %}" maxlength="100" class="input mt-1" required />
+            </label>
+          </div>
+          <label class="block">
+            <span class="label">Email</span>
+            <input type="email" value="{{ user.email }}" class="input mt-1 opacity-70" disabled />
+            <span class="mt-1 block text-xs text-zinc-500">
+              You sign in {% if user.signs_in_with_email() %}with a code we email to this address{% else %}with Google{% endif %}.
+            </span>
+          </label>
+          <div class="flex justify-end">
+            <button type="submit" class="btn-primary">Save</button>
+          </div>
         </form>
-      {% else %}
-        <div class="flex items-center gap-4">
-          <img src="{{ user.image_url }}" alt="{{ user.full_name }}" width="72" height="72"
-               class="h-18 w-18 shrink-0 rounded-full border border-gray-200 object-cover" referrerpolicy="no-referrer" />
-          <div class="min-w-0">
-            <div class="truncate text-lg font-semibold text-gray-900">{{ user.full_name }}</div>
-            <div class="text-sm text-gray-500">Member since <time data-utc="{{ user.created_at }}" data-format="date"></time></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">Plan</h2>
+      </div>
+      <div class="card-body flex flex-wrap items-center justify-between gap-4">
+        <div class="text-sm">
+          <div class="plan-name font-medium text-zinc-100">
+            {% if user.is_admin() %}Admin{% else if user.is_pro() %}Professional{% else %}Free{% endif %}
+          </div>
+          <div class="text-xs text-zinc-400">
+            {% if user.is_pro() %}
+              {% if let Some(plan_expiry_date) = user.plan_expiry_date %}
+                Active through <time datetime="{{ plan_expiry_date }}">{{ plan_expiry_date.format("%B %-d, %Y") }}</time>.
+              {% else if user.stripe_customer_id.is_some() %}
+                Billed through Stripe.
+              {% else %}
+                No end date.
+              {% endif %}
+            {% else if user.is_free() %}
+              Upgrade for the full toolkit.
+            {% else %}
+              Admins have every feature.
+            {% endif %}
           </div>
         </div>
-      {% endif %}
+        {% if shared.payments_enabled() && (user.is_free() || (user.is_pro() && user.plan_expiry_date.is_some())) %}
+          <a href="/upgrade" class="btn-primary">Upgrade</a>
+        {% else if shared.payments_enabled() && user.stripe_customer_id.is_some() %}
+          {% call ui::spinner_button("post", "/manage-subscriptions", "Manage billing", "btn-ghost") %}{% endcall %}
+        {% endif %}
+      </div>
+    </section>
 
-      <form hx-patch="/settings" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
-        <div class="grid grid-cols-2 gap-3">
-          <label class="block">
-            <span class="label">First name</span>
-            <input name="first_name" type="text" autocomplete="given-name" value="{{ user.first_name }}" maxlength="100" class="input mt-1" required />
-          </label>
-          <label class="block">
-            <span class="label">Last name</span>
-            <input name="last_name" type="text" autocomplete="family-name" value="{% if let Some(last_name) = user.last_name %}{{ last_name }}{% endif %}" maxlength="100" class="input mt-1" required />
-          </label>
-        </div>
-        <label class="block">
-          <span class="label">Email</span>
-          <input type="email" value="{{ user.email }}" class="input mt-1 bg-gray-50 text-gray-500" disabled />
-          <span class="mt-1 block text-xs text-gray-500">
-            You sign in {% if user.signs_in_with_email() %}with a code we email to this address{% else %}with Google{% endif %}.
-          </span>
-        </label>
-        <div class="flex justify-end">
-          <button type="submit" class="btn-primary">Save</button>
-        </div>
-      </form>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="card-header">
-      <h2 class="card-title">Plan</h2>
-    </div>
-    <div class="card-body flex flex-wrap items-center justify-between gap-4">
-      <div class="text-sm">
-        <div class="font-medium text-gray-900 plan-name">
-          {% if user.is_admin() %}Admin{% else if user.is_pro() %}Professional{% else %}Free{% endif %}
-        </div>
-        <div class="text-gray-500">
-          {% if user.is_pro() %}
-            {% if let Some(plan_expiry_date) = user.plan_expiry_date %}
-              Active through <time datetime="{{ plan_expiry_date }}">{{ plan_expiry_date.format("%B %-d, %Y") }}</time>.
-            {% else if user.stripe_customer_id.is_some() %}
-              Billed through Stripe.
-            {% else %}
-              No end date.
-            {% endif %}
-          {% else if user.is_free() %}
-            Upgrade for the full toolkit.
-          {% else %}
-            Admins have every feature.
-          {% endif %}
+    <section class="card">
+      <div class="card-body flex flex-wrap items-center justify-between gap-4">
+        <div class="font-mono text-xs text-zinc-400">Signed in as {{ user.email }}</div>
+        <div class="flex flex-wrap items-center gap-2">
+          {% call ui::spinner_button("delete", "/settings/sessions", "Sign out everywhere", "btn-ghost") %}{% endcall %}
+          {% call ui::spinner_button("delete", "/auth", "Sign out", "btn-ghost") %}{% endcall %}
         </div>
       </div>
-      {% if shared.payments_enabled() && (user.is_free() || (user.is_pro() && user.plan_expiry_date.is_some())) %}
-        <a href="/upgrade" class="btn-primary">Upgrade</a>
-      {% else if shared.payments_enabled() && user.stripe_customer_id.is_some() %}
-        {% call ui::spinner_button("post", "/manage-subscriptions", "Manage billing", "btn-ghost") %}{% endcall %}
-      {% endif %}
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="card-body flex items-center justify-between gap-4">
-      <div class="text-sm text-gray-500">Signed in as {{ user.email }}</div>
-      <div class="flex flex-wrap items-center gap-2">
-        {% call ui::spinner_button("delete", "/settings/sessions", "Sign out everywhere", "btn-ghost") %}{% endcall %}
-        {% call ui::spinner_button("delete", "/auth", "Sign out", "btn-ghost") %}{% endcall %}
-      </div>
-    </div>
-  </section>
+    </section>
   </div>
 </div>
+
+<script src="{{ shared.asset("/assets/scripts/push_notifications.js") }}" defer></script>
 {% endblock %}

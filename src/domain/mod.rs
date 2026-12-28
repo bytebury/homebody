@@ -11,6 +11,7 @@ pub mod feature_toggle;
 pub mod one_time_passcode;
 pub mod plugin;
 pub mod project;
+pub mod push_subscription;
 pub mod region;
 pub mod service;
 pub mod sign_in;

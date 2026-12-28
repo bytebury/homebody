@@ -66,6 +66,7 @@ impl AppState {
             .await
             .expect("Failed to encrypt existing app_secrets rows");
         Jwt::init(db.as_ref()).await;
+        infra::push::init(db.as_ref()).await;
         plugins::seed_builtin_plugins(db.as_ref())
             .await
             .expect("Failed to seed built-in Homebody plugins");
