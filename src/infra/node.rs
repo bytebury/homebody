@@ -403,7 +403,7 @@ pub async fn inspect_node() -> NodePosture {
         inspect_docker(),
     );
 
-    let mut checks = Vec::with_capacity(5);
+    let mut checks = Vec::with_capacity(4);
 
     // 1. Bind address isolation (zero internet exposure)
     let bind_check = if is_wildcard_bind(&bind_host) {
@@ -412,7 +412,7 @@ pub async fn inspect_node() -> NodePosture {
             title: "Zero Public Internet Exposure",
             status: CheckStatus::Fail,
             summary: format!("Bound to wildcard {bind_host}:{port}"),
-            detail: "Wildcard binding listens on every network interface. Switch HOMEBODY_BIND=127.0.0.1 and use Tailscale Serve for private remote access.".to_string(),
+            detail: "Wildcard binding listens on every network interface. Switch HOMEBODY_BIND=127.0.0.1 and use Homebody Connect for private remote access.".to_string(),
             fix_command: Some("HOMEBODY_BIND=127.0.0.1".to_string()),
             action_slug: None,
             action_label: None,
@@ -434,7 +434,7 @@ pub async fn inspect_node() -> NodePosture {
             title: "Zero Public Internet Exposure",
             status: CheckStatus::Warn,
             summary: format!("Bound to custom address {bind_host}:{port}"),
-            detail: "Verify this address is not routable from the public internet. Prefer 127.0.0.1 with Tailscale Serve.".to_string(),
+            detail: "Verify this address is not routable from the public internet. Prefer 127.0.0.1 with Homebody Connect.".to_string(),
             fix_command: Some("HOMEBODY_BIND=127.0.0.1".to_string()),
             action_slug: None,
             action_label: None,
@@ -442,44 +442,7 @@ pub async fn inspect_node() -> NodePosture {
     };
     checks.push(bind_check);
 
-    // 2. Pluggable Private Remote Access (WireGuard / Cloudflare Tunnel / Tailscale)
-    let mut active_methods = Vec::new();
-    if wireguard.running {
-        active_methods.push("WireGuard VPN");
-    }
-    if cloudflared.running {
-        active_methods.push("Cloudflare Tunnel");
-    }
-    if tailscale.running && tailscale.serve_active {
-        active_methods.push("Tailscale HTTPS");
-    }
-
-    let remote_check = if !active_methods.is_empty() {
-        PostureCheck {
-            id: "remote_access",
-            title: "Private Remote Access (Web & Mobile)",
-            status: CheckStatus::Pass,
-            summary: format!("Active via {}", active_methods.join(" + ")),
-            detail: "Your home server is privately reachable from web & mobile without exposing Homebody directly to the public internet.".to_string(),
-            fix_command: None,
-            action_slug: None,
-            action_label: None,
-        }
-    } else {
-        PostureCheck {
-            id: "remote_access",
-            title: "Private Remote Access (Web & Mobile)",
-            status: CheckStatus::Warn,
-            summary: "No private VPN or tunnel active yet — choose any $0 option below".to_string(),
-            detail: "Pick 100% self-hosted WireGuard QR, $0 zero-port Cloudflare Tunnel (best for mobile PWA Push), or Tailscale Personal.".to_string(),
-            fix_command: None,
-            action_slug: Some(NodeAction::StartWireGuard.slug()),
-            action_label: Some("Launch WireGuard ($0)"),
-        }
-    };
-    checks.push(remote_check);
-
-    // 3. Host firewall + DOCKER-USER isolation
+    // 2. Host firewall + DOCKER-USER isolation
     let fw_check = if firewall_active && docker_user_guarded {
         PostureCheck {
             id: "firewall",
