@@ -148,6 +148,7 @@ struct ProjectCard {
     service_count: i64,
     provider_label: String,
     team_name: Option<String>,
+    usage: crate::infra::project_metrics::ProjectCardUsage,
 }
 
 #[derive(Template, WebTemplate)]
@@ -165,9 +166,15 @@ async fn list_projects(
     let providers = state.orchestrator.ensure_default_provider(&user).await?;
     let teams = Team::list_for_user(state.db.as_ref(), &user).await?;
     let raw_projects = Project::list_visible(state.db.as_ref(), &user).await?;
+    let project_ids: Vec<PrimaryKey> = raw_projects.iter().map(|p| p.id).collect();
+    let summaries =
+        Service::list_runtime_summaries_for_projects(state.db.as_ref(), &project_ids).await?;
+    let mut usage_map = project_metrics::collect_project_card_usages(&summaries).await;
+
     let mut projects = Vec::with_capacity(raw_projects.len());
     for project in raw_projects {
-        let service_count = Service::count_for_project(state.db.as_ref(), project.id).await?;
+        let usage = usage_map.remove(&project.id).unwrap_or_default();
+        let service_count = usage.total_services as i64;
         let provider_label = project
             .default_provider_id
             .and_then(|pid| providers.iter().find(|p| p.id == pid))
@@ -182,6 +189,7 @@ async fn list_projects(
             service_count,
             provider_label,
             team_name,
+            usage,
         });
     }
 

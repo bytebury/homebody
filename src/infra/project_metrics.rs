@@ -9,7 +9,7 @@
 //!   polling!
 
 use crate::domain::compute_provider::ComputeProvider;
-use crate::domain::service::Service;
+use crate::domain::service::{Service, ServiceRuntimeSummary};
 use crate::domain::value_objects::orchestrator::ServiceStatus;
 use crate::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -706,6 +706,145 @@ pub async fn collect_project_usage(
         services: rows,
         docker_available,
     }
+}
+
+/// Compact live usage snapshot rendered on each `/projects` card.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectCardUsage {
+    pub running_count: usize,
+    pub total_services: usize,
+    pub cpu_pct: f64,
+    pub mem_used_bytes: u64,
+    pub mem_limit_bytes: u64,
+    pub mem_pct: f64,
+    pub net_egress_bytes: u64,
+    pub requests_per_min: u64,
+    pub total_requests: u64,
+    pub avg_latency_ms: Option<u64>,
+    pub errors_5xx: u64,
+    pub sampled: bool,
+}
+
+impl ProjectCardUsage {
+    pub fn cpu_display(&self) -> String {
+        format!("{:.1}%", self.cpu_pct)
+    }
+
+    pub fn mem_used_human(&self) -> String {
+        format_bytes(self.mem_used_bytes)
+    }
+
+    pub fn mem_bar_width(&self) -> u32 {
+        (self.mem_pct.clamp(0.0, 100.0).round() as u32).min(100)
+    }
+
+    pub fn net_egress_human(&self) -> String {
+        format_bytes(self.net_egress_bytes)
+    }
+
+    pub fn latency_display(&self) -> String {
+        match self.avg_latency_ms {
+            Some(0) => "<1 ms".to_string(),
+            Some(ms) => format!("{ms} ms"),
+            None => "—".to_string(),
+        }
+    }
+}
+
+/// Collects compact live usage snapshots for all visible projects in ONE batched
+/// `docker stats --no-stream` call + zero-cost in-memory HTTP telemetry reads.
+pub async fn collect_project_card_usages(
+    summaries: &[ServiceRuntimeSummary],
+) -> HashMap<PrimaryKey, ProjectCardUsage> {
+    let mut by_project: HashMap<PrimaryKey, Vec<&ServiceRuntimeSummary>> = HashMap::new();
+    let mut container_refs: Vec<String> = Vec::new();
+    for s in summaries {
+        by_project.entry(s.project_id).or_default().push(s);
+        let rt = s.runtime_id.trim();
+        if !rt.is_empty() && !rt.starts_with("builtin:") {
+            container_refs.push(rt.to_string());
+        }
+    }
+    container_refs.sort();
+    container_refs.dedup();
+
+    let stats_map = if container_refs.is_empty() {
+        Ok(HashMap::new())
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_docker_stats(None, &container_refs),
+        )
+        .await
+        .unwrap_or(Err(()))
+    };
+
+    let (docker_ok, stats) = match stats_map {
+        Ok(m) => (true, m),
+        Err(()) => (false, HashMap::new()),
+    };
+
+    let mut out = HashMap::with_capacity(by_project.len());
+    for (project_id, svcs) in by_project {
+        let mut usage = ProjectCardUsage {
+            total_services: svcs.len(),
+            sampled: docker_ok,
+            ..Default::default()
+        };
+        let mut latency_sum = 0u64;
+        let mut latency_count = 0u64;
+
+        for s in svcs {
+            let rt = s.runtime_id.trim();
+            let is_builtin = rt.starts_with("builtin:");
+            let raw = if !rt.is_empty() && !is_builtin {
+                stats.get(rt).or_else(|| {
+                    stats
+                        .iter()
+                        .find(|(k, _)| k.starts_with(rt) || rt.starts_with(k.as_str()))
+                        .map(|(_, v)| v)
+                })
+            } else {
+                None
+            };
+
+            let running = if is_builtin {
+                s.status == ServiceStatus::Running
+            } else {
+                raw.is_some()
+            };
+            if running {
+                usage.running_count += 1;
+            }
+            if let Some(st) = raw {
+                usage.cpu_pct += parse_percent(&st.cpu_perc);
+                let (mu, ml) = parse_size_pair(&st.mem_usage);
+                usage.mem_used_bytes = usage.mem_used_bytes.saturating_add(mu);
+                if ml > usage.mem_limit_bytes {
+                    usage.mem_limit_bytes = ml;
+                }
+                let (_, ne) = parse_size_pair(&st.net_io);
+                usage.net_egress_bytes = usage.net_egress_bytes.saturating_add(ne);
+            }
+
+            let t = read_service_traffic(s.id);
+            usage.requests_per_min = usage.requests_per_min.saturating_add(t.requests_per_min);
+            usage.total_requests = usage.total_requests.saturating_add(t.total_requests);
+            usage.errors_5xx = usage.errors_5xx.saturating_add(t.errors_5xx);
+            if let Some(ms) = t.avg_latency_ms {
+                latency_sum = latency_sum.saturating_add(ms);
+                latency_count += 1;
+            }
+        }
+
+        if usage.mem_limit_bytes > 0 {
+            usage.mem_pct = (usage.mem_used_bytes as f64 / usage.mem_limit_bytes as f64) * 100.0;
+        }
+        usage.avg_latency_ms = latency_sum.checked_div(latency_count);
+        out.insert(project_id, usage);
+    }
+
+    out
 }
 
 /// Collects live metrics for a single service (used by the Service Inspector

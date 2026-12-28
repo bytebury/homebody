@@ -141,6 +141,14 @@ pub struct PluginUpdateNotice {
     pub security_advisory: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ServiceRuntimeSummary {
+    pub id: PrimaryKey,
+    pub project_id: PrimaryKey,
+    pub status: ServiceStatus,
+    pub runtime_id: String,
+}
+
 impl Service {
     pub fn internal_hostname(&self) -> String {
         format!("{}.homebody.internal", self.slug)
@@ -687,6 +695,34 @@ impl Service {
         .fetch_one(exec)
         .await?;
         Ok(row)
+    }
+
+    /// Lightweight summary of all services across `project_ids` (skips decrypting
+    /// env vars so `/projects` usage snapshots stay fast).
+    pub async fn list_runtime_summaries_for_projects<'e, E>(
+        exec: E,
+        project_ids: &[PrimaryKey],
+    ) -> Result<Vec<ServiceRuntimeSummary>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        if project_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as!(
+            ServiceRuntimeSummary,
+            r#"
+            SELECT id, project_id,
+                   status as "status: ServiceStatus",
+                   runtime_id
+              FROM services
+             WHERE project_id = ANY($1)
+            "#,
+            project_ids
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
     }
 
     pub async fn create<'e, E>(exec: E, req: &CreateService) -> Result<Self>
