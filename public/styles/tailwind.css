@@ -235,6 +235,20 @@
         font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
     }
 
+    .hero-cursor {
+        display: inline-block;
+        width: 0.48em;
+        height: 0.82em;
+        margin-left: 0.14em;
+        vertical-align: -0.06em;
+        background-color: var(--hb-accent);
+        animation: hero-cursor-blink 1.1s steps(1, end) infinite;
+    }
+    @keyframes hero-cursor-blink {
+        0%, 54%  { opacity: 1; }
+        55%, 100% { opacity: 0; }
+    }
+
     .skip-link {
         @apply sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:px-3 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold;
         background: var(--hb-text);
@@ -992,7 +1006,8 @@
         @apply mb-6 flex flex-wrap items-end justify-between gap-x-4 gap-y-3;
     }
     .page-title {
-        @apply text-2xl font-semibold tracking-tight;
+        @apply text-2xl font-bold tracking-[-0.035em];
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
         color: var(--hb-text);
     }
     .page-subtitle {
