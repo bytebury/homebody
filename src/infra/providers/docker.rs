@@ -292,10 +292,23 @@ impl DockerDriver {
             log_tx,
             &format!("[docker] building image '{image_tag}'..."),
         );
+        let has_buildx = tokio::time::timeout(
+            Duration::from_secs(3),
+            Self::command(provider).args(["buildx", "version"]).output(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some_and(|out| out.status.success());
+
         let mut build_cmd = Self::command(provider);
+        build_cmd.arg("build");
+        if has_buildx {
+            build_cmd
+                .env("DOCKER_BUILDKIT", "1")
+                .arg("--progress=plain");
+        }
         build_cmd
-            .arg("build")
-            .arg("--progress=plain")
             .arg("-t")
             .arg(&image_tag)
             .arg("-t")
