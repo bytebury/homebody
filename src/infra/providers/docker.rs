@@ -995,14 +995,76 @@ CMD ["sh", "-c", "if [ -f app.py ]; then python app.py; elif [ -f main.py ]; the
 "#
             ),
         )
-    } else if repo_dir.join("index.html").is_file() {
-        (
-            "auto-detected Static site (index.html) — generated Nginx Dockerfile",
-            r#"FROM nginx:alpine
-COPY . /usr/share/nginx/html
-EXPOSE 80
+    } else if let Some(static_root) = detect_static_root(repo_dir) {
+        use base64::Engine;
+        let listen_extra = if port == 80 {
+            String::new()
+        } else {
+            format!("    listen {port};\n")
+        };
+        let nginx_conf = format!(
+            r#"server {{
+    listen 80;
+{listen_extra}    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # In-memory file descriptor & metadata cache
+    open_file_cache max=2000 inactive=60s;
+    open_file_cache_valid 120s;
+    open_file_cache_min_uses 1;
+    open_file_cache_errors on;
+
+    # Zero-copy transfers & Gzip compression
+    sendfile on;
+    tcp_nopush on;
+    tcp_nodelay on;
+    etag on;
+    gzip on;
+    gzip_static on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 6;
+    gzip_min_length 256;
+    gzip_types
+        text/plain text/css text/xml text/javascript
+        application/javascript application/json application/xml
+        application/wasm image/svg+xml font/woff font/woff2;
+
+    # Long-lived browser + Cloudflare CDN edge cache for media & fonts
+    location ~* \.(?:png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm)$ {{
+        expires 7d;
+        add_header Cache-Control "public, max-age=604800, s-maxage=2592000, stale-while-revalidate=86400" always;
+        add_header CDN-Cache-Control "public, max-age=2592000" always;
+        try_files $uri =404;
+    }}
+
+    # Fast browser + Cloudflare CDN edge cache for JS/CSS/JSON/WASM
+    location ~* \.(?:css|m?js|json|xml|wasm)$ {{
+        expires 1h;
+        add_header Cache-Control "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400" always;
+        add_header CDN-Cache-Control "public, max-age=86400" always;
+        try_files $uri =404;
+    }}
+
+    # Short-TTL HTML with Cloudflare edge caching + stale-while-revalidate
+    location / {{
+        add_header Cache-Control "public, max-age=60, s-maxage=300, stale-while-revalidate=600" always;
+        add_header CDN-Cache-Control "public, max-age=300" always;
+        try_files $uri $uri/ /index.html;
+    }}
+}}
 "#
-            .to_string(),
+        );
+        let conf_b64 = base64::engine::general_purpose::STANDARD.encode(nginx_conf.as_bytes());
+        (
+            "auto-detected Static site (index.html) — generated cached + gzipped Nginx Dockerfile",
+            format!(
+                "FROM nginx:alpine\n\
+                 RUN printf '%s' '{conf_b64}' | base64 -d > /etc/nginx/conf.d/default.conf\n\
+                 COPY {static_root} /usr/share/nginx/html\n\
+                 EXPOSE {port}\n"
+            ),
         )
     } else {
         return Err(
@@ -1014,6 +1076,18 @@ EXPOSE 80
     std::fs::write(&generated_path, contents)
         .map_err(|e| format!("Failed to write generated Dockerfile: {e}"))?;
     Ok((generated_path, label.to_string()))
+}
+
+fn detect_static_root(repo_dir: &Path) -> Option<&'static str> {
+    if repo_dir.join("index.html").is_file() {
+        return Some(".");
+    }
+    for sub in ["dist", "build", "public", "out"] {
+        if repo_dir.join(sub).join("index.html").is_file() {
+            return Some(sub);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1058,5 +1132,33 @@ mod tests {
             detect_or_generate_dockerfile(dir.path(), scratch.path(), 3000).unwrap();
         assert_eq!(path2.file_name().unwrap(), "Dockerfile");
         assert!(strategy2.contains("Dockerfile"));
+
+        // Static sites get in-memory Nginx open_file_cache, gzip, and CDN cache headers
+        let static_dir = TempBuildDir::create("test-static").unwrap();
+        let static_scratch = TempBuildDir::create("test-static-scratch").unwrap();
+        std::fs::create_dir_all(static_dir.path().join("dist")).unwrap();
+        std::fs::write(static_dir.path().join("dist/index.html"), "<h1>hello</h1>").unwrap();
+        let (static_df, static_strategy) =
+            detect_or_generate_dockerfile(static_dir.path(), static_scratch.path(), 8080).unwrap();
+        assert!(static_strategy.contains("cached + gzipped Nginx"));
+        let static_text = std::fs::read_to_string(&static_df).unwrap();
+        assert!(static_text.contains("COPY dist /usr/share/nginx/html"));
+        assert!(static_text.contains("EXPOSE 8080"));
+        let b64 = static_text
+            .split("printf '%s' '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .expect("base64 nginx conf present");
+        use base64::Engine;
+        let decoded = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(decoded.contains("listen 8080;"));
+        assert!(decoded.contains("open_file_cache"));
+        assert!(decoded.contains("CDN-Cache-Control"));
+        assert!(decoded.contains("gzip on;"));
     }
 }
