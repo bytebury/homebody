@@ -3,6 +3,10 @@
 @source "../../templates/**/*.html";
 @source "../../src/**/*.rs";
 
+@theme {
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 @font-face {
     font-family: "JetBrains Mono";
     src: url("/assets/fonts/jetbrains-mono-latin-400-normal.woff2") format("woff2");
@@ -22,7 +26,7 @@
 @font-face {
     font-family: "JetBrains Mono";
     src: url("/assets/fonts/jetbrains-mono-latin-700-normal.woff2") format("woff2");
-    font-weight: 700;
+    font-weight: 600 700;
     font-style: normal;
     font-display: swap;
 }
