@@ -384,7 +384,8 @@ pub async fn pick_native_folder(start_dir: Option<&str>) -> NativePickOutcome {
 }
 
 /// Checks host `gh` CLI or persisted Postgres GitHub OAuth authentication and
-/// lists the user's GitHub repositories.
+/// lists ALL repositories the user can access (personal, organization, and
+/// collaborator — both private and public), sorted by most recently updated.
 pub async fn fetch_github_repos(db: &PgPool) -> GitHubReposState {
     let mut state = GitHubReposState::default();
 
@@ -405,13 +406,14 @@ pub async fn fetch_github_repos(db: &PgPool) -> GitHubReposState {
         String::from_utf8_lossy(&status_out.stderr)
     );
 
-    let mut persisted_token: Option<String> = None;
-    if status_out.status.success() {
+    let token = if status_out.status.success() {
         state.authenticated = true;
         state.account = parse_gh_active_account(&combined);
         if let Some(tok) = read_gh_cli_token().await {
             save_github_auth(db, state.account.as_deref().unwrap_or_default(), &tok).await;
-            persisted_token = Some(tok);
+            Some(tok)
+        } else {
+            load_github_auth(db).await.map(|(_, t)| t)
         }
     } else if let Some((acct, tok)) = load_github_auth(db).await {
         state.authenticated = true;
@@ -419,80 +421,133 @@ pub async fn fetch_github_repos(db: &PgPool) -> GitHubReposState {
         *GITHUB_TOKEN_CACHE
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
-        persisted_token = Some(tok);
+        Some(tok)
     } else {
         return state;
+    };
+
+    let Some(token) = token else {
+        state.error = Some(
+            "GitHub token unavailable — click sign out and sign in again to refresh.".to_string(),
+        );
+        return state;
+    };
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("homebody/0.1")
+        .build()
+    else {
+        state.error = Some("Failed to initialize HTTP client for GitHub API.".to_string());
+        return state;
+    };
+
+    // Resolve GitHub username if we didn't get it from `gh auth status`.
+    if state.account.is_none()
+        && let Ok(resp) = client
+            .get("https://api.github.com/user")
+            .bearer_auth(&token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        && resp.status().is_success()
+        && let Ok(user_json) = resp.json::<serde_json::Value>().await
+        && let Some(login) = user_json.get("login").and_then(|v| v.as_str())
+        && !login.is_empty()
+    {
+        state.account = Some(login.to_string());
+        save_github_auth(db, login, &token).await;
     }
 
-    let mut list_cmd = Command::new("gh");
-    list_cmd.args([
-        "repo",
-        "list",
-        "--limit",
-        "50",
-        "--json",
-        "name,nameWithOwner,url,defaultBranchRef,isPrivate,description",
-    ]);
-    if let Some(ref tok) = persisted_token {
-        list_cmd.env("GH_TOKEN", tok);
-    }
-    let list_out = tokio::time::timeout(Duration::from_secs(10), list_cmd.output()).await;
+    // Fetch personal + organization + collaborator repos (public AND private),
+    // sorted by most recently updated (up to 2 pages = 200 repos).
+    for page in 1..=2 {
+        let url = format!(
+            "https://api.github.com/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&direction=desc&per_page=100&page={page}"
+        );
+        let resp = match client
+            .get(&url)
+            .bearer_auth(&token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                state.error = Some(format!("Could not reach GitHub API: {err}"));
+                break;
+            }
+        };
 
-    match list_out {
-        Ok(Ok(out)) if out.status.success() => {
-            if let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) {
-                for item in items {
-                    let name = item
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let full_name = item
-                        .get("nameWithOwner")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&name)
-                        .to_string();
-                    let url = item
-                        .get("url")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let default_branch = item
-                        .get("defaultBranchRef")
-                        .and_then(|v| v.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("main")
-                        .to_string();
-                    let is_private = item
-                        .get("isPrivate")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let description = item
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if !url.is_empty() {
-                        state.repos.push(GitHubRepo {
-                            name,
-                            full_name,
-                            url,
-                            default_branch,
-                            is_private,
-                            description,
-                        });
-                    }
-                }
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            state.error = Some(
+                "GitHub token expired or was revoked — click sign out and sign in again."
+                    .to_string(),
+            );
+            break;
+        }
+        if !resp.status().is_success() {
+            state.error = Some(format!(
+                "GitHub API returned HTTP {} while listing repositories.",
+                resp.status().as_u16()
+            ));
+            break;
+        }
+
+        let items: Vec<serde_json::Value> = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => {
+                state.error = Some("Failed to parse GitHub repositories response.".to_string());
+                break;
+            }
+        };
+
+        let count = items.len();
+        for item in items {
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let full_name = item
+                .get("full_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&name)
+                .to_string();
+            let html_url = item
+                .get("html_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let default_branch = item
+                .get("default_branch")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_string();
+            let is_private = item
+                .get("private")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let description = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if !html_url.is_empty() {
+                state.repos.push(GitHubRepo {
+                    name,
+                    full_name,
+                    url: html_url,
+                    default_branch,
+                    is_private,
+                    description,
+                });
             }
         }
-        Ok(Ok(out)) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if !err.is_empty() {
-                state.error = Some(err.lines().next().unwrap_or("GitHub CLI error").to_string());
-            }
-        }
-        _ => {
-            state.error = Some("Timed out loading GitHub repositories.".to_string());
+
+        if count < 100 {
+            break;
         }
     }
 

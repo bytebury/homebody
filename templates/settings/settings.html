@@ -81,6 +81,30 @@
       </div>
     </section>
 
+    {% if shared.can_manage_local_host() %}
+      <section id="github-account" class="card">
+        <div class="card-header">
+          <h2 class="card-title">GitHub Account</h2>
+          <span class="badge-neutral">personal &amp; org repos</span>
+        </div>
+        <div class="card-body space-y-3">
+          <p class="text-xs leading-relaxed text-zinc-400">
+            Connect GitHub once to browse and deploy your public, private, and organization repositories with zero SSH keys.
+          </p>
+          <div
+            data-github-picker-slot
+            hx-get="/projects/github/repos"
+            hx-trigger="load"
+            hx-swap="innerHTML"
+          >
+            <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-3 font-mono text-xs text-zinc-500">
+              Checking GitHub connection...
+            </div>
+          </div>
+        </div>
+      </section>
+    {% endif %}
+
     <section class="card">
       <div class="card-header">
         <h2 class="card-title">Profile</h2>
