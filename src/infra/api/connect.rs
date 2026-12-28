@@ -23,13 +23,16 @@ use axum::routing::{delete, get, post, put};
 use serde_json::json;
 
 pub fn routes() -> Router<SharedState> {
-    let mut start_route = Router::new().route("/api/connect/device/start", post(api_device_start));
+    let mut public_provision = Router::new()
+        .route("/api/connect/register", post(api_register_instant))
+        .route("/api/connect/device/start", post(api_device_start));
     if !auth_test::is_enabled() {
-        start_route = start_route.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
+        public_provision =
+            public_provision.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
     }
 
     Router::new()
-        .merge(start_route)
+        .merge(public_provision)
         .route("/api/connect/device/poll", post(api_device_poll))
         .route("/api/connect/node/routes", put(api_upsert_route))
         .route("/api/connect/node/routes/sync", post(api_sync_route))
@@ -81,6 +84,22 @@ struct DeviceStartRequest {
 
 fn default_local_port() -> i32 {
     8080
+}
+
+async fn api_register_instant(
+    State(state): State<SharedState>,
+    Json(payload): Json<DeviceStartRequest>,
+) -> Response {
+    match connect::relay_register_anonymous_node(
+        state.db.as_ref(),
+        &payload.node_name,
+        payload.local_port,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => json_err(err),
+    }
 }
 
 async fn api_device_start(
@@ -395,7 +414,7 @@ async fn disconnect_node_from_web(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let node = connect::relay_find_node_by_id(state.db.as_ref(), id).await?;
-    if node.user_id != user.id && !user.is_admin() {
+    if node.user_id != Some(user.id) && !user.is_admin() {
         return Err(AppError::Forbidden(
             "You do not have permission to disconnect this node.".to_string(),
         ));

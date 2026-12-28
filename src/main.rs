@@ -1,13 +1,12 @@
 use axum::Router;
 use axum::response::IntoResponse;
-use homebody::infra::connect::{self, ClientPollOutcome};
+use homebody::infra::connect;
 use homebody::infra::db::Database;
 use homebody::infra::encryption::Encryption;
 use homebody::infra::{api, assets, bytebury, csrf, monitoring, node, origin, scheduler, security};
 use homebody::{AppError, AppState};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
 
@@ -147,49 +146,20 @@ async fn run_connect(
         return Ok(());
     }
 
-    let pending =
-        connect::start_client_connect(&db, relay.as_deref(), name.as_deref(), port).await?;
+    println!("==> Connecting to Homebody Connect...");
+    let (config, tunnel_warning) =
+        connect::instant_client_connect(&db, relay.as_deref(), name.as_deref(), port).await?;
 
-    println!("==> Homebody Connect");
-    println!("    Code:    {}", pending.user_code);
-    println!("    Approve: {}", pending.verification_url);
     println!();
-    println!("Open the link above and click 'Approve & Connect'. Waiting...");
-
-    try_open_browser(&pending.verification_url);
-
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                let _ = connect::cancel_pending(&db).await;
-                println!("\nCancelled.");
-                return Ok(());
-            }
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                match connect::poll_client_connect(&db).await? {
-                    ClientPollOutcome::Pending(_) => continue,
-                    ClientPollOutcome::Connected { config, tunnel_warning } => {
-                        println!();
-                        println!("Connected!");
-                        println!("  Dashboard: {}", config.dashboard_url);
-                        println!("  App zone:  *.{}", config.domain);
-                        if let Some(warn) = tunnel_warning {
-                            eprintln!("  Warning:   {warn}");
-                        } else {
-                            println!("  Tunnel:    homebody-cloudflared running (zero open router ports)");
-                        }
-                        return Ok(());
-                    }
-                    ClientPollOutcome::Expired | ClientPollOutcome::None => {
-                        return Err(AppError::BadRequest(
-                            "Connect code expired before approval. Run `homebody connect` again."
-                                .to_string(),
-                        ));
-                    }
-                }
-            }
-        }
+    println!("Connected!");
+    println!("  Dashboard: {}", config.dashboard_url);
+    println!("  App zone:  *.{}", config.domain);
+    if let Some(warn) = tunnel_warning {
+        eprintln!("  Warning:   {warn}");
+    } else {
+        println!("  Tunnel:    homebody-cloudflared running (zero open router ports)");
     }
+    Ok(())
 }
 
 async fn run_disconnect() -> Result<(), AppError> {
@@ -223,25 +193,6 @@ async fn run_status() -> Result<(), AppError> {
         }
     }
     Ok(())
-}
-
-fn try_open_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let cmd = "open";
-    #[cfg(target_os = "linux")]
-    let cmd = "xdg-open";
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let cmd = "";
-
-    if cmd.is_empty() {
-        return;
-    }
-    let _ = std::process::Command::new(cmd)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
 }
 
 async fn run_server() {

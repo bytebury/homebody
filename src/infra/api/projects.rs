@@ -961,8 +961,8 @@ async fn start_service_connect(
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     user.ensure_can_write(&project)?;
-    let err = match connect::start_client_connect(state.db.as_ref(), None, None, None).await {
-        Ok(_) => None,
+    let err = match connect::instant_client_connect(state.db.as_ref(), None, None, None).await {
+        Ok((_, warn)) => warn,
         Err(e) => Some(e.to_string()),
     };
     let modal = load_inspect_modal(&state, &user, project, service_id, "networking", err).await?;

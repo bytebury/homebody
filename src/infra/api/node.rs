@@ -163,17 +163,22 @@ async fn build_connect_card(
 async fn start_node_connect(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     if !user.is_admin() {
         return Err(AppError::Forbidden(
             "Admin privileges are required to connect this home server.".into(),
         ));
     }
-    let err = match connect::start_client_connect(state.db.as_ref(), None, None, None).await {
-        Ok(_) => None,
-        Err(e) => Some(e.to_string()),
-    };
-    Ok(build_connect_card(&state, true, err).await)
+    match connect::instant_client_connect(state.db.as_ref(), None, None, None).await {
+        Ok((_, None)) => Ok(refresh!(&headers)),
+        Ok((_, Some(warn))) => Ok(build_connect_card(&state, true, Some(warn))
+            .await
+            .into_response()),
+        Err(e) => Ok(build_connect_card(&state, true, Some(e.to_string()))
+            .await
+            .into_response()),
+    }
 }
 
 async fn poll_node_connect(

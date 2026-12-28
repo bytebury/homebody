@@ -97,7 +97,7 @@ pub struct NodeRoute {
 #[derive(Debug, Clone)]
 pub struct ConnectNodeRow {
     pub id: PrimaryKey,
-    pub user_id: PrimaryKey,
+    pub user_id: Option<PrimaryKey>,
     pub slug: String,
     pub name: String,
     pub tunnel_id: String,
@@ -177,6 +177,16 @@ pub struct DevicePollResponse {
     pub node_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstantConnectResponse {
+    pub node_id: PrimaryKey,
+    pub node_slug: String,
+    pub domain: String,
+    pub dashboard_url: String,
+    pub node_token: String,
+    pub tunnel_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +305,16 @@ fn random_token(prefix: &str) -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn random_slug_suffix(len: usize) -> String {
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut bytes = vec![0u8; len];
+    rand::rng().fill(bytes.as_mut_slice());
+    bytes
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect()
 }
 
 fn generate_user_code() -> String {
@@ -1001,6 +1021,159 @@ pub async fn relay_approve_challenge(
     Ok(row.summary())
 }
 
+/// Provisions a zero-account Homebody Connect tunnel in one shot so a home
+/// server can click "Connect Home Server" and go live on `*.homebody.nexus`
+/// immediately without creating an account on `homebody.cloud`.
+pub async fn relay_register_anonymous_node(
+    db: &PgPool,
+    node_name: &str,
+    local_port: i32,
+) -> Result<InstantConnectResponse> {
+    let cf = relay_cloudflare().await?;
+    let trimmed: String = node_name.trim().chars().take(64).collect();
+    let clean_name = if trimmed.is_empty() {
+        "home-server".to_string()
+    } else {
+        trimmed
+    };
+    let port = local_port.clamp(1, 65535);
+
+    let base = sanitize_label_fragment(&clean_name);
+    let prefix = if base.len() < 2 {
+        "home".to_string()
+    } else if base.len() > 24 {
+        base[..24].trim_end_matches('-').to_string()
+    } else {
+        base
+    };
+
+    let mut chosen_slug = None;
+    for _ in 0..8 {
+        let suffix = random_slug_suffix(4);
+        let candidate = format!("{prefix}-{suffix}");
+        let hostname = format!("{candidate}.{}", cf.domain);
+        if validate_single_level_label(&candidate).is_ok()
+            && !is_hostname_taken(db, &hostname, None).await?
+        {
+            chosen_slug = Some(candidate);
+            break;
+        }
+    }
+    let slug = chosen_slug.ok_or_else(|| {
+        AppError::Internal("Could not allocate an available subdomain right now.".to_string())
+    })?;
+    let dashboard_hostname = format!("{slug}.{}", cf.domain);
+
+    let client = http_client()?;
+    let tunnel_name = format!("hb-{slug}");
+    let create_path = format!("/accounts/{}/cfd_tunnel", cf.account_id);
+    let created = cf_request(
+        &client,
+        &cf.api_token,
+        reqwest::Method::POST,
+        &create_path,
+        Some(&json!({
+            "name": tunnel_name,
+            "config_src": "cloudflare"
+        })),
+    )
+    .await?;
+
+    let tunnel_id = created
+        .get("result")
+        .and_then(|r| r.get("id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Internal("Cloudflare did not return a tunnel ID.".to_string()))?
+        .to_string();
+
+    if let Err(err) =
+        cf_push_node_ingress(&client, cf, &tunnel_id, &dashboard_hostname, port, &[]).await
+    {
+        let del_path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}", cf.account_id);
+        let _ = cf_request(
+            &client,
+            &cf.api_token,
+            reqwest::Method::DELETE,
+            &del_path,
+            None,
+        )
+        .await;
+        return Err(err);
+    }
+
+    if let Err(err) = cf_upsert_cname(&client, cf, &dashboard_hostname, &tunnel_id).await {
+        let del_path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}", cf.account_id);
+        let _ = cf_request(
+            &client,
+            &cf.api_token,
+            reqwest::Method::DELETE,
+            &del_path,
+            None,
+        )
+        .await;
+        return Err(err);
+    }
+
+    let tunnel_token = match cf_fetch_tunnel_token(&client, cf, &tunnel_id).await {
+        Ok(t) => t,
+        Err(err) => {
+            let _ = cf_delete_cname(&client, cf, &dashboard_hostname, &tunnel_id).await;
+            let del_path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}", cf.account_id);
+            let _ = cf_request(
+                &client,
+                &cf.api_token,
+                reqwest::Method::DELETE,
+                &del_path,
+                None,
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let node_token = random_token("hbn_");
+    let token_hash = sha256_hex(&node_token);
+
+    let row = sqlx::query_as!(
+        ConnectNodeRow,
+        r#"
+        INSERT INTO connect_nodes (
+            user_id, slug, name, tunnel_id, tunnel_name,
+            dashboard_hostname, token_hash, routes_json, local_port
+        )
+        VALUES (NULL, $1, $2, $3, $4, $5, $6, '[]', $7)
+        RETURNING
+            id, user_id, slug, name, tunnel_id, tunnel_name,
+            dashboard_hostname, routes_json, local_port, last_seen_at, created_at
+        "#,
+        slug,
+        clean_name,
+        tunnel_id,
+        tunnel_name,
+        dashboard_hostname,
+        token_hash,
+        port,
+    )
+    .fetch_one(db)
+    .await?;
+
+    info!(
+        node_id = row.id,
+        hostname = %row.dashboard_hostname,
+        "provisioned instant zero-account Homebody Connect node"
+    );
+
+    Ok(InstantConnectResponse {
+        node_id: row.id,
+        node_slug: row.slug,
+        domain: cf.domain.clone(),
+        dashboard_url: format!("https://{}", row.dashboard_hostname),
+        node_token,
+        tunnel_token,
+    })
+}
+
 pub async fn relay_poll_device_challenge(
     db: &PgPool,
     device_code: &str,
@@ -1362,7 +1535,7 @@ pub async fn relay_teardown_node(db: &PgPool, node: &ConnectNodeRow) -> Result<(
         .execute(db)
         .await?;
     info!(
-        user_id = node.user_id,
+        user_id = node.user_id.unwrap_or(0),
         node_id = node.id,
         "disconnected Homebody Connect node"
     );
@@ -1447,6 +1620,119 @@ fn parse_relay_error(status: reqwest::StatusCode, body: &str, fallback: &str) ->
         return AppError::BadRequest(msg.to_string());
     }
     AppError::BadRequest(format!("{fallback} (HTTP {})", status.as_u16()))
+}
+
+pub async fn instant_client_connect(
+    db: &PgPool,
+    relay_override: Option<&str>,
+    name_override: Option<&str>,
+    port_override: Option<u16>,
+) -> Result<(ConnectClientConfig, Option<String>)> {
+    let relay = relay_override
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(relay_url);
+    let node_name = name_override
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(detect_host_name);
+    let local_port = port_override
+        .map(i32::from)
+        .unwrap_or_else(|| node::configured_port().parse::<i32>().unwrap_or(8080));
+
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{relay}/api/connect/register"))
+        .json(&json!({
+            "node_name": node_name,
+            "local_port": local_port,
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::BadRequest(format!(
+                "Could not reach Homebody Connect relay at {relay}: {e}"
+            ))
+        })?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Failed to connect to Homebody Connect",
+        ));
+    }
+
+    let reg: InstantConnectResponse = serde_json::from_str(&text)
+        .map_err(|e| AppError::BadRequest(format!("Invalid relay response: {e}")))?;
+
+    let node_token_enc = encryption::encrypt(&reg.node_token)?;
+    let tunnel_token_enc = encryption::encrypt(&reg.tunnel_token)?;
+
+    sqlx::query!(
+        r#"
+        INSERT INTO homebody_connect_client (
+            id, relay_url, domain, node_id, node_slug, dashboard_url,
+            node_token_encrypted, tunnel_token_encrypted, updated_at
+        )
+        VALUES (1, $1, $2, $3, $4, $5, $6, $7, NOW())
+        ON CONFLICT (id) DO UPDATE SET
+            relay_url = EXCLUDED.relay_url,
+            domain = EXCLUDED.domain,
+            node_id = EXCLUDED.node_id,
+            node_slug = EXCLUDED.node_slug,
+            dashboard_url = EXCLUDED.dashboard_url,
+            node_token_encrypted = EXCLUDED.node_token_encrypted,
+            tunnel_token_encrypted = EXCLUDED.tunnel_token_encrypted,
+            updated_at = NOW()
+        "#,
+        relay,
+        reg.domain,
+        reg.node_id,
+        reg.node_slug,
+        reg.dashboard_url,
+        node_token_enc,
+        tunnel_token_enc,
+    )
+    .execute(db)
+    .await?;
+
+    let _ = cancel_pending(db).await;
+
+    let tunnel_warning = match node::execute_action(
+        NodeAction::StartCloudflareTunnel,
+        ActionInput {
+            sudo_password: None,
+            tunnel_token: Some(&reg.tunnel_token),
+            wg_host: None,
+        },
+    )
+    .await
+    {
+        ActionOutcome::Succeeded(_) | ActionOutcome::OpenLoginUrl { .. } => None,
+        ActionOutcome::NeedsPassword => Some(
+            "Tunnel registered, but Docker needs permission to start homebody-cloudflared. Click Restart Tunnel below once Docker is ready."
+                .to_string(),
+        ),
+        ActionOutcome::Failed(msg) => {
+            Some(format!("Tunnel registered, but failed to start locally: {msg}"))
+        }
+    };
+
+    Ok((
+        ConnectClientConfig {
+            relay_url: relay,
+            domain: reg.domain,
+            node_id: reg.node_id,
+            node_slug: reg.node_slug,
+            dashboard_url: reg.dashboard_url,
+            node_token: reg.node_token,
+            tunnel_token: reg.tunnel_token,
+        },
+        tunnel_warning,
+    ))
 }
 
 pub async fn start_client_connect(
@@ -1617,12 +1903,11 @@ pub async fn poll_client_connect(db: &PgPool) -> Result<ClientPollOutcome> {
             )
             .await
             {
-                ActionOutcome::Succeeded(_) => None,
+                ActionOutcome::Succeeded(_) | ActionOutcome::OpenLoginUrl { .. } => None,
                 ActionOutcome::Failed(msg) => Some(msg),
                 ActionOutcome::NeedsPassword => {
                     Some("Docker needs permission to start homebody-cloudflared — click Fix Docker on /node, then Restart Tunnel.".to_string())
                 }
-                ActionOutcome::OpenLoginUrl { .. } => None,
             };
 
             Ok(ClientPollOutcome::Connected {
