@@ -411,6 +411,7 @@
 
     /* Crisp Obsidian Pixel Canvas (hero showcase + /projects/{id} board) */
     .pixel-canvas {
+        @apply min-w-0 max-w-full overflow-hidden;
         background-color: #0d0d11;
         background-image: radial-gradient(#24242f 1px, transparent 1px);
         background-size: 20px 20px;
@@ -420,6 +421,7 @@
 
     /* Code / TOML / log well */
     .terminal-box {
+        @apply min-w-0 max-w-full;
         background-color: var(--hb-terminal);
         border: 1px solid var(--hb-border);
         border-radius: 3px;
@@ -557,7 +559,7 @@
 
     /* Cards — razor-clean 1px obsidian panels, crisp 4px corners */
     .card {
-        @apply min-w-0;
+        @apply min-w-0 max-w-full;
         background-color: var(--hb-surface);
         border: 1px solid var(--hb-border);
         border-radius: 4px;
@@ -588,7 +590,7 @@
 
     /* Service node on the project canvas */
     .service-node {
-        @apply relative flex flex-col justify-between p-4 transition-colors;
+        @apply relative flex min-w-0 max-w-full flex-col justify-between overflow-hidden p-4 transition-colors;
         background-color: var(--hb-surface);
         border: 1px solid var(--hb-border);
         border-radius: 4px;

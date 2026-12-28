@@ -59,7 +59,7 @@
       {% endif %}
     </div>
 
-    <div class="font-mono text-xs text-zinc-500">
+    <div class="min-w-0 max-w-full truncate font-mono text-xs text-zinc-500">
       net: <code class="text-zinc-300">homebody-{{ project.slug }}-{{ active_env.slug }}</code>
     </div>
   </div>
@@ -67,7 +67,7 @@
   {# Project Architecture Canvas #}
   <section
     id="project-canvas"
-    class="pixel-canvas min-h-[24rem] p-5 sm:p-7"
+    class="pixel-canvas min-h-[24rem] p-3.5 sm:p-7"
     hx-get="/projects/{{ project.id }}?env={{ active_env.id }}"
     hx-trigger="{% if any_deploying %}canvasUpdated from:body, every 3s{% else %}canvasUpdated from:body{% endif %}"
     hx-select="#project-canvas"
@@ -93,7 +93,7 @@
           data-canvas-links
           aria-hidden="true"
         ></svg>
-        <div class="relative z-10 grid gap-10 md:grid-cols-2 lg:grid-cols-3">
+        <div class="relative z-10 grid grid-cols-1 gap-8 md:grid-cols-2 lg:grid-cols-3">
           {% for card in services %}
             {% let svc = card.service %}
             <article
@@ -102,7 +102,7 @@
               data-service-slug="{{ svc.slug }}"
               data-service-link-labels="{{ card.link_labels }}"
             >
-              <div class="space-y-3">
+              <div class="min-w-0 space-y-3">
                 <div class="flex items-start justify-between gap-2">
                   <div class="flex min-w-0 items-center gap-2.5">
                     {% let logo = svc.logo_slug() %}
@@ -133,18 +133,18 @@
                   </div>
                 </div>
 
-              <div class="terminal-box px-3 py-2 text-[11px]">
+              <div class="terminal-box overflow-hidden px-3 py-2 text-[11px]">
                 <div class="truncate text-zinc-200">{{ svc.source_summary() }}</div>
-                <div class="mt-1 flex items-center justify-between text-[10px] text-zinc-500">
-                  <span>{{ svc.source_kind }} &middot; {{ svc.env_vars.len() }} env</span>
+                <div class="mt-1 flex min-w-0 items-center justify-between gap-2 text-[10px] text-zinc-500">
+                  <span class="shrink-0">{{ svc.source_kind }} &middot; {{ svc.env_vars.len() }} env</span>
                   {% if !svc.runtime_id.is_empty() %}
-                    <span class="truncate text-emerald-400">{{ svc.runtime_id }}</span>
+                    <span class="min-w-0 truncate text-emerald-400">{{ svc.runtime_id }}</span>
                   {% endif %}
                 </div>
                 {% if !card.linked_slugs.is_empty() %}
-                  <div class="mt-1.5 flex flex-wrap items-center gap-1 border-t border-zinc-800/80 pt-1.5 text-[10px] text-emerald-400">
-                    <span class="text-zinc-500">&rarr;</span>
-                    <span>{{ card.linked_slugs.join(", ") }}</span>
+                  <div class="mt-1.5 flex min-w-0 flex-wrap items-center gap-1 border-t border-zinc-800/80 pt-1.5 text-[10px] text-emerald-400">
+                    <span class="shrink-0 text-zinc-500">&rarr;</span>
+                    <span class="truncate">{{ card.linked_slugs.join(", ") }}</span>
                   </div>
                 {% endif %}
                 {% let card_url = svc.primary_url() %}
@@ -154,10 +154,10 @@
                       href="{{ card_url }}"
                       target="_blank"
                       rel="noopener noreferrer"
-                      class="inline-flex items-center gap-1 text-emerald-400 hover:underline"
+                      class="inline-flex max-w-full min-w-0 items-center gap-1 text-emerald-400 hover:underline"
                     >
                       <span class="truncate">{{ card_url }}</span>
-                      <span aria-hidden="true">&nearr;</span>
+                      <span class="shrink-0" aria-hidden="true">&nearr;</span>
                     </a>
                   </div>
                 {% endif %}
@@ -218,8 +218,8 @@
         <h2 class="card-title">Quick-add plugins</h2>
         <p class="card-subtitle">Drops a pre-wired service straight into {{ active_env.name }} with generated secrets &amp; exported env vars.</p>
       </div>
-      <div class="flex flex-wrap items-center gap-3">
-        <div class="relative w-56 sm:w-64">
+      <div class="flex w-full flex-wrap items-center gap-3 sm:w-auto">
+        <div class="relative w-full sm:w-64">
           <input
             type="search"
             placeholder="Search plugins..."
@@ -234,10 +234,10 @@
       </div>
     </div>
     <div class="card-body">
-      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {% for plugin in plugins %}
           <div
-            class="flex items-center justify-between gap-3 rounded-xs border border-zinc-800 bg-zinc-950/60 p-3"
+            class="flex min-w-0 items-center justify-between gap-3 rounded-xs border border-zinc-800 bg-zinc-950/60 p-3"
             data-plugin-search="{{ plugin.name }} {{ plugin.slug }} {{ plugin.category.as_str() }} {{ plugin.runtime_image() }} {{ plugin.description }}"
           >
             <div class="flex min-w-0 items-center gap-2.5">
