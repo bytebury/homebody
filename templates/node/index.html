@@ -83,6 +83,20 @@
       </section>
     {% endif %}
 
+    {# Homebody Backups: Automated Encrypted Snapshots #}
+    {% if let Some(bk) = backups_status %}
+      <section class="space-y-3">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Automated Backups</div>
+            <h2 class="mt-0.5 text-base font-semibold text-zinc-100">Encrypted database &amp; volume snapshots</h2>
+          </div>
+          <span class="font-mono text-[11px] text-zinc-500">local disk ($0) or Cloudflare R2 / S3</span>
+        </div>
+        {% include "node/_backups_card.html" %}
+      </section>
+    {% endif %}
+
     {# Live Security & Readiness Checklist #}
     <section class="grid gap-4 md:grid-cols-2">
       {% for check in p.checks %}

@@ -33,6 +33,7 @@ pub const CIPHERTEXT_PREFIX: &str = "enc:v1:";
 pub const MIN_KEY_LEN: usize = 32;
 
 const NONCE_LEN: usize = 12;
+const BINARY_MAGIC: &[u8; 5] = b"HBBK\x01";
 const CIPHER_KEY_CONTEXT: &[u8] = b"homebody:user-encryption:v1";
 const INDEX_KEY_CONTEXT: &[u8] = b"homebody:user-blind-index:v1";
 
@@ -84,6 +85,23 @@ impl KeyRing {
             Err(primary_err) => {
                 if let Some(prev) = &self.previous {
                     decrypt_with(prev, stored)
+                } else {
+                    Err(primary_err)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        encrypt_bytes_with(&self.primary, plaintext)
+    }
+
+    pub(crate) fn decrypt_bytes(&self, stored: &[u8]) -> Result<Vec<u8>> {
+        match decrypt_bytes_with(&self.primary, stored) {
+            Ok(plain) => Ok(plain),
+            Err(primary_err) => {
+                if let Some(prev) = &self.previous {
+                    decrypt_bytes_with(prev, stored)
                 } else {
                     Err(primary_err)
                 }
@@ -239,6 +257,56 @@ pub fn decrypt(stored: &str) -> Result<String> {
 
 pub fn decrypt_opt(stored: Option<&str>) -> Result<Option<String>> {
     key_ring().decrypt_opt(stored)
+}
+
+/// Encrypts arbitrary binary bytes (such as database backups) with AES-256-GCM
+/// using a random 96-bit nonce and binary magic prefix.
+pub fn encrypt_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {
+    key_ring().encrypt_bytes(plaintext)
+}
+
+/// Decrypts binary bytes produced by `encrypt_bytes`, trying `ENCRYPTION_KEY_PREVIOUS`
+/// if key rotation is in progress.
+pub fn decrypt_bytes(stored: &[u8]) -> Result<Vec<u8>> {
+    key_ring().decrypt_bytes(stored)
+}
+
+fn encrypt_bytes_with(keys: &DerivedKeys, plaintext: &[u8]) -> Result<Vec<u8>> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::rng().fill(&mut nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
+
+    let ciphertext = keys
+        .cipher
+        .encrypt(&nonce, plaintext)
+        .map_err(|e| AppError::Internal(format!("Failed to encrypt binary payload: {e}")))?;
+
+    let mut out = Vec::with_capacity(BINARY_MAGIC.len() + NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(BINARY_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+fn decrypt_bytes_with(keys: &DerivedKeys, stored: &[u8]) -> Result<Vec<u8>> {
+    let Some(rest) = stored.strip_prefix(BINARY_MAGIC) else {
+        return Err(AppError::Internal(
+            "Corrupt encrypted backup payload: invalid header".to_string(),
+        ));
+    };
+    if rest.len() <= NONCE_LEN {
+        return Err(AppError::Internal(
+            "Corrupt encrypted backup payload: truncated data".to_string(),
+        ));
+    }
+    let (nonce_slice, ciphertext) = rest.split_at(NONCE_LEN);
+    let nonce_bytes: [u8; NONCE_LEN] = nonce_slice
+        .try_into()
+        .expect("split_at(NONCE_LEN) produces NONCE_LEN bytes");
+    let nonce = Nonce::from(nonce_bytes);
+    keys.cipher.decrypt(&nonce, ciphertext).map_err(|_| {
+        AppError::Internal("Failed to decrypt backup payload (wrong ENCRYPTION_KEY?)".to_string())
+    })
 }
 
 fn encrypt_with(keys: &DerivedKeys, plaintext: &str) -> Result<String> {

@@ -1,0 +1,1677 @@
+//! **Homebody Backups** — built-in, zero-container encrypted backup & restore
+//! engine for databases (PostgreSQL, SQLite, Redis) and stateful volumes.
+//!
+//! Snapshots are compressed & AES-256-GCM encrypted using Homebody's
+//! `ENCRYPTION_KEY`, stored either locally on disk (default, $0, zero setup)
+//! or uploaded to any S3-compatible bucket (Cloudflare R2, AWS S3, Backblaze
+//! B2, MinIO) via pure-Rust AWS SigV4 signing.
+
+use crate::domain::environment::Environment;
+use crate::domain::project::Project;
+use crate::domain::service::Service;
+use crate::domain::value_objects::orchestrator::ServiceStatus;
+use crate::infra::db::DbPool;
+use crate::infra::encryption;
+use crate::prelude::*;
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const MAX_BACKUP_BYTES: usize = 512 * 1024 * 1024; // 512 MiB safety cap per snapshot
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupStorageBackend {
+    #[default]
+    Local,
+    S3,
+}
+
+impl BackupStorageBackend {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "s3" | "r2" | "b2" => Self::S3,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::S3 => "s3",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Local => "Local Encrypted Disk",
+            Self::S3 => "S3 / Cloudflare R2",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupSchedule {
+    Manual,
+    Every6Hours,
+    #[default]
+    Daily,
+    Weekly,
+}
+
+impl BackupSchedule {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "manual" => Self::Manual,
+            "every_6_hours" | "6h" => Self::Every6Hours,
+            "weekly" | "7d" => Self::Weekly,
+            _ => Self::Daily,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Every6Hours => "every_6_hours",
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Manual => "Manual only",
+            Self::Every6Hours => "Every 6 hours",
+            Self::Daily => "Daily (24h)",
+            Self::Weekly => "Weekly (7d)",
+        }
+    }
+
+    pub fn interval(&self) -> Option<chrono::Duration> {
+        match self {
+            Self::Manual => None,
+            Self::Every6Hours => Some(chrono::Duration::hours(6)),
+            Self::Daily => Some(chrono::Duration::hours(24)),
+            Self::Weekly => Some(chrono::Duration::days(7)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupEngine {
+    Postgres,
+    Sqlite,
+    Redis,
+    Volume,
+}
+
+impl BackupEngine {
+    pub fn detect(service: &Service) -> Self {
+        let img = service.image.to_ascii_lowercase();
+        let slug = service.slug.as_str();
+        if img.contains("postgres") || slug.contains("postgres") {
+            Self::Postgres
+        } else if img.contains("sqlite") || img.contains("litestream") || slug.contains("sqlite") {
+            Self::Sqlite
+        } else if img.contains("redis") || img.contains("valkey") || slug.contains("redis") {
+            Self::Redis
+        } else {
+            Self::Volume
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "postgres" => Self::Postgres,
+            "sqlite" => Self::Sqlite,
+            "redis" => Self::Redis,
+            _ => Self::Volume,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Sqlite => "sqlite",
+            Self::Redis => "redis",
+            Self::Volume => "volume",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::Sqlite => "SQLite",
+            Self::Redis => "Redis",
+            Self::Volume => "Volume Archive",
+        }
+    }
+
+    pub fn file_ext(&self) -> &'static str {
+        match self {
+            Self::Postgres => "dump",
+            Self::Sqlite => "db",
+            Self::Redis => "rdb",
+            Self::Volume => "tar.gz",
+        }
+    }
+
+    pub fn is_stateful_default(service: &Service) -> bool {
+        let img = service.image.to_ascii_lowercase();
+        let slug = service.slug.as_str();
+        matches!(
+            Self::detect(service),
+            Self::Postgres | Self::Sqlite | Self::Redis
+        ) || img.contains("minio")
+            || slug.contains("minio")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupsConfig {
+    #[serde(default)]
+    pub backend: BackupStorageBackend,
+    #[serde(default)]
+    pub schedule: BackupSchedule,
+    #[serde(default = "default_retention")]
+    pub retention_count: u32,
+    #[serde(default = "default_true")]
+    pub pre_delete_snapshot: bool,
+    #[serde(default)]
+    pub s3_endpoint: String,
+    #[serde(default)]
+    pub s3_bucket: String,
+    #[serde(default = "default_s3_region")]
+    pub s3_region: String,
+    #[serde(default = "default_s3_prefix")]
+    pub s3_prefix: String,
+    #[serde(default)]
+    pub s3_access_key_id: String,
+    #[serde(default)]
+    pub s3_secret_access_key: String,
+}
+
+fn default_retention() -> u32 {
+    7
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_s3_region() -> String {
+    "auto".to_string()
+}
+
+fn default_s3_prefix() -> String {
+    "homebody-backups".to_string()
+}
+
+impl Default for BackupsConfig {
+    fn default() -> Self {
+        Self {
+            backend: BackupStorageBackend::Local,
+            schedule: BackupSchedule::Daily,
+            retention_count: default_retention(),
+            pre_delete_snapshot: true,
+            s3_endpoint: String::new(),
+            s3_bucket: String::new(),
+            s3_region: default_s3_region(),
+            s3_prefix: default_s3_prefix(),
+            s3_access_key_id: String::new(),
+            s3_secret_access_key: String::new(),
+        }
+    }
+}
+
+impl BackupsConfig {
+    pub fn s3_configured(&self) -> bool {
+        !self.s3_endpoint.trim().is_empty()
+            && !self.s3_bucket.trim().is_empty()
+            && !self.s3_access_key_id.trim().is_empty()
+            && !self.s3_secret_access_key.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateBackupsConfig {
+    pub backend: BackupStorageBackend,
+    pub schedule: BackupSchedule,
+    pub retention_count: u32,
+    pub pre_delete_snapshot: bool,
+    pub s3_endpoint: String,
+    pub s3_bucket: String,
+    pub s3_region: String,
+    pub s3_prefix: String,
+    pub s3_access_key_id: String,
+    pub s3_secret_access_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupsStatusView {
+    pub config: BackupsConfig,
+    pub local_dir_display: String,
+    pub total_snapshots: i64,
+    pub total_size_label: String,
+    pub ready: bool,
+    pub status_badge: &'static str,
+    pub status_badge_class: &'static str,
+    pub notice: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceBackup {
+    pub id: PrimaryKey,
+    pub project_id: PrimaryKey,
+    pub environment_id: PrimaryKey,
+    pub service_id: PrimaryKey,
+    pub service_name: String,
+    pub engine: String,
+    pub trigger_kind: String,
+    pub status: String,
+    pub storage_backend: String,
+    pub storage_key: String,
+    pub size_bytes: i64,
+    pub encrypted: bool,
+    pub summary: String,
+    pub logs: String,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl ServiceBackup {
+    pub fn engine_label(&self) -> &'static str {
+        BackupEngine::parse(&self.engine).label()
+    }
+
+    pub fn size_label(&self) -> String {
+        format_bytes(self.size_bytes.max(0) as u64)
+    }
+
+    pub fn storage_label(&self) -> &'static str {
+        BackupStorageBackend::parse(&self.storage_backend).label()
+    }
+
+    pub fn badge_class(&self) -> &'static str {
+        match self.status.as_str() {
+            "succeeded" => "badge-success",
+            "failed" => "badge-danger",
+            _ => "badge-warning",
+        }
+    }
+
+    pub fn trigger_label(&self) -> &'static str {
+        match self.trigger_kind.as_str() {
+            "scheduled" => "scheduled",
+            "pre_delete" => "pre-delete",
+            _ => "manual",
+        }
+    }
+
+    pub fn download_filename(&self) -> String {
+        let ext = BackupEngine::parse(&self.engine).file_ext();
+        let safe_name: String = self
+            .service_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let clean = safe_name.trim_matches('-');
+        let stem = if clean.is_empty() { "service" } else { clean };
+        format!(
+            "{stem}-{}-b{}.{ext}",
+            self.created_at.format("%Y%m%d-%H%M%S"),
+            self.id
+        )
+    }
+
+    pub async fn find_by_id(db: &DbPool, id: PrimaryKey) -> Result<Self> {
+        let row = sqlx::query_as!(
+            ServiceBackup,
+            r#"
+            SELECT id, project_id, environment_id, service_id, service_name,
+                   engine, trigger_kind, status, storage_backend, storage_key,
+                   size_bytes, encrypted, summary, logs, created_at, completed_at
+              FROM service_backups
+             WHERE id = $1
+            "#,
+            id
+        )
+        .fetch_one(db)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_for_environment(
+        db: &DbPool,
+        environment_id: PrimaryKey,
+        limit: i64,
+    ) -> Result<Vec<Self>> {
+        let rows = sqlx::query_as!(
+            ServiceBackup,
+            r#"
+            SELECT id, project_id, environment_id, service_id, service_name,
+                   engine, trigger_kind, status, storage_backend, storage_key,
+                   size_bytes, encrypted, summary, logs, created_at, completed_at
+              FROM service_backups
+             WHERE environment_id = $1
+             ORDER BY created_at DESC, id DESC
+             LIMIT $2
+            "#,
+            environment_id,
+            limit
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_for_service(
+        db: &DbPool,
+        service_id: PrimaryKey,
+        limit: i64,
+    ) -> Result<Vec<Self>> {
+        let rows = sqlx::query_as!(
+            ServiceBackup,
+            r#"
+            SELECT id, project_id, environment_id, service_id, service_name,
+                   engine, trigger_kind, status, storage_backend, storage_key,
+                   size_bytes, encrypted, summary, logs, created_at, completed_at
+              FROM service_backups
+             WHERE service_id = $1
+             ORDER BY created_at DESC, id DESC
+             LIMIT $2
+            "#,
+            service_id,
+            limit
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn latest_succeeded_for_service(
+        db: &DbPool,
+        service_id: PrimaryKey,
+    ) -> Result<Option<Self>> {
+        let row = sqlx::query_as!(
+            ServiceBackup,
+            r#"
+            SELECT id, project_id, environment_id, service_id, service_name,
+                   engine, trigger_kind, status, storage_backend, storage_key,
+                   size_bytes, encrypted, summary, logs, created_at, completed_at
+              FROM service_backups
+             WHERE service_id = $1
+               AND status = 'succeeded'
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1
+            "#,
+            service_id
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn total_stats(db: &DbPool) -> Result<(i64, i64)> {
+        let row = sqlx::query!(
+            r#"
+            SELECT COUNT(*) as "count!",
+                   COALESCE(SUM(size_bytes), 0)::BIGINT as "total_bytes!"
+              FROM service_backups
+             WHERE status = 'succeeded'
+            "#
+        )
+        .fetch_one(db)
+        .await?;
+        Ok((row.count, row.total_bytes))
+    }
+}
+
+pub async fn load_config(db: &DbPool) -> Result<BackupsConfig> {
+    let raw =
+        sqlx::query_scalar!("SELECT config_encrypted FROM homebody_backups_config WHERE id = 1")
+            .fetch_optional(db)
+            .await?;
+
+    let Some(stored) = raw else {
+        return Ok(BackupsConfig::default());
+    };
+    if stored.is_empty() {
+        return Ok(BackupsConfig::default());
+    }
+    let decrypted = encryption::decrypt(&stored).unwrap_or(stored);
+    Ok(serde_json::from_str::<BackupsConfig>(&decrypted).unwrap_or_default())
+}
+
+pub async fn save_config(db: &DbPool, req: UpdateBackupsConfig) -> Result<BackupsConfig> {
+    let existing = load_config(db).await.unwrap_or_default();
+
+    let s3_endpoint = req.s3_endpoint.trim().trim_end_matches('/').to_string();
+    let s3_bucket = req.s3_bucket.trim().trim_matches('/').to_string();
+    let s3_region = if req.s3_region.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        req.s3_region.trim().to_string()
+    };
+    let s3_prefix = req.s3_prefix.trim().trim_matches('/').to_string();
+    let s3_access_key_id = req.s3_access_key_id.trim().to_string();
+    let s3_secret_access_key = match req.s3_secret_access_key {
+        Some(secret) if !secret.trim().is_empty() => secret.trim().to_string(),
+        _ => existing.s3_secret_access_key,
+    };
+
+    if req.backend == BackupStorageBackend::S3 {
+        if s3_endpoint.is_empty() || !s3_endpoint.starts_with("http") {
+            return Err(AppError::BadRequest(
+                "Enter a valid S3 / Cloudflare R2 endpoint URL (https://...).".into(),
+            ));
+        }
+        if s3_bucket.is_empty() {
+            return Err(AppError::BadRequest("Enter a bucket name.".into()));
+        }
+        if s3_access_key_id.is_empty() || s3_secret_access_key.is_empty() {
+            return Err(AppError::BadRequest(
+                "Enter both the S3 Access Key ID and Secret Access Key.".into(),
+            ));
+        }
+    }
+
+    let cfg = BackupsConfig {
+        backend: req.backend,
+        schedule: req.schedule,
+        retention_count: req.retention_count.clamp(1, 100),
+        pre_delete_snapshot: req.pre_delete_snapshot,
+        s3_endpoint,
+        s3_bucket,
+        s3_region,
+        s3_prefix,
+        s3_access_key_id,
+        s3_secret_access_key,
+    };
+
+    let json = serde_json::to_string(&cfg)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize backups config: {e}")))?;
+    let encrypted = encryption::encrypt(&json)?;
+
+    sqlx::query!(
+        r#"
+        INSERT INTO homebody_backups_config (id, config_encrypted, updated_at)
+        VALUES (1, $1, NOW())
+        ON CONFLICT (id) DO UPDATE SET
+            config_encrypted = EXCLUDED.config_encrypted,
+            updated_at = NOW()
+        "#,
+        encrypted
+    )
+    .execute(db)
+    .await?;
+
+    Ok(cfg)
+}
+
+pub async fn inspect_status(
+    db: &DbPool,
+    notice: Option<String>,
+    error: Option<String>,
+) -> BackupsStatusView {
+    let config = load_config(db).await.unwrap_or_default();
+    let (total_snapshots, total_bytes) = ServiceBackup::total_stats(db).await.unwrap_or((0, 0));
+    let local_dir = local_backups_dir();
+    let ready = match config.backend {
+        BackupStorageBackend::Local => true,
+        BackupStorageBackend::S3 => config.s3_configured(),
+    };
+    let (status_badge, status_badge_class) = if !ready {
+        ("needs credentials", "badge-warning")
+    } else if config.backend == BackupStorageBackend::S3 {
+        ("s3 / r2 ready", "badge-success")
+    } else {
+        ("local ready", "badge-success")
+    };
+
+    BackupsStatusView {
+        config,
+        local_dir_display: local_dir.display().to_string(),
+        total_snapshots,
+        total_size_label: format_bytes(total_bytes.max(0) as u64),
+        ready,
+        status_badge,
+        status_badge_class,
+        notice,
+        error,
+    }
+}
+
+pub fn local_backups_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("HOMEBODY_BACKUPS_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit.trim());
+    }
+    let system_dir = PathBuf::from("/var/lib/homebody/backups");
+    if std::fs::create_dir_all(&system_dir).is_ok() {
+        return system_dir;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let user_dir = PathBuf::from(home).join(".homebody").join("backups");
+        if std::fs::create_dir_all(&user_dir).is_ok() {
+            return user_dir;
+        }
+    }
+    PathBuf::from(".homebody-backups")
+}
+
+/// Runs a database-aware encrypted snapshot for `service`, stores it in the
+/// configured backend (Local Disk or S3/R2), records metadata in Postgres, and
+/// enforces the configured retention count.
+pub async fn run_service_backup(
+    db: &DbPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    trigger_kind: &str,
+) -> Result<ServiceBackup> {
+    if service.is_native_builtin_plugin() {
+        return Err(AppError::BadRequest(
+            "Built-in host plugins cannot be backed up.".into(),
+        ));
+    }
+
+    let cfg = load_config(db).await.unwrap_or_default();
+    let engine = BackupEngine::detect(service);
+
+    let backup_id = sqlx::query_scalar!(
+        r#"
+        INSERT INTO service_backups (
+            project_id, environment_id, service_id, service_name,
+            engine, trigger_kind, status, storage_backend, summary
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 'running', $7, 'Taking encrypted snapshot...')
+        RETURNING id
+        "#,
+        project.id,
+        env.id,
+        service.id,
+        service.name,
+        engine.as_str(),
+        trigger_kind,
+        cfg.backend.as_str(),
+    )
+    .fetch_one(db)
+    .await?;
+
+    match execute_backup_inner(&cfg, project, env, service, engine, backup_id).await {
+        Ok((storage_key, size_bytes, logs)) => {
+            let summary = format!(
+                "{} snapshot ({}) stored on {} (AES-256-GCM encrypted)",
+                engine.label(),
+                format_bytes(size_bytes as u64),
+                cfg.backend.label()
+            );
+            sqlx::query!(
+                r#"
+                UPDATE service_backups
+                   SET status = 'succeeded',
+                       storage_key = $1,
+                       size_bytes = $2,
+                       summary = $3,
+                       logs = $4,
+                       completed_at = NOW()
+                 WHERE id = $5
+                "#,
+                storage_key,
+                size_bytes,
+                summary,
+                logs,
+                backup_id
+            )
+            .execute(db)
+            .await?;
+
+            // Enforce retention count automatically so storage never grows unbounded.
+            if let Err(err) = prune_old_backups_for_service(db, &cfg, service.id).await {
+                warn!(service_id = service.id, %err, "backup retention prune skipped");
+            }
+
+            ServiceBackup::find_by_id(db, backup_id).await
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            let _ = sqlx::query!(
+                r#"
+                UPDATE service_backups
+                   SET status = 'failed',
+                       summary = $1,
+                       logs = $2,
+                       completed_at = NOW()
+                 WHERE id = $3
+                "#,
+                format!("Backup failed: {err_msg}"),
+                err_msg,
+                backup_id
+            )
+            .execute(db)
+            .await;
+            Err(err)
+        }
+    }
+}
+
+async fn execute_backup_inner(
+    cfg: &BackupsConfig,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    engine: BackupEngine,
+    backup_id: PrimaryKey,
+) -> Result<(String, i64, String)> {
+    let container = resolve_running_container(project, env, service).await?;
+    let mut log_lines = vec![format!(
+        "[homebody:backups] engine={} container={} backend={}",
+        engine.as_str(),
+        container,
+        cfg.backend.as_str()
+    )];
+
+    let raw_bytes = match engine {
+        BackupEngine::Postgres => dump_postgres(&container, service, &mut log_lines).await?,
+        BackupEngine::Sqlite => dump_sqlite(&container, service, &mut log_lines).await?,
+        BackupEngine::Redis => dump_redis(&container, service, &mut log_lines).await?,
+        BackupEngine::Volume => dump_volume(&container, &mut log_lines).await?,
+    };
+
+    if raw_bytes.is_empty() {
+        return Err(AppError::Internal(
+            "Snapshot produced 0 bytes — verify the database container is initialized and running."
+                .into(),
+        ));
+    }
+    if raw_bytes.len() > MAX_BACKUP_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "Snapshot size ({}) exceeds the 512 MiB inline backup limit.",
+            format_bytes(raw_bytes.len() as u64)
+        )));
+    }
+
+    log_lines.push(format!(
+        "[homebody:backups] captured {} raw bytes; encrypting with AES-256-GCM...",
+        raw_bytes.len()
+    ));
+
+    let encrypted = encryption::encrypt_bytes(&raw_bytes)?;
+    let size_bytes = encrypted.len() as i64;
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let storage_key = format!(
+        "p{}-e{}-s{}/{}-{}-b{}.{}.hbbk",
+        project.id,
+        env.id,
+        service.id,
+        service.slug.as_str(),
+        stamp,
+        backup_id,
+        engine.file_ext()
+    );
+
+    write_encrypted_backup(cfg, &storage_key, &encrypted).await?;
+    log_lines.push(format!(
+        "[homebody:backups] stored {} ({}) at {}",
+        cfg.backend.label(),
+        format_bytes(encrypted.len() as u64),
+        storage_key
+    ));
+
+    Ok((storage_key, size_bytes, log_lines.join("\n")))
+}
+
+/// Restores a previously captured snapshot directly into the running service
+/// container using its database-native restore engine.
+pub async fn restore_service_backup(
+    db: &DbPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    backup: &ServiceBackup,
+) -> Result<String> {
+    if backup.status != "succeeded" || backup.storage_key.is_empty() {
+        return Err(AppError::BadRequest(
+            "Only completed snapshots can be restored.".into(),
+        ));
+    }
+
+    let cfg = load_config(db).await.unwrap_or_default();
+    let backend = BackupStorageBackend::parse(&backup.storage_backend);
+    let raw_bytes = read_decrypted_backup(&cfg, backend, &backup.storage_key).await?;
+    let container = resolve_running_container(project, env, service).await?;
+    let engine = BackupEngine::parse(&backup.engine);
+
+    match engine {
+        BackupEngine::Postgres => restore_postgres(&container, service, &raw_bytes).await?,
+        BackupEngine::Sqlite => restore_sqlite(&container, service, &raw_bytes).await?,
+        BackupEngine::Redis => restore_redis(&container, &raw_bytes).await?,
+        BackupEngine::Volume => restore_volume(&container, &raw_bytes).await?,
+    }
+
+    info!(
+        backup_id = backup.id,
+        service_id = service.id,
+        engine = engine.as_str(),
+        bytes = raw_bytes.len(),
+        "restored service backup"
+    );
+    Ok(format!(
+        "Restored {} snapshot #{} ({}) into {}",
+        engine.label(),
+        backup.id,
+        format_bytes(raw_bytes.len() as u64),
+        service.name
+    ))
+}
+
+/// Decrypts a snapshot and returns `(download_filename, raw_bytes)`.
+pub async fn download_backup_bytes(
+    db: &DbPool,
+    backup: &ServiceBackup,
+) -> Result<(String, Vec<u8>)> {
+    if backup.status != "succeeded" || backup.storage_key.is_empty() {
+        return Err(AppError::BadRequest(
+            "This backup does not have a downloadable snapshot.".into(),
+        ));
+    }
+    let cfg = load_config(db).await.unwrap_or_default();
+    let backend = BackupStorageBackend::parse(&backup.storage_backend);
+    let raw = read_decrypted_backup(&cfg, backend, &backup.storage_key).await?;
+    Ok((backup.download_filename(), raw))
+}
+
+/// Removes a backup's encrypted blob from storage and deletes its DB record.
+pub async fn delete_backup(db: &DbPool, backup: &ServiceBackup) -> Result<()> {
+    let cfg = load_config(db).await.unwrap_or_default();
+    if !backup.storage_key.is_empty() {
+        let backend = BackupStorageBackend::parse(&backup.storage_backend);
+        if let Err(err) = delete_stored_backup(&cfg, backend, &backup.storage_key).await {
+            warn!(backup_id = backup.id, %err, "failed to delete backup blob from storage");
+        }
+    }
+    sqlx::query!("DELETE FROM service_backups WHERE id = $1", backup.id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn prune_old_backups_for_service(
+    db: &DbPool,
+    cfg: &BackupsConfig,
+    service_id: PrimaryKey,
+) -> Result<usize> {
+    let keep = i64::from(cfg.retention_count.clamp(1, 100));
+    let all = sqlx::query_as!(
+        ServiceBackup,
+        r#"
+        SELECT id, project_id, environment_id, service_id, service_name,
+               engine, trigger_kind, status, storage_backend, storage_key,
+               size_bytes, encrypted, summary, logs, created_at, completed_at
+          FROM service_backups
+         WHERE service_id = $1
+           AND status = 'succeeded'
+         ORDER BY created_at DESC, id DESC
+         OFFSET $2
+        "#,
+        service_id,
+        keep
+    )
+    .fetch_all(db)
+    .await?;
+
+    let mut removed = 0usize;
+    for old in all {
+        if delete_backup(db, &old).await.is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Runs all scheduled backups that are due across every project's active
+/// `homebody-backups` plugin. Called periodically by `infra::scheduler`.
+pub async fn run_due_scheduled_backups(db: &DbPool) -> Result<usize> {
+    let cfg = load_config(db).await.unwrap_or_default();
+    let Some(interval) = cfg.schedule.interval() else {
+        return Ok(0);
+    };
+    if cfg.backend == BackupStorageBackend::S3 && !cfg.s3_configured() {
+        return Ok(0);
+    }
+
+    let plugin_services = Service::list_plugin_services(db).await?;
+    let mut ran = 0usize;
+    let now = Utc::now();
+
+    for backups_svc in plugin_services {
+        if !backups_svc.is_backups_plugin() || backups_svc.status != ServiceStatus::Running {
+            continue;
+        }
+        let attached_ids = backups_svc.backups_attached_ids();
+        if attached_ids.is_empty() {
+            continue;
+        }
+        let Ok(project) = Project::find_by_id(db, backups_svc.project_id).await else {
+            continue;
+        };
+        let Ok(env) = Environment::find_by_id(db, backups_svc.environment_id).await else {
+            continue;
+        };
+
+        for target_id in attached_ids {
+            let Ok(target) = Service::find_by_id(db, target_id).await else {
+                continue;
+            };
+            if target.is_scheduled_for_deletion() || target.status != ServiceStatus::Running {
+                continue;
+            }
+            let latest = ServiceBackup::latest_succeeded_for_service(db, target.id)
+                .await
+                .ok()
+                .flatten();
+            let is_due = match latest {
+                None => true,
+                Some(prev) => now.signed_duration_since(prev.created_at) >= interval,
+            };
+            if !is_due {
+                continue;
+            }
+            match run_service_backup(db, &project, &env, &target, "scheduled").await {
+                Ok(_) => ran += 1,
+                Err(err) => {
+                    warn!(
+                        service_id = target.id,
+                        project_id = project.id,
+                        %err,
+                        "scheduled backup failed"
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(ran)
+}
+
+/// Takes a best-effort final safety snapshot before a service is permanently
+/// purged after its 7-day Scheduled Deletion grace period (only if the service
+/// is attached to an active `Homebody Backups` plugin and `pre_delete_snapshot`
+/// is enabled).
+pub async fn maybe_run_pre_delete_snapshot(
+    db: &DbPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+) {
+    if service.is_native_builtin_plugin() || service.status != ServiceStatus::Running {
+        return;
+    }
+    let Ok(cfg) = load_config(db).await else {
+        return;
+    };
+    if !cfg.pre_delete_snapshot {
+        return;
+    }
+    let attached = Service::is_service_backups_attached(db, env.id, service.id)
+        .await
+        .unwrap_or(false);
+    if !attached {
+        return;
+    }
+    match run_service_backup(db, project, env, service, "pre_delete").await {
+        Ok(b) => info!(
+            service_id = service.id,
+            backup_id = b.id,
+            "captured final pre-deletion backup snapshot"
+        ),
+        Err(err) => warn!(
+            service_id = service.id,
+            %err,
+            "pre-deletion backup snapshot failed; proceeding with teardown"
+        ),
+    }
+}
+
+/// Tests connectivity to the configured S3 / R2 bucket with a signed `HEAD`
+/// request so admins get instant confirmation on `/node`.
+pub async fn test_s3_connection(cfg: &BackupsConfig) -> Result<String> {
+    if !cfg.s3_configured() {
+        return Err(AppError::BadRequest(
+            "Fill in Endpoint, Bucket, Access Key ID, and Secret Access Key first.".into(),
+        ));
+    }
+    let url = format!(
+        "{}/{}",
+        cfg.s3_endpoint.trim_end_matches('/'),
+        cfg.s3_bucket.trim_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+    let resp = send_signed_s3_request(&client, cfg, "HEAD", &url, &[]).await?;
+    if resp.status().is_success() {
+        Ok(format!(
+            "Connected to bucket '{}' ({}) successfully.",
+            cfg.s3_bucket, cfg.s3_endpoint
+        ))
+    } else {
+        Err(AppError::BadRequest(format!(
+            "S3 bucket check returned HTTP {} — verify endpoint, bucket name, region, and access keys.",
+            resp.status()
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Container resolution & database-specific dump / restore engines
+// ---------------------------------------------------------------------------
+
+async fn resolve_running_container(
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+) -> Result<String> {
+    let mut candidates = Vec::new();
+    if !service.runtime_id.trim().is_empty() && !service.runtime_id.starts_with("builtin:") {
+        candidates.push(service.runtime_id.trim().to_string());
+    }
+    let base = format!(
+        "hb-{}-{}-{}",
+        project.slug.as_str(),
+        env.slug.as_str(),
+        service.slug.as_str()
+    );
+    candidates.push(format!("{base}-blue"));
+    candidates.push(format!("{base}-green"));
+    candidates.push(base);
+
+    for cand in candidates {
+        let out = Command::new("docker")
+            .args(["inspect", "-f", "{{.State.Running}}", &cand])
+            .output()
+            .await;
+        if let Ok(out) = out
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        {
+            return Ok(cand);
+        }
+    }
+
+    Err(AppError::BadRequest(format!(
+        "{} is not currently running — deploy/start it before taking or restoring a backup.",
+        service.name
+    )))
+}
+
+async fn dump_postgres(
+    container: &str,
+    service: &Service,
+    logs: &mut Vec<String>,
+) -> Result<Vec<u8>> {
+    let pg_user = service
+        .env_vars
+        .get("POSTGRES_USER")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("postgres");
+    let pg_db = service
+        .env_vars
+        .get("POSTGRES_DB")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(pg_user);
+    logs.push(format!(
+        "[homebody:backups] running pg_dump --format=custom (user={pg_user}, db={pg_db})"
+    ));
+
+    let out = Command::new("docker")
+        .args([
+            "exec",
+            container,
+            "pg_dump",
+            "-U",
+            pg_user,
+            "-d",
+            pg_db,
+            "--format=custom",
+            "--no-owner",
+            "--no-acl",
+        ])
+        .output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to invoke docker exec pg_dump: {e}")))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Internal(format!(
+            "pg_dump failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8]) -> Result<()> {
+    let pg_user = service
+        .env_vars
+        .get("POSTGRES_USER")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("postgres");
+    let pg_db = service
+        .env_vars
+        .get("POSTGRES_DB")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(pg_user);
+
+    let mut child = Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            container,
+            "pg_restore",
+            "-U",
+            pg_user,
+            "-d",
+            pg_db,
+            "--clean",
+            "--if-exists",
+            "--no-owner",
+            "--no-acl",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed to invoke pg_restore: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(dump_bytes)
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed writing dump to pg_restore: {e}")))?;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| AppError::Internal(format!("pg_restore failed: {e}")))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // pg_restore can exit 1 with benign warnings when --clean drops objects that don't exist yet.
+        if stderr.contains("FATAL:") || stderr.contains("could not connect") {
+            return Err(AppError::Internal(format!(
+                "pg_restore failed: {}",
+                stderr.trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn dump_sqlite(
+    container: &str,
+    service: &Service,
+    logs: &mut Vec<String>,
+) -> Result<Vec<u8>> {
+    let db_path = service
+        .env_vars
+        .get("SQLITE_DB_PATH")
+        .or_else(|| service.env_vars.get("SQLITE_PATH"))
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
+        .unwrap_or("/data/app.db");
+    logs.push(format!("[homebody:backups] snapshotting SQLite {db_path}"));
+
+    let script = r#"
+set -e
+DB="$1"
+if [ ! -f "$DB" ]; then
+  echo "SQLite database file not found: $DB" >&2
+  exit 1
+fi
+if command -v sqlite3 >/dev/null 2>&1; then
+  TMP="/tmp/.hb-sqlite-backup-$$.db"
+  trap 'rm -f "$TMP"' EXIT
+  sqlite3 "$DB" ".timeout 10000" ".backup '$TMP'"
+  cat "$TMP"
+else
+  cat "$DB"
+fi
+"#;
+
+    let out = Command::new("docker")
+        .args(["exec", container, "sh", "-c", script, "--", db_path])
+        .output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to invoke SQLite backup: {e}")))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Internal(format!(
+            "SQLite backup failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+async fn restore_sqlite(container: &str, service: &Service, db_bytes: &[u8]) -> Result<()> {
+    let db_path = service
+        .env_vars
+        .get("SQLITE_DB_PATH")
+        .or_else(|| service.env_vars.get("SQLITE_PATH"))
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
+        .unwrap_or("/data/app.db");
+
+    let script = r#"
+set -e
+DB="$1"
+TMP="${DB}.hb-restore"
+cat > "$TMP"
+rm -f "${DB}-wal" "${DB}-shm"
+mv "$TMP" "$DB"
+"#;
+
+    let mut child = Command::new("docker")
+        .args(["exec", "-i", container, "sh", "-c", script, "--", db_path])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed to invoke SQLite restore: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(db_bytes)
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed writing SQLite snapshot: {e}")))?;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| AppError::Internal(format!("SQLite restore failed: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Internal(format!(
+            "SQLite restore failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+async fn dump_redis(container: &str, service: &Service, logs: &mut Vec<String>) -> Result<Vec<u8>> {
+    let password = service
+        .env_vars
+        .get("REDIS_PASSWORD")
+        .map(String::as_str)
+        .unwrap_or("");
+    logs.push("[homebody:backups] triggering Redis SAVE and capturing /data/dump.rdb".into());
+
+    let mut save_cmd = Command::new("docker");
+    save_cmd.args(["exec", container, "redis-cli"]);
+    if !password.is_empty() {
+        save_cmd.args(["-a", password, "--no-auth-warning"]);
+    }
+    save_cmd.arg("SAVE");
+    let save_out = save_cmd
+        .output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to run redis-cli SAVE: {e}")))?;
+    if !save_out.status.success() {
+        let stderr = String::from_utf8_lossy(&save_out.stderr);
+        return Err(AppError::Internal(format!(
+            "redis-cli SAVE failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let out = Command::new("docker")
+        .args(["exec", container, "cat", "/data/dump.rdb"])
+        .output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed reading Redis dump.rdb: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Internal(format!(
+            "Failed reading /data/dump.rdb: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+async fn restore_redis(container: &str, rdb_bytes: &[u8]) -> Result<()> {
+    let mut child = Command::new("docker")
+        .args(["exec", "-i", container, "sh", "-c", "cat > /data/dump.rdb"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed writing Redis dump.rdb: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(rdb_bytes)
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed streaming dump.rdb: {e}")))?;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Redis restore failed: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Internal(format!(
+            "Redis restore failed: {}",
+            stderr.trim()
+        )));
+    }
+    // Restart Redis so it reloads dump.rdb cleanly into memory.
+    let _ = Command::new("docker")
+        .args(["restart", container])
+        .output()
+        .await;
+    Ok(())
+}
+
+async fn dump_volume(container: &str, logs: &mut Vec<String>) -> Result<Vec<u8>> {
+    let inspect = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            r#"{{range .Mounts}}{{if eq .Type "volume"}}{{.Destination}}{{"\n"}}{{end}}{{end}}"#,
+            container,
+        ])
+        .output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to inspect container mounts: {e}")))?;
+
+    let mut targets: Vec<String> = String::from_utf8_lossy(&inspect.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with('/') && s.len() > 1)
+        .map(|s| s.trim_start_matches('/').to_string())
+        .collect();
+    if targets.is_empty() {
+        targets.push("data".to_string());
+    }
+    logs.push(format!(
+        "[homebody:backups] archiving container paths: {}",
+        targets.join(", ")
+    ));
+
+    let mut cmd = Command::new("docker");
+    cmd.args(["exec", container, "tar", "-czf", "-", "-C", "/"]);
+    for t in &targets {
+        cmd.arg(t);
+    }
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to archive volume: {e}")))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Internal(format!(
+            "Volume archive failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+async fn restore_volume(container: &str, tar_gz_bytes: &[u8]) -> Result<()> {
+    let mut child = Command::new("docker")
+        .args(["exec", "-i", container, "tar", "-xzf", "-", "-C", "/"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed to restore volume archive: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(tar_gz_bytes)
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed streaming volume archive: {e}")))?;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Volume restore failed: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Internal(format!(
+            "Volume restore failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Storage backends: Local Encrypted Disk + Pure-Rust S3 / R2 SigV4
+// ---------------------------------------------------------------------------
+
+async fn write_encrypted_backup(cfg: &BackupsConfig, key: &str, data: &[u8]) -> Result<()> {
+    match cfg.backend {
+        BackupStorageBackend::Local => {
+            let path = safe_local_path(key)?;
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                    AppError::Internal(format!("Failed creating backup folder: {e}"))
+                })?;
+            }
+            tokio::fs::write(&path, data)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed writing backup file: {e}")))?;
+            Ok(())
+        }
+        BackupStorageBackend::S3 => {
+            let url = s3_object_url(cfg, key);
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+            let resp = send_signed_s3_request(&client, cfg, "PUT", &url, data).await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(AppError::Internal(format!(
+                    "S3 upload failed (HTTP {status}): {}",
+                    body.chars().take(200).collect::<String>()
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn read_decrypted_backup(
+    cfg: &BackupsConfig,
+    backend: BackupStorageBackend,
+    key: &str,
+) -> Result<Vec<u8>> {
+    let encrypted = match backend {
+        BackupStorageBackend::Local => {
+            let path = safe_local_path(key)?;
+            tokio::fs::read(&path)
+                .await
+                .map_err(|e| AppError::NotFound(format!("Backup file not found on disk: {e}")))?
+        }
+        BackupStorageBackend::S3 => {
+            if !cfg.s3_configured() {
+                return Err(AppError::BadRequest(
+                    "S3 / Cloudflare R2 credentials must be configured on /node to read S3 backups."
+                        .into(),
+                ));
+            }
+            let url = s3_object_url(cfg, key);
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+            let resp = send_signed_s3_request(&client, cfg, "GET", &url, &[]).await?;
+            if !resp.status().is_success() {
+                return Err(AppError::NotFound(format!(
+                    "Could not fetch backup from S3 (HTTP {})",
+                    resp.status()
+                )));
+            }
+            resp.bytes()
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed reading S3 body: {e}")))?
+                .to_vec()
+        }
+    };
+
+    encryption::decrypt_bytes(&encrypted)
+}
+
+async fn delete_stored_backup(
+    cfg: &BackupsConfig,
+    backend: BackupStorageBackend,
+    key: &str,
+) -> Result<()> {
+    match backend {
+        BackupStorageBackend::Local => {
+            let path = safe_local_path(key)?;
+            if path.exists() {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            Ok(())
+        }
+        BackupStorageBackend::S3 => {
+            if !cfg.s3_configured() {
+                return Ok(());
+            }
+            let url = s3_object_url(cfg, key);
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+            let _ = send_signed_s3_request(&client, cfg, "DELETE", &url, &[]).await?;
+            Ok(())
+        }
+    }
+}
+
+fn safe_local_path(key: &str) -> Result<PathBuf> {
+    if key.is_empty() || key.contains("..") || key.starts_with('/') {
+        return Err(AppError::BadRequest("Invalid backup storage key.".into()));
+    }
+    Ok(local_backups_dir().join(key))
+}
+
+fn s3_object_url(cfg: &BackupsConfig, key: &str) -> String {
+    let endpoint = cfg.s3_endpoint.trim_end_matches('/');
+    let bucket = cfg.s3_bucket.trim_matches('/');
+    let prefix = cfg.s3_prefix.trim_matches('/');
+    let clean_key = key.trim_start_matches('/');
+    if prefix.is_empty() {
+        format!("{endpoint}/{bucket}/{clean_key}")
+    } else {
+        format!("{endpoint}/{bucket}/{prefix}/{clean_key}")
+    }
+}
+
+async fn send_signed_s3_request(
+    client: &reqwest::Client,
+    cfg: &BackupsConfig,
+    method: &str,
+    full_url: &str,
+    payload: &[u8],
+) -> Result<reqwest::Response> {
+    let parsed = url::Url::parse(full_url)
+        .map_err(|e| AppError::BadRequest(format!("Invalid S3 URL: {e}")))?;
+    let host = match parsed.port() {
+        Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or_default()),
+        None => parsed.host_str().unwrap_or_default().to_string(),
+    };
+    let canonical_uri = parsed.path();
+    let canonical_query = parsed.query().unwrap_or("");
+    let now = Utc::now();
+
+    let (amz_date, payload_hash, auth_header) = sign_s3_v4(
+        method,
+        &host,
+        canonical_uri,
+        canonical_query,
+        payload,
+        &cfg.s3_region,
+        &cfg.s3_access_key_id,
+        &cfg.s3_secret_access_key,
+        now,
+    );
+
+    let req_method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|e| AppError::Internal(format!("Invalid HTTP method: {e}")))?;
+    let mut builder = client
+        .request(req_method, full_url)
+        .header("host", &host)
+        .header("x-amz-date", &amz_date)
+        .header("x-amz-content-sha256", &payload_hash)
+        .header("authorization", &auth_header);
+
+    if method == "PUT" {
+        builder = builder
+            .header("content-type", "application/octet-stream")
+            .body(payload.to_vec());
+    }
+
+    builder
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("S3 request failed: {e}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_s3_v4(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    payload: &[u8],
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    now: DateTime<Utc>,
+) -> (String, String, String) {
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let payload_hash = hex_sha256(payload);
+    let region = if region.trim().is_empty() {
+        "auto"
+    } else {
+        region.trim()
+    };
+
+    let canonical_headers =
+        format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+
+    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        hex_sha256(canonical_request.as_bytes())
+    );
+
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    (amz_date, payload_hash, authorization)
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
+fn hex_sha256(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    hex_encode(&digest)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn binary_backup_encryption_roundtrips_cleanly() {
+        let sample = b"PGDMP\x01\x0e\x00\x04\x08fake-postgres-dump-bytes";
+        let enc = encryption::encrypt_bytes(sample).expect("encrypt");
+        assert_ne!(enc.as_slice(), sample);
+        assert!(enc.starts_with(b"HBBK\x01"));
+        let dec = encryption::decrypt_bytes(&enc).expect("decrypt");
+        assert_eq!(dec, sample);
+    }
+
+    #[test]
+    fn sigv4_produces_deterministic_authorization_header() {
+        let fixed_time = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+        let (date, hash, auth) = sign_s3_v4(
+            "PUT",
+            "example.r2.cloudflarestorage.com",
+            "/my-bucket/homebody-backups/test.dump.hbbk",
+            "",
+            b"hello-backup",
+            "auto",
+            "AKIAEXAMPLE",
+            "SECRETEXAMPLE",
+            fixed_time,
+        );
+        assert_eq!(date, "20261228T120000Z");
+        assert_eq!(hash.len(), 64);
+        assert!(auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261228/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
+        ));
+    }
+
+    #[test]
+    fn safe_local_path_rejects_traversal() {
+        assert!(safe_local_path("../escape").is_err());
+        assert!(safe_local_path("/etc/passwd").is_err());
+        assert!(safe_local_path("p1-e1-s2/postgres-2026.dump.hbbk").is_ok());
+    }
+}

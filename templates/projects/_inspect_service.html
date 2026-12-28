@@ -185,6 +185,91 @@
     </div>
   {% endif %}
 
+  {% if service.is_backups_plugin() %}
+    <div class="space-y-3 border border-emerald-500/30 bg-[#0d0d11] p-3.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          {% call logos::backups_logo("h-5 w-5") %}{% endcall %}
+          <span class="font-mono text-[10px] font-medium uppercase tracking-wider text-emerald-300">
+            Homebody Backups &middot; Encrypted Vault
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-mono text-[10px] text-zinc-400">
+            {{ backups_backend_label }} &middot; {{ backups_schedule_label }} &middot; keep {{ backups_retention }}
+          </span>
+          <form
+            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/backups/run"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+            hx-disabled-elt="find button"
+          >
+            <input type="hidden" name="target_service_id" value="0" />
+            <button type="submit" class="btn-mint px-2.5 py-1 text-[11px]">Back Up All Now</button>
+          </form>
+        </div>
+      </div>
+      <p class="text-[11px] leading-relaxed text-zinc-400">
+        Attached services automatically get database-aware AES-256-GCM encrypted snapshots (PostgreSQL <code class="text-zinc-200">pg_dump</code>, SQLite online backup, Redis RDB, or volume archives). Configure storage &amp; schedule on <a href="/node#homebody_backups_card" class="text-emerald-400 hover:underline">/node</a>.
+      </p>
+      {% if let Some(msg) = backups_notice %}
+        <div class="border border-emerald-500/40 bg-emerald-950/40 px-3 py-2 font-mono text-[11px] text-emerald-200">{{ msg }}</div>
+      {% endif %}
+      {% if let Some(err) = backups_error %}
+        <div class="border border-rose-500/40 bg-rose-950/40 px-3 py-2 font-mono text-[11px] text-rose-200">{{ err }}</div>
+      {% endif %}
+      {% if backups_targets.is_empty() %}
+        <p class="font-mono text-[11px] text-zinc-500">Add PostgreSQL, SQLite, Redis, or any stateful service to this environment to attach backups.</p>
+      {% else %}
+        <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#111116]">
+          {% for target in backups_targets %}
+            <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="truncate text-xs font-medium text-zinc-100">{{ target.name }}</span>
+                  <span class="badge-neutral text-[10px]">{{ target.engine_label }}</span>
+                  {% if !target.last_backup_size.is_empty() %}
+                    <span class="font-mono text-[10px] text-emerald-400">last: {{ target.last_backup_size }}</span>
+                  {% endif %}
+                </div>
+                <div class="mt-0.5 font-mono text-[10px] text-zinc-500">
+                  {% if target.is_running %}running &middot; ready for online snapshot{% else %}stopped &middot; start service to capture snapshots{% endif %}
+                </div>
+              </div>
+              <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                {% if target.is_attached && target.is_running %}
+                  <form
+                    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/backups/run"
+                    hx-target="#modal"
+                    hx-swap="innerHTML"
+                    hx-disabled-elt="find button"
+                  >
+                    <input type="hidden" name="target_service_id" value="{{ target.service_id }}" />
+                    <button type="submit" class="btn-secondary px-2.5 py-1 text-[11px]">Back Up Now</button>
+                  </form>
+                {% endif %}
+                <form
+                  hx-post="/projects/{{ project.id }}/services/{{ service.id }}/backups"
+                  hx-target="#modal"
+                  hx-swap="innerHTML"
+                >
+                  <input type="hidden" name="target_service_id" value="{{ target.service_id }}" />
+                  {% if target.is_attached %}
+                    <input type="hidden" name="attached" value="0" />
+                    <button type="submit" class="btn-danger px-2.5 py-1 text-[11px]">Detach</button>
+                  {% else %}
+                    <input type="hidden" name="attached" value="1" />
+                    <button type="submit" class="btn-mint px-2.5 py-1 text-[11px]">Attach</button>
+                  {% endif %}
+                </form>
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </div>
+  {% endif %}
+
   {% if let Some(notice) = update_notice %}
     <div class="flex flex-wrap items-center justify-between gap-3 border {% if notice.is_security_update %}border-rose-500/40 bg-rose-500/10{% else %}border-amber-500/35 bg-amber-500/10{% endif %} px-3.5 py-2.5">
       <div class="min-w-0 space-y-0.5">
@@ -226,6 +311,8 @@
     <button type="button" role="tab" data-inspect-tab="logs" class="modal-tab {% if active_tab == "logs" %}modal-tab-active{% endif %}">
       {% if service.is_builds_plugin() %}
         Build Jobs{% if active_build_count > 0 %} ({{ active_build_count }}){% endif %}
+      {% else if service.is_backups_plugin() %}
+        Snapshots ({{ backups_list.len() }})
       {% else %}
         Logs &amp; Deploys
       {% endif %}
@@ -244,9 +331,96 @@
     </button>
   </div>
 
-  {# TAB 1: Deployments & Live Numbered Logs #}
+  {# TAB 1: Deployments & Live Numbered Logs (or Encrypted Snapshots for Homebody Backups) #}
   <div data-inspect-panel="logs" {% if active_tab != "logs" %}hidden{% endif %}>
-    {% include "projects/_service_deployments.html" %}
+    {% if service.is_backups_plugin() %}
+      <div class="space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+            Encrypted Snapshots ({{ backups_list.len() }})
+          </h3>
+          <span class="font-mono text-[10px] text-zinc-500">AES-256-GCM &middot; 1-click restore</span>
+        </div>
+
+        {% if backups_list.is_empty() %}
+          <div class="terminal-box px-4 py-6 text-center text-xs text-zinc-500">
+            No snapshots yet. Click <strong class="text-zinc-300">Back Up Now</strong> above or let your {{ backups_schedule_label }} schedule run automatically.
+          </div>
+        {% else %}
+          <div class="space-y-2">
+            {% for item in backups_list %}
+              {% let bk = item.backup %}
+              <details class="border border-zinc-800 bg-zinc-950/60" {% if loop.first %}open{% endif %}>
+                <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs hover:bg-zinc-900/50 [&::-webkit-details-marker]:hidden">
+                  <div class="flex min-w-0 flex-wrap items-center gap-2">
+                    <span class="{{ bk.badge_class() }}">{{ bk.status }}</span>
+                    <span class="font-mono font-semibold text-zinc-100">{{ bk.service_name }}</span>
+                    <span class="badge-neutral text-[10px]">{{ bk.engine_label() }}</span>
+                    <span class="badge-neutral text-[10px]">{{ bk.trigger_label() }}</span>
+                    {% if bk.size_bytes > 0 %}
+                      <span class="font-mono text-[11px] text-emerald-400">{{ bk.size_label() }}</span>
+                    {% endif %}
+                  </div>
+                  <div class="flex shrink-0 items-center gap-2 font-mono text-[10px] text-zinc-500">
+                    <span>{{ bk.storage_label() }}</span>
+                    <span>&middot;</span>
+                    <time data-utc="{{ bk.created_at }}"></time>
+                  </div>
+                </summary>
+                <div class="space-y-2.5 border-t border-zinc-800/80 p-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-[11px] text-zinc-300">{{ bk.summary }}</span>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {% if bk.status == "succeeded" %}
+                        <button
+                          type="button"
+                          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}/restore"
+                          hx-target="#modal"
+                          hx-swap="innerHTML"
+                          hx-disabled-elt="this"
+                          hx-confirm="Restore snapshot #{{ bk.id }} into {{ bk.service_name }}? Current data in {{ bk.service_name }} will be overwritten."
+                          class="btn-mint px-2.5 py-1 text-[11px]"
+                        >
+                          Restore
+                        </button>
+                        <a
+                          href="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}/download"
+                          class="btn-secondary px-2.5 py-1 text-[11px]"
+                        >
+                          Download
+                        </a>
+                      {% endif %}
+                      <button
+                        type="button"
+                        hx-delete="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}"
+                        hx-target="#modal"
+                        hx-swap="innerHTML"
+                        hx-confirm="Delete snapshot #{{ bk.id }} permanently from storage?"
+                        class="btn-danger px-2.5 py-1 text-[11px]"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                  {% if !item.log_lines.is_empty() %}
+                    <div class="log-viewer max-h-40" role="log" aria-label="Backup logs">
+                      {% for line in item.log_lines %}
+                        <div class="{{ line.row_class() }}">
+                          <span class="log-num">{{ line.num }}</span>
+                          <span class="log-text">{{ line.text }}</span>
+                        </div>
+                      {% endfor %}
+                    </div>
+                  {% endif %}
+                </div>
+              </details>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </div>
+    {% else %}
+      {% include "projects/_service_deployments.html" %}
+    {% endif %}
   </div>
 
   {# TAB 1B: Live Resource Usage (CPU, RAM, Disk, Net Egress, Latency) #}
@@ -623,6 +797,118 @@
           <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Save Policy</button>
         </div>
       </form>
+    {% endif %}
+
+    {% if !service.is_native_builtin_plugin() %}
+      <div class="space-y-3 border border-emerald-500/25 bg-[#0d0d11] px-3.5 py-3">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex min-w-0 items-center gap-2.5">
+            {% call logos::backups_logo("h-6 w-6") %}{% endcall %}
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono text-xs font-medium text-zinc-100">Homebody Backups</span>
+                <span class="badge-neutral text-[10px]">{{ backups_engine_label }}</span>
+                {% if backups_attached %}
+                  <span class="badge-success text-[10px]">enabled</span>
+                {% else %}
+                  <span class="badge-neutral text-[10px]">off</span>
+                {% endif %}
+              </div>
+              <p class="mt-0.5 text-[11px] text-zinc-400">
+                {% if backups_attached %}
+                  Encrypted snapshots on {{ backups_backend_label }} ({{ backups_schedule_label }}, keep {{ backups_retention }}).
+                {% else %}
+                  Capture automated AES-256-GCM encrypted snapshots &amp; 1-click restores for this service.
+                {% endif %}
+              </p>
+            </div>
+          </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+            {% if service.status.as_str() == "running" %}
+              <form
+                hx-post="/projects/{{ project.id }}/services/{{ service.id }}/backups/run"
+                hx-target="#modal"
+                hx-swap="innerHTML"
+                hx-disabled-elt="find button"
+              >
+                <input type="hidden" name="target_service_id" value="{{ service.id }}" />
+                <input type="hidden" name="return_tab" value="settings" />
+                <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Back Up Now</button>
+              </form>
+            {% endif %}
+            <form
+              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/backups"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+            >
+              <input type="hidden" name="target_service_id" value="{{ service.id }}" />
+              <input type="hidden" name="return_tab" value="settings" />
+              {% if backups_attached %}
+                <input type="hidden" name="attached" value="0" />
+                <button type="submit" class="btn-ghost border border-zinc-800 px-2.5 py-1 text-xs text-zinc-300">Disable</button>
+              {% else %}
+                <input type="hidden" name="attached" value="1" />
+                <button type="submit" class="btn-mint px-2.5 py-1 text-xs">Enable Backups</button>
+              {% endif %}
+            </form>
+          </div>
+        </div>
+
+        {% if let Some(msg) = backups_notice %}
+          <div class="border border-emerald-500/40 bg-emerald-950/40 px-3 py-2 font-mono text-[11px] text-emerald-200">{{ msg }}</div>
+        {% endif %}
+        {% if let Some(err) = backups_error %}
+          <div class="border border-rose-500/40 bg-rose-950/40 px-3 py-2 font-mono text-[11px] text-rose-200">{{ err }}</div>
+        {% endif %}
+
+        {% if !backups_list.is_empty() %}
+          <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#111116]">
+            {% for item in backups_list %}
+              {% let bk = item.backup %}
+              <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                <div class="flex min-w-0 flex-wrap items-center gap-2 font-mono">
+                  <span class="{{ bk.badge_class() }} text-[10px]">{{ bk.status }}</span>
+                  {% if bk.size_bytes > 0 %}
+                    <span class="text-emerald-400">{{ bk.size_label() }}</span>
+                  {% endif %}
+                  <span class="text-zinc-500"><time data-utc="{{ bk.created_at }}"></time></span>
+                </div>
+                <div class="flex shrink-0 items-center gap-1.5">
+                  {% if bk.status == "succeeded" %}
+                    <button
+                      type="button"
+                      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}/restore?tab=settings"
+                      hx-target="#modal"
+                      hx-swap="innerHTML"
+                      hx-disabled-elt="this"
+                      hx-confirm="Restore snapshot #{{ bk.id }} into {{ service.name }}? Current data will be overwritten."
+                      class="btn-mint px-2 py-0.5 text-[10px]"
+                    >
+                      Restore
+                    </button>
+                    <a
+                      href="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}/download"
+                      class="btn-secondary px-2 py-0.5 text-[10px]"
+                    >
+                      Download
+                    </a>
+                  {% endif %}
+                  <button
+                    type="button"
+                    hx-delete="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}?tab=settings"
+                    hx-target="#modal"
+                    hx-swap="innerHTML"
+                    hx-confirm="Delete snapshot #{{ bk.id }} permanently?"
+                    class="btn-ghost px-1.5 py-0.5 text-[10px] text-zinc-400 hover:text-rose-300"
+                  >
+                    &times;
+                  </button>
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </div>
     {% endif %}
 
     {% if !service.is_native_builtin_plugin() && !service.git_repo.is_empty() %}

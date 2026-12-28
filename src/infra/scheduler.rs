@@ -59,6 +59,14 @@ pub async fn run_tick(state: &SharedState) {
     }
 
     if !crate::infra::connect::is_relay_enabled() {
+        match crate::infra::backups::run_due_scheduled_backups(state.db.as_ref()).await {
+            Ok(0) => {}
+            Ok(count) => info!(count, "completed scheduled service backups"),
+            Err(error) => error!(%error, "scheduled service backups job failed"),
+        }
+    }
+
+    if !crate::infra::connect::is_relay_enabled() {
         match state
             .orchestrator
             .sync_plugin_registry_and_auto_upgrade()

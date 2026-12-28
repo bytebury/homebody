@@ -106,6 +106,26 @@ pub fn routes() -> Router<SharedState> {
             post(toggle_service_builds),
         )
         .route(
+            "/projects/{id}/services/{service_id}/backups",
+            post(toggle_service_backups),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/backups/run",
+            post(run_service_backup_now),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/backups/{backup_id}/restore",
+            post(restore_service_backup_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/backups/{backup_id}/download",
+            get(download_service_backup_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/backups/{backup_id}",
+            axum::routing::delete(delete_service_backup_handler),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/stop",
             post(stop_service),
         )
@@ -670,6 +690,21 @@ async fn show_project(
                     s.builds_attached_ids().into_iter().collect(),
                 )
             });
+    let active_backups: Option<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
+        raw_services
+            .iter()
+            .find(|s| {
+                s.is_backups_plugin()
+                    && s.status
+                        == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+            })
+            .map(|s| {
+                (
+                    s.id,
+                    s.slug.to_string(),
+                    s.backups_attached_ids().into_iter().collect(),
+                )
+            });
 
     let services: Vec<CanvasServiceCard> = raw_services
         .into_iter()
@@ -709,6 +744,21 @@ async fn show_project(
                 }
                 if !linked_slugs.iter().any(|s| s == builds_slug) {
                     linked_slugs.push(builds_slug.clone());
+                }
+            }
+            if let Some((backups_id, ref backups_slug, ref attached_ids)) = active_backups
+                && service.id != backups_id
+                && attached_ids.contains(&service.id)
+            {
+                let pair = format!("{backups_slug}:backup");
+                if link_labels.is_empty() {
+                    link_labels = pair;
+                } else {
+                    link_labels.push(';');
+                    link_labels.push_str(&pair);
+                }
+                if !linked_slugs.iter().any(|s| s == backups_slug) {
+                    linked_slugs.push(backups_slug.clone());
                 }
             }
             CanvasServiceCard {
@@ -1207,6 +1257,20 @@ struct BuildsTargetOption {
     is_attached: bool,
 }
 
+struct BackupsTargetOption {
+    service_id: PrimaryKey,
+    name: String,
+    engine_label: &'static str,
+    is_running: bool,
+    is_attached: bool,
+    last_backup_size: String,
+}
+
+struct FormattedBackup {
+    backup: crate::infra::backups::ServiceBackup,
+    log_lines: Vec<FormattedLogLine>,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_inspect_service.html")]
 struct InspectServiceModal {
@@ -1220,6 +1284,15 @@ struct InspectServiceModal {
     builds_target_platform: String,
     builds_backend_label: String,
     builds_webhook_url: String,
+    backups_targets: Vec<BackupsTargetOption>,
+    backups_attached: bool,
+    backups_engine_label: &'static str,
+    backups_backend_label: &'static str,
+    backups_schedule_label: &'static str,
+    backups_retention: u32,
+    backups_list: Vec<FormattedBackup>,
+    backups_notice: Option<String>,
+    backups_error: Option<String>,
     deployments: Vec<FormattedDeployment>,
     has_active_deployments: bool,
     active_build_count: usize,
@@ -1255,6 +1328,30 @@ async fn load_inspect_modal(
     service_id: PrimaryKey,
     active_tab: &'static str,
     domain_error: Option<String>,
+) -> Result<InspectServiceModal> {
+    load_inspect_modal_ext(
+        state,
+        user,
+        project,
+        service_id,
+        active_tab,
+        domain_error,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_inspect_modal_ext(
+    state: &SharedState,
+    user: &crate::domain::user::User,
+    project: Project,
+    service_id: PrimaryKey,
+    active_tab: &'static str,
+    domain_error: Option<String>,
+    backups_notice: Option<String>,
+    backups_error: Option<String>,
 ) -> Result<InspectServiceModal> {
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
@@ -1357,6 +1454,68 @@ async fn load_inspect_modal(
         false
     };
     let builds_webhook_url = format!("{builds_base_url}/api/webhooks/builds/{}", service.id);
+    let backups_cfg = crate::infra::backups::load_config(state.db.as_ref())
+        .await
+        .unwrap_or_default();
+    let backups_backend_label = backups_cfg.backend.label();
+    let backups_schedule_label = backups_cfg.schedule.label();
+    let backups_retention = backups_cfg.retention_count;
+    let backups_engine_label = crate::infra::backups::BackupEngine::detect(&service).label();
+    let backups_attached = if !service.is_native_builtin_plugin() {
+        Service::is_service_backups_attached(state.db.as_ref(), service.environment_id, service.id)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let raw_backups = if service.is_backups_plugin() {
+        crate::infra::backups::ServiceBackup::list_for_environment(
+            state.db.as_ref(),
+            service.environment_id,
+            30,
+        )
+        .await
+        .unwrap_or_default()
+    } else if !service.is_native_builtin_plugin() {
+        crate::infra::backups::ServiceBackup::list_for_service(state.db.as_ref(), service.id, 10)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let backups_targets: Vec<BackupsTargetOption> = if service.is_backups_plugin() {
+        let attached_set: std::collections::HashSet<PrimaryKey> =
+            service.backups_attached_ids().into_iter().collect();
+        siblings
+            .iter()
+            .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
+            .map(|s| {
+                let last_backup_size = raw_backups
+                    .iter()
+                    .find(|b| b.service_id == s.id && b.status == "succeeded")
+                    .map(|b| b.size_label())
+                    .unwrap_or_default();
+                BackupsTargetOption {
+                    service_id: s.id,
+                    name: s.name.clone(),
+                    engine_label: crate::infra::backups::BackupEngine::detect(s).label(),
+                    is_running: s.status
+                        == crate::domain::value_objects::orchestrator::ServiceStatus::Running,
+                    is_attached: attached_set.contains(&s.id),
+                    last_backup_size,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let backups_list: Vec<FormattedBackup> = raw_backups
+        .into_iter()
+        .map(|backup| {
+            let log_lines = log_format::format_log_lines(&backup.logs);
+            FormattedBackup { backup, log_lines }
+        })
+        .collect();
     let env_text = service.env_vars_text();
     Ok(InspectServiceModal {
         project,
@@ -1369,6 +1528,15 @@ async fn load_inspect_modal(
         builds_target_platform,
         builds_backend_label,
         builds_webhook_url,
+        backups_targets,
+        backups_attached,
+        backups_engine_label,
+        backups_backend_label,
+        backups_schedule_label,
+        backups_retention,
+        backups_list,
+        backups_notice,
+        backups_error,
         deployments,
         has_active_deployments,
         active_build_count,
@@ -1599,7 +1767,6 @@ async fn toggle_service_telemetry(
         modal,
     ))
 }
-
 async fn toggle_service_builds(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
@@ -1638,6 +1805,229 @@ async fn toggle_service_builds(
             ("HX-Reswap", "innerHTML"),
             ("HX-Trigger", "canvasUpdated"),
         ],
+        modal,
+    ))
+}
+
+async fn toggle_service_backups(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let attach = matches!(
+        form.attached.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    state
+        .orchestrator
+        .set_backups_attachment(
+            &user,
+            project.id,
+            service.environment_id,
+            form.target_service_id,
+            attach,
+        )
+        .await?;
+    let tab = if form.return_tab == "settings" {
+        "settings"
+    } else {
+        "logs"
+    };
+    let modal = load_inspect_modal(&state, &user, project, service.id, tab, None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct RunBackupForm {
+    #[serde(default)]
+    target_service_id: PrimaryKey,
+    #[serde(default)]
+    return_tab: String,
+}
+
+impl Validate for RunBackupForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn run_service_backup_now(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<RunBackupForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    let (notice, err) = if form.target_service_id > 0 {
+        match state
+            .orchestrator
+            .trigger_service_backup(&user, project.id, form.target_service_id)
+            .await
+        {
+            Ok(b) => (Some(b.summary), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
+    } else if service.is_backups_plugin() {
+        let ids = service.backups_attached_ids();
+        if ids.is_empty() {
+            (
+                None,
+                Some("Attach at least one service before running backups.".to_string()),
+            )
+        } else {
+            let mut ok_count = 0usize;
+            let mut first_err: Option<String> = None;
+            for tid in ids {
+                match state
+                    .orchestrator
+                    .trigger_service_backup(&user, project.id, tid)
+                    .await
+                {
+                    Ok(_) => ok_count += 1,
+                    Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                    Err(_) => {}
+                }
+            }
+            if ok_count > 0 && first_err.is_none() {
+                (
+                    Some(format!(
+                        "Captured {ok_count} encrypted snapshot{} successfully.",
+                        if ok_count == 1 { "" } else { "s" }
+                    )),
+                    None,
+                )
+            } else if ok_count > 0 {
+                (Some(format!("Captured {ok_count} snapshot(s).")), first_err)
+            } else {
+                (None, first_err)
+            }
+        }
+    } else {
+        match state
+            .orchestrator
+            .trigger_service_backup(&user, project.id, service.id)
+            .await
+        {
+            Ok(b) => (Some(b.summary), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
+    };
+
+    let tab = if form.return_tab == "settings" {
+        "settings"
+    } else {
+        "logs"
+    };
+    let modal =
+        load_inspect_modal_ext(&state, &user, project, service.id, tab, None, notice, err).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct BackupActionQuery {
+    #[serde(default)]
+    tab: String,
+}
+
+async fn restore_service_backup_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, backup_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+    Query(query): Query<BackupActionQuery>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let (notice, err) = match state
+        .orchestrator
+        .restore_service_backup(&user, project.id, backup_id)
+        .await
+    {
+        Ok(msg) => (Some(msg), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let tab = if query.tab == "settings" {
+        "settings"
+    } else {
+        "logs"
+    };
+    let modal =
+        load_inspect_modal_ext(&state, &user, project, service_id, tab, None, notice, err).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+async fn download_service_backup_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, _service_id, backup_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let (filename, bytes) = state
+        .orchestrator
+        .download_service_backup(&user, project_id, backup_id)
+        .await?;
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/octet-stream".to_string(),
+            ),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    ))
+}
+
+async fn delete_service_backup_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, backup_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+    Query(query): Query<BackupActionQuery>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let (notice, err) = match state
+        .orchestrator
+        .delete_service_backup(&user, project.id, backup_id)
+        .await
+    {
+        Ok(_) => (Some("Backup snapshot deleted.".to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let tab = if query.tab == "settings" {
+        "settings"
+    } else {
+        "logs"
+    };
+    let modal =
+        load_inspect_modal_ext(&state, &user, project, service_id, tab, None, notice, err).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
     ))
 }
@@ -1941,7 +2331,6 @@ async fn update_service_env(
         modal,
     ))
 }
-
 #[derive(Deserialize)]
 struct LinkEnvForm {
     source_service_id: PrimaryKey,

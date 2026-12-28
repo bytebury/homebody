@@ -4,6 +4,9 @@ use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
+use crate::infra::backups::{
+    self, BackupSchedule, BackupStorageBackend, BackupsStatusView, UpdateBackupsConfig,
+};
 use crate::infra::builds::{self, BuildsBackend, BuildsStatusView, UpdateBuildsConfig};
 use crate::infra::cloudflare::{self, CloudflareConfig};
 use crate::infra::connect::{self, ClientPollOutcome, ConnectClientConfig, PendingConnect};
@@ -26,6 +29,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/node", get(node_page))
         .route("/node/telemetry", get(node_telemetry_partial))
         .route("/node/builds/config", post(update_node_builds_config))
+        .route("/node/backups/config", post(update_node_backups_config))
+        .route("/node/backups/test", post(test_node_backups_s3))
         .route("/node/builds/github-login", post(start_builds_github_login))
         .route("/node/builds/poll-github", get(poll_builds_github_login))
         .route("/node/builds/workers", post(pair_build_worker))
@@ -77,6 +82,7 @@ struct NodeIndexTemplate {
     posture: Option<NodePosture>,
     host_telemetry: Option<HostTelemetry>,
     builds_status: Option<BuildsStatusView>,
+    backups_status: Option<BackupsStatusView>,
     cloudflare: Option<CloudflareConfig>,
     connect_client: Option<ConnectClientConfig>,
     connect_pending: Option<PendingConnect>,
@@ -106,6 +112,13 @@ struct HostTelemetryTemplate {
 #[template(path = "node/_builds_card.html")]
 struct BuildsCardTemplate {
     b: BuildsStatusView,
+    is_admin: bool,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_backups_card.html")]
+struct BackupsCardTemplate {
+    bk: BackupsStatusView,
     is_admin: bool,
 }
 
@@ -141,48 +154,59 @@ async fn node_page(
     let port = node::configured_port();
     let is_admin = user.as_ref().is_some_and(|u| u.is_admin());
     let connect_domain = connect::relay_domain();
-    let (posture, host_telemetry, builds_status, cloudflare, connect_client, connect_pending, meta) =
-        match &user {
-            Some(_) => {
-                let (posture, telemetry, builds_status) = tokio::join!(
-                    node::inspect_node(),
-                    node::inspect_host_telemetry(),
-                    builds::inspect_status(state.db.as_ref(), None),
-                );
-                (
-                    Some(posture),
-                    Some(telemetry),
-                    Some(builds_status),
-                    cloudflare::load_config(state.db.as_ref())
+    let (
+        posture,
+        host_telemetry,
+        builds_status,
+        backups_status,
+        cloudflare,
+        connect_client,
+        connect_pending,
+        meta,
+    ) = match &user {
+        Some(_) => {
+            let (posture, telemetry, builds_status, backups_status) = tokio::join!(
+                node::inspect_node(),
+                node::inspect_host_telemetry(),
+                builds::inspect_status(state.db.as_ref(), None),
+                backups::inspect_status(state.db.as_ref(), None, None),
+            );
+            (
+                Some(posture),
+                Some(telemetry),
+                Some(builds_status),
+                Some(backups_status),
+                cloudflare::load_config(state.db.as_ref())
+                    .await
+                    .ok()
+                    .flatten(),
+                {
+                    let _ = connect::sync_client_link_status(state.db.as_ref()).await;
+                    connect::load_client(state.db.as_ref())
                         .await
                         .ok()
-                        .flatten(),
-                    {
-                        let _ = connect::sync_client_link_status(state.db.as_ref()).await;
-                        connect::load_client(state.db.as_ref())
-                            .await
-                            .ok()
-                            .flatten()
-                    },
-                    connect::load_pending(state.db.as_ref())
-                        .await
-                        .ok()
-                        .flatten(),
-                    PageMeta::private("Node & Security"),
-                )
-            }
-            None => (
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                PageMeta::new().title("Home Server Setup & Security").description(
-                    "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and $0 pluggable remote access (Homebody Connect, WireGuard QR, Cloudflare Tunnel, or Tailscale).",
-                ),
+                        .flatten()
+                },
+                connect::load_pending(state.db.as_ref())
+                    .await
+                    .ok()
+                    .flatten(),
+                PageMeta::private("Node & Security"),
+            )
+        }
+        None => (
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            PageMeta::new().title("Home Server Setup & Security").description(
+                "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and $0 pluggable remote access (Homebody Connect, WireGuard QR, Cloudflare Tunnel, or Tailscale).",
             ),
-        };
+        ),
+    };
     let cloudflared_running = posture.as_ref().is_some_and(|p| p.cloudflared.running);
 
     Ok(NodeIndexTemplate {
@@ -194,6 +218,7 @@ async fn node_page(
         posture,
         host_telemetry,
         builds_status,
+        backups_status,
         cloudflare,
         connect_client,
         connect_pending,
@@ -268,6 +293,92 @@ async fn update_node_builds_config(
     };
     let b = builds::inspect_status(state.db.as_ref(), err).await;
     Ok(BuildsCardTemplate { b, is_admin: true })
+}
+
+#[derive(Deserialize)]
+struct UpdateBackupsConfigForm {
+    #[serde(default)]
+    backend: String,
+    #[serde(default)]
+    schedule: String,
+    #[serde(default)]
+    retention_count: String,
+    #[serde(default)]
+    pre_delete_snapshot: Option<String>,
+    #[serde(default)]
+    s3_endpoint: String,
+    #[serde(default)]
+    s3_bucket: String,
+    #[serde(default)]
+    s3_region: String,
+    #[serde(default)]
+    s3_prefix: String,
+    #[serde(default)]
+    s3_access_key_id: String,
+    #[serde(default)]
+    s3_secret_access_key: String,
+}
+
+impl Validate for UpdateBackupsConfigForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn update_node_backups_config(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    ValidatedForm(form): ValidatedForm<UpdateBackupsConfigForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to configure Homebody Backups.".into(),
+        ));
+    }
+    let retention = form.retention_count.trim().parse::<u32>().unwrap_or(7);
+    let (notice, err) = match backups::save_config(
+        state.db.as_ref(),
+        UpdateBackupsConfig {
+            backend: BackupStorageBackend::parse(&form.backend),
+            schedule: BackupSchedule::parse(&form.schedule),
+            retention_count: retention,
+            pre_delete_snapshot: form.pre_delete_snapshot.is_some(),
+            s3_endpoint: form.s3_endpoint,
+            s3_bucket: form.s3_bucket,
+            s3_region: form.s3_region,
+            s3_prefix: form.s3_prefix,
+            s3_access_key_id: form.s3_access_key_id,
+            s3_secret_access_key: (!form.s3_secret_access_key.trim().is_empty())
+                .then_some(form.s3_secret_access_key),
+        },
+    )
+    .await
+    {
+        Ok(_) => (Some("Backup settings saved.".to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let bk = backups::inspect_status(state.db.as_ref(), notice, err).await;
+    Ok(BackupsCardTemplate { bk, is_admin: true })
+}
+
+async fn test_node_backups_s3(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to test backup storage.".into(),
+        ));
+    }
+    let cfg = backups::load_config(state.db.as_ref())
+        .await
+        .unwrap_or_default();
+    let (notice, err) = match backups::test_s3_connection(&cfg).await {
+        Ok(msg) => (Some(msg), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let bk = backups::inspect_status(state.db.as_ref(), notice, err).await;
+    Ok(BackupsCardTemplate { bk, is_admin: true })
 }
 
 async fn start_builds_github_login(

@@ -5,6 +5,29 @@ use crate::domain::value_objects::slug::Slug;
 
 const BUILTIN_MANIFESTS: &[&str] = &[
     r#"[plugin]
+slug = "homebody-backups"
+name = "Homebody Backups"
+version = "1.0.0"
+author = "homebody"
+description = "Automated AES-256-GCM encrypted snapshots and 1-click restores for PostgreSQL, SQLite, Redis, and container volumes — stored on local disk or Cloudflare R2 / S3 with automatic retention pruning."
+category = "storage"
+icon = "archive"
+repository = "https://github.com/bytebury/homebody"
+supports_providers = ["self_hosted", "digitalocean", "aws", "gcp"]
+
+[[hooks]]
+event = "on_provision"
+runtime = "wasm"
+target = "builtin://homebody/backups"
+timeout_secs = 5
+
+[[hooks]]
+event = "on_teardown"
+runtime = "wasm"
+target = "builtin://homebody/backups"
+timeout_secs = 5
+"#,
+    r#"[plugin]
 slug = "homebody-builds"
 name = "Homebody Builds"
 version = "1.0.0"
@@ -498,7 +521,8 @@ mod tests {
     #[test]
     fn all_builtin_plugins_parse_cleanly() {
         let items = catalog();
-        assert_eq!(items.len(), 12);
+        assert_eq!(items.len(), 13);
+        assert!(items.iter().any(|p| p.slug.as_str() == "homebody-backups"));
         assert!(items.iter().any(|p| p.slug.as_str() == "homebody-builds"));
         assert!(items.iter().any(|p| p.slug.as_str() == "telemetry"));
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres"));

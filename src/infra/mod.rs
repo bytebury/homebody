@@ -2,6 +2,7 @@ pub mod api;
 pub mod app_proxy;
 pub mod assets;
 pub mod auth;
+pub mod backups;
 pub mod build_worker;
 pub mod builds;
 pub mod bytebury;

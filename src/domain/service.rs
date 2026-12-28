@@ -227,17 +227,28 @@ impl Service {
                 && self.slug.as_str().contains("homebody-builds"))
     }
 
+    pub fn is_backups_plugin(&self) -> bool {
+        self.runtime_id == "builtin:backups"
+            || (self.source_kind == ServiceSourceKind::Plugin
+                && self.image.trim().is_empty()
+                && self.slug.as_str().contains("homebody-backups"))
+    }
+
     pub fn is_native_builtin_plugin(&self) -> bool {
-        self.is_telemetry_plugin() || self.is_builds_plugin()
+        self.is_telemetry_plugin() || self.is_builds_plugin() || self.is_backups_plugin()
     }
 
     /// Returns the list of sibling service IDs explicitly attached to this
-    /// Telemetry or Homebody Builds plugin service (stored in `plugin_config_json`).
+    /// Telemetry, Homebody Builds, or Homebody Backups plugin service.
     pub fn telemetry_attached_ids(&self) -> Vec<PrimaryKey> {
         self.attached_service_ids()
     }
 
     pub fn builds_attached_ids(&self) -> Vec<PrimaryKey> {
+        self.attached_service_ids()
+    }
+
+    pub fn backups_attached_ids(&self) -> Vec<PrimaryKey> {
         self.attached_service_ids()
     }
 
@@ -263,6 +274,10 @@ impl Service {
     }
 
     pub fn encode_builds_attached_ids(ids: &[PrimaryKey]) -> String {
+        Self::encode_attached_service_ids(ids)
+    }
+
+    pub fn encode_backups_attached_ids(ids: &[PrimaryKey]) -> String {
         Self::encode_attached_service_ids(ids)
     }
 
@@ -305,6 +320,8 @@ impl Service {
             "telemetry"
         } else if slug.contains("homebody-builds") || self.runtime_id == "builtin:builds" {
             "homebody-builds"
+        } else if slug.contains("homebody-backups") || self.runtime_id == "builtin:backups" {
+            "homebody-backups"
         } else {
             ""
         }
@@ -806,6 +823,98 @@ impl Service {
             return Ok(false);
         };
         Ok(builds.builds_attached_ids().contains(&service_id))
+    }
+
+    /// Finds the active (`running`) `homebody-backups` plugin service in `environment_id`.
+    pub async fn find_active_backups_for_environment<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<Option<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+                   s.plugin_version,
+                   s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   s.name, s.slug as "slug: Slug",
+                   s.source_kind as "source_kind: ServiceSourceKind",
+                   s.image, s.git_repo, s.git_branch, s.start_command,
+                   s.internal_port, s.public_domain, s.local_url, s.replicas,
+                   s.status as "status: ServiceStatus",
+                   s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.created_at, s.updated_at
+              FROM services s
+              JOIN plugins p ON p.id = s.plugin_id
+             WHERE s.environment_id = $1
+               AND p.slug = 'homebody-backups'
+               AND s.status = 'running'
+               AND s.scheduled_delete_at IS NULL
+             ORDER BY s.id ASC
+             LIMIT 1
+            "#,
+            environment_id
+        )
+        .fetch_optional(exec)
+        .await?;
+        row.map(ServiceRow::decrypt).transpose()
+    }
+
+    /// Finds any `homebody-backups` plugin service in `environment_id` (running or stopped).
+    pub async fn find_backups_for_environment<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<Option<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+                   s.plugin_version,
+                   s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   s.name, s.slug as "slug: Slug",
+                   s.source_kind as "source_kind: ServiceSourceKind",
+                   s.image, s.git_repo, s.git_branch, s.start_command,
+                   s.internal_port, s.public_domain, s.local_url, s.replicas,
+                   s.status as "status: ServiceStatus",
+                   s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.created_at, s.updated_at
+              FROM services s
+              JOIN plugins p ON p.id = s.plugin_id
+             WHERE s.environment_id = $1
+               AND p.slug = 'homebody-backups'
+               AND s.scheduled_delete_at IS NULL
+             ORDER BY s.id ASC
+             LIMIT 1
+            "#,
+            environment_id
+        )
+        .fetch_optional(exec)
+        .await?;
+        row.map(ServiceRow::decrypt).transpose()
+    }
+
+    /// True if `service_id` is explicitly attached to an active (`running`)
+    /// Homebody Backups plugin in `environment_id`.
+    pub async fn is_service_backups_attached<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+        service_id: PrimaryKey,
+    ) -> Result<bool>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let Some(backups) = Self::find_active_backups_for_environment(exec, environment_id).await?
+        else {
+            return Ok(false);
+        };
+        Ok(backups.backups_attached_ids().contains(&service_id))
     }
 
     pub async fn update_plugin_config_json<'e, E>(

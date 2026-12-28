@@ -771,6 +771,25 @@ impl OrchestratorUseCases {
                     .collect();
                 Service::encode_builds_attached_ids(&initial_ids)
             }
+        } else if plugin.slug.as_str() == "homebody-backups" {
+            if let Some(target_id) = config_overrides
+                .get("attach_service_id")
+                .and_then(|v| v.trim().parse::<PrimaryKey>().ok())
+            {
+                Service::encode_backups_attached_ids(&[target_id])
+            } else {
+                let existing =
+                    Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+                let initial_ids: Vec<PrimaryKey> = existing
+                    .into_iter()
+                    .filter(|s| {
+                        !s.is_native_builtin_plugin()
+                            && crate::infra::backups::BackupEngine::is_stateful_default(s)
+                    })
+                    .map(|s| s.id)
+                    .collect();
+                Service::encode_backups_attached_ids(&initial_ids)
+            }
         } else {
             serde_json::to_string(config_overrides).unwrap_or_else(|_| "{}".into())
         };
@@ -820,6 +839,15 @@ impl OrchestratorUseCases {
                 service.id,
                 ServiceStatus::Running,
                 "builtin:builds",
+                true,
+            )
+            .await?;
+        } else if plugin.slug.as_str() == "homebody-backups" {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:backups",
                 true,
             )
             .await?;
@@ -959,6 +987,39 @@ impl OrchestratorUseCases {
                 "Homebody Builds active",
                 &log_line,
                 "builtin:builds",
+            )
+            .await;
+        }
+
+        // Built-in Homebody Backups plugin runs natively inside Homebody.
+        if service.is_backups_plugin() {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:backups",
+                true,
+            )
+            .await?;
+            let cfg = crate::infra::backups::load_config(self.db.as_ref())
+                .await
+                .unwrap_or_default();
+            let log_line = format!(
+                "[homebody:backups] encrypted backup vault active (backend={}, schedule={}, retention={}, attached_services={})\n",
+                cfg.backend.as_str(),
+                cfg.schedule.as_str(),
+                cfg.retention_count,
+                service.backups_attached_ids().len()
+            );
+            return Deployment::create(
+                self.db.as_ref(),
+                service.id,
+                Some(user.id),
+                ProviderKind::SelfHosted,
+                DeploymentStatus::Succeeded,
+                "Homebody Backups active",
+                &log_line,
+                "builtin:backups",
             )
             .await;
         }
@@ -1427,7 +1488,8 @@ impl OrchestratorUseCases {
 
         let is_telemetry = service.is_telemetry_plugin();
         let is_builds = service.is_builds_plugin();
-        let is_native = is_telemetry || is_builds;
+        let is_backups = service.is_backups_plugin();
+        let is_native = is_telemetry || is_builds || is_backups;
         if !is_native
             && let Some(pid) = service.provider_id.or(project.default_provider_id)
             && let Ok(provider) = ComputeProvider::find_by_id(self.db.as_ref(), pid).await
@@ -1447,6 +1509,8 @@ impl OrchestratorUseCases {
                 "builtin:telemetry"
             } else if is_builds {
                 "builtin:builds"
+            } else if is_backups {
+                "builtin:backups"
             } else {
                 ""
             },
@@ -1460,7 +1524,7 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
-        } else if !is_builds {
+        } else if !is_builds && !is_backups {
             crate::infra::app_proxy::remove_route(&service.public_domain);
         }
         Ok(())
@@ -1928,10 +1992,21 @@ impl OrchestratorUseCases {
     async fn purge_service_internal(&self, project: &Project, service: &Service) -> Result<()> {
         let was_telemetry = service.is_telemetry_plugin();
         let was_builds = service.is_builds_plugin();
+        let was_backups = service.is_backups_plugin();
         if !was_telemetry
             && !was_builds
+            && !was_backups
             && let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
         {
+            if service.is_scheduled_for_deletion() {
+                crate::infra::backups::maybe_run_pre_delete_snapshot(
+                    self.db.as_ref(),
+                    project,
+                    &env,
+                    service,
+                )
+                .await;
+            }
             self.teardown_service_runtime(project, &env, service).await;
         }
         Service::delete(self.db.as_ref(), service.id).await?;
@@ -1941,7 +2016,7 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
-        } else if !was_builds {
+        } else if !was_builds && !was_backups {
             if let Ok(Some(tel)) =
                 Service::find_telemetry_for_environment(self.db.as_ref(), service.environment_id)
                     .await
@@ -1964,6 +2039,19 @@ impl OrchestratorUseCases {
                 if ids.len() != before {
                     let json = Service::encode_builds_attached_ids(&ids);
                     let _ = Service::update_plugin_config_json(self.db.as_ref(), builds.id, &json)
+                        .await;
+                }
+            }
+            if let Ok(Some(backups)) =
+                Service::find_backups_for_environment(self.db.as_ref(), service.environment_id)
+                    .await
+            {
+                let mut ids = backups.backups_attached_ids();
+                let before = ids.len();
+                ids.retain(|&id| id != service.id);
+                if ids.len() != before {
+                    let json = Service::encode_backups_attached_ids(&ids);
+                    let _ = Service::update_plugin_config_json(self.db.as_ref(), backups.id, &json)
                         .await;
                 }
             }
@@ -2114,6 +2202,155 @@ impl OrchestratorUseCases {
         let json = Service::encode_builds_attached_ids(&ids);
         Service::update_plugin_config_json(self.db.as_ref(), builds.id, &json).await?;
         Ok(())
+    }
+
+    /// Attaches or detaches a specific service to/from the environment's
+    /// Homebody Backups plugin (auto-installing the plugin on first attach).
+    pub async fn set_backups_attachment(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        environment_id: PrimaryKey,
+        target_service_id: PrimaryKey,
+        attach: bool,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
+        if target.project_id != project.id || target.environment_id != environment_id {
+            return Err(AppError::NotFound("Target service not found.".into()));
+        }
+        if target.is_native_builtin_plugin() {
+            return Err(AppError::BadRequest(
+                "Homebody Backups cannot attach to a built-in host plugin.".into(),
+            ));
+        }
+
+        let backups =
+            match Service::find_backups_for_environment(self.db.as_ref(), environment_id).await? {
+                Some(existing) => existing,
+                None => {
+                    if !attach {
+                        return Ok(());
+                    }
+                    let mut overrides = BTreeMap::new();
+                    overrides.insert("attach_service_id".to_string(), target.id.to_string());
+                    return self
+                        .install_plugin(
+                            user,
+                            "homebody-backups",
+                            project.id,
+                            Some(environment_id),
+                            None,
+                            &overrides,
+                        )
+                        .await
+                        .map(|_| ());
+                }
+            };
+
+        let mut ids = backups.backups_attached_ids();
+        if attach {
+            if !ids.contains(&target.id) {
+                ids.push(target.id);
+            }
+            if backups.status != ServiceStatus::Running {
+                Service::update_runtime_state(
+                    self.db.as_ref(),
+                    backups.id,
+                    ServiceStatus::Running,
+                    "builtin:backups",
+                    true,
+                )
+                .await?;
+            }
+        } else {
+            ids.retain(|&id| id != target.id);
+        }
+
+        let json = Service::encode_backups_attached_ids(&ids);
+        Service::update_plugin_config_json(self.db.as_ref(), backups.id, &json).await?;
+        Ok(())
+    }
+
+    pub async fn trigger_service_backup(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        target_service_id: PrimaryKey,
+    ) -> Result<crate::infra::backups::ServiceBackup> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
+        if target.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
+        let env = Environment::find_by_id(self.db.as_ref(), target.environment_id).await?;
+        crate::infra::backups::run_service_backup(
+            self.db.as_ref(),
+            &project,
+            &env,
+            &target,
+            "manual",
+        )
+        .await
+    }
+
+    pub async fn restore_service_backup(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        backup_id: PrimaryKey,
+    ) -> Result<String> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+        let backup =
+            crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id).await?;
+        if backup.project_id != project.id {
+            return Err(AppError::NotFound("Backup not found.".into()));
+        }
+        let target = Service::find_by_id(self.db.as_ref(), backup.service_id).await?;
+        let env = Environment::find_by_id(self.db.as_ref(), target.environment_id).await?;
+        crate::infra::backups::restore_service_backup(
+            self.db.as_ref(),
+            &project,
+            &env,
+            &target,
+            &backup,
+        )
+        .await
+    }
+
+    pub async fn delete_service_backup(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        backup_id: PrimaryKey,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_write(&project)?;
+        let backup =
+            crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id).await?;
+        if backup.project_id != project.id {
+            return Err(AppError::NotFound("Backup not found.".into()));
+        }
+        crate::infra::backups::delete_backup(self.db.as_ref(), &backup).await
+    }
+
+    pub async fn download_service_backup(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        backup_id: PrimaryKey,
+    ) -> Result<(String, Vec<u8>)> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        user.ensure_can_read(&project)?;
+        let backup =
+            crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id).await?;
+        if backup.project_id != project.id {
+            return Err(AppError::NotFound("Backup not found.".into()));
+        }
+        crate::infra::backups::download_backup_bytes(self.db.as_ref(), &backup).await
     }
 
     pub async fn register_community_plugin(
