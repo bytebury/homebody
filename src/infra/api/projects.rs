@@ -1095,19 +1095,73 @@ async fn create_service(
 struct FormattedDeployment {
     deployment: Deployment,
     log_lines: Vec<FormattedLogLine>,
+    service_name: String,
+    builder_label: String,
 }
 
-fn format_deployments(deployments: Vec<Deployment>) -> Vec<FormattedDeployment> {
+fn infer_builder_label(logs: &str) -> String {
+    if logs.contains("paired Build Machine") || logs.contains("[worker]") {
+        "Build Machine".to_string()
+    } else if logs.contains("GitHub Actions") || logs.contains("[serverless]") {
+        "GitHub Cloud".to_string()
+    } else if logs.contains("remote Docker/BuildKit") {
+        "Remote BuildKit".to_string()
+    } else if logs.contains("prebuilt image") {
+        "Build Webhook".to_string()
+    } else {
+        "Local Docker".to_string()
+    }
+}
+
+fn format_deployments(
+    deployments: Vec<Deployment>,
+    service_names: &std::collections::HashMap<PrimaryKey, String>,
+) -> Vec<FormattedDeployment> {
     deployments
         .into_iter()
         .map(|deployment| {
+            let service_name = service_names
+                .get(&deployment.service_id)
+                .cloned()
+                .unwrap_or_default();
+            let builder_label = infer_builder_label(&deployment.logs);
             let log_lines = log_format::format_log_lines(&deployment.logs);
             FormattedDeployment {
                 deployment,
                 log_lines,
+                service_name,
+                builder_label,
             }
         })
         .collect()
+}
+
+async fn load_deployments_for_inspector(
+    db: &sqlx::PgPool,
+    service: &Service,
+    siblings: &[Service],
+) -> Result<(Vec<FormattedDeployment>, bool, usize)> {
+    let names: std::collections::HashMap<PrimaryKey, String> =
+        siblings.iter().map(|s| (s.id, s.name.clone())).collect();
+    let raw = if service.is_builds_plugin() {
+        let attached = service.builds_attached_ids();
+        Deployment::list_for_services(db, &attached, 15).await?
+    } else {
+        Deployment::list_for_service(db, service.id, 10).await?
+    };
+    let active_count = raw
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.status,
+                crate::domain::value_objects::orchestrator::DeploymentStatus::Queued
+                    | crate::domain::value_objects::orchestrator::DeploymentStatus::Building
+                    | crate::domain::value_objects::orchestrator::DeploymentStatus::Deploying
+            )
+        })
+        .count();
+    let has_active = active_count > 0 || service.status.is_in_progress();
+    Ok((format_deployments(raw, &names), has_active, active_count))
 }
 
 struct TelemetryTargetOption {
@@ -1139,6 +1193,8 @@ struct InspectServiceModal {
     builds_backend_label: String,
     builds_webhook_url: String,
     deployments: Vec<FormattedDeployment>,
+    has_active_deployments: bool,
+    active_build_count: usize,
     runtime_log_lines: Vec<FormattedLogLine>,
     env_text: String,
     active_links: Vec<ActiveEnvLink>,
@@ -1158,6 +1214,8 @@ struct ServiceDeploymentsPartial {
     project: Project,
     service: Service,
     deployments: Vec<FormattedDeployment>,
+    has_active_deployments: bool,
+    active_build_count: usize,
     runtime_log_lines: Vec<FormattedLogLine>,
 }
 
@@ -1176,16 +1234,20 @@ async fn load_inspect_modal(
     let siblings = Service::list_for_environment(state.db.as_ref(), service.environment_id).await?;
     let active_links = service.active_links(&siblings);
     let sibling_groups = service.sibling_var_groups(&siblings);
-    let deployments =
-        format_deployments(Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?);
-    let runtime_log_lines = state
-        .orchestrator
-        .runtime_logs(user, service.id)
-        .await
-        .ok()
-        .flatten()
-        .map(|raw| log_format::format_log_lines(&raw))
-        .unwrap_or_default();
+    let (deployments, has_active_deployments, active_build_count) =
+        load_deployments_for_inspector(state.db.as_ref(), &service, &siblings).await?;
+    let runtime_log_lines = if service.is_native_builtin_plugin() {
+        Vec::new()
+    } else {
+        state
+            .orchestrator
+            .runtime_logs(user, service.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|raw| log_format::format_log_lines(&raw))
+            .unwrap_or_default()
+    };
     let cloudflare = cloudflare::load_config(state.db.as_ref())
         .await
         .ok()
@@ -1237,7 +1299,13 @@ async fn load_inspect_modal(
             service.builds_attached_ids().into_iter().collect();
         siblings
             .iter()
-            .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
+            .filter(|s| {
+                s.id != service.id
+                    && !s.is_native_builtin_plugin()
+                    && (s.plugin_id.is_none()
+                        || !s.git_repo.trim().is_empty()
+                        || attached_set.contains(&s.id))
+            })
             .map(|s| BuildsTargetOption {
                 service_id: s.id,
                 name: s.name.clone(),
@@ -1270,6 +1338,8 @@ async fn load_inspect_modal(
         builds_backend_label,
         builds_webhook_url,
         deployments,
+        has_active_deployments,
+        active_build_count,
         runtime_log_lines,
         env_text,
         active_links,
@@ -1305,20 +1375,27 @@ async fn service_deployments_partial(
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
-    let deployments =
-        format_deployments(Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?);
-    let runtime_log_lines = state
-        .orchestrator
-        .runtime_logs(&user, service.id)
-        .await
-        .ok()
-        .flatten()
-        .map(|raw| log_format::format_log_lines(&raw))
-        .unwrap_or_default();
+    let siblings = Service::list_for_environment(state.db.as_ref(), service.environment_id).await?;
+    let (deployments, has_active_deployments, active_build_count) =
+        load_deployments_for_inspector(state.db.as_ref(), &service, &siblings).await?;
+    let runtime_log_lines = if service.is_native_builtin_plugin() {
+        Vec::new()
+    } else {
+        state
+            .orchestrator
+            .runtime_logs(&user, service.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|raw| log_format::format_log_lines(&raw))
+            .unwrap_or_default()
+    };
     let panel = ServiceDeploymentsPartial {
         project,
         service,
         deployments,
+        has_active_deployments,
+        active_build_count,
         runtime_log_lines,
     };
     Ok(([("HX-Trigger", "canvasUpdated")], panel))

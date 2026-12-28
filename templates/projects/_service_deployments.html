@@ -2,9 +2,14 @@
 <div
   id="service-deployments-panel"
   class="space-y-4"
-  {% if service.status.is_in_progress() %}
+  {% if has_active_deployments %}
     hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
     hx-trigger="every 2s"
+    hx-swap="outerHTML"
+    hx-disinherit="*"
+  {% else if service.is_builds_plugin() %}
+    hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+    hx-trigger="every 5s"
     hx-swap="outerHTML"
     hx-disinherit="*"
   {% endif %}
@@ -40,35 +45,84 @@
   {% endif %}
 
   <div class="space-y-2">
-    <div class="flex items-center justify-between">
+    <div class="flex flex-wrap items-center justify-between gap-2">
       <h3 class="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-        Deployments ({{ deployments.len() }})
+        {% if service.is_builds_plugin() %}
+          Build Jobs ({{ deployments.len() }})
+        {% else %}
+          Deployments ({{ deployments.len() }})
+        {% endif %}
       </h3>
-      {% if service.status.is_in_progress() %}
-        <span class="badge-warning">streaming live...</span>
-      {% endif %}
+      <div class="flex items-center gap-2">
+        {% if has_active_deployments %}
+          <span class="badge-warning">
+            {% if service.is_builds_plugin() && active_build_count > 0 %}
+              {{ active_build_count }} building &middot; live
+            {% else %}
+              streaming live...
+            {% endif %}
+          </span>
+        {% endif %}
+        {% if service.is_builds_plugin() %}
+          <button
+            type="button"
+            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+            hx-target="#service-deployments-panel"
+            hx-swap="outerHTML"
+            class="btn-link text-[11px]"
+          >
+            refresh
+          </button>
+        {% endif %}
+      </div>
     </div>
 
     {% if deployments.is_empty() %}
-      <div class="terminal-box flex flex-col items-center gap-3 px-4 py-6 text-center text-xs text-zinc-500">
-        <span>No deployments yet. Launch this service to build and start its container.</span>
-        {% if !service.status.is_in_progress() %}
-          {% let empty_deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
-          {% call ui::spinner_button("post", empty_deploy_url.as_str(), "Deploy Now", "btn-mint") %}{% endcall %}
-        {% endif %}
-      </div>
+      {% if service.is_builds_plugin() %}
+        <div class="terminal-box px-4 py-6 text-center text-xs text-zinc-500">
+          No build jobs yet. Hit <strong class="text-zinc-300">Deploy</strong> on any attached service and its live build jobs will stream right here.
+        </div>
+      {% else %}
+        <div class="terminal-box flex flex-col items-center gap-3 px-4 py-6 text-center text-xs text-zinc-500">
+          <span>No deployments yet. Launch this service to build and start its container.</span>
+          {% if !service.status.is_in_progress() %}
+            {% let empty_deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
+            {% call ui::spinner_button("post", empty_deploy_url.as_str(), "Deploy Now", "btn-mint") %}{% endcall %}
+          {% endif %}
+        </div>
+      {% endif %}
     {% else %}
       <div class="space-y-2">
         {% for dep in deployments %}
-          <details class="border border-zinc-800 bg-zinc-950/60" {% if loop.first %}open{% endif %}>
+          {% let is_running = dep.deployment.status.as_str() == "queued" || dep.deployment.status.as_str() == "building" || dep.deployment.status.as_str() == "deploying" %}
+          <details class="border {% if is_running %}border-amber-500/40 bg-amber-950/10{% else %}border-zinc-800 bg-zinc-950/60{% endif %}" {% if loop.first || is_running %}open{% endif %}>
             <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-zinc-900/50 [&::-webkit-details-marker]:hidden">
-              <div class="flex min-w-0 items-center gap-2">
+              <div class="flex min-w-0 flex-wrap items-center gap-2">
+                {% if is_running %}
+                  <span class="led led-building" aria-hidden="true"></span>
+                {% endif %}
                 <span class="{{ dep.deployment.status.badge_class() }}">{{ dep.deployment.status }}</span>
-                <span class="truncate font-medium text-zinc-200">{{ dep.deployment.summary }}</span>
+                {% if service.is_builds_plugin() && !dep.service_name.is_empty() %}
+                  <span class="font-mono font-semibold text-zinc-100">{{ dep.service_name }}</span>
+                  <span class="badge-neutral text-[10px]">{{ dep.builder_label }}</span>
+                {% endif %}
+                <span class="truncate font-medium text-zinc-300">{{ dep.deployment.summary }}</span>
               </div>
-              <span class="shrink-0 font-mono text-[10px] text-zinc-500">
-                {{ dep.deployment.provider_kind.short_label() }} &middot; <time data-utc="{{ dep.deployment.created_at }}"></time>
-              </span>
+              <div class="flex shrink-0 items-center gap-2 font-mono text-[10px] text-zinc-500">
+                <span>
+                  {% if !service.is_builds_plugin() %}{{ dep.deployment.provider_kind.short_label() }} &middot; {% endif %}<time data-utc="{{ dep.deployment.created_at }}"></time>
+                </span>
+                {% if service.is_builds_plugin() %}
+                  <button
+                    type="button"
+                    hx-get="/projects/{{ project.id }}/services/{{ dep.deployment.service_id }}"
+                    hx-target="#modal"
+                    class="btn-link text-[10px]"
+                  >
+                    inspect &rarr;
+                  </button>
+                {% endif %}
+              </div>
             </summary>
             {% if !dep.log_lines.is_empty() %}
               <div class="border-t border-zinc-800/80 p-2">

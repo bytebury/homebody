@@ -29,9 +29,13 @@
     <div class="flex flex-wrap items-center gap-2">
       {% if service.status.is_in_progress() %}
         <button type="button" class="btn-mint py-1 px-3 text-xs opacity-60" disabled>Deploying...</button>
-      {% else %}
+      {% else if !(service.is_native_builtin_plugin() && service.status.as_str() == "running") %}
         {% let deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
-        {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy Now", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+        {% if service.is_native_builtin_plugin() %}
+          {% call ui::spinner_button("post", deploy_url.as_str(), "Enable", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+        {% else %}
+          {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy Now", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+        {% endif %}
       {% endif %}
 
       {% let open_url = service.primary_url() %}
@@ -199,7 +203,11 @@
   {# Tab Strip — keeps every view focused & zero-scroll! #}
   <div class="modal-tabs" role="tablist" aria-label="Service inspector sections">
     <button type="button" role="tab" data-inspect-tab="logs" class="modal-tab {% if active_tab == "logs" %}modal-tab-active{% endif %}">
-      Logs &amp; Deploys
+      {% if service.is_builds_plugin() %}
+        Build Jobs{% if active_build_count > 0 %} ({{ active_build_count }}){% endif %}
+      {% else %}
+        Logs &amp; Deploys
+      {% endif %}
     </button>
     <button type="button" role="tab" data-inspect-tab="usage" class="modal-tab {% if active_tab == "usage" %}modal-tab-active{% endif %}">
       Usage

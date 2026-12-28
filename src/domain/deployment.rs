@@ -45,6 +45,37 @@ impl Deployment {
         Ok(rows)
     }
 
+    pub async fn list_for_services<'e, E>(
+        exec: E,
+        service_ids: &[PrimaryKey],
+        limit: i64,
+    ) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        if service_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as!(
+            Deployment,
+            r#"
+            SELECT id, service_id, triggered_by_user_id,
+                   provider_kind as "provider_kind: ProviderKind",
+                   status as "status: DeploymentStatus",
+                   summary, logs, runtime_ref, started_at, finished_at, created_at
+              FROM deployments
+             WHERE service_id = ANY($1)
+             ORDER BY created_at DESC, id DESC
+             LIMIT $2
+            "#,
+            service_ids,
+            limit
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create<'e, E>(
         exec: E,
