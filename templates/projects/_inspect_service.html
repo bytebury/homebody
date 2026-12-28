@@ -27,12 +27,117 @@
     {% call ui::spinner_button("delete", delete_url.as_str(), "Delete Service", "btn-danger", "Delete this service permanently?") %}{% endcall %}
   </div>
 
+  {# Active Cross-Service Linked Variables #}
+  {% if !active_links.is_empty() %}
+    <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-[11px] font-medium uppercase tracking-wider text-emerald-400">
+          Linked Variables ({{ active_links.len() }})
+        </span>
+        <span class="font-mono text-[10px] text-zinc-500">auto-resolved on deploy</span>
+      </div>
+      <div class="space-y-1.5">
+        {% for link in active_links %}
+          <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800/80 bg-[#111116] px-2.5 py-1.5 font-mono text-[11px]">
+            <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span class="font-semibold text-zinc-100">{{ link.target_key }}</span>
+              <span class="text-zinc-500">&larr;</span>
+              <span class="text-emerald-400">{{ link.source_slug }}.{{ link.source_key }}</span>
+              {% if link.is_resolved %}
+                <span class="badge-success text-[10px]">live</span>
+              {% else %}
+                <span class="badge-warning text-[10px]">missing source</span>
+              {% endif %}
+            </div>
+            <form
+              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/unlink"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+              class="shrink-0"
+            >
+              <input type="hidden" name="target_key" value="{{ link.target_key }}" />
+              <button type="submit" class="btn-ghost px-1.5 py-0.5 text-[11px] text-zinc-400 hover:text-rose-300" aria-label="Unlink {{ link.target_key }}">
+                unlink
+              </button>
+            </form>
+          </div>
+        {% endfor %}
+      </div>
+    </div>
+  {% endif %}
+
+  {# One-Click Link from Sibling Services (Postgres, Redis, SQLite, MinIO, etc.) #}
+  {% if !sibling_groups.is_empty() %}
+    <div class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5">
+      <div>
+        <div class="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+          One-Click Link from Sibling Services
+        </div>
+        <p class="mt-0.5 text-[11px] text-zinc-500">
+          Click any variable to wire a live <code class="text-zinc-300">&#36;&#123;&#123;service.VAR&#125;&#125;</code> reference—secrets stay synced automatically.
+        </p>
+      </div>
+
+      <div class="space-y-2.5">
+        {% for group in sibling_groups %}
+          <div class="border border-zinc-800/80 bg-[#111116] p-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="text-xs font-medium text-zinc-100">{{ group.service_name }}</span>
+                <span class="font-mono text-[10px] text-zinc-500">{{ group.service_slug }}</span>
+              </div>
+              {% if group.has_unlinked_primary %}
+                <form
+                  hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/link"
+                  hx-target="#modal"
+                  hx-swap="innerHTML"
+                >
+                  <input type="hidden" name="source_service_id" value="{{ group.service_id }}" />
+                  <input type="hidden" name="mode" value="all" />
+                  <button type="submit" class="btn-mint px-2 py-0.5 text-[10px]">
+                    + Link all primary
+                  </button>
+                </form>
+              {% endif %}
+            </div>
+
+            <div class="mt-2 flex flex-wrap gap-1.5">
+              {% for var in group.vars %}
+                {% if var.is_linked %}
+                  <span class="badge-success text-[10px]">&#10003; {{ var.key }}</span>
+                {% else %}
+                  <form
+                    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/link"
+                    hx-target="#modal"
+                    hx-swap="innerHTML"
+                  >
+                    <input type="hidden" name="source_service_id" value="{{ group.service_id }}" />
+                    <input type="hidden" name="source_key" value="{{ var.key }}" />
+                    <button
+                      type="submit"
+                      class="{% if var.is_primary %}btn-secondary{% else %}btn-ghost border border-zinc-800{% endif %} px-2 py-0.5 text-[11px]"
+                    >
+                      + {{ var.key }}
+                    </button>
+                  </form>
+                {% endif %}
+              {% endfor %}
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    </div>
+  {% endif %}
+
   <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env" hx-swap="none" class="space-y-2.5">
     <div class="flex items-center justify-between">
       <span class="label">Environment Variables (AES-256-GCM encrypted)</span>
       <button type="submit" class="btn-primary px-3 py-1 text-xs">Save Env</button>
     </div>
-    <textarea name="env_vars" rows="5" class="input font-mono-dev text-xs">{{ env_text }}</textarea>
+    <textarea name="env_vars" rows="5" class="input font-mono-dev text-xs" placeholder="DATABASE_URL=&#36;&#123;&#123;postgres.DATABASE_URL&#125;&#125;">{{ env_text }}</textarea>
+    <p class="font-mono text-[10px] text-zinc-500">
+      Reference syntax: <code class="text-zinc-300">KEY=&#36;&#123;&#123;service-slug.VAR_NAME&#125;&#125;</code> (resolved securely when deploying).
+    </p>
   </form>
 
   <div class="space-y-2.5">

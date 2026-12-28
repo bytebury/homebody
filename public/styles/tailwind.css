@@ -901,6 +901,12 @@
         color: var(--hb-bg);
         box-shadow: 2px 2px 0 var(--hb-accent);
     }
+    .filter-chip:has(input:checked):hover,
+    .filter-chip-active:hover {
+        background-color: #ffffff;
+        border-color: #ffffff;
+        color: var(--hb-bg);
+    }
 
     /* Admin user activity strip */
     .activity-strip {

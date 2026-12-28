@@ -89,6 +89,13 @@
                     <span class="truncate text-emerald-400">{{ svc.runtime_id }}</span>
                   {% endif %}
                 </div>
+                {% let linked_slugs = svc.linked_service_slugs() %}
+                {% if !linked_slugs.is_empty() %}
+                  <div class="mt-1.5 flex flex-wrap items-center gap-1 border-t border-zinc-800/80 pt-1.5 text-[10px] text-emerald-400">
+                    <span class="text-zinc-500">&larr;</span>
+                    <span>{{ linked_slugs.join(", ") }}</span>
+                  </div>
+                {% endif %}
               </div>
             </div>
 

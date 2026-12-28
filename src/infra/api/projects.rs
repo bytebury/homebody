@@ -3,7 +3,7 @@ use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::Plugin;
 use crate::domain::project::Project;
-use crate::domain::service::Service;
+use crate::domain::service::{ActiveEnvLink, Service, SiblingVarGroup};
 use crate::domain::value_objects::orchestrator::ServiceSourceKind;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
@@ -43,6 +43,14 @@ pub fn routes() -> Router<SharedState> {
         .route(
             "/projects/{id}/services/{service_id}/env",
             post(update_service_env),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/env/link",
+            post(link_service_env),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/env/unlink",
+            post(unlink_service_env),
         )
 }
 
@@ -354,6 +362,32 @@ struct InspectServiceModal {
     service: Service,
     deployments: Vec<Deployment>,
     env_text: String,
+    active_links: Vec<ActiveEnvLink>,
+    sibling_groups: Vec<SiblingVarGroup>,
+}
+
+async fn load_inspect_modal(
+    state: &SharedState,
+    project: Project,
+    service_id: PrimaryKey,
+) -> Result<InspectServiceModal> {
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let siblings = Service::list_for_environment(state.db.as_ref(), service.environment_id).await?;
+    let active_links = service.active_links(&siblings);
+    let sibling_groups = service.sibling_var_groups(&siblings);
+    let deployments = Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?;
+    let env_text = service.env_vars_text();
+    Ok(InspectServiceModal {
+        project,
+        service,
+        deployments,
+        env_text,
+        active_links,
+        sibling_groups,
+    })
 }
 
 async fn inspect_service_modal(
@@ -363,18 +397,7 @@ async fn inspect_service_modal(
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     user.ensure_can_read(&project)?;
-    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
-    if service.project_id != project.id {
-        return Err(AppError::NotFound("Service not found.".into()));
-    }
-    let deployments = Deployment::list_for_service(state.db.as_ref(), service.id, 10).await?;
-    let env_text = service.env_vars_text();
-    Ok(InspectServiceModal {
-        project,
-        service,
-        deployments,
-        env_text,
-    })
+    load_inspect_modal(&state, project, service_id).await
 }
 
 async fn deploy_service(
@@ -434,6 +457,108 @@ async fn update_service_env(
         .update_service_env(&user, service.id, &form.env_vars)
         .await?;
     Ok(refresh!(&headers))
+}
+
+#[derive(Deserialize)]
+struct LinkEnvForm {
+    source_service_id: PrimaryKey,
+    #[serde(default)]
+    source_key: String,
+    #[serde(default)]
+    target_key: String,
+    #[serde(default)]
+    mode: String,
+}
+
+impl Validate for LinkEnvForm {
+    fn validate(&self) -> Result<()> {
+        if self.mode != "all" && self.source_key.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Choose a variable to link.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn link_service_env(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<LinkEnvForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    if form.mode == "all" {
+        state
+            .orchestrator
+            .link_all_primary_from_sibling(&user, service.id, form.source_service_id)
+            .await?;
+    } else {
+        let target = if form.target_key.trim().is_empty() {
+            None
+        } else {
+            Some(form.target_key.as_str())
+        };
+        state
+            .orchestrator
+            .link_service_env(
+                &user,
+                service.id,
+                form.source_service_id,
+                &form.source_key,
+                target,
+            )
+            .await?;
+    }
+
+    let modal = load_inspect_modal(&state, project, service.id).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UnlinkEnvForm {
+    target_key: String,
+}
+
+impl Validate for UnlinkEnvForm {
+    fn validate(&self) -> Result<()> {
+        if self.target_key.trim().is_empty() {
+            return Err(AppError::BadRequest("Variable name is required.".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn unlink_service_env(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<UnlinkEnvForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    state
+        .orchestrator
+        .unlink_service_env(&user, service.id, &form.target_key)
+        .await?;
+    let modal = load_inspect_modal(&state, project, service.id).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
 }
 
 async fn delete_service(

@@ -353,4 +353,342 @@ impl Service {
             .await?;
         Ok(())
     }
+
+    /// Formats a symbolic cross-service variable reference (`${{slug.KEY}}`).
+    pub fn reference_expr(source_slug: &str, source_key: &str) -> String {
+        format!("${{{{{source_slug}.{source_key}}}}}")
+    }
+
+    /// Extracts all valid `${{service-slug.VAR_KEY}}` references from a value.
+    pub fn extract_references(value: &str) -> Vec<(String, String)> {
+        let mut refs = Vec::new();
+        let mut rest = value;
+        while let Some(start) = rest.find("${{") {
+            let after_open = &rest[start + 3..];
+            let Some(end) = after_open.find("}}") else {
+                break;
+            };
+            let inner = after_open[..end].trim();
+            if let Some((slug, key)) = inner.split_once('.') {
+                let slug = slug.trim();
+                let key = key.trim();
+                if is_valid_ref_slug(slug) && is_valid_env_key(key) {
+                    refs.push((slug.to_string(), key.to_string()));
+                }
+            }
+            rest = &after_open[end + 2..];
+        }
+        refs
+    }
+
+    /// Unique sorted sibling service slugs referenced by this service's env vars.
+    pub fn linked_service_slugs(&self) -> Vec<String> {
+        let mut slugs: Vec<String> = self
+            .env_vars
+            .values()
+            .flat_map(|v| Self::extract_references(v))
+            .map(|(slug, _)| slug)
+            .collect();
+        slugs.sort();
+        slugs.dedup();
+        slugs
+    }
+
+    /// Resolves all `${{sibling_slug.VAR_KEY}}` references against sibling
+    /// services in the same environment without mutating stored references.
+    pub fn resolve_env_vars(&self, siblings: &[Service]) -> ResolvedEnv {
+        let mut lookup: BTreeMap<(String, String), String> = BTreeMap::new();
+        for sib in siblings {
+            if sib.id == self.id {
+                continue;
+            }
+            let slug = sib.slug.as_str().to_string();
+            lookup.insert(
+                (slug.clone(), "HOMEBODY_PRIVATE_HOST".to_string()),
+                sib.internal_hostname(),
+            );
+            lookup.insert(
+                (slug.clone(), "HOMEBODY_PRIVATE_PORT".to_string()),
+                sib.internal_port.to_string(),
+            );
+            for (k, v) in &sib.env_vars {
+                // Skip chained references so resolution stays 1-hop and cycle-free.
+                if !v.contains("${{") {
+                    lookup.insert((slug.clone(), k.clone()), v.clone());
+                }
+            }
+        }
+
+        let mut resolved = BTreeMap::new();
+        let mut linked_count = 0usize;
+        let mut unresolved = Vec::new();
+
+        for (key, raw_val) in &self.env_vars {
+            let mut out = String::with_capacity(raw_val.len());
+            let mut rest = raw_val.as_str();
+            while let Some(start) = rest.find("${{") {
+                out.push_str(&rest[..start]);
+                let after_open = &rest[start + 3..];
+                let Some(end) = after_open.find("}}") else {
+                    out.push_str(&rest[start..]);
+                    rest = "";
+                    break;
+                };
+                let token = &rest[start..start + 3 + end + 2];
+                let inner = after_open[..end].trim();
+                if let Some((slug, var_key)) = inner.split_once('.') {
+                    let slug = slug.trim();
+                    let var_key = var_key.trim();
+                    if let Some(val) = lookup.get(&(slug.to_string(), var_key.to_string())) {
+                        out.push_str(val);
+                        linked_count += 1;
+                    } else {
+                        out.push_str(token);
+                        unresolved.push(format!("{slug}.{var_key}"));
+                    }
+                } else {
+                    out.push_str(token);
+                }
+                rest = &after_open[end + 2..];
+            }
+            out.push_str(rest);
+            resolved.insert(key.clone(), out);
+        }
+
+        unresolved.sort();
+        unresolved.dedup();
+        ResolvedEnv {
+            resolved,
+            linked_count,
+            unresolved,
+        }
+    }
+
+    /// Returns all active `${{...}}` links configured on this service along with
+    /// whether each target resolves cleanly against current siblings.
+    pub fn active_links(&self, siblings: &[Service]) -> Vec<ActiveEnvLink> {
+        let mut available: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        for sib in siblings {
+            if sib.id == self.id {
+                continue;
+            }
+            let slug = sib.slug.as_str().to_string();
+            available.insert((slug.clone(), "HOMEBODY_PRIVATE_HOST".to_string()));
+            available.insert((slug.clone(), "HOMEBODY_PRIVATE_PORT".to_string()));
+            for (k, v) in &sib.env_vars {
+                if !v.contains("${{") {
+                    available.insert((slug.clone(), k.clone()));
+                }
+            }
+        }
+
+        let mut links = Vec::new();
+        for (target_key, val) in &self.env_vars {
+            for (source_slug, source_key) in Self::extract_references(val) {
+                let is_resolved = available.contains(&(source_slug.clone(), source_key.clone()));
+                links.push(ActiveEnvLink {
+                    target_key: target_key.clone(),
+                    source_slug,
+                    source_key,
+                    is_resolved,
+                });
+            }
+        }
+        links
+    }
+
+    /// Builds grouped sibling variable suggestions for the Service Inspector UI.
+    pub fn sibling_var_groups(&self, siblings: &[Service]) -> Vec<SiblingVarGroup> {
+        let mut groups = Vec::new();
+        for sib in siblings {
+            if sib.id == self.id {
+                continue;
+            }
+            let sib_slug = sib.slug.as_str();
+            let mut vars = Vec::new();
+
+            // Collect sibling's concrete env vars (prioritizing connection/export vars)
+            let mut keys: Vec<&String> = sib
+                .env_vars
+                .iter()
+                .filter(|(_, v)| !v.contains("${{"))
+                .map(|(k, _)| k)
+                .collect();
+            keys.sort_by_key(|k| (var_priority(k), k.as_str()));
+
+            for key in keys {
+                let ref_expr = Self::reference_expr(sib_slug, key);
+                let is_linked = self.env_vars.values().any(|v| v.contains(&ref_expr));
+                vars.push(LinkableVar {
+                    key: key.clone(),
+                    is_primary: var_priority(key) == 0,
+                    is_linked,
+                });
+            }
+
+            // Always offer the internal DNS hostname so apps can link to any sibling service
+            let host_key = "HOMEBODY_PRIVATE_HOST".to_string();
+            let host_ref = Self::reference_expr(sib_slug, &host_key);
+            vars.push(LinkableVar {
+                key: host_key,
+                is_primary: false,
+                is_linked: self.env_vars.values().any(|v| v.contains(&host_ref)),
+            });
+
+            if !vars.is_empty() {
+                let has_unlinked_primary = vars.iter().any(|v| v.is_primary && !v.is_linked);
+                groups.push(SiblingVarGroup {
+                    service_id: sib.id,
+                    service_name: sib.name.clone(),
+                    service_slug: sib_slug.to_string(),
+                    vars,
+                    has_unlinked_primary,
+                });
+            }
+        }
+        groups
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedEnv {
+    pub resolved: BTreeMap<String, String>,
+    pub linked_count: usize,
+    pub unresolved: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveEnvLink {
+    pub target_key: String,
+    pub source_slug: String,
+    pub source_key: String,
+    pub is_resolved: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinkableVar {
+    pub key: String,
+    pub is_primary: bool,
+    pub is_linked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SiblingVarGroup {
+    pub service_id: PrimaryKey,
+    pub service_name: String,
+    pub service_slug: String,
+    pub vars: Vec<LinkableVar>,
+    pub has_unlinked_primary: bool,
+}
+
+fn var_priority(key: &str) -> u8 {
+    if key.ends_with("_URL")
+        || key.ends_with("_ENDPOINT")
+        || key.ends_with("_PATH")
+        || key.starts_with("PG")
+        || key.starts_with("S3_")
+        || key.starts_with("REDIS_")
+        || key == "TAILSCALE_HOST"
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn is_valid_ref_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn is_valid_env_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_service(id: i32, slug: &str, vars: &[(&str, &str)]) -> Service {
+        let mut env_vars = BTreeMap::new();
+        for (k, v) in vars {
+            env_vars.insert((*k).to_string(), (*v).to_string());
+        }
+        Service {
+            id,
+            project_id: 1,
+            environment_id: 1,
+            provider_id: None,
+            plugin_id: None,
+            name: slug.to_string(),
+            slug: Slug::parse(slug).unwrap(),
+            source_kind: ServiceSourceKind::Image,
+            image: "alpine:latest".to_string(),
+            git_repo: String::new(),
+            git_branch: "main".to_string(),
+            start_command: String::new(),
+            internal_port: 5432,
+            public_domain: String::new(),
+            replicas: 1,
+            status: ServiceStatus::Stopped,
+            runtime_id: String::new(),
+            env_vars,
+            plugin_config_json: "{}".to_string(),
+            canvas_x: 0,
+            canvas_y: 0,
+            last_deployed_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn resolves_sibling_env_references_and_detects_missing_ones() {
+        let pg = fake_service(
+            1,
+            "postgres",
+            &[
+                (
+                    "DATABASE_URL",
+                    "postgres://homebody:secret@postgres.homebody.internal:5432/app",
+                ),
+                ("PGHOST", "postgres.homebody.internal"),
+            ],
+        );
+        let app = fake_service(
+            2,
+            "web-api",
+            &[
+                ("DATABASE_URL", "${{postgres.DATABASE_URL}}"),
+                ("CUSTOM_CONN", "${{postgres.DATABASE_URL}}?sslmode=disable"),
+                ("DB_HOST", "${{postgres.HOMEBODY_PRIVATE_HOST}}"),
+                ("BROKEN", "${{deleted-redis.REDIS_URL}}"),
+                ("PLAIN", "hello"),
+            ],
+        );
+
+        let siblings = vec![pg, app.clone()];
+        let out = app.resolve_env_vars(&siblings);
+        assert_eq!(out.linked_count, 3);
+        assert_eq!(
+            out.resolved.get("DATABASE_URL").unwrap(),
+            "postgres://homebody:secret@postgres.homebody.internal:5432/app"
+        );
+        assert_eq!(
+            out.resolved.get("CUSTOM_CONN").unwrap(),
+            "postgres://homebody:secret@postgres.homebody.internal:5432/app?sslmode=disable"
+        );
+        assert_eq!(
+            out.resolved.get("DB_HOST").unwrap(),
+            "postgres.homebody.internal"
+        );
+        assert_eq!(out.resolved.get("PLAIN").unwrap(), "hello");
+        assert_eq!(out.unresolved, vec!["deleted-redis.REDIS_URL".to_string()]);
+        assert_eq!(
+            app.linked_service_slugs(),
+            vec!["deleted-redis".to_string(), "postgres".to_string()]
+        );
+    }
 }

@@ -469,6 +469,23 @@ impl OrchestratorUseCases {
             logs.push_str(&pre);
         }
 
+        // Resolve ${{sibling_slug.VAR_KEY}} references against sibling services in the same environment.
+        let siblings =
+            Service::list_for_environment(self.db.as_ref(), service.environment_id).await?;
+        let resolved_env = service.resolve_env_vars(&siblings);
+        if resolved_env.linked_count > 0 {
+            logs.push_str(&format!(
+                "[homebody] resolved {} linked env reference(s) from sibling services\n",
+                resolved_env.linked_count
+            ));
+        }
+        if !resolved_env.unresolved.is_empty() {
+            logs.push_str(&format!(
+                "[homebody] warning: unresolved env reference(s): {}\n",
+                resolved_env.unresolved.join(", ")
+            ));
+        }
+
         let spec = DeploySpec {
             project_slug: project.slug.to_string(),
             environment_slug: env.slug.to_string(),
@@ -480,7 +497,7 @@ impl OrchestratorUseCases {
             internal_port: service.internal_port,
             public_domain: service.public_domain.clone(),
             replicas: service.replicas,
-            env_vars: service.env_vars.clone(),
+            env_vars: resolved_env.resolved,
         };
 
         let outcome = self
@@ -603,6 +620,133 @@ impl OrchestratorUseCases {
         user.ensure_can_write(&project)?;
         let parsed = Service::parse_env_text(raw_env)?;
         Service::update_env_vars(self.db.as_ref(), service.id, &parsed).await
+    }
+
+    /// Links a single variable from a sibling service in the same environment
+    /// using a live `${{source_slug.SOURCE_KEY}}` reference.
+    pub async fn link_service_env(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        source_service_id: PrimaryKey,
+        source_key: &str,
+        target_key: Option<&str>,
+    ) -> Result<()> {
+        let mut service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+
+        if service.id == source_service_id {
+            return Err(AppError::BadRequest(
+                "A service cannot link an environment variable to itself.".to_string(),
+            ));
+        }
+
+        let source = Service::find_by_id(self.db.as_ref(), source_service_id).await?;
+        if source.project_id != service.project_id
+            || source.environment_id != service.environment_id
+        {
+            return Err(AppError::BadRequest(
+                "Variables can only be linked between services in the same environment."
+                    .to_string(),
+            ));
+        }
+
+        let source_key = source_key.trim();
+        let target_key = target_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .unwrap_or(source_key);
+
+        if !crate::domain::service::is_valid_env_key(source_key)
+            || !crate::domain::service::is_valid_env_key(target_key)
+        {
+            return Err(AppError::BadRequest(
+                "Environment variable names must use letters, digits, and underscores.".to_string(),
+            ));
+        }
+
+        let is_virtual = matches!(
+            source_key,
+            "HOMEBODY_PRIVATE_HOST" | "HOMEBODY_PRIVATE_PORT"
+        );
+        if !is_virtual && !source.env_vars.contains_key(source_key) {
+            return Err(AppError::BadRequest(format!(
+                "{} does not define '{}'.",
+                source.name, source_key
+            )));
+        }
+
+        let expr = Service::reference_expr(source.slug.as_str(), source_key);
+        service.env_vars.insert(target_key.to_string(), expr);
+        Service::update_env_vars(self.db.as_ref(), service.id, &service.env_vars).await
+    }
+
+    /// Links all primary exported variables (e.g. `DATABASE_URL`, `PGHOST`,
+    /// `REDIS_URL`, `S3_*`) from a sibling service in one click.
+    pub async fn link_all_primary_from_sibling(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        source_service_id: PrimaryKey,
+    ) -> Result<usize> {
+        let mut service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+
+        if service.id == source_service_id {
+            return Err(AppError::BadRequest(
+                "A service cannot link to itself.".to_string(),
+            ));
+        }
+        let source = Service::find_by_id(self.db.as_ref(), source_service_id).await?;
+        if source.project_id != service.project_id
+            || source.environment_id != service.environment_id
+        {
+            return Err(AppError::BadRequest(
+                "Variables can only be linked between services in the same environment."
+                    .to_string(),
+            ));
+        }
+
+        let groups = service.sibling_var_groups(std::slice::from_ref(&source));
+        let mut linked = 0usize;
+        if let Some(group) = groups.first() {
+            for var in &group.vars {
+                if var.is_primary {
+                    let expr = Service::reference_expr(source.slug.as_str(), &var.key);
+                    service.env_vars.insert(var.key.clone(), expr);
+                    linked += 1;
+                }
+            }
+            if linked == 0 {
+                let expr = Service::reference_expr(source.slug.as_str(), "HOMEBODY_PRIVATE_HOST");
+                service.env_vars.insert(
+                    format!(
+                        "{}_HOST",
+                        source.slug.as_str().to_ascii_uppercase().replace('-', "_")
+                    ),
+                    expr,
+                );
+                linked = 1;
+            }
+        }
+        Service::update_env_vars(self.db.as_ref(), service.id, &service.env_vars).await?;
+        Ok(linked)
+    }
+
+    /// Removes a linked environment variable key from a service.
+    pub async fn unlink_service_env(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        target_key: &str,
+    ) -> Result<()> {
+        let mut service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+        service.env_vars.remove(target_key.trim());
+        Service::update_env_vars(self.db.as_ref(), service.id, &service.env_vars).await
     }
 
     pub async fn delete_service(&self, user: &User, service_id: PrimaryKey) -> Result<PrimaryKey> {
@@ -730,6 +874,70 @@ mod tests {
         assert!(pg_service.env_vars.contains_key("POSTGRES_PASSWORD"));
         let pg_plugin = Plugin::find_by_slug(&pool, "postgres").await.unwrap();
         assert_eq!(pg_plugin.install_count, 1);
+
+        // Create an app service and link DATABASE_URL from Primary DB in one click.
+        let app_service = uc
+            .create_service(
+                &owner,
+                project.id,
+                envs[0].id,
+                None,
+                "Web API",
+                ServiceSourceKind::Image,
+                "nginx:alpine",
+                "",
+                "main",
+                "",
+                8080,
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+        uc.link_service_env(&owner, app_service.id, pg_service.id, "DATABASE_URL", None)
+            .await
+            .unwrap();
+        let reloaded_app = Service::find_by_id(&pool, app_service.id).await.unwrap();
+        assert_eq!(
+            reloaded_app
+                .env_vars
+                .get("DATABASE_URL")
+                .map(String::as_str),
+            Some("${{primary-db.DATABASE_URL}}")
+        );
+        let resolved = reloaded_app.resolve_env_vars(&[pg_service.clone(), reloaded_app.clone()]);
+        assert_eq!(resolved.linked_count, 1);
+        assert_eq!(
+            resolved.resolved.get("DATABASE_URL"),
+            pg_service.env_vars.get("DATABASE_URL")
+        );
+
+        // Unlinking removes the reference cleanly.
+        uc.unlink_service_env(&owner, app_service.id, "DATABASE_URL")
+            .await
+            .unwrap();
+        let unlinked = Service::find_by_id(&pool, app_service.id).await.unwrap();
+        assert!(!unlinked.env_vars.contains_key("DATABASE_URL"));
+
+        // Link-all wires all primary exported vars (DATABASE_URL + PGHOST) at once.
+        let linked_n = uc
+            .link_all_primary_from_sibling(&owner, app_service.id, pg_service.id)
+            .await
+            .unwrap();
+        assert!(linked_n >= 2);
+
+        // Intruder cannot link vars on owner's service.
+        assert!(matches!(
+            uc.link_service_env(
+                &intruder,
+                app_service.id,
+                pg_service.id,
+                "DATABASE_URL",
+                None
+            )
+            .await,
+            Err(AppError::Forbidden(_))
+        ));
 
         // Publishing a community plugin works end-to-end.
         let community_toml = r#"
