@@ -47,6 +47,11 @@ static ROUTES: LazyLock<RwLock<HashMap<String, ProxyTarget>>> =
 static PROJECT_CDN_CACHING: LazyLock<RwLock<HashMap<PrimaryKey, bool>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+/// Maps `service_id -> homebody-<project>-<env>` Docker bridge network name so
+/// `forward_request` can re-attach on the fly if a container network hiccups.
+static SERVICE_NETWORKS: LazyLock<RwLock<HashMap<PrimaryKey, String>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
 /// Updates the in-memory CDN caching policy for `project_id`.
 pub fn set_project_cdn_caching(project_id: PrimaryKey, enabled: bool) {
     let mut map = PROJECT_CDN_CACHING
@@ -65,7 +70,12 @@ fn is_project_cdn_caching_enabled(project_id: PrimaryKey) -> bool {
 static PROXY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
         .timeout(UPSTREAM_TIMEOUT)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        // Shorter than nginx's 65s default keepalive_timeout so we don't pull
+        // half-closed sockets out of the pool and return spurious 502s.
+        .pool_idle_timeout(Some(Duration::from_secs(10)))
         .pool_max_idle_per_host(16)
         .build()
         .expect("build reqwest client for app proxy")
@@ -131,16 +141,22 @@ pub async fn resolve_upstream_for_service(
     .ok()
     .flatten();
 
-    if let Some(r) = row
-        && let Some(target) = crate::infra::providers::docker::resolve_container_proxy_target(
+    if let Some(r) = row {
+        let network = format!("homebody-{}-{}", r.project_slug, r.env_slug);
+        SERVICE_NETWORKS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(service_id, network);
+        if let Some(target) = crate::infra::providers::docker::resolve_container_proxy_target(
             &r.project_slug,
             &r.env_slug,
             &r.service_slug,
             r.internal_port,
         )
         .await
-    {
-        return target;
+        {
+            return target;
+        }
     }
     local_url.to_string()
 }
@@ -370,27 +386,74 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
 
-    let mut req_builder = PROXY_CLIENT.request(req_method, &upstream_uri);
-
-    for (name, value) in &parts.headers {
-        if is_hop_by_hop(name) || name == header::CONTENT_LENGTH {
-            continue;
+    let build_upstream_request = |force_close: bool| {
+        let mut req_builder = PROXY_CLIENT.request(req_method.clone(), &upstream_uri);
+        for (name, value) in &parts.headers {
+            if is_hop_by_hop(name) || name == header::CONTENT_LENGTH {
+                continue;
+            }
+            req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
-        req_builder = req_builder.header(name.as_str(), value.as_bytes());
-    }
-    req_builder = req_builder
-        .header(LOOP_GUARD_HEADER, "1")
-        .header("x-forwarded-host", &host);
-    if !parts.headers.contains_key("x-forwarded-proto") {
-        req_builder = req_builder.header("x-forwarded-proto", "https");
-    }
+        req_builder = req_builder
+            .header(LOOP_GUARD_HEADER, "1")
+            .header("x-forwarded-host", &host);
+        if !parts.headers.contains_key("x-forwarded-proto") {
+            req_builder = req_builder.header("x-forwarded-proto", "https");
+        }
+        if force_close {
+            req_builder = req_builder.header(header::CONNECTION, "close");
+        }
+        if !body_bytes.is_empty() {
+            req_builder = req_builder.body(body_bytes.clone());
+        }
+        req_builder
+    };
 
-    if !body_bytes.is_empty() {
-        req_builder = req_builder.body(body_bytes);
-    }
-
-    let upstream_resp = match req_builder.send().await {
+    let first_attempt = build_upstream_request(false).send().await;
+    let upstream_resp = match first_attempt {
         Ok(r) => r,
+        Err(first_err)
+            if first_err.is_connect() || first_err.is_request() || first_err.is_body() =>
+        {
+            // Stale keep-alive socket, brief container restart, or detached Docker
+            // bridge network: self-heal the network attachment and retry once on a
+            // fresh TCP connection before returning 502.
+            if node::is_container_mode() {
+                let net = SERVICE_NETWORKS
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&target.service_id)
+                    .cloned();
+                if let Some(network) = net {
+                    crate::infra::providers::docker::attach_self_to_network(&network).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            match build_upstream_request(true).send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    project_metrics::record_user_request(
+                        target.project_id,
+                        target.environment_id,
+                        target.service_id,
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        latency_ms,
+                    );
+                    warn!(
+                        service_id = target.service_id,
+                        host = %host,
+                        error = %err.without_url(),
+                        "upstream app proxy request failed after retry"
+                    );
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "Service is temporarily unreachable. Check its logs in Homebody.",
+                    )
+                        .into_response();
+                }
+            }
+        }
         Err(err) => {
             let latency_ms = started.elapsed().as_millis() as u64;
             project_metrics::record_user_request(
@@ -456,6 +519,207 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
     builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Background self-healing watchdog for self-hosted servers:
+/// 1. Keeps `homebody-cloudflared` alive (auto-restarting after crashes, OOMs,
+///    zero-edge-connection stalls, or legacy QUIC/open-metrics upgrades).
+/// 2. Reconciles published services' live Docker ephemeral loopback ports and
+///    bridge network attachments so container restarts or host reboots never
+///    leave Cloudflare Tunnel pointing at a stale port.
+pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
+    if crate::infra::connect::is_relay_enabled() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut consecutive_unready: u8 = 0;
+        let mut tick_count: u64 = 0;
+        let mut checked_upgrade = false;
+
+        loop {
+            interval.tick().await;
+            tick_count = tick_count.wrapping_add(1);
+
+            check_and_heal_tunnel(&db, &mut consecutive_unready, &mut checked_upgrade).await;
+
+            // Reconcile published container ports on startup and every 60s.
+            if tick_count == 1 || tick_count.is_multiple_of(2) {
+                reconcile_published_service_ports(&db).await;
+            }
+        }
+    });
+}
+
+async fn check_and_heal_tunnel(
+    db: &PgPool,
+    consecutive_unready: &mut u8,
+    checked_upgrade: &mut bool,
+) {
+    let connect_cfg = crate::infra::connect::load_client(db).await.ok().flatten();
+    let byo_cf_cfg = if connect_cfg.is_none() {
+        cloudflare::load_config(db).await.ok().flatten()
+    } else {
+        None
+    };
+    if connect_cfg.is_none() && byo_cf_cfg.is_none() {
+        *consecutive_unready = 0;
+        return;
+    }
+
+    let status = node::cloudflared_container_status().await;
+    let is_running = status.as_deref() == Some("running");
+    let mut needs_restart = false;
+    let mut reason = "";
+
+    if !is_running {
+        needs_restart = true;
+        reason = match status.as_deref() {
+            Some(s) => {
+                warn!(status = s, "homebody-cloudflared is not running");
+                "container stopped"
+            }
+            None => "container missing",
+        };
+    } else if !*checked_upgrade {
+        *checked_upgrade = true;
+        if node::cloudflared_needs_config_upgrade().await {
+            needs_restart = true;
+            reason = "upgrading cloudflared to http2 + loopback metrics";
+        }
+    } else if let Some(ready) = node::cloudflared_ready_connections().await {
+        if ready == 0 {
+            *consecutive_unready = consecutive_unready.saturating_add(1);
+            if *consecutive_unready >= 2 {
+                needs_restart = true;
+                reason = "0 ready Cloudflare edge connections for 60s";
+            }
+        } else {
+            *consecutive_unready = 0;
+        }
+    }
+
+    if !needs_restart {
+        return;
+    }
+
+    warn!(reason, "watchdog restarting homebody-cloudflared");
+    *consecutive_unready = 0;
+    if connect_cfg.is_some() {
+        if let Err(err) = crate::infra::connect::restart_client_tunnel(db).await {
+            warn!(error = %err, "watchdog failed to restart Homebody Connect tunnel");
+        } else {
+            *checked_upgrade = true;
+            info!(reason, "watchdog recovered Homebody Connect tunnel");
+        }
+    } else if byo_cf_cfg.is_some() {
+        match cloudflare::restart_configured_tunnel(db).await {
+            Ok(true) => {
+                *checked_upgrade = true;
+                info!(reason, "watchdog recovered Cloudflare tunnel");
+            }
+            Ok(false) => {}
+            Err(err) => {
+                warn!(error = %err, "watchdog failed to restart Cloudflare tunnel");
+            }
+        }
+    }
+}
+
+async fn reconcile_published_service_ports(db: &PgPool) {
+    let rows = match sqlx::query!(
+        r#"
+        SELECT s.id,
+               s.project_id,
+               s.environment_id,
+               s.public_domain,
+               s.local_url,
+               p.slug AS project_slug,
+               e.slug AS env_slug,
+               s.slug AS service_slug
+          FROM services s
+          JOIN projects p ON p.id = s.project_id
+          JOIN environments e ON e.id = s.environment_id
+         WHERE s.status = 'running'
+           AND s.public_domain LIKE 'https://%'
+        "#
+    )
+    .fetch_all(db)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    if rows.is_empty() {
+        return;
+    }
+
+    let telemetry_attached: std::collections::HashSet<PrimaryKey> =
+        Service::list_published_for_telemetry_proxy(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(service_id, _, _, _, _)| service_id)
+            .collect();
+
+    for row in rows {
+        let Some(live_url) = crate::infra::providers::docker::inspect_live_loopback_url(
+            &row.project_slug,
+            &row.env_slug,
+            &row.service_slug,
+        )
+        .await
+        else {
+            continue;
+        };
+
+        let is_telemetry = telemetry_attached.contains(&row.id);
+        let port_changed = live_url != row.local_url;
+
+        if port_changed {
+            info!(
+                service_id = row.id,
+                old_url = %row.local_url,
+                new_url = %live_url,
+                "watchdog detected container loopback port change; syncing route"
+            );
+            let _ = sqlx::query!(
+                "UPDATE services SET local_url = $1, updated_at = NOW() WHERE id = $2",
+                live_url,
+                row.id,
+            )
+            .execute(db)
+            .await;
+
+            if is_telemetry {
+                let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
+                register_route(
+                    &row.public_domain,
+                    row.id,
+                    row.project_id,
+                    row.environment_id,
+                    &upstream,
+                );
+            } else {
+                let _ = cloudflare::sync_hostname_target(db, &row.public_domain, &live_url).await;
+            }
+        } else if is_telemetry
+            && cloudflare::hostname_from_url(&row.public_domain)
+                .is_some_and(|h| lookup_target(&h).is_none())
+        {
+            let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
+            register_route(
+                &row.public_domain,
+                row.id,
+                row.project_id,
+                row.environment_id,
+                &upstream,
+            );
+        }
+    }
 }
 
 #[cfg(test)]

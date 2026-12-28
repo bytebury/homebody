@@ -130,13 +130,18 @@ pub struct TrafficStats {
     pub latency_sparkline: String,
 }
 
-static PROJECT_HISTORY: LazyLock<Mutex<HashMap<(PrimaryKey, PrimaryKey), VecDeque<SamplePoint>>>> =
+type ProjectHistoryMap = HashMap<(PrimaryKey, PrimaryKey), VecDeque<SamplePoint>>;
+type ServiceHistoryMap = HashMap<PrimaryKey, VecDeque<SamplePoint>>;
+type ProjectTrafficMap = HashMap<(PrimaryKey, PrimaryKey), TrafficBucket>;
+type ServiceTrafficMap = HashMap<PrimaryKey, TrafficBucket>;
+
+static PROJECT_HISTORY: LazyLock<Mutex<ProjectHistoryMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static SERVICE_HISTORY: LazyLock<Mutex<HashMap<PrimaryKey, VecDeque<SamplePoint>>>> =
+static SERVICE_HISTORY: LazyLock<Mutex<ServiceHistoryMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static PROJECT_TRAFFIC: LazyLock<Mutex<HashMap<(PrimaryKey, PrimaryKey), TrafficBucket>>> =
+static PROJECT_TRAFFIC: LazyLock<Mutex<ProjectTrafficMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static SERVICE_TRAFFIC: LazyLock<Mutex<HashMap<PrimaryKey, TrafficBucket>>> =
+static SERVICE_TRAFFIC: LazyLock<Mutex<ServiceTrafficMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Records a real user HTTP/API request observed by Homebody's `telemetry`

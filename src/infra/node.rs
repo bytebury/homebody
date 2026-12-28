@@ -304,7 +304,7 @@ impl NodeAction {
             Self::RestartWireGuard => "docker restart homebody-wireguard".to_string(),
             Self::StopWireGuard => "docker rm -f homebody-wireguard".to_string(),
             Self::StartCloudflareTunnel => {
-                "docker run -d --restart unless-stopped --network host --name homebody-cloudflared cloudflare/cloudflared:latest tunnel --no-autoupdate run"
+                "docker run -d --restart unless-stopped --network host --name homebody-cloudflared cloudflare/cloudflared:latest tunnel --no-autoupdate --protocol http2 --metrics 127.0.0.1:20241 --grace-period 30s run"
                     .to_string()
             }
             Self::RestartCloudflareTunnel => "docker restart homebody-cloudflared".to_string(),
@@ -1208,6 +1208,7 @@ fi
         ),
         NodeAction::StartCloudflareTunnel => {
             let token = input.tunnel_token.unwrap_or_default().trim().to_string();
+            let protocol = cloudflared_protocol().to_string();
             (
                 "bash",
                 vec![
@@ -1220,11 +1221,12 @@ docker run -d \
   --security-opt no-new-privileges:true \
   --network host \
   -e "TUNNEL_TOKEN=$1" \
-  cloudflare/cloudflared:latest tunnel --no-autoupdate run
+  cloudflare/cloudflared:latest tunnel --no-autoupdate --protocol "$2" --metrics 127.0.0.1:20241 --grace-period 30s run
 "#
                     .to_string(),
                     "--".to_string(),
                     token,
+                    protocol,
                 ],
             )
         }
@@ -1432,11 +1434,92 @@ async fn try_docker_start_wireguard(wg_host: &str) -> Option<ActionOutcome> {
     }
 }
 
+/// Transport protocol for `homebody-cloudflared`. Defaults to `http2` (TCP/443)
+/// because QUIC/UDP frequently drops or stalls behind home NATs, VPS firewalls,
+/// and Linux's default UDP receive buffer cap, causing intermittent 502s.
+/// Override via `HOMEBODY_CLOUDFLARED_PROTOCOL=quic|http2|auto`.
+pub fn cloudflared_protocol() -> &'static str {
+    match env::var("HOMEBODY_CLOUDFLARED_PROTOCOL")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("quic") => "quic",
+        Some("auto") => "auto",
+        _ => "http2",
+    }
+}
+
+/// Returns the Docker state status (`running`, `exited`, `restarting`, ...) of
+/// `homebody-cloudflared`, or `None` if the container does not exist or Docker
+/// is unreachable.
+pub async fn cloudflared_container_status() -> Option<String> {
+    let (ok, out) = run_cmd(
+        "docker",
+        &[
+            "inspect",
+            "--format",
+            "{{.State.Status}}",
+            "homebody-cloudflared",
+        ],
+    )
+    .await?;
+    if ok && !out.is_empty() {
+        Some(out.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Returns true if an existing `homebody-cloudflared` container was launched
+/// without `--protocol` or `--metrics 127.0.0.1:20241` so the watchdog can
+/// upgrade it once seamlessly.
+pub async fn cloudflared_needs_config_upgrade() -> bool {
+    let Some((true, args)) = run_cmd(
+        "docker",
+        &[
+            "inspect",
+            "--format",
+            "{{json .Args}}",
+            "homebody-cloudflared",
+        ],
+    )
+    .await
+    else {
+        return false;
+    };
+    !args.contains("\"--protocol\"") || !args.contains("\"127.0.0.1:20241\"")
+}
+
+/// Queries `cloudflared`'s loopback `/ready` endpoint (`127.0.0.1:20241/ready`)
+/// on bare-metal hosts to verify active Cloudflare edge HA connections.
+/// Returns `None` inside Docker containers (where host loopback isn't directly
+/// reachable from the container namespace).
+pub async fn cloudflared_ready_connections() -> Option<u32> {
+    if is_container_mode() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let resp = client
+        .get("http://127.0.0.1:20241/ready")
+        .send()
+        .await
+        .ok()?;
+    let body: serde_json::Value = resp.json().await.ok()?;
+    body.get("readyConnections")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+}
+
 async fn try_docker_start_cloudflared(token: &str) -> Option<ActionOutcome> {
     let _ = Command::new("docker")
         .args(["rm", "-f", "homebody-cloudflared"])
         .output()
         .await;
+    let protocol = cloudflared_protocol();
     let output = tokio::time::timeout(
         Duration::from_secs(120),
         Command::new("docker")
@@ -1456,6 +1539,12 @@ async fn try_docker_start_cloudflared(token: &str) -> Option<ActionOutcome> {
                 "cloudflare/cloudflared:latest",
                 "tunnel",
                 "--no-autoupdate",
+                "--protocol",
+                protocol,
+                "--metrics",
+                "127.0.0.1:20241",
+                "--grace-period",
+                "30s",
                 "run",
             ])
             .output(),

@@ -270,6 +270,7 @@ async fn run_server() {
     let db = Arc::new(Database::init().await);
     let state = Arc::new(AppState::new(db).await);
     scheduler::start(state.clone());
+    app_proxy::start_tunnel_watchdog(state.db.clone());
 
     let serve_static = Router::new()
         .nest_service("/assets", ServeDir::new("public"))

@@ -594,6 +594,37 @@ pub async fn remove_hostname(config: &CloudflareConfig, hostname: &str) -> Resul
     Ok(())
 }
 
+/// Restarts `homebody-cloudflared` using the stored BYO Cloudflare config's
+/// tunnel connector token when the container has stopped or needs an upgrade.
+pub async fn restart_configured_tunnel(db: &PgPool) -> Result<bool> {
+    let Some(config) = load_config(db).await? else {
+        return Ok(false);
+    };
+    let client = cf_client()?;
+    let tok_path = format!(
+        "/accounts/{}/cfd_tunnel/{}/token",
+        config.account_id, config.tunnel_id
+    );
+    let tok_resp = cf_get(&client, &config.api_token, &tok_path).await?;
+    let Some(run_token) = tok_resp
+        .get("result")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let outcome = node::execute_action(
+        NodeAction::StartCloudflareTunnel,
+        ActionInput {
+            sudo_password: None,
+            tunnel_token: Some(run_token),
+            wg_host: None,
+        },
+    )
+    .await;
+    Ok(matches!(outcome, node::ActionOutcome::Succeeded(_)))
+}
+
 /// Best-effort sync of a published Cloudflare hostname whenever a service redeploys
 /// to a fresh ephemeral loopback port (`http://127.0.0.1:<new_port>`).
 pub async fn sync_hostname_target(

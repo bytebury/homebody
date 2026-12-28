@@ -89,11 +89,11 @@
     </div>
 
     {% if is_admin %}
-      <div class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
-        <details class="min-w-0 flex-1">
-          <summary class="inline-flex cursor-pointer list-none items-center gap-1.5 font-mono text-[11px] text-zinc-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
-            <span>Edit custom URL</span>
-            <span class="text-zinc-600">({{ hc.node_slug }}.{{ hc.domain }})</span>
+      <div class="mt-4 flex flex-col gap-3 border-t border-zinc-800/80 pt-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+        <details class="w-full sm:w-auto sm:min-w-0 sm:flex-1">
+          <summary class="flex cursor-pointer list-none flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-zinc-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
+            <span class="whitespace-nowrap">Edit custom URL</span>
+            <span class="min-w-0 break-all text-zinc-600">({{ hc.node_slug }}.{{ hc.domain }})</span>
           </summary>
           <form
             hx-post="/node/connect/rename"
@@ -120,16 +120,16 @@
           </form>
         </details>
 
-        <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-2 sm:shrink-0">
           {% if hc.is_linked_to_cloud() %}
-            <span class="badge-neutral">linked &middot; {{ hc.linked_account_email }}</span>
+            <span class="badge-neutral max-w-full truncate">linked &middot; {{ hc.linked_account_email }}</span>
             <button
               type="button"
               hx-post="/node/connect/unlink"
               hx-target="#homebody_connect_card"
               hx-swap="outerHTML"
               hx-confirm="Unlink this server from {{ hc.linked_account_email }} on homebody.cloud? Your tunnel will stay running."
-              class="btn-ghost px-2 py-1 text-[11px]"
+              class="btn-ghost shrink-0 px-2 py-1 text-[11px]"
             >
               Unlink
             </button>

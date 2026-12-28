@@ -1082,6 +1082,72 @@ pub async fn resolve_container_proxy_target(
     Some(format!("http://{container}:{port}"))
 }
 
+/// Inspects a running Homebody container's live loopback mapping
+/// (`http://127.0.0.1:<HostPort>`) so the watchdog can detect ephemeral host
+/// port changes after a container restart or host reboot.
+pub async fn inspect_live_loopback_url(
+    project_slug: &str,
+    env_slug: &str,
+    service_slug: &str,
+) -> Option<String> {
+    let container = format!("hb-{project_slug}-{env_slug}-{service_slug}");
+    let out = tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("docker")
+            .args([
+                "inspect",
+                "--format",
+                "{{.State.Running}}|{{json .NetworkSettings.Ports}}",
+                &container,
+            ])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let (running, ports_json) = raw.trim().split_once('|')?;
+    if running.trim() != "true" {
+        return None;
+    }
+    let host_port = extract_published_loopback_port(ports_json)?;
+    Some(format!("http://127.0.0.1:{host_port}"))
+}
+
+fn extract_published_loopback_port(ports_json: &str) -> Option<u16> {
+    let parsed: serde_json::Value = serde_json::from_str(ports_json.trim()).ok()?;
+    let obj = parsed.as_object()?;
+    for (key, bindings) in obj {
+        let (_, proto) = key.split_once('/').unwrap_or((key, "tcp"));
+        if !proto.eq_ignore_ascii_case("tcp") {
+            continue;
+        }
+        let Some(arr) = bindings.as_array() else {
+            continue;
+        };
+        for binding in arr {
+            let host_ip = binding
+                .get("HostIp")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let port_str = binding
+                .get("HostPort")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if (host_ip == "127.0.0.1" || host_ip.is_empty())
+                && let Ok(port) = port_str.parse::<u16>()
+                && port > 0
+            {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
 fn extract_published_container_port(ports_json: &str) -> Option<i32> {
     let parsed: serde_json::Value = serde_json::from_str(ports_json.trim()).ok()?;
     let obj = parsed.as_object()?;
@@ -1450,12 +1516,9 @@ fn detect_static_root(repo_dir: &Path) -> Option<&'static str> {
     if repo_dir.join("index.html").is_file() {
         return Some(".");
     }
-    for sub in ["dist", "build", "public", "out"] {
-        if repo_dir.join(sub).join("index.html").is_file() {
-            return Some(sub);
-        }
-    }
-    None
+    ["dist", "build", "public", "out"]
+        .into_iter()
+        .find(|sub| repo_dir.join(sub).join("index.html").is_file())
 }
 
 fn pick_exposed_port(exposed_json: &str, configured_port: i32) -> Option<i32> {
@@ -1511,6 +1574,13 @@ mod tests {
             Some(80)
         );
         assert_eq!(extract_published_container_port(r#"{"80/tcp":null}"#), None);
+        assert_eq!(
+            extract_published_loopback_port(
+                r#"{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"32769"}],"443/tcp":null}"#
+            ),
+            Some(32769)
+        );
+        assert_eq!(extract_published_loopback_port(r#"{"80/tcp":null}"#), None);
     }
 
     #[test]

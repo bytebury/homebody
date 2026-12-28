@@ -45,6 +45,7 @@ impl Deployment {
         Ok(rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create<'e, E>(
         exec: E,
         service_id: PrimaryKey,
