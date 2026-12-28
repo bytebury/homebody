@@ -14,15 +14,14 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  SQLX_OFFLINE: "true"
 
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
-    # The #[sqlx::test] tests create a fresh database per test on this server.
-    # Queries still compile offline (SQLX_OFFLINE); only the tests connect.
+    # Compile-time query checks verify against this migrated database, and
+    # #[sqlx::test] creates a fresh database per test on the same server.
     services:
       postgres:
         image: postgres:16
@@ -61,46 +60,6 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
 
-      - name: cargo clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: cargo test
-        run: cargo test --locked
-
-  sqlx-prepare-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 1s
-          --health-timeout 5s
-          --health-retries 30
-
-    env:
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: homebody-sqlx
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - name: Install sqlx-cli
         uses: taiki-e/install-action@v2
         with:
@@ -109,5 +68,8 @@ jobs:
       - name: Run migrations
         run: cargo sqlx migrate run
 
-      - name: Verify .sqlx cache matches queries
-        run: cargo sqlx prepare --check --workspace
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked

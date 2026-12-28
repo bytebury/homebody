@@ -152,22 +152,23 @@ it as a build arg) and Railway's `RAILWAY_GIT_COMMIT_SHA` (its fallback).
 ## Before committing
 
 `./dev.sh` points git at `.githooks/`. The pre-commit hook runs
-`cargo fmt --all` and `cargo sqlx prepare`, and stops the commit if either
-changed files. CI (`.github/workflows/rust.yml`) runs `cargo fmt --check`,
-`cargo clippy --all-targets --locked -- -D warnings`, `cargo test`, and checks
-that `.sqlx/` is current.
+`cargo fmt --all` and stops the commit if it changed files. CI
+(`.github/workflows/rust.yml`) runs `cargo fmt --check`,
+`cargo clippy --all-targets --locked -- -D warnings`, and `cargo test` against
+a migrated Postgres database.
 
 **Before every push, run all of it yourself, including both test suites:**
 `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
-`cargo test`, `cargo sqlx prepare --check`, and `./e2e.sh`. Never push red.
+`cargo test`, and `./e2e.sh`. Never push red.
 CI's database starts empty, so when a change touches what tests read back
 (activity, counts, analytics), run `./e2e.sh` against a freshly created
 database too: leftover rows from earlier runs can hide a regression.
 
-- Do not hand-edit `.sqlx/`. Run `cargo sqlx prepare` after changing any
-  `query!` / `query_as!` / `query_scalar!` and commit the churn with the code.
-  CI and the Docker build compile with `SQLX_OFFLINE=true`.
-- Run new migrations (`sqlx migrate run`) before `cargo sqlx prepare`.
+- Compile-time query checks (`query!` / `query_as!` / `query_scalar!`) run
+  online against `DATABASE_URL` locally, in CI, and inside an ephemeral
+  Postgres instance during Docker builds (no `.sqlx/` cache is checked in).
+- Run new migrations (`sqlx migrate run`) before compiling queries that depend
+  on them.
 - **Always** use conventional commits for commit messages and PR titles
   (`feat: …`, `fix: …`, `refactor: …`, `perf: …`, `test: …`, `docs: …`,
   `chore: …`).
@@ -190,8 +191,8 @@ round trip.
   activity insert to save a write lost users who signed in and left within
   a minute.
 - **Test against an empty database.** CI's starts empty; leftover local rows
-  hid that bug. Build with `SQLX_OFFLINE=true` when `DATABASE_URL` points at
-  a fresh database, or the query macros fail to compile.
+  hid that bug. Run `sqlx migrate run` before compiling when `DATABASE_URL`
+  points at a fresh database, or the query macros fail to compile.
 - **Optional services never block startup.** Only `DATABASE_URL`,
   `JWT_SECRET` and `ADMIN_EMAILS` are required; without Stripe, Google or
   Bytebury their feature is hidden, not a panic.
@@ -259,7 +260,6 @@ src/
 templates/                # Askama templates; `_layouts/`, `_partials/`, `_macros/`, one folder per resource
 public/                   # static assets served under /assets (scripts, styles, images)
 migrations/               # sqlx migrations (YYYYMMDDHHMMSS_<name>.sql)
-.sqlx/                    # SQLx offline query cache (generated; checked in)
 e2e/                      # Playwright specs + fixtures
 ```
 

@@ -75,7 +75,7 @@ Only secret credentials belong in environment variables when you enable these fe
 git config core.hooksPath .githooks
 ```
 
-The pre-commit hook runs `cargo fmt --all` and `cargo sqlx prepare`. If either command changes files, the commit stops so you can review and stage the generated changes before committing again.
+The pre-commit hook runs `cargo fmt --all`. If it changes files, the commit stops so you can review and stage the generated changes before committing again.
 
 ## Rename after cloning
 

@@ -6,10 +6,10 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
-RUN apt-get update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools postgresql && rm -rf /var/lib/apt/lists/*
 RUN rustup target add x86_64-unknown-linux-musl
+RUN cargo install sqlx-cli --version 0.9.1 --no-default-features --features postgres,rustls --locked
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
-ENV SQLX_OFFLINE=true
 
 # Cache dependency builds via cargo-chef. This layer only invalidates when
 # Cargo.toml / Cargo.lock change, so application code edits stay fast.
@@ -22,7 +22,18 @@ COPY . .
 #   docker build --build-arg GIT_HASH=$(git rev-parse --short HEAD) .
 ARG GIT_HASH=""
 ENV GIT_HASH=${GIT_HASH}
-RUN cargo build --release --target x86_64-unknown-linux-musl
+# Spin up an ephemeral Postgres instance for SQLx compile-time query checks,
+# then tear it down so nothing stays in the builder layer.
+RUN set -eu; \
+    PG_BIN="$(dirname "$(find /usr/lib/postgresql -name initdb -print -quit)")"; \
+    PGDATA="$(mktemp -d /tmp/pgdata.XXXXXX)"; \
+    chown postgres:postgres "$PGDATA"; \
+    su - postgres -c "$PG_BIN/initdb -D '$PGDATA' --auth=trust --username=postgres >/dev/null"; \
+    su - postgres -c "$PG_BIN/pg_ctl -D '$PGDATA' -o '-k /tmp -c listen_addresses=127.0.0.1 -p 5432 -c fsync=off -c synchronous_commit=off -c full_page_writes=off' -w start >/dev/null"; \
+    trap 'su - postgres -c "'"$PG_BIN"'/pg_ctl -D '"'$PGDATA'"' -m immediate stop >/dev/null 2>&1 || true"; rm -rf "'"$PGDATA"'"' EXIT; \
+    export DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres"; \
+    sqlx migrate run; \
+    cargo build --release --target x86_64-unknown-linux-musl
 
 FROM node:22-alpine AS assets-processor
 WORKDIR /app

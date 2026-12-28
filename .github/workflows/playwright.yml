@@ -44,7 +44,6 @@ jobs:
       BYTEBURY_API_TOKEN: bb_e2e_test_token
       BYTEBURY_VAULT_ENABLED: "false"
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-      SQLX_OFFLINE: "true"
       # Signs session cookies and keys the HMAC on emailed sign-in codes. The
       # app refuses anything shorter than 32 characters.
       JWT_SECRET: e2e-jwt-secret-at-least-32-characters
@@ -75,6 +74,14 @@ jobs:
         with:
           shared-key: homebody-e2e
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install sqlx-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: sqlx-cli@0.9
+
+      - name: Run migrations
+        run: cargo sqlx migrate run
 
       # GIT_HASH is baked in at compile time and shown on /admin/monitoring.
       - name: Build app (debug)
