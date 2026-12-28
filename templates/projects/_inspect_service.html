@@ -38,10 +38,23 @@
         {% endif %}
       {% endif %}
 
+      {% if service.is_sleeping() %}
+        <button
+          type="button"
+          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/wake"
+          hx-target="#modal"
+          hx-swap="innerHTML"
+          hx-disabled-elt="this"
+          class="btn-primary py-1 px-3 text-xs"
+        >
+          Wake Now
+        </button>
+      {% endif %}
+
       {% let open_url = service.primary_url() %}
-      {% if !open_url.is_empty() && service.status.as_str() == "running" %}
-        <a href="{{ open_url }}" target="_blank" rel="noopener noreferrer" class="btn-primary py-1 px-3 text-xs">
-          Open App &nearr;
+      {% if !open_url.is_empty() && (service.status.as_str() == "running" || service.is_sleeping()) %}
+        <a href="{{ open_url }}" target="_blank" rel="noopener noreferrer" class="{% if service.is_sleeping() %}btn-secondary{% else %}btn-primary{% endif %} py-1 px-3 text-xs">
+          {% if service.is_sleeping() %}Open &amp; Wake &nearr;{% else %}Open App &nearr;{% endif %}
         </a>
       {% endif %}
 
@@ -790,6 +803,62 @@
       />
       <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Rename</button>
     </form>
+
+    {% if service.supports_serverless() %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/serverless"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button"
+        class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-zinc-100">Serverless (Sleep When Idle)</div>
+            <p class="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+              Stops this container after inactivity to save CPU and power, then transparently wakes it on the next HTTP request.
+            </p>
+          </div>
+          {% if service.serverless %}
+            <span class="badge-info shrink-0 text-[10px]">sleeps after {{ service.idle_timeout_label() }}</span>
+          {% else %}
+            <span class="badge-neutral shrink-0 text-[10px]">always on</span>
+          {% endif %}
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+          <label class="flex cursor-pointer items-center gap-2.5 text-xs text-zinc-200">
+            <input
+              type="checkbox"
+              name="serverless"
+              value="1"
+              class="h-4 w-4 shrink-0 accent-emerald-400"
+              {% if service.serverless %}checked{% endif %}
+            />
+            <span>Enable serverless scale-to-zero</span>
+          </label>
+
+          <div class="flex items-center gap-2">
+            <label for="service-idle-timeout" class="font-mono text-[11px] text-zinc-400">Sleep after</label>
+            <select id="service-idle-timeout" name="idle_timeout_minutes" class="input py-1 font-mono text-xs">
+              <option value="5" {% if service.idle_timeout_minutes == 5 %}selected{% endif %}>5 min</option>
+              <option value="15" {% if service.idle_timeout_minutes == 15 %}selected{% endif %}>15 min</option>
+              <option value="30" {% if service.idle_timeout_minutes == 30 %}selected{% endif %}>30 min</option>
+              <option value="60" {% if service.idle_timeout_minutes == 60 %}selected{% endif %}>1 hour</option>
+              <option value="120" {% if service.idle_timeout_minutes == 120 %}selected{% endif %}>2 hours</option>
+              <option value="360" {% if service.idle_timeout_minutes == 360 %}selected{% endif %}>6 hours</option>
+            </select>
+            <button type="submit" class="btn-secondary px-3 py-1 text-xs">Save</button>
+          </div>
+        </div>
+
+        {% if service.serverless && !service.public_domain.starts_with("https://") %}
+          <div class="font-mono text-[10px] text-amber-300/90">
+            Tip: Publish an HTTPS domain on the <strong>Domains</strong> tab so incoming HTTP requests automatically wake this service.
+          </div>
+        {% endif %}
+      </form>
+    {% endif %}
 
     {% if service.plugin_id.is_some() %}
       <form

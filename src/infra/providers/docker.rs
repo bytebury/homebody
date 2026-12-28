@@ -1671,7 +1671,13 @@ pub async fn auto_reclaim_disk_if_needed(only_if_tight: bool) -> bool {
         let _ = tokio::time::timeout(
             Duration::from_secs(15),
             Command::new("docker")
-                .args(["container", "prune", "-f"])
+                .args([
+                    "container",
+                    "prune",
+                    "-f",
+                    "--filter",
+                    "label!=managed-by=homebody",
+                ])
                 .output(),
         )
         .await;
@@ -1694,7 +1700,15 @@ pub async fn auto_reclaim_disk_if_needed(only_if_tight: bool) -> bool {
         let _ = tokio::time::timeout(
             Duration::from_secs(15),
             Command::new("docker")
-                .args(["container", "prune", "-f", "--filter", "until=24h"])
+                .args([
+                    "container",
+                    "prune",
+                    "-f",
+                    "--filter",
+                    "until=24h",
+                    "--filter",
+                    "label!=managed-by=homebody",
+                ])
                 .output(),
         )
         .await;

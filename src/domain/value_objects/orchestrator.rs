@@ -239,6 +239,7 @@ pub enum ServiceStatus {
     Building,
     Deploying,
     Running,
+    Sleeping,
     Failed,
 }
 
@@ -249,6 +250,7 @@ impl ServiceStatus {
             Self::Building => "building",
             Self::Deploying => "deploying",
             Self::Running => "running",
+            Self::Sleeping => "sleeping",
             Self::Failed => "failed",
         }
     }
@@ -256,6 +258,7 @@ impl ServiceStatus {
     pub fn badge_class(self) -> &'static str {
         match self {
             Self::Running => "badge-success",
+            Self::Sleeping => "badge-info",
             Self::Building | Self::Deploying => "badge-warning",
             Self::Failed => "badge-danger",
             Self::Stopped => "badge-neutral",

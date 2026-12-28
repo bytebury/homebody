@@ -172,6 +172,9 @@
                     </div>
                     <div class="flex shrink-0 flex-col items-end gap-1">
                       <span class="{{ svc.status.badge_class() }}" data-service-badge>{{ svc.status }}</span>
+                      {% if svc.serverless %}
+                        <span class="font-mono text-[9px] uppercase tracking-wider text-indigo-300/90">serverless &middot; {{ svc.idle_timeout_label() }}</span>
+                      {% endif %}
                       {% if let Some(notice) = card.update_notice %}
                         {% if notice.is_security_update %}
                           <span class="badge-danger text-[10px]">CVE &middot; v{{ notice.latest_version }}</span>
@@ -197,13 +200,13 @@
                     </div>
                   {% endif %}
                   {% let card_url = svc.primary_url() %}
-                  {% if !card_url.is_empty() && svc.status.as_str() == "running" %}
+                  {% if !card_url.is_empty() && (svc.status.as_str() == "running" || svc.is_sleeping()) %}
                     <div class="mt-1.5 border-t border-zinc-800/80 pt-1.5 text-[10px]">
                       <a
                         href="{{ card_url }}"
                         target="_blank"
                         rel="noopener noreferrer"
-                        class="inline-flex max-w-full min-w-0 items-center gap-1 text-emerald-400 hover:underline"
+                        class="inline-flex max-w-full min-w-0 items-center gap-1 {% if svc.is_sleeping() %}text-indigo-300{% else %}text-emerald-400{% endif %} hover:underline"
                       >
                         <span class="truncate">{{ card_url }}</span>
                         <span class="shrink-0" aria-hidden="true">&nearr;</span>
@@ -217,6 +220,9 @@
                 <div class="flex items-center gap-1.5">
                   {% if svc.status.is_in_progress() %}
                     <button type="button" class="btn-mint py-1 px-2.5 text-xs opacity-60" disabled>Deploying...</button>
+                  {% else if svc.is_sleeping() %}
+                    {% let wake_url = format!("/projects/{}/services/{}/wake", self.project.id, svc.id) %}
+                    {% call ui::spinner_button("post", wake_url.as_str(), "Wake", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
                   {% else %}
                     {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
                     {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}

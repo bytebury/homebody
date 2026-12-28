@@ -25,13 +25,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
-use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+use tokio::process::Command;
 
 const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const LOOP_GUARD_HEADER: &str = "x-homebody-proxy";
+const WAKE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct ProxyTarget {
@@ -52,6 +54,55 @@ static PROJECT_CDN_CACHING: LazyLock<RwLock<HashMap<PrimaryKey, bool>>> =
 /// `forward_request` can re-attach on the fly if a container network hiccups.
 static SERVICE_NETWORKS: LazyLock<RwLock<HashMap<PrimaryKey, String>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+static PROXY_DB: OnceLock<PgPool> = OnceLock::new();
+
+/// Last inbound request / deploy / wake timestamp per service (used by the
+/// serverless idle reaper to put inactive containers to sleep).
+static LAST_ACTIVITY: LazyLock<RwLock<HashMap<PrimaryKey, Instant>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Services currently scaled to zero (`status = 'sleeping'`), checked on the
+/// hot path of `forward_request` before proxying upstream.
+static SLEEPING_SERVICES: LazyLock<RwLock<HashSet<PrimaryKey>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Per-service async wake mutex so concurrent requests to a sleeping service
+/// trigger exactly one `docker start` and wait together for readiness.
+static WAKE_LOCKS: LazyLock<Mutex<HashMap<PrimaryKey, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn record_service_activity(service_id: PrimaryKey) {
+    LAST_ACTIVITY
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(service_id, Instant::now());
+    SLEEPING_SERVICES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_id);
+}
+
+pub fn mark_service_sleeping(service_id: PrimaryKey) {
+    SLEEPING_SERVICES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(service_id);
+}
+
+pub fn is_service_sleeping(service_id: PrimaryKey) -> bool {
+    SLEEPING_SERVICES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&service_id)
+}
+
+fn wake_lock_for(service_id: PrimaryKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = WAKE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(service_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 /// Updates the in-memory CDN caching policy for `project_id`.
 pub fn set_project_cdn_caching(project_id: PrimaryKey, enabled: bool) {
@@ -225,6 +276,19 @@ pub fn clear_zone(zone_domain: &str) {
 /// cutovers, stale keep-alive retry, and CDN caching controls, while recording
 /// traffic/latency telemetry only for services attached to the `telemetry` plugin.
 pub async fn init_from_db(db: &PgPool) {
+    let _ = PROXY_DB.set(db.clone());
+    if let Ok(sleeping_ids) = sqlx::query_scalar!(
+        "SELECT id FROM services WHERE status = 'sleeping' AND scheduled_delete_at IS NULL"
+    )
+    .fetch_all(db)
+    .await
+    {
+        let mut set = SLEEPING_SERVICES.write().unwrap_or_else(|e| e.into_inner());
+        for sid in sleeping_ids {
+            set.insert(sid);
+        }
+    }
+
     if let Ok(projects) = sqlx::query!("SELECT id, cdn_caching FROM projects")
         .fetch_all(db)
         .await
@@ -419,9 +483,41 @@ pub async fn middleware(request: Request, next: Next) -> Response {
     forward_request(request, host, target).await
 }
 
-async fn forward_request(request: Request, host: String, target: ProxyTarget) -> Response {
+async fn forward_request(request: Request, host: String, mut target: ProxyTarget) -> Response {
     let started = Instant::now();
     let (parts, body) = request.into_parts();
+
+    let accept_header = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    // Transparently wake serverless containers that have scaled to zero.
+    if is_service_sleeping(target.service_id) {
+        if let Some(db) = PROXY_DB.get() {
+            match wake_service(db, target.service_id).await {
+                Ok(Some(fresh_upstream)) => {
+                    target.upstream_url = fresh_upstream;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        service_id = target.service_id,
+                        host = %host,
+                        error = %err,
+                        "failed to wake sleeping serverless service"
+                    );
+                    return branded_waking_response(&host, accept_header.as_deref());
+                }
+            }
+        }
+    } else {
+        LAST_ACTIVITY
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target.service_id, Instant::now());
+    }
 
     let path_and_query = parts
         .uri
@@ -462,12 +558,6 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
         }
         req_builder
     };
-
-    let accept_header = parts
-        .headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
 
     let first_attempt = build_upstream_request(false).send().await;
     let upstream_resp = match first_attempt {
@@ -688,13 +778,319 @@ fn branded_502_response(host: &str, accept: Option<&str>) -> Response {
     }
 }
 
+fn branded_waking_html(host: &str) -> String {
+    let safe_host = crate::infra::markdown::escape_html(host);
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="2">
+<meta name="robots" content="noindex,nofollow">
+<title>Waking up &middot; Homebody</title>
+<style>
+:root{{color-scheme:dark}}
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#09090c;color:#f3f3f6;font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}}
+.wrap{{width:100%;max-width:460px;background:#111116;border:1px solid #272732;box-shadow:4px 4px 0 #050507;padding:28px}}
+.top{{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}}
+.brand{{display:inline-flex;align-items:center;gap:10px;text-decoration:none;color:#f3f3f6;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:14px}}
+.pill{{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid rgba(129,140,248,.4);background:rgba(129,140,248,.12);color:#a5b4fc;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}}
+.dot{{width:7px;height:7px;background:#818cf8;display:inline-block}}
+h1{{margin:0 0 8px;font-size:20px;font-weight:600;letter-spacing:-0.02em}}
+p{{margin:0 0 16px;font-size:13px;line-height:1.6;color:#a1a1aa}}
+.host{{background:#0a0a0d;border:1px solid #23232e;padding:10px 12px;margin:0 0 18px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#6ee7b7;overflow-wrap:anywhere}}
+.foot{{margin-top:20px;padding-top:14px;border-top:1px solid #20202a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#71717a;display:flex;justify-content:space-between;gap:8px}}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <div class="top">
+    <span class="brand">homebody</span>
+    <span class="pill"><span class="dot"></span>WAKING UP</span>
+  </div>
+  <h1>Waking up this serverless app&hellip;</h1>
+  <p>This service slept while idle to save CPU and power. Homebody is starting its container now and will refresh automatically in a moment.</p>
+  <div class="host">{safe_host}</div>
+  <div class="foot">
+    <span>Serverless cold start</span>
+    <span>homebody.cloud</span>
+  </div>
+</main>
+</body>
+</html>"##
+    )
+}
+
+fn branded_waking_response(host: &str, accept: Option<&str>) -> Response {
+    if prefers_html(accept) {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::RETRY_AFTER, "2"),
+            ],
+            branded_waking_html(host),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::RETRY_AFTER, "2"),
+            ],
+            serde_json::json!({
+                "status": 503,
+                "waking": true,
+                "message": "Serverless service is waking from sleep; retry in 2 seconds.",
+                "host": host,
+                "powered_by": "homebody"
+            })
+            .to_string(),
+        )
+            .into_response()
+    }
+}
+
+/// Wakes a sleeping (or stopped) serverless service container on demand,
+/// discovers its fresh loopback/bridge upstream, waits for its TCP port to
+/// accept connections, and updates its live proxy routes.
+pub async fn wake_service(db: &PgPool, service_id: PrimaryKey) -> Result<Option<String>> {
+    let lock = wake_lock_for(service_id);
+    let _guard = lock.lock().await;
+
+    let row = sqlx::query!(
+        r#"
+        SELECT s.id,
+               s.project_id,
+               s.environment_id,
+               s.slug AS service_slug,
+               s.internal_port,
+               s.public_domain,
+               s.local_url,
+               s.runtime_id,
+               s.status,
+               p.slug AS project_slug,
+               e.slug AS env_slug
+          FROM services s
+          JOIN projects p ON p.id = s.project_id
+          JOIN environments e ON e.id = s.environment_id
+         WHERE s.id = $1
+           AND s.scheduled_delete_at IS NULL
+        "#,
+        service_id
+    )
+    .fetch_optional(db)
+    .await?;
+
+    let Some(r) = row else {
+        SLEEPING_SERVICES
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&service_id);
+        return Ok(None);
+    };
+
+    if r.runtime_id.trim().is_empty() || r.runtime_id.starts_with("builtin:") {
+        return Ok(None);
+    }
+
+    // If another concurrent request already woke it while we waited on the lock,
+    // return the live upstream immediately.
+    if r.status == "running" && !is_service_sleeping(service_id) {
+        let upstream = resolve_upstream_for_service(db, service_id, &r.local_url).await;
+        return Ok(Some(upstream));
+    }
+
+    let base_name = format!("hb-{}-{}-{}", r.project_slug, r.env_slug, r.service_slug);
+    let mut candidates = Vec::new();
+    if !r.runtime_id.trim().is_empty() {
+        candidates.push(r.runtime_id.trim().to_string());
+    }
+    candidates.push(format!("{base_name}-blue"));
+    candidates.push(format!("{base_name}-green"));
+    candidates.push(base_name);
+
+    let mut started_ok = false;
+    for candidate in &candidates {
+        let res = tokio::time::timeout(
+            Duration::from_secs(12),
+            Command::new("docker").args(["start", candidate]).output(),
+        )
+        .await;
+        if let Ok(Ok(out)) = res
+            && out.status.success()
+        {
+            started_ok = true;
+            break;
+        }
+    }
+
+    if !started_ok {
+        return Err(AppError::Internal(
+            "Could not start sleeping container; try clicking Deploy Now.".into(),
+        ));
+    }
+
+    let runtime_opt = (!r.runtime_id.trim().is_empty()).then_some(r.runtime_id.as_str());
+    let live_local_url = crate::infra::providers::docker::inspect_live_loopback_url(
+        &r.project_slug,
+        &r.env_slug,
+        &r.service_slug,
+        runtime_opt,
+    )
+    .await
+    .unwrap_or_else(|| r.local_url.clone());
+
+    let _ = sqlx::query!(
+        "UPDATE services SET status = 'running', local_url = $1, updated_at = NOW() WHERE id = $2",
+        live_local_url,
+        service_id,
+    )
+    .execute(db)
+    .await;
+
+    let upstream = resolve_upstream_for_service(db, service_id, &live_local_url).await;
+
+    let telemetry_attached =
+        match Service::find_active_telemetry_for_environment(db, r.environment_id).await {
+            Ok(Some(tel)) => tel.telemetry_attached_ids().contains(&service_id),
+            _ => false,
+        };
+    let mut urls: Vec<String> = Service::list_domains(db, service_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.url)
+        .collect();
+    if r.public_domain.starts_with("https://") && !urls.contains(&r.public_domain) {
+        urls.push(r.public_domain.clone());
+    }
+    for u in urls {
+        register_route(
+            &u,
+            r.id,
+            r.project_id,
+            r.environment_id,
+            &upstream,
+            telemetry_attached,
+        );
+    }
+
+    // Wait briefly until the container's TCP port accepts connections so the
+    // waking HTTP request succeeds cleanly on its very first attempt.
+    if let Some(addr) = upstream.trim().strip_prefix("http://") {
+        let addr = addr.trim_end_matches('/');
+        let deadline = Instant::now() + WAKE_READY_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Ok(Ok(_)) = tokio::time::timeout(
+                Duration::from_millis(250),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    record_service_activity(service_id);
+    info!(service_id, upstream = %upstream, "woke serverless service from sleep");
+    Ok(Some(upstream))
+}
+
+/// Checks all running `serverless = true` services and gracefully stops any
+/// container whose last inbound activity exceeded its configured idle timeout.
+pub async fn sleep_idle_serverless_services(db: &PgPool) {
+    let rows = match sqlx::query!(
+        r#"
+        SELECT id, runtime_id, idle_timeout_minutes
+          FROM services
+         WHERE serverless = TRUE
+           AND status = 'running'
+           AND scheduled_delete_at IS NULL
+           AND runtime_id <> ''
+           AND runtime_id NOT LIKE 'builtin:%'
+        "#
+    )
+    .fetch_all(db)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    let now = Instant::now();
+    for r in rows {
+        let last = {
+            let mut map = LAST_ACTIVITY.write().unwrap_or_else(|e| e.into_inner());
+            *map.entry(r.id).or_insert(now)
+        };
+        let timeout_mins = r.idle_timeout_minutes.clamp(1, 1440) as u64;
+        if now.saturating_duration_since(last) < Duration::from_secs(timeout_mins * 60) {
+            continue;
+        }
+
+        let lock = wake_lock_for(r.id);
+        let Ok(_guard) = lock.try_lock() else {
+            continue;
+        };
+
+        // Re-check activity after acquiring lock so we never sleep a service
+        // that just received traffic.
+        let latest = LAST_ACTIVITY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&r.id)
+            .copied()
+            .unwrap_or(now);
+        if Instant::now().saturating_duration_since(latest) < Duration::from_secs(timeout_mins * 60)
+        {
+            continue;
+        }
+
+        let stop_res = tokio::time::timeout(
+            Duration::from_secs(18),
+            Command::new("docker")
+                .args(["stop", "-t", "10", r.runtime_id.trim()])
+                .output(),
+        )
+        .await;
+
+        if let Ok(Ok(out)) = stop_res
+            && out.status.success()
+        {
+            mark_service_sleeping(r.id);
+            let _ = sqlx::query!(
+                "UPDATE services SET status = 'sleeping', updated_at = NOW() WHERE id = $1",
+                r.id
+            )
+            .execute(db)
+            .await;
+            info!(
+                service_id = r.id,
+                idle_timeout_minutes = timeout_mins,
+                "put idle serverless service to sleep"
+            );
+        }
+    }
+}
+
 /// Background self-healing watchdog for self-hosted servers:
 /// 1. Keeps `homebody-cloudflared` alive (auto-restarting after crashes, OOMs,
 ///    zero-edge-connection stalls, or legacy QUIC/open-metrics upgrades).
 /// 2. Reconciles published services' live Docker ephemeral loopback ports and
 ///    bridge network attachments so container restarts or host reboots never
 ///    leave Cloudflare Tunnel pointing at a stale port.
+/// 3. Puts idle serverless (`serverless = true`) containers to sleep to save
+///    CPU and power, waking them transparently on the next HTTP request.
 pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
+    let _ = PROXY_DB.set(db.as_ref().clone());
     if crate::infra::connect::is_relay_enabled() {
         return;
     }
@@ -711,6 +1107,7 @@ pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
             tick_count = tick_count.wrapping_add(1);
 
             check_and_heal_tunnel(&db, &mut consecutive_unready, &mut checked_upgrade).await;
+            sleep_idle_serverless_services(&db).await;
 
             // Reconcile published container ports on startup and every 60s.
             if tick_count == 1 || tick_count.is_multiple_of(2) {
@@ -1017,5 +1414,20 @@ mod tests {
 
         remove_route("https://demo-proxy-test.homebody.nexus");
         assert!(lookup_target("demo-proxy-test.homebody.nexus").is_none());
+    }
+
+    #[test]
+    fn tracks_serverless_sleeping_state_and_renders_waking_page() {
+        let sid = 999_871;
+        assert!(!is_service_sleeping(sid));
+        mark_service_sleeping(sid);
+        assert!(is_service_sleeping(sid));
+        record_service_activity(sid);
+        assert!(!is_service_sleeping(sid));
+
+        let html = branded_waking_html("sleepy<script>.homebody.nexus");
+        assert!(html.contains("Waking up this serverless app"));
+        assert!(html.contains("sleepy&lt;script&gt;.homebody.nexus"));
+        assert!(!html.contains("<script>"));
     }
 }

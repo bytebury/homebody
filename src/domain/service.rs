@@ -35,6 +35,8 @@ pub struct Service {
     pub canvas_y: i32,
     pub last_deployed_at: Option<DateTime<Utc>>,
     pub scheduled_delete_at: Option<DateTime<Utc>>,
+    pub serverless: bool,
+    pub idle_timeout_minutes: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -66,6 +68,8 @@ struct ServiceRow {
     canvas_y: i32,
     last_deployed_at: Option<DateTime<Utc>>,
     scheduled_delete_at: Option<DateTime<Utc>>,
+    serverless: bool,
+    idle_timeout_minutes: i32,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -105,6 +109,8 @@ impl ServiceRow {
             canvas_y: self.canvas_y,
             last_deployed_at: self.last_deployed_at,
             scheduled_delete_at: self.scheduled_delete_at,
+            serverless: self.serverless,
+            idle_timeout_minutes: self.idle_timeout_minutes,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -198,6 +204,28 @@ impl Service {
 
     pub fn is_scheduled_for_deletion(&self) -> bool {
         self.scheduled_delete_at.is_some()
+    }
+
+    pub fn supports_serverless(&self) -> bool {
+        !self.is_native_builtin_plugin()
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.status == ServiceStatus::Sleeping
+    }
+
+    pub fn idle_timeout_label(&self) -> String {
+        let mins = self.idle_timeout_minutes.clamp(1, 1440);
+        if mins >= 60 && mins % 60 == 0 {
+            let hrs = mins / 60;
+            if hrs == 1 {
+                "1 hour".to_string()
+            } else {
+                format!("{hrs} hours")
+            }
+        } else {
+            format!("{mins} min")
+        }
     }
 
     pub fn scheduled_delete_iso(&self) -> String {
@@ -436,6 +464,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   serverless, idle_timeout_minutes,
                    created_at, updated_at
               FROM services
              WHERE id = $1
@@ -467,6 +496,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   serverless, idle_timeout_minutes,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -503,6 +533,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   serverless, idle_timeout_minutes,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -537,6 +568,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   serverless, idle_timeout_minutes,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -569,6 +601,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   serverless, idle_timeout_minutes,
                    created_at, updated_at
               FROM services
              WHERE scheduled_delete_at IS NOT NULL
@@ -599,6 +632,32 @@ impl Service {
         .fetch_one(exec)
         .await?;
         Ok(due_at)
+    }
+
+    pub async fn update_serverless<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        serverless: bool,
+        idle_timeout_minutes: i32,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let clamped = idle_timeout_minutes.clamp(1, 1440);
+        sqlx::query!(
+            r#"
+            UPDATE services
+               SET serverless = $2,
+                   idle_timeout_minutes = $3
+             WHERE id = $1
+            "#,
+            id,
+            serverless,
+            clamped,
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
     }
 
     /// Cancels a pending scheduled deletion so the service moves straight back
@@ -633,6 +692,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                   serverless, idle_timeout_minutes,
                    created_at, updated_at
               FROM services
              WHERE plugin_id IS NOT NULL
@@ -667,6 +727,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.serverless, s.idle_timeout_minutes,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -705,6 +766,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.serverless, s.idle_timeout_minutes,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -759,6 +821,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.serverless, s.idle_timeout_minutes,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -797,6 +860,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.serverless, s.idle_timeout_minutes,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -851,6 +915,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.serverless, s.idle_timeout_minutes,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -889,6 +954,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.serverless, s.idle_timeout_minutes,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1063,6 +1129,7 @@ impl Service {
                       status as "status: ServiceStatus",
                       runtime_id, env_vars_encrypted, plugin_config_json,
                       canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
+                      serverless, idle_timeout_minutes,
                       created_at, updated_at
             "#,
             req.project_id,
@@ -1734,6 +1801,8 @@ mod tests {
             canvas_y: 0,
             last_deployed_at: None,
             scheduled_delete_at: None,
+            serverless: false,
+            idle_timeout_minutes: 15,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

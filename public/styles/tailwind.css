@@ -537,6 +537,10 @@
         background-color: var(--hb-accent);
         box-shadow: 0 0 8px rgba(52, 211, 153, 0.55);
     }
+    .led-sleeping {
+        background-color: #818cf8;
+        box-shadow: 0 0 8px rgba(129, 140, 248, 0.55);
+    }
     .led-building, .led-deploying, .led-pending, .led-queued, .led-degraded {
         background-color: var(--hb-amber);
         box-shadow: 0 0 8px rgba(245, 158, 11, 0.5);

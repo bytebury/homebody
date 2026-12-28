@@ -154,6 +154,14 @@ pub fn routes() -> Router<SharedState> {
             post(stop_service),
         )
         .route(
+            "/projects/{id}/services/{service_id}/wake",
+            post(wake_service_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/serverless",
+            post(update_service_serverless),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/rename",
             post(rename_service),
         )
@@ -2546,6 +2554,91 @@ impl Validate for RenameServiceForm {
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+struct UpdateServerlessForm {
+    #[serde(default)]
+    serverless: Option<String>,
+    #[serde(default)]
+    idle_timeout_minutes: Option<i32>,
+}
+
+async fn update_service_serverless(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<UpdateServerlessForm>,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(db, service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    if !service.supports_serverless() {
+        return Err(AppError::BadRequest(
+            "Built-in native plugins do not run a separate container.".into(),
+        ));
+    }
+
+    let enabled = form.serverless.is_some();
+    let timeout = form
+        .idle_timeout_minutes
+        .unwrap_or(service.idle_timeout_minutes)
+        .clamp(1, 1440);
+    Service::update_serverless(db, service.id, enabled, timeout).await?;
+
+    if enabled {
+        crate::infra::app_proxy::record_service_activity(service.id);
+    } else if service.is_sleeping() {
+        let _ = crate::infra::app_proxy::wake_service(db, service.id).await;
+    }
+
+    let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+async fn wake_service_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(db, service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    crate::infra::app_proxy::wake_service(db, service.id).await?;
+
+    if headers
+        .get("HX-Target")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t == "modal" || t == "#modal")
+    {
+        let modal = load_inspect_modal(&state, &user, project, service.id, "logs", None).await?;
+        return Ok((
+            [
+                ("HX-Retarget", "#modal"),
+                ("HX-Reswap", "innerHTML"),
+                ("HX-Trigger", "canvasUpdated"),
+            ],
+            modal,
+        )
+            .into_response());
+    }
+    Ok(refresh!(&headers).into_response())
 }
 
 async fn rename_service(

@@ -1355,6 +1355,9 @@ impl OrchestratorUseCases {
                 .await;
             }
 
+            if succeeded {
+                crate::infra::app_proxy::record_service_activity(service.id);
+            }
             if succeeded && let Some(ref url) = access_url {
                 let _ = Service::update_local_url(db.as_ref(), service.id, url).await;
                 let mut domain_urls: Vec<String> = Service::list_domains(db.as_ref(), service.id)
