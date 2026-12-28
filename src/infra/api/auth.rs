@@ -424,40 +424,47 @@ async fn complete_cloud_sso(
     let payload = connect::verify_client_sso_token(state.db.as_ref(), &query.token).await?;
     let db = state.db.as_ref();
     let email = Email::parse(&payload.email)?;
+    let is_google = payload.auth_provider.eq_ignore_ascii_case("google");
+    let auth_provider = if is_google {
+        AuthProvider::Google
+    } else {
+        AuthProvider::Email
+    };
+    let synced_image_url = if payload.image_url.trim().is_empty() {
+        avatar::random()
+    } else {
+        payload.image_url.clone()
+    };
+
+    let profile_snapshot = CreateUser {
+        country_id: None,
+        region_id: None,
+        city_id: None,
+        email: email.to_string(),
+        first_name: payload.first_name.clone(),
+        last_name: payload.last_name.clone(),
+        full_name: payload.full_name.clone(),
+        image_url: synced_image_url,
+        role: Role::Admin,
+        verified: true,
+        auth_provider,
+        locked: false,
+        last_known_ip: ip.clone(),
+    };
 
     let user = match User::find_by_email(db, email.as_str()).await {
         Ok(u) => {
-            if !u.verified {
-                User::mark_verified(db, u.id).await?;
-            }
-            u
-        }
-        Err(AppError::NotFound(_)) => {
-            let image_url = if payload.image_url.trim().is_empty() {
-                avatar::random()
+            if is_google {
+                User::convert_to_google(db, u.id, &profile_snapshot).await?;
+                User::find_by_id(db, u.id).await?
             } else {
-                payload.image_url.clone()
-            };
-            User::create(
-                db,
-                &CreateUser {
-                    country_id: None,
-                    region_id: None,
-                    city_id: None,
-                    email: email.to_string(),
-                    first_name: payload.first_name.clone(),
-                    last_name: payload.last_name.clone(),
-                    full_name: payload.full_name.clone(),
-                    image_url,
-                    role: Role::Admin,
-                    verified: true,
-                    auth_provider: AuthProvider::Email,
-                    locked: false,
-                    last_known_ip: ip.clone(),
-                },
-            )
-            .await?
+                if !u.verified {
+                    User::mark_verified(db, u.id).await?;
+                }
+                u
+            }
         }
+        Err(AppError::NotFound(_)) => User::create(db, &profile_snapshot).await?,
         Err(err) => return Err(err),
     };
 

@@ -216,6 +216,8 @@ pub struct SsoUserPayload {
     pub last_name: Option<String>,
     pub full_name: String,
     pub image_url: String,
+    #[serde(default)]
+    pub auth_provider: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1735,12 +1737,19 @@ pub async fn relay_verify_sso_token(
     }
 
     let user = User::find_by_id(db, row.user_id).await?;
+    let auth_provider = if user.signs_in_with_email() {
+        "email"
+    } else {
+        "google"
+    }
+    .to_string();
     Ok(SsoUserPayload {
         email: user.email,
         first_name: user.first_name,
         last_name: user.last_name,
         full_name: user.full_name,
         image_url: user.image_url,
+        auth_provider,
     })
 }
 

@@ -86,7 +86,7 @@
         <h2 class="card-title">Profile</h2>
       </div>
       <div class="card-body space-y-5">
-        {% if shared.can_upload_photo(user) %}
+        {% if shared.is_cloud_hub() && shared.can_upload_photo(user) %}
           <form hx-post="/settings/photo" hx-encoding="multipart/form-data" hx-swap="none"
                 class="avatar-picker-form" data-drop-file="avatar-upload">
             <input id="avatar-upload" type="file" name="image"
@@ -127,7 +127,7 @@
           </div>
         {% endif %}
 
-        {% if user.signs_in_with_email() %}
+        {% if shared.is_cloud_hub() && user.signs_in_with_email() %}
           {# 1-Click Pixel Avatar Picker #}
           <div class="space-y-2 border-t border-zinc-800/80 pt-4">
             <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Pick a Pixel Avatar</div>
@@ -187,7 +187,11 @@
               <span class="label">Email</span>
               <input type="email" value="{{ user.email }}" class="input mt-1 opacity-70" disabled />
               <span class="mt-1 block text-xs text-zinc-500">
-                Your name and profile photo are managed by Google.
+                {% if !user.signs_in_with_email() %}
+                  Your name and profile photo are managed by Google.
+                {% else %}
+                  Your profile is synced from your <a href="https://homebody.cloud/settings" target="_blank" rel="noopener noreferrer" class="underline hover:text-zinc-300">homebody.cloud</a> account.
+                {% endif %}
               </span>
             </label>
           </div>

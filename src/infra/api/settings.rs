@@ -148,9 +148,9 @@ async fn choose_pixel_avatar(
     headers: HeaderMap,
     Form(form): Form<PixelAvatarForm>,
 ) -> Result<impl IntoResponse> {
-    if !user.signs_in_with_email() {
+    if !connect::is_relay_enabled() || !user.signs_in_with_email() {
         return Err(AppError::Forbidden(
-            "Google accounts manage their profile in Google.".into(),
+            "Profile avatars are managed through your homebody.cloud / Google account.".into(),
         ));
     }
     let url = avatar::preset_url(&form.slug)
@@ -165,9 +165,9 @@ async fn update_name(
     headers: HeaderMap,
     Form(form): Form<NameForm>,
 ) -> Result<impl IntoResponse> {
-    if !user.signs_in_with_email() {
+    if !connect::is_relay_enabled() || !user.signs_in_with_email() {
         return Err(AppError::Forbidden(
-            "Google accounts manage their profile in Google.".into(),
+            "Profile names are managed through your homebody.cloud / Google account.".into(),
         ));
     }
     let update = NameUpdate::try_from(form)?;
