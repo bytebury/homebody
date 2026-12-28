@@ -374,8 +374,19 @@ async fn rotate_project_webhook(
     let project = Project::find_by_id(db, id).await?;
     Project::ensure_user_access(db, &user, &project).await?;
     let _ = Project::rotate_webhook_secret(db, project.id).await?;
-    let refreshed = Project::find_by_id(db, project.id).await?;
-    render_project_settings_modal(&state, &user, refreshed, &headers).await
+    if headers
+        .get("HX-Target")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t == "modal" || t == "#modal")
+    {
+        let refreshed = Project::find_by_id(db, project.id).await?;
+        return Ok(
+            render_project_settings_modal(&state, &user, refreshed, &headers)
+                .await?
+                .into_response(),
+        );
+    }
+    Ok(refresh!(&headers))
 }
 
 async fn github_webhook(
@@ -524,6 +535,7 @@ async fn github_webhook(
 #[derive(Deserialize, Default)]
 struct ProjectQuery {
     env: Option<PrimaryKey>,
+    tab: Option<String>,
 }
 
 struct CanvasServiceCard {
@@ -541,15 +553,18 @@ struct ProjectShowTemplate {
     project_team: Option<Team>,
     environments: Vec<Environment>,
     active_env: Environment,
+    active_tab: String,
     services: Vec<CanvasServiceCard>,
     plugins: Vec<Plugin>,
     any_deploying: bool,
+    settings: Option<ProjectSettingsModal>,
 }
 
 async fn show_project(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
     Query(query): Query<ProjectQuery>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), id).await?;
@@ -558,6 +573,20 @@ async fn show_project(
         Some(tid) => Team::find_by_id(state.db.as_ref(), tid).await.ok(),
         None => None,
     };
+
+    let active_tab = match query
+        .tab
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("usage") => "usage",
+        Some("plugins") => "plugins",
+        Some("settings") => "settings",
+        _ => "canvas",
+    }
+    .to_string();
 
     let environments = Environment::list_for_project(state.db.as_ref(), project.id).await?;
     let active_env = match query.env {
@@ -625,6 +654,12 @@ async fn show_project(
         })
         .collect();
 
+    let settings = if active_tab == "settings" {
+        Some(render_project_settings_modal(&state, &user, project.clone(), &headers).await?)
+    } else {
+        None
+    };
+
     let title = format!("{} — Canvas", project.name);
     Ok(ProjectShowTemplate {
         shared: SharedContext::new(&state)
@@ -636,9 +671,11 @@ async fn show_project(
         project_team,
         environments,
         active_env,
+        active_tab,
         services,
         plugins,
         any_deploying,
+        settings,
     })
 }
 

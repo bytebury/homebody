@@ -432,6 +432,12 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
         req_builder
     };
 
+    let accept_header = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
     let first_attempt = build_upstream_request(false).send().await;
     let upstream_resp = match first_attempt {
         Ok(r) => r,
@@ -471,11 +477,7 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
                         error = %err.without_url(),
                         "upstream app proxy request failed after retry"
                     );
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        "Service is temporarily unreachable. Check its logs in Homebody.",
-                    )
-                        .into_response();
+                    return branded_502_response(&host, accept_header.as_deref());
                 }
             }
         }
@@ -496,11 +498,7 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
                 error = %err.without_url(),
                 "upstream app proxy request failed"
             );
-            return (
-                StatusCode::BAD_GATEWAY,
-                "Service is temporarily unreachable. Check its logs in Homebody.",
-            )
-                .into_response();
+            return branded_502_response(&host, accept_header.as_deref());
         }
     };
 
@@ -548,6 +546,115 @@ async fn forward_request(request: Request, host: String, target: ProxyTarget) ->
     builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn prefers_html(accept: Option<&str>) -> bool {
+    match accept {
+        Some(a) => {
+            let lower = a.to_ascii_lowercase();
+            lower.contains("text/html") || lower.contains("application/xhtml+xml")
+        }
+        None => false,
+    }
+}
+
+fn branded_502_html(host: &str) -> String {
+    let safe_host = crate::infra::markdown::escape_html(host);
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>502 &mdash; Service Sleeping or Unreachable &middot; Homebody</title>
+<style>
+:root{{color-scheme:dark}}
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#09090c;color:#f3f3f6;font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}}
+.wrap{{width:100%;max-width:460px;background:#111116;border:1px solid #272732;box-shadow:4px 4px 0 #050507;padding:28px}}
+.top{{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}}
+.brand{{display:inline-flex;align-items:center;gap:10px;text-decoration:none;color:#f3f3f6;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:14px;letter-spacing:-0.02em}}
+.pill{{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid rgba(251,191,36,.35);background:rgba(251,191,36,.1);color:#fcd34d;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}}
+.dot{{width:7px;height:7px;background:#fbbf24;display:inline-block}}
+h1{{margin:0 0 8px;font-size:20px;font-weight:600;letter-spacing:-0.02em}}
+p{{margin:0 0 16px;font-size:13px;line-height:1.6;color:#a1a1aa}}
+.host{{background:#0a0a0d;border:1px solid #23232e;padding:10px 12px;margin:0 0 20px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#6ee7b7;overflow-wrap:anywhere}}
+.actions{{display:flex;flex-wrap:wrap;gap:10px}}
+.btn{{display:inline-flex;align-items:center;justify-content:center;padding:9px 14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:600;text-decoration:none;cursor:pointer;border:1px solid #3c3c4e}}
+.btn-primary{{background:#f3f3f6;color:#09090c;border-color:#f3f3f6;box-shadow:2px 2px 0 #34d399}}
+.btn-primary:hover{{background:#ffffff}}
+.btn-secondary{{background:#14141b;color:#d4d4d8}}
+.btn-secondary:hover{{border-color:#525268;color:#ffffff}}
+.foot{{margin-top:22px;padding-top:14px;border-top:1px solid #20202a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#71717a;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}}
+.foot a{{color:#6ee7b7;text-decoration:none}}
+.foot a:hover{{text-decoration:underline}}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <div class="top">
+    <a class="brand" href="https://homebody.cloud" rel="noopener noreferrer">
+      <svg width="26" height="26" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
+        <rect x="7" y="1" width="2" height="2" fill="#34d399"/>
+        <rect x="3" y="4" width="10" height="8" fill="#f3f3f6"/>
+        <rect x="4" y="5" width="8" height="6" fill="#09090c"/>
+        <rect x="5" y="7" width="2" height="2" fill="#34d399"/>
+        <rect x="9" y="7" width="2" height="2" fill="#34d399"/>
+        <rect x="2" y="6" width="1" height="4" fill="#a1a1aa"/>
+        <rect x="13" y="6" width="1" height="4" fill="#a1a1aa"/>
+        <rect x="5" y="12" width="2" height="2" fill="#a1a1aa"/>
+        <rect x="9" y="12" width="2" height="2" fill="#a1a1aa"/>
+      </svg>
+      <span>homebody</span>
+    </a>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>502 &middot; unreachable</span>
+  </div>
+  <h1>This app is currently offline</h1>
+  <p>Homebody couldn&rsquo;t reach the upstream container for this service. It may be stopped, starting up, or finishing a deployment.</p>
+  <div class="host">{safe_host}</div>
+  <div class="actions">
+    <a class="btn btn-primary" href="">Try Again</a>
+    <a class="btn btn-secondary" href="https://homebody.cloud/connect" rel="noopener noreferrer">Open Homebody</a>
+  </div>
+  <div class="foot">
+    <span>Served by Homebody</span>
+    <a href="https://homebody.cloud" rel="noopener noreferrer">homebody.cloud</a>
+  </div>
+</main>
+</body>
+</html>"##
+    )
+}
+
+fn branded_502_response(host: &str, accept: Option<&str>) -> Response {
+    if prefers_html(accept) {
+        (
+            StatusCode::BAD_GATEWAY,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            branded_502_html(host),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            serde_json::json!({
+                "error": "Service is temporarily unreachable. Check its logs in Homebody.",
+                "status": 502,
+                "host": host,
+                "powered_by": "homebody"
+            })
+            .to_string(),
+        )
+            .into_response()
+    }
 }
 
 /// Background self-healing watchdog for self-hosted servers:
@@ -793,6 +900,18 @@ mod tests {
         assert!(!is_valid_upstream_target("https://hb-demo-prod-web:80"));
         assert!(!is_valid_upstream_target("http://hb-demo-prod-web:0"));
         assert!(!is_valid_upstream_target("http://hb-demo.evil.com:80"));
+    }
+
+    #[test]
+    fn renders_homebody_branded_502_html_and_escapes_host() {
+        assert!(prefers_html(Some("text/html,application/xhtml+xml")));
+        assert!(!prefers_html(Some("application/json")));
+        assert!(!prefers_html(None));
+
+        let html = branded_502_html("app<script>.homebody.nexus");
+        assert!(html.contains("Served by Homebody"));
+        assert!(html.contains("app&lt;script&gt;.homebody.nexus"));
+        assert!(!html.contains("<script>"));
     }
 
     #[test]

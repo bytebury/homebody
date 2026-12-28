@@ -4,19 +4,18 @@
 {% import "_macros/mascot.html" as mascot %}
 
 {% block content %}
-<div class="space-y-6">
+<div class="space-y-5">
+  {# Clean Project Header — 2 primary actions max #}
   <div class="page-header">
-    <div class="flex min-w-0 items-start gap-3.5">
-      <button
-        type="button"
-        hx-get="/projects/{{ project.id }}/settings"
-        hx-target="#modal"
-        title="Edit project settings"
+    <div class="flex min-w-0 items-center gap-3.5">
+      <a
+        href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=settings"
+        title="Project settings"
         aria-label="Edit project logo and settings"
-        class="flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399] transition-colors hover:border-emerald-400"
+        class="flex h-11 w-11 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399] transition-colors hover:border-emerald-400"
       >
-        {% call logos::project_logo(project.logo.as_str(), "h-7 w-7") %}{% endcall %}
-      </button>
+        {% call logos::project_logo(project.logo.as_str(), "h-6 w-6") %}{% endcall %}
+      </a>
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-zinc-500">
           <a href="/projects" class="hover:text-zinc-200">projects</a>
@@ -26,23 +25,10 @@
             <a href="/teams/{{ team.id }}" class="badge-success text-[10px] hover:underline">{{ team.name }}</a>
           {% endif %}
         </div>
-        <h1 class="page-title mt-1 truncate">{{ project.name }}</h1>
+        <h1 class="page-title mt-0.5 truncate">{{ project.name }}</h1>
         {% if !project.description.is_empty() %}
           <p class="page-subtitle">{{ project.description }}</p>
         {% endif %}
-        <div class="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-          {% if project.auto_deploy %}
-            <span class="badge-neutral">auto-deploy</span>
-          {% endif %}
-          {% if project.pr_environments %}
-            <span class="badge-success">PR previews</span>
-          {% endif %}
-          {% if project.cdn_caching %}
-            <span class="badge-neutral">CDN cache</span>
-          {% else %}
-            <span class="badge-warning">CDN off</span>
-          {% endif %}
-        </div>
       </div>
     </div>
 
@@ -51,252 +37,492 @@
       <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary">
         + Add Service
       </button>
-      <a href="/plugins" class="btn-secondary">+ Plugin Hub</a>
-      <button type="button" hx-get="/projects/{{ project.id }}/settings" hx-target="#modal" class="btn-secondary">
-        Settings
-      </button>
-      {% let delete_project_url = format!("/projects/{}", self.project.id) %}
-      {% call ui::spinner_button("delete", delete_project_url.as_str(), "Delete", "btn-danger", "Delete this project and all its services?") %}{% endcall %}
+      <a href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=plugins" class="btn-secondary">
+        + Plugin
+      </a>
     </div>
   </div>
 
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <div class="flex flex-wrap items-center gap-2">
-      {% for env in environments %}
-        <a
-          href="/projects/{{ project.id }}?env={{ env.id }}"
-          class="{% if env.id == active_env.id %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
-        >
-          {{ env.name }}
-        </a>
-      {% endfor %}
-      {% let new_env_url = format!("/projects/{}/environments/new", self.project.id) %}
-      <button type="button" hx-get="{{ new_env_url }}" hx-target="#modal" class="btn-ghost text-xs">
-        + Environment
-      </button>
-      {% if !active_env.is_production && environments.len() > 1 %}
-        {% let delete_env_url = format!("/projects/{}/environments/{}", self.project.id, self.active_env.id) %}
-        {% let delete_env_confirm = format!("Delete '{}' and tear down all of its services, domains, and network?", self.active_env.name) %}
-        <button
-          type="button"
-          hx-delete="{{ delete_env_url }}"
-          hx-swap="none"
-          hx-disabled-elt="this"
-          hx-confirm="{{ delete_env_confirm }}"
-          class="btn-danger px-2.5 py-1 text-xs"
-        >
-          Delete {{ active_env.name }}
+  {# Project Navigation Tabs #}
+  <nav class="-mx-1 flex items-center gap-1 overflow-x-auto border-b border-zinc-800 px-1 font-mono text-xs" aria-label="Project sections">
+    <a
+      href="/projects/{{ project.id }}?env={{ active_env.id }}"
+      class="shrink-0 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "canvas" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
+    >
+      Canvas
+    </a>
+    <a
+      href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=usage"
+      class="shrink-0 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "usage" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
+    >
+      Usage
+    </a>
+    <a
+      href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=plugins"
+      class="shrink-0 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "plugins" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
+    >
+      Plugins
+    </a>
+    <a
+      href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=settings"
+      class="shrink-0 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "settings" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
+    >
+      Settings
+    </a>
+  </nav>
+
+  {% if active_tab != "settings" %}
+    {# Environment Bar #}
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2">
+        {% for env in environments %}
+          <a
+            href="/projects/{{ project.id }}?env={{ env.id }}{% if active_tab != "canvas" %}&tab={{ active_tab }}{% endif %}"
+            class="{% if env.id == active_env.id %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+          >
+            {{ env.name }}
+          </a>
+        {% endfor %}
+        {% let new_env_url = format!("/projects/{}/environments/new", self.project.id) %}
+        <button type="button" hx-get="{{ new_env_url }}" hx-target="#modal" class="btn-ghost text-xs">
+          + Environment
         </button>
+        {% if !active_env.is_production && environments.len() > 1 %}
+          {% let delete_env_url = format!("/projects/{}/environments/{}", self.project.id, self.active_env.id) %}
+          {% let delete_env_confirm = format!("Delete '{}' and tear down all of its services, domains, and network?", self.active_env.name) %}
+          <button
+            type="button"
+            hx-delete="{{ delete_env_url }}"
+            hx-swap="none"
+            hx-disabled-elt="this"
+            hx-confirm="{{ delete_env_confirm }}"
+            class="btn-danger px-2.5 py-1 text-xs"
+          >
+            Delete {{ active_env.name }}
+          </button>
+        {% endif %}
+      </div>
+
+      {% if active_tab == "canvas" %}
+        <div class="hidden min-w-0 max-w-full truncate font-mono text-xs text-zinc-500 sm:block">
+          net: <code class="text-zinc-300">homebody-{{ project.slug }}-{{ active_env.slug }}</code>
+        </div>
       {% endif %}
     </div>
+  {% endif %}
 
-    <div class="min-w-0 max-w-full truncate font-mono text-xs text-zinc-500">
-      net: <code class="text-zinc-300">homebody-{{ project.slug }}-{{ active_env.slug }}</code>
-    </div>
-  </div>
-
-  {# Project Architecture Canvas #}
-  <section
-    id="project-canvas"
-    class="pixel-canvas min-h-[24rem] p-3.5 sm:p-7"
-    hx-get="/projects/{{ project.id }}?env={{ active_env.id }}"
-    hx-trigger="{% if any_deploying %}canvasUpdated from:body, every 3s{% else %}canvasUpdated from:body{% endif %}"
-    hx-select="#project-canvas"
-    hx-target="#project-canvas"
-    hx-swap="outerHTML"
-    hx-disinherit="*"
-  >
-    {% if services.is_empty() %}
-      <div class="flex flex-col items-center justify-center py-14 text-center">
-        {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
-        <h2 class="mt-4 text-base font-medium text-zinc-100">Canvas ready for {{ active_env.name }}</h2>
-        <p class="mt-1.5 max-w-md text-sm text-zinc-400">
-          Add a container image or Git repository service, or drop in a built-in plugin below.
-        </p>
-        <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary mt-5">
-          + Add First Service
-        </button>
-      </div>
-    {% else %}
-      <div class="relative py-4" data-canvas-stage>
-        <svg
-          class="pointer-events-none absolute inset-0 z-20 h-full w-full overflow-visible"
-          data-canvas-links
-          aria-hidden="true"
-        ></svg>
-        <div class="relative z-10 grid grid-cols-1 gap-8 md:grid-cols-2 lg:grid-cols-3">
-          {% for card in services %}
-            {% let svc = card.service %}
-            <article
-              class="service-node"
-              data-service-id="{{ svc.id }}"
-              data-service-slug="{{ svc.slug }}"
-              data-service-link-labels="{{ card.link_labels }}"
-            >
-              <div class="min-w-0 space-y-3">
-                <div class="flex items-start justify-between gap-2">
-                  <div class="flex min-w-0 items-center gap-2.5">
-                    {% let logo = svc.logo_slug() %}
-                    {% if !logo.is_empty() %}
-                      <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
-                        {% call logos::plugin_logo(logo, "runtime", "h-5 w-5") %}{% endcall %}
-                      </div>
-                    {% endif %}
-                    <div class="min-w-0">
-                      <div class="flex items-center gap-2">
-                        <span class="led led-{{ svc.status }}" data-service-led aria-hidden="true"></span>
-                        <h2 class="truncate text-sm font-medium text-zinc-100">{{ svc.name }}</h2>
-                      </div>
-                      <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
-                        {{ svc.internal_hostname() }}:{{ svc.internal_port }}
+  {% if active_tab == "canvas" %}
+    {# Project Architecture Canvas #}
+    <section
+      id="project-canvas"
+      class="pixel-canvas min-h-[24rem] p-3.5 sm:p-7"
+      hx-get="/projects/{{ project.id }}?env={{ active_env.id }}"
+      hx-trigger="{% if any_deploying %}canvasUpdated from:body, every 3s{% else %}canvasUpdated from:body{% endif %}"
+      hx-select="#project-canvas"
+      hx-target="#project-canvas"
+      hx-swap="outerHTML"
+      hx-disinherit="*"
+    >
+      {% if services.is_empty() %}
+        <div class="flex flex-col items-center justify-center py-14 text-center">
+          {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
+          <h2 class="mt-4 text-base font-medium text-zinc-100">Canvas ready for {{ active_env.name }}</h2>
+          <p class="mt-1.5 max-w-md text-sm text-zinc-400">
+            Add a container image or Git repository service, or drop in a built-in plugin from the Plugins tab.
+          </p>
+          <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary mt-5">
+            + Add First Service
+          </button>
+        </div>
+      {% else %}
+        <div class="relative py-4" data-canvas-stage>
+          <svg
+            class="pointer-events-none absolute inset-0 z-20 h-full w-full overflow-visible"
+            data-canvas-links
+            aria-hidden="true"
+          ></svg>
+          <div class="relative z-10 grid grid-cols-1 gap-8 md:grid-cols-2 lg:grid-cols-3">
+            {% for card in services %}
+              {% let svc = card.service %}
+              <article
+                class="service-node"
+                data-service-id="{{ svc.id }}"
+                data-service-slug="{{ svc.slug }}"
+                data-service-link-labels="{{ card.link_labels }}"
+              >
+                <div class="min-w-0 space-y-3">
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-2.5">
+                      {% let logo = svc.logo_slug() %}
+                      {% if !logo.is_empty() %}
+                        <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                          {% call logos::plugin_logo(logo, "runtime", "h-5 w-5") %}{% endcall %}
+                        </div>
+                      {% endif %}
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-2">
+                          <span class="led led-{{ svc.status }}" data-service-led aria-hidden="true"></span>
+                          <h2 class="truncate text-sm font-medium text-zinc-100">{{ svc.name }}</h2>
+                        </div>
+                        <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+                          {{ svc.internal_hostname() }}:{{ svc.internal_port }}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <div class="flex shrink-0 flex-col items-end gap-1">
-                    <span class="{{ svc.status.badge_class() }}" data-service-badge>{{ svc.status }}</span>
-                    {% if let Some(notice) = card.update_notice %}
-                      {% if notice.is_security_update %}
-                        <span class="badge-danger text-[10px]">CVE &middot; v{{ notice.latest_version }}</span>
-                      {% else %}
-                        <span class="badge-warning text-[10px]">update &middot; v{{ notice.latest_version }}</span>
+                    <div class="flex shrink-0 flex-col items-end gap-1">
+                      <span class="{{ svc.status.badge_class() }}" data-service-badge>{{ svc.status }}</span>
+                      {% if let Some(notice) = card.update_notice %}
+                        {% if notice.is_security_update %}
+                          <span class="badge-danger text-[10px]">CVE &middot; v{{ notice.latest_version }}</span>
+                        {% else %}
+                          <span class="badge-warning text-[10px]">update &middot; v{{ notice.latest_version }}</span>
+                        {% endif %}
                       {% endif %}
+                    </div>
+                  </div>
+
+                <div class="terminal-box overflow-hidden px-3 py-2 text-[11px]">
+                  <div class="truncate text-zinc-200">{{ svc.source_summary() }}</div>
+                  <div class="mt-1 flex min-w-0 items-center justify-between gap-2 text-[10px] text-zinc-500">
+                    <span class="shrink-0">{{ svc.source_kind }} &middot; {{ svc.env_vars.len() }} env</span>
+                    {% if !svc.runtime_id.is_empty() %}
+                      <span class="min-w-0 truncate text-emerald-400">{{ svc.runtime_id }}</span>
                     {% endif %}
                   </div>
-                </div>
-
-              <div class="terminal-box overflow-hidden px-3 py-2 text-[11px]">
-                <div class="truncate text-zinc-200">{{ svc.source_summary() }}</div>
-                <div class="mt-1 flex min-w-0 items-center justify-between gap-2 text-[10px] text-zinc-500">
-                  <span class="shrink-0">{{ svc.source_kind }} &middot; {{ svc.env_vars.len() }} env</span>
-                  {% if !svc.runtime_id.is_empty() %}
-                    <span class="min-w-0 truncate text-emerald-400">{{ svc.runtime_id }}</span>
+                  {% if !card.linked_slugs.is_empty() %}
+                    <div class="mt-1.5 flex min-w-0 flex-wrap items-center gap-1 border-t border-zinc-800/80 pt-1.5 text-[10px] text-emerald-400">
+                      <span class="shrink-0 text-zinc-500">&rarr;</span>
+                      <span class="truncate">{{ card.linked_slugs.join(", ") }}</span>
+                    </div>
+                  {% endif %}
+                  {% let card_url = svc.primary_url() %}
+                  {% if !card_url.is_empty() && svc.status.as_str() == "running" %}
+                    <div class="mt-1.5 border-t border-zinc-800/80 pt-1.5 text-[10px]">
+                      <a
+                        href="{{ card_url }}"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="inline-flex max-w-full min-w-0 items-center gap-1 text-emerald-400 hover:underline"
+                      >
+                        <span class="truncate">{{ card_url }}</span>
+                        <span class="shrink-0" aria-hidden="true">&nearr;</span>
+                      </a>
+                    </div>
                   {% endif %}
                 </div>
-                {% if !card.linked_slugs.is_empty() %}
-                  <div class="mt-1.5 flex min-w-0 flex-wrap items-center gap-1 border-t border-zinc-800/80 pt-1.5 text-[10px] text-emerald-400">
-                    <span class="shrink-0 text-zinc-500">&rarr;</span>
-                    <span class="truncate">{{ card.linked_slugs.join(", ") }}</span>
-                  </div>
-                {% endif %}
-                {% let card_url = svc.primary_url() %}
-                {% if !card_url.is_empty() && svc.status.as_str() == "running" %}
-                  <div class="mt-1.5 border-t border-zinc-800/80 pt-1.5 text-[10px]">
-                    <a
-                      href="{{ card_url }}"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="inline-flex max-w-full min-w-0 items-center gap-1 text-emerald-400 hover:underline"
-                    >
-                      <span class="truncate">{{ card_url }}</span>
-                      <span class="shrink-0" aria-hidden="true">&nearr;</span>
-                    </a>
-                  </div>
-                {% endif %}
-              </div>
-            </div>
-
-            <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
-              <div class="flex items-center gap-1.5">
-                {% if svc.status.is_in_progress() %}
-                  <button type="button" class="btn-mint py-1 px-2.5 text-xs opacity-60" disabled>Deploying...</button>
-                {% else %}
-                  {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
-                  {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
-                {% endif %}
-
-                {% if svc.status.as_str() == "running" %}
-                  {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, svc.id) %}
-                  {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-2.5 text-xs") %}{% endcall %}
-                {% endif %}
               </div>
 
-              {% let inspect_url = format!("/projects/{}/services/{}", self.project.id, svc.id) %}
-              <button type="button" hx-get="{{ inspect_url }}" hx-target="#modal" class="btn-ghost py-1 px-2 font-mono text-xs">
-                inspect &rarr;
-              </button>
-            </div>
-          </article>
-        {% endfor %}
-        </div>
-      </div>
-    {% endif %}
-  </section>
+              <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
+                <div class="flex items-center gap-1.5">
+                  {% if svc.status.is_in_progress() %}
+                    <button type="button" class="btn-mint py-1 px-2.5 text-xs opacity-60" disabled>Deploying...</button>
+                  {% else %}
+                    {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
+                    {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+                  {% endif %}
 
-  {# Live Project Monitoring & Usage (CPU, RAM, Disk, Network Egress, Latency) #}
-  <section
-    id="project-usage-panel"
-    class="card"
-    hx-get="/projects/{{ project.id }}/usage?env={{ active_env.id }}"
-    hx-trigger="load"
-    hx-target="#project-usage-panel"
-    hx-swap="outerHTML"
-  >
-    <div class="card-header">
-      <div class="flex items-center gap-2.5">
-        <span class="led led-stopped" aria-hidden="true"></span>
-        <div>
-          <h2 class="card-title">Monitoring &amp; Usage</h2>
-          <p class="card-subtitle">Loading live CPU, RAM, disk, network egress &amp; latency...</p>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  {# Quick-Add Plugins #}
-  <section class="card" data-plugin-filter-root>
-    <div class="card-header">
-      <div>
-        <h2 class="card-title">Quick-add plugins</h2>
-        <p class="card-subtitle">Drops a pre-wired service straight into {{ active_env.name }} with generated secrets &amp; exported env vars.</p>
-      </div>
-      <div class="flex w-full flex-wrap items-center gap-3 sm:w-auto">
-        <div class="relative w-full sm:w-64">
-          <input
-            type="search"
-            placeholder="Search plugins..."
-            aria-label="Search quick-add plugins"
-            autocomplete="off"
-            data-plugin-filter-input
-            class="input py-1.5 font-mono text-xs"
-          />
-        </div>
-        <span class="font-mono text-[11px] text-zinc-500" data-plugin-filter-count>{{ plugins.len() }} plugins</span>
-        <a href="/plugins" class="btn-link">all plugins &rarr;</a>
-      </div>
-    </div>
-    <div class="card-body">
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {% for plugin in plugins %}
-          <div
-            class="flex min-w-0 items-center justify-between gap-3 rounded-xs border border-zinc-800 bg-zinc-950/60 p-3"
-            data-plugin-search="{{ plugin.name }} {{ plugin.slug }} {{ plugin.category.as_str() }} {{ plugin.runtime_image() }} {{ plugin.description }}"
-          >
-            <div class="flex min-w-0 items-center gap-2.5">
-              <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
-                {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-5 w-5") %}{% endcall %}
-              </div>
-              <div class="min-w-0">
-                <div class="flex items-center gap-2">
-                  <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-medium text-zinc-100 hover:underline">{{ plugin.name }}</a>
-                  <span class="badge-neutral shrink-0 text-[10px]">{{ plugin.category.as_str() }}</span>
+                  {% if svc.status.as_str() == "running" %}
+                    {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, svc.id) %}
+                    {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-2.5 text-xs") %}{% endcall %}
+                  {% endif %}
                 </div>
-                <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">{{ plugin.runtime_image() }}</div>
+
+                {% let inspect_url = format!("/projects/{}/services/{}", self.project.id, svc.id) %}
+                <button type="button" hx-get="{{ inspect_url }}" hx-target="#modal" class="btn-ghost py-1 px-2 font-mono text-xs">
+                  inspect &rarr;
+                </button>
               </div>
+            </article>
+          {% endfor %}
+          </div>
+        </div>
+      {% endif %}
+    </section>
+  {% else if active_tab == "usage" %}
+    {# Live Project Monitoring & Usage (CPU, RAM, Disk, Network Egress, Latency) #}
+    <section
+      id="project-usage-panel"
+      class="card"
+      hx-get="/projects/{{ project.id }}/usage?env={{ active_env.id }}"
+      hx-trigger="load"
+      hx-target="#project-usage-panel"
+      hx-swap="outerHTML"
+    >
+      <div class="card-header">
+        <div class="flex items-center gap-2.5">
+          <span class="led led-stopped" aria-hidden="true"></span>
+          <div>
+            <h2 class="card-title">Monitoring &amp; Usage</h2>
+            <p class="card-subtitle">Loading live CPU, RAM, disk, network egress &amp; latency...</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  {% else if active_tab == "plugins" %}
+    {# Quick-Add Plugins Tab #}
+    <section class="card" data-plugin-filter-root>
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Add plugins to {{ active_env.name }}</h2>
+          <p class="card-subtitle">Drops a pre-wired service straight into {{ active_env.name }} with generated secrets &amp; exported env vars.</p>
+        </div>
+        <div class="flex w-full flex-wrap items-center gap-3 sm:w-auto">
+          <div class="relative w-full sm:w-64">
+            <input
+              type="search"
+              placeholder="Search plugins..."
+              aria-label="Search quick-add plugins"
+              autocomplete="off"
+              data-plugin-filter-input
+              class="input py-1.5 font-mono text-xs"
+            />
+          </div>
+          <span class="font-mono text-[11px] text-zinc-500" data-plugin-filter-count>{{ plugins.len() }} plugins</span>
+          <a href="/plugins" class="btn-link">Plugin Hub &rarr;</a>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {% for plugin in plugins %}
+            <div
+              class="flex min-w-0 items-center justify-between gap-3 rounded-xs border border-zinc-800 bg-zinc-950/60 p-3"
+              data-plugin-search="{{ plugin.name }} {{ plugin.slug }} {{ plugin.category.as_str() }} {{ plugin.runtime_image() }} {{ plugin.description }}"
+            >
+              <div class="flex min-w-0 items-center gap-2.5">
+                <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                  {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-5 w-5") %}{% endcall %}
+                </div>
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2">
+                    <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-medium text-zinc-100 hover:underline">{{ plugin.name }}</a>
+                    <span class="badge-neutral shrink-0 text-[10px]">{{ plugin.category.as_str() }}</span>
+                  </div>
+                  <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">{{ plugin.runtime_image() }}</div>
+                </div>
+              </div>
+              <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="shrink-0">
+                <input type="hidden" name="project_id" value="{{ project.id }}" />
+                <input type="hidden" name="environment_id" value="{{ active_env.id }}" />
+                <button type="submit" class="btn-secondary px-2.5 py-1 font-mono text-xs">+ add</button>
+              </form>
             </div>
-            <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="shrink-0">
-              <input type="hidden" name="project_id" value="{{ project.id }}" />
-              <input type="hidden" name="environment_id" value="{{ active_env.id }}" />
-              <button type="submit" class="btn-secondary px-2.5 py-1 font-mono text-xs">+ add</button>
+          {% endfor %}
+        </div>
+        <div class="py-8 text-center font-mono text-xs text-zinc-500" data-plugin-filter-empty hidden>
+          No plugins match your search. <a href="/plugins" class="text-emerald-400 underline">Browse or publish one in the Plugin Hub</a>.
+        </div>
+      </div>
+    </section>
+  {% else if active_tab == "settings" %}
+    {# Inline Project Settings Tab + Danger Zone #}
+    {% if let Some(s) = settings %}
+      <div class="mx-auto max-w-2xl space-y-5">
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title">General &amp; Deployments</h2>
+          </div>
+          <div class="card-body">
+            <form hx-post="/projects/{{ project.id }}/settings" hx-swap="none" hx-disabled-elt="find button" class="space-y-5">
+              <div class="space-y-2">
+                <span class="label">Project Logo</span>
+                <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Project logo">
+                  {% for choice in s.logos %}
+                    <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+                      <input
+                        type="radio"
+                        name="logo"
+                        value="{{ choice.slug }}"
+                        class="sr-only"
+                        {% if project.logo == choice.slug %}checked{% endif %}
+                      />
+                      {% call logos::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
+                      <span class="font-mono text-[10px] text-zinc-400">{{ choice.label }}</span>
+                    </label>
+                  {% endfor %}
+                </div>
+              </div>
+
+              <div class="space-y-3">
+                <label class="block">
+                  <span class="label">Project Name</span>
+                  <input name="name" type="text" maxlength="80" value="{{ project.name }}" class="input mt-1.5" required />
+                </label>
+
+                <label class="block">
+                  <span class="label">Description</span>
+                  <textarea name="description" rows="2" placeholder="API, worker, and Postgres stack" class="input mt-1.5">{{ project.description }}</textarea>
+                </label>
+              </div>
+
+              {% if !s.providers.is_empty() %}
+                <div class="space-y-2">
+                  <span class="label">Default Compute Provider</span>
+                  <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3" role="radiogroup" aria-label="Default compute provider">
+                    {% for provider in s.providers %}
+                      <label class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+                        <input
+                          type="radio"
+                          name="default_provider_id"
+                          value="{{ provider.id }}"
+                          class="sr-only"
+                          {% if project.has_default_provider(provider.id) || (project.default_provider_id.is_none() && loop.first) %}checked{% endif %}
+                        />
+                        <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+                          {% call logos::provider_logo(provider.kind.as_str(), "h-5 w-5") %}{% endcall %}
+                        </div>
+                        <div class="w-full min-w-0">
+                          <div class="truncate font-mono text-xs font-semibold text-zinc-100">{{ provider.name }}</div>
+                          <div class="truncate font-mono text-[10px] text-zinc-400">{{ provider.region }}</div>
+                        </div>
+                      </label>
+                    {% endfor %}
+                  </div>
+                </div>
+              {% endif %}
+
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="label">Team</span>
+                  <a href="/teams" class="font-mono text-[11px] text-emerald-400 hover:underline">Manage Teams &rarr;</a>
+                </div>
+                {% if s.teams.is_empty() %}
+                  <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-2 font-mono text-[11px] text-zinc-500">
+                    Personal project. {% if s.can_create_teams %}Create a team in <a href="/teams" class="text-zinc-300 underline">Teams</a> to collaborate.{% else %}Upgrade to <a href="/upgrade" class="text-emerald-400 underline">Professional</a> to create teams.{% endif %}
+                  </div>
+                {% else %}
+                  <select name="team_id" class="input font-mono text-xs">
+                    <option value="">Personal (no team)</option>
+                    {% for team in s.teams %}
+                      <option value="{{ team.id }}" {% if project.has_team(team.id) %}selected{% endif %}>{{ team.name }}</option>
+                    {% endfor %}
+                  </select>
+                {% endif %}
+              </div>
+
+              <div class="space-y-2">
+                <span class="label">Deployments &amp; Edge</span>
+                <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+                  <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+                    <div class="min-w-0 space-y-0.5">
+                      <div class="text-xs font-medium text-zinc-100">Automatic Deployments</div>
+                      <p class="text-[11px] leading-relaxed text-zinc-400">
+                        Automatically redeploy matching Git services whenever commits are pushed to their tracked branch.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      name="auto_deploy"
+                      value="true"
+                      class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+                      {% if project.auto_deploy %}checked{% endif %}
+                    />
+                  </label>
+
+                  <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+                    <div class="min-w-0 space-y-0.5">
+                      <div class="text-xs font-medium text-zinc-100">PR Preview Environments</div>
+                      <p class="text-[11px] leading-relaxed text-zinc-400">
+                        Spin up an isolated <code class="text-zinc-200">pr-&lt;number&gt;</code> environment when a GitHub PR opens and tear it down on merge or close.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      name="pr_environments"
+                      value="true"
+                      class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+                      {% if project.pr_environments %}checked{% endif %}
+                    />
+                  </label>
+
+                  <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+                    <div class="min-w-0 space-y-0.5">
+                      <div class="text-xs font-medium text-zinc-100">CDN &amp; Edge Caching</div>
+                      <p class="text-[11px] leading-relaxed text-zinc-400">
+                        Serve edge-cacheable <code class="text-zinc-200">Cache-Control</code> &amp; <code class="text-zinc-200">CDN-Cache-Control</code> headers on static sites and proxied apps.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      name="cdn_caching"
+                      value="true"
+                      class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+                      {% if project.cdn_caching %}checked{% endif %}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div class="flex justify-end border-t border-zinc-800 pt-3">
+                <button type="submit" class="btn-primary">Save Settings</button>
+              </div>
             </form>
           </div>
-        {% endfor %}
+        </section>
+
+        {# GitHub Webhook Integration #}
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title">GitHub Webhook</h2>
+            <span class="badge-success text-[10px]">HMAC-SHA256</span>
+          </div>
+          <div class="card-body space-y-3 text-xs">
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Add this webhook in GitHub &rarr; Repo Settings &rarr; Webhooks with content type <code class="text-zinc-200">application/json</code> and select <strong>Pushes</strong> &amp; <strong>Pull requests</strong>.
+            </p>
+
+            <div class="space-y-1">
+              <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Payload URL</div>
+              <div class="terminal-box flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                <code class="min-w-0 truncate text-emerald-300">{{ s.webhook_url }}</code>
+                <button type="button" data-copy-text="{{ s.webhook_url }}" class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]">Copy</button>
+              </div>
+            </div>
+
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Webhook Secret</span>
+                <button
+                  type="button"
+                  hx-post="/projects/{{ project.id }}/webhook/rotate"
+                  hx-swap="none"
+                  hx-confirm="Rotate webhook secret? You'll need to update it in GitHub."
+                  class="font-mono text-[10px] text-zinc-400 underline hover:text-zinc-200"
+                >
+                  Rotate secret
+                </button>
+              </div>
+              <div class="terminal-box flex items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                <code class="min-w-0 truncate text-zinc-200">{{ s.webhook_secret }}</code>
+                <button type="button" data-copy-text="{{ s.webhook_secret }}" class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]">Copy</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {# Danger Zone #}
+        <section class="card border-rose-500/30">
+          <div class="card-header">
+            <h2 class="card-title text-rose-300">Danger Zone</h2>
+          </div>
+          <div class="card-body flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="space-y-0.5">
+              <div class="text-xs font-medium text-zinc-100">Delete Project</div>
+              <p class="text-xs text-zinc-400">
+                Permanently tears down all environments, containers, domains, and networks for <code class="text-zinc-200">{{ project.name }}</code>.
+              </p>
+            </div>
+            {% let delete_project_url = format!("/projects/{}", self.project.id) %}
+            {% call ui::spinner_button("delete", delete_project_url.as_str(), "Delete Project", "btn-danger shrink-0", "Delete this project and tear down all of its services, domains, and networks?") %}{% endcall %}
+          </div>
+        </section>
       </div>
-      <div class="py-8 text-center font-mono text-xs text-zinc-500" data-plugin-filter-empty hidden>
-        No plugins match your search. <a href="/plugins" class="text-emerald-400 underline">Browse or publish one in the Plugin Hub</a>.
-      </div>
-    </div>
-  </section>
+    {% endif %}
+  {% endif %}
 </div>
-<script src="{{ shared.asset("/assets/scripts/plugin_search.js") }}" defer></script>
-<script src="{{ shared.asset("/assets/scripts/canvas_links.js") }}" defer></script>
+{% if active_tab == "plugins" %}
+  <script src="{{ shared.asset("/assets/scripts/plugin_search.js") }}" defer></script>
+{% endif %}
+{% if active_tab == "canvas" %}
+  <script src="{{ shared.asset("/assets/scripts/canvas_links.js") }}" defer></script>
+{% endif %}
 {% endblock %}
