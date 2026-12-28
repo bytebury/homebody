@@ -271,6 +271,8 @@ const DOCKER_COMPOSE_TEMPLATE: &str = r#"services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_DB: homebody
       POSTGRES_USER: homebody
@@ -286,6 +288,8 @@ const DOCKER_COMPOSE_TEMPLATE: &str = r#"services:
   homebody:
     image: ${HOMEBODY_IMAGE:-ghcr.io/bytebury/homebody:latest}
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -321,48 +325,203 @@ async fn docker_compose_yml() -> impl IntoResponse {
     )
 }
 
-async fn install_script() -> impl IntoResponse {
-    let script = format!(
+fn render_install_script() -> String {
+    format!(
         r#"#!/usr/bin/env sh
 # Homebody In-House Installer (https://homebody.cloud)
-# Zero open router ports, loopback-only (127.0.0.1), auto-starts on boot via Docker.
+# - Automatically installs Docker Engine on Linux if missing
+# - Configures non-root Docker access + hardened daemon defaults (no-new-privileges)
+# - Zero open router ports, loopback-only (127.0.0.1), auto-starts on boot
 set -eu
 
-HOMEBODY_DIR="${{HOMEBODY_DIR:-$HOME/.homebody}}"
 HOMEBODY_PORT="${{HOMEBODY_PORT:-4480}}"
 HOMEBODY_IMAGE="${{HOMEBODY_IMAGE:-ghcr.io/bytebury/homebody:latest}}"
+OS="$(uname -s)"
+CURRENT_UID="$(id -u)"
 
 printf '\n  Homebody In-House Installer\n'
 printf '  ---------------------------\n\n'
 
-# 1. Verify Docker + Docker Compose v2
+run_as_root() {{
+  if [ "$CURRENT_UID" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  elif command -v doas >/dev/null 2>&1; then
+    doas "$@"
+  else
+    echo "Root privileges (sudo) are required to install or configure Docker." >&2
+    echo "Install sudo or re-run this installer as root." >&2
+    exit 1
+  fi
+}}
+
+sh_quote() {{
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}}
+
+# 1. Install Docker Engine on Linux automatically if missing
+DOCKER_JUST_INSTALLED=0
 if ! command -v docker >/dev/null 2>&1; then
-  echo "Docker is required to run Homebody in-house."
-  case "$(uname -s)" in
+  case "$OS" in
     Linux)
-      echo "Install Docker on Linux with:"
-      echo "  curl -fsSL https://get.docker.com | sh"
-      echo "  sudo usermod -aG docker \"\$USER\" && newgrp docker"
+      echo "Docker not found — installing Docker Engine..."
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsSL https://get.docker.com | run_as_root sh
+      elif command -v wget >/dev/null 2>&1; then
+        wget -qO- https://get.docker.com | run_as_root sh
+      else
+        echo "curl or wget is required to install Docker automatically." >&2
+        exit 1
+      fi
+      DOCKER_JUST_INSTALLED=1
       ;;
     Darwin)
-      echo "Install Docker Desktop for macOS: https://www.docker.com/products/docker-desktop/"
+      echo "Docker is required to run Homebody on macOS."
+      echo "Install Docker Desktop (https://www.docker.com/products/docker-desktop/) or OrbStack, then re-run."
+      exit 1
+      ;;
+    *)
+      echo "Docker is required on $OS. Please install Docker + Docker Compose v2 and re-run." >&2
+      exit 1
       ;;
   esac
+fi
+
+# 2. Harden Docker daemon defaults (only if no daemon.json exists yet) & start Docker on Linux
+if [ "$OS" = "Linux" ]; then
+  DAEMON_CONFIGURED=0
+  if [ ! -f /etc/docker/daemon.json ]; then
+    echo "Applying hardened Docker daemon defaults (/etc/docker/daemon.json)..."
+    run_as_root mkdir -p /etc/docker
+    run_as_root tee /etc/docker/daemon.json >/dev/null <<'JSON'
+{{
+  "live-restore": true,
+  "no-new-privileges": true,
+  "log-driver": "json-file",
+  "log-opts": {{
+    "max-size": "10m",
+    "max-file": "3"
+  }}
+}}
+JSON
+    DAEMON_CONFIGURED=1
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    run_as_root systemctl enable --now docker >/dev/null 2>&1 || true
+    if [ "$DAEMON_CONFIGURED" -eq 1 ] && [ "$DOCKER_JUST_INSTALLED" -eq 1 ]; then
+      run_as_root systemctl restart docker >/dev/null 2>&1 || true
+    fi
+  elif command -v service >/dev/null 2>&1; then
+    run_as_root service docker start >/dev/null 2>&1 || true
+    if [ "$DAEMON_CONFIGURED" -eq 1 ] && [ "$DOCKER_JUST_INSTALLED" -eq 1 ]; then
+      run_as_root service docker restart >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # Wait briefly for Docker socket to come online
+  _w=0
+  while [ ! -S /var/run/docker.sock ] && [ "$_w" -lt 15 ]; do
+    _w=$((_w + 1))
+    sleep 1
+  done
+fi
+
+# 3. Configure non-root user & 'docker' group access (Linux)
+TARGET_USER="$(id -un)"
+TARGET_HOME="$HOME"
+RUN_AS_TARGET_USER=0
+USE_SG_DOCKER=0
+ADDED_TO_DOCKER_GROUP=0
+
+if [ "$OS" = "Linux" ]; then
+  if [ "$CURRENT_UID" -eq 0 ]; then
+    # Preserve existing root installs on upgrade; fresh root installs run under a dedicated non-root 'homebody' user
+    if [ -f "${{HOMEBODY_DIR:-$HOME/.homebody}}/.env" ]; then
+      TARGET_USER="root"
+      TARGET_HOME="$HOME"
+    else
+      if [ -n "${{SUDO_USER:-}}" ] && [ "$SUDO_USER" != "root" ]; then
+        TARGET_USER="$SUDO_USER"
+      else
+        TARGET_USER="homebody"
+        if ! id -u "$TARGET_USER" >/dev/null 2>&1; then
+          echo "Creating dedicated non-root user '$TARGET_USER'..."
+          useradd --create-home --shell /bin/sh "$TARGET_USER" 2>/dev/null \
+            || adduser --disabled-password --gecos "" --shell /bin/sh "$TARGET_USER"
+        fi
+      fi
+      groupadd -f docker >/dev/null 2>&1 || true
+      if ! id -nG "$TARGET_USER" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+        echo "Granting non-root user '$TARGET_USER' access to the 'docker' group..."
+        usermod -aG docker "$TARGET_USER"
+        ADDED_TO_DOCKER_GROUP=1
+      fi
+      TARGET_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6 || true)"
+      if [ -z "$TARGET_HOME" ]; then
+        TARGET_HOME="/home/$TARGET_USER"
+      fi
+      RUN_AS_TARGET_USER=1
+    fi
+  else
+    if ! docker info >/dev/null 2>&1; then
+      run_as_root groupadd -f docker >/dev/null 2>&1 || true
+      if ! id -nG "$TARGET_USER" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+        echo "Adding '$TARGET_USER' to the 'docker' group for non-root Docker access..."
+        run_as_root usermod -aG docker "$TARGET_USER"
+        ADDED_TO_DOCKER_GROUP=1
+      fi
+      USE_SG_DOCKER=1
+    fi
+  fi
+fi
+
+HOMEBODY_DIR="${{HOMEBODY_DIR:-$TARGET_HOME/.homebody}}"
+
+run_docker() {{
+  if [ "$RUN_AS_TARGET_USER" -eq 1 ]; then
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "$TARGET_USER" -- "$@"
+      return $?
+    fi
+    _cmd=""
+    for _arg in "$@"; do
+      _cmd="$_cmd $(sh_quote "$_arg")"
+    done
+    su -s /bin/sh "$TARGET_USER" -c "$_cmd"
+  elif [ "$USE_SG_DOCKER" -eq 1 ] && command -v sg >/dev/null 2>&1; then
+    _cmd=""
+    for _arg in "$@"; do
+      _cmd="$_cmd $(sh_quote "$_arg")"
+    done
+    sg docker -c "$_cmd"
+  else
+    "$@"
+  fi
+}}
+
+# 4. Verify Docker Compose v2 & daemon reachability as the non-root user
+if ! run_docker docker compose version >/dev/null 2>&1; then
+  if [ "$OS" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
+    echo "Installing docker-compose-plugin..."
+    run_as_root apt-get update -qq >/dev/null 2>&1 || true
+    run_as_root apt-get install -y -qq docker-compose-plugin >/dev/null 2>&1 || true
+  fi
+fi
+
+if ! run_docker docker compose version >/dev/null 2>&1; then
+  echo "Docker Compose v2 ('docker compose') is required. Please update Docker and re-run." >&2
   exit 1
 fi
 
-if ! docker compose version >/dev/null 2>&1; then
-  echo "Docker Compose v2 ('docker compose') is required. Please update Docker and re-run."
+if ! run_docker docker info >/dev/null 2>&1; then
+  echo "Docker is installed, but the Docker daemon is not reachable as '$TARGET_USER'." >&2
+  echo "Start Docker (or log out and back in for the new 'docker' group to take effect) and re-run." >&2
   exit 1
 fi
 
-if ! docker info >/dev/null 2>&1; then
-  echo "Docker is installed, but the Docker daemon is not reachable."
-  echo "Start Docker (or run 'sudo usermod -aG docker \$USER' on Linux) and re-run."
-  exit 1
-fi
-
-# 2. Helper for cryptographically strong hex tokens
+# 5. Helper for cryptographically strong hex tokens
 rand_hex() {{
   bytes="$1"
   if command -v openssl >/dev/null 2>&1; then
@@ -380,11 +539,11 @@ chmod 700 "$HOMEBODY_DIR"
 ENV_FILE="$HOMEBODY_DIR/.env"
 COMPOSE_FILE="$HOMEBODY_DIR/docker-compose.yml"
 
-# 3. Generate encrypted local configuration on first install
+# 6. Generate encrypted local configuration on first install
 if [ ! -f "$ENV_FILE" ]; then
   ENC_KEY="$(rand_hex 32)"
   PG_PASS="$(rand_hex 20)"
-  DOCKER_GID="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock 2>/dev/null || echo 0)"
+  DOCKER_GID="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || getent group docker 2>/dev/null | cut -d: -f3 || stat -f '%g' /var/run/docker.sock 2>/dev/null || echo 0)"
 
   umask 077
   cat > "$ENV_FILE" <<EOF
@@ -405,21 +564,33 @@ else
   fi
 fi
 
-# 4. Write docker-compose.yml (loopback-only + auto-restart on boot)
+# 7. Write docker-compose.yml (loopback-only + non-root container + auto-restart on boot)
 cat > "$COMPOSE_FILE" <<'EOF'
 {compose}EOF
 
-# 5. Pull & start Homebody
-echo "Starting Homebody on http://127.0.0.1:$HOMEBODY_PORT ..."
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" pull || true
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
+if [ "$RUN_AS_TARGET_USER" -eq 1 ]; then
+  chown -R "$TARGET_USER:$TARGET_USER" "$HOMEBODY_DIR"
+  chmod 700 "$HOMEBODY_DIR"
+  chmod 600 "$ENV_FILE"
+fi
 
-# 6. Wait briefly for startup migrations, then auto-connect *.homebody.nexus
+# 8. Pull & start Homebody as the non-root user
+echo "Starting Homebody on http://127.0.0.1:$HOMEBODY_PORT (user: $TARGET_USER) ..."
+run_docker docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" pull || true
+run_docker docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d
+
+# 9. Wait briefly for startup migrations, then auto-connect *.homebody.nexus
 #    and print a clickable homebody.cloud link (works on headless VPS / droplets!)
 i=0
 while [ "$i" -lt 15 ]; do
-  if curl -fsS "http://127.0.0.1:$HOMEBODY_PORT/sign-in" >/dev/null 2>&1; then
-    break
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:$HOMEBODY_PORT/sign-in" >/dev/null 2>&1; then
+      break
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if wget -qO- "http://127.0.0.1:$HOMEBODY_PORT/sign-in" >/dev/null 2>&1; then
+      break
+    fi
   fi
   i=$((i + 1))
   sleep 1
@@ -428,19 +599,30 @@ done
 HOST_NAME="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo home-server)"
 printf '\n  Homebody is running!\n'
 printf '  --------------------\n'
-printf '  Local URL:  http://127.0.0.1:%s\n\n' "$HOMEBODY_PORT"
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" exec -T homebody ./app connect --name "$HOST_NAME" --port "$HOMEBODY_PORT" || true
+printf '  Local URL:  http://127.0.0.1:%s\n' "$HOMEBODY_PORT"
+printf '  Host user:  %s (non-root container uid 10001)\n\n' "$TARGET_USER"
+run_docker docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" exec -T homebody ./app connect --name "$HOST_NAME" --port "$HOMEBODY_PORT" || true
+if [ "$ADDED_TO_DOCKER_GROUP" -eq 1 ] && [ "$RUN_AS_TARGET_USER" -eq 0 ]; then
+  printf '\n  Note: added %s to the '\''docker'\'' group — log out/in (or run `newgrp docker`) for direct `docker` CLI access.\n' "$TARGET_USER"
+fi
 printf '\n  Need a fresh link later? Run:\n'
-printf '  docker compose -f %s exec homebody ./app link\n\n' "$COMPOSE_FILE"
+if [ "$RUN_AS_TARGET_USER" -eq 1 ]; then
+  printf '  su - %s -c "docker compose -f %s exec homebody ./app link"\n\n' "$TARGET_USER" "$COMPOSE_FILE"
+else
+  printf '  docker compose -f %s exec homebody ./app link\n\n' "$COMPOSE_FILE"
+fi
 "#,
         compose = DOCKER_COMPOSE_TEMPLATE
-    );
+    )
+}
+
+async fn install_script() -> impl IntoResponse {
     (
         [
             (CONTENT_TYPE, "text/plain; charset=utf-8"),
             (CACHE_CONTROL, "public, max-age=300"),
         ],
-        script,
+        render_install_script(),
     )
 }
 
@@ -454,4 +636,39 @@ fn sitemap_url(site_url: &str, path: &str, updated_at: Option<DateTime<Utc>>) ->
         escape_html(path),
         lastmod
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn install_script_is_valid_posix_sh_with_non_root_docker_setup() {
+        let script = render_install_script();
+        assert!(script.contains("https://get.docker.com"));
+        assert!(script.contains("no-new-privileges"));
+        assert!(script.contains("usermod -aG docker"));
+        assert!(script.contains("TARGET_USER=\"homebody\""));
+
+        let mut child = Command::new("sh")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh -n");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "install.sh failed POSIX sh -n syntax check: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
