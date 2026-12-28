@@ -10,6 +10,7 @@ use crate::infra::log_format::{self, FormattedLogLine};
 use crate::infra::node::{
     self, ActionInput, ActionOutcome, NodeAction, NodePosture, NodeSectionDetails,
 };
+use crate::infra::self_update::{self, UpdateStatus};
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
@@ -31,6 +32,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/node/connect/unlink", post(unlink_node_from_cloud))
         .route("/node/connect/restart", post(restart_node_connect))
         .route("/node/connect/disconnect", post(disconnect_node_connect))
+        .route("/node/update/check", post(check_node_update))
+        .route("/node/update/install", post(install_node_update))
         .route("/node/cloudflare/connect", post(connect_node_cloudflare))
         .route(
             "/node/cloudflare/disconnect",
@@ -69,8 +72,15 @@ struct NodeIndexTemplate {
     connect_relay_url: String,
     connect_error: Option<String>,
     cloudflared_running: bool,
+    update_status: UpdateStatus,
     port: String,
     is_admin: bool,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_update_card.html")]
+struct UpdateCardTemplate {
+    update_status: UpdateStatus,
 }
 
 #[derive(Template, WebTemplate)]
@@ -140,9 +150,37 @@ async fn node_page(
         connect_relay_url: connect::relay_url(),
         connect_error: None,
         cloudflared_running,
+        update_status: self_update::cached_status(),
         port,
         is_admin,
     })
+}
+
+async fn check_node_update(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to check for Homebody updates.".into(),
+        ));
+    }
+    let update_status = self_update::check_now().await;
+    Ok(UpdateCardTemplate { update_status })
+}
+
+async fn install_node_update(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to install Homebody updates.".into(),
+        ));
+    }
+    let update_status = match self_update::trigger_self_update().await {
+        Ok(status) => status,
+        Err(err) => {
+            let mut status = self_update::cached_status();
+            status.error = Some(err.to_string());
+            status
+        }
+    };
+    Ok(UpdateCardTemplate { update_status })
 }
 
 async fn build_connect_card(

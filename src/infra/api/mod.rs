@@ -298,6 +298,17 @@ impl SharedContext {
         !self.is_cloud_hub() && self.user.as_ref().is_some_and(|u| u.is_admin())
     }
 
+    /// True when a newer Homebody image is published and ready to install on
+    /// this self-hosted node (in-memory cached, zero latency per request).
+    pub fn homebody_update_available(&self) -> bool {
+        self.can_manage_local_host() && crate::infra::self_update::cached_status().update_available
+    }
+
+    /// Optional short commit SHA of the newest published Homebody build.
+    pub fn homebody_latest_version(&self) -> Option<String> {
+        crate::infra::self_update::cached_status().latest_commit
+    }
+
     /// Whether this request is a local development session (debug build on
     /// localhost), enabling local-only developer shortcuts like the nav tier
     /// switcher.

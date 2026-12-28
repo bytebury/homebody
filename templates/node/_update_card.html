@@ -1,0 +1,101 @@
+<div
+  id="homebody_update_card"
+  class="card {% if update_status.update_available || update_status.upgrading %}border-emerald-500/40{% else %}border-zinc-800{% endif %} p-5"
+  {% if update_status.upgrading %}data-self-update-watch="{{ update_status.current_version }}"{% endif %}
+>
+  {% if let Some(err) = update_status.error %}
+    <div class="mb-3 border border-rose-500/40 bg-rose-950/40 px-3 py-2 font-mono text-xs text-rose-200" role="alert">
+      {{ err }}
+    </div>
+  {% endif %}
+
+  <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+    <div class="min-w-0 space-y-1">
+      <div class="flex flex-wrap items-center gap-2">
+        {% if update_status.upgrading %}
+          <span class="led led-building" aria-hidden="true"></span>
+          <h3 class="text-sm font-semibold text-zinc-100">Upgrading Homebody&hellip;</h3>
+          <span class="badge-warning">restarting container</span>
+        {% else if update_status.update_available %}
+          <span class="led led-building" aria-hidden="true"></span>
+          <h3 class="text-sm font-semibold text-zinc-100">Homebody Update Available</h3>
+          <span class="badge-success">ready to install</span>
+        {% else %}
+          <span class="led led-running" aria-hidden="true"></span>
+          <h3 class="text-sm font-semibold text-zinc-100">Homebody Version</h3>
+          <span class="badge-neutral">up to date</span>
+        {% endif %}
+      </div>
+
+      {% if update_status.upgrading %}
+        <p class="text-xs leading-relaxed text-zinc-300">
+          Pulled <code class="text-emerald-300">{{ update_status.image }}</code> and launched the background updater. Postgres stays online &mdash; this page will reload automatically once the new container is ready.
+        </p>
+      {% else if update_status.update_available %}
+        <p class="font-mono text-xs text-zinc-300">
+          running <code class="text-zinc-400">{{ update_status.current_version }}</code>
+          {% if let Some(lat) = update_status.latest_commit %}
+            &rarr; latest <code class="text-emerald-400">{{ lat }}</code>
+          {% else if let Some(dig) = update_status.latest_digest_short() %}
+            &rarr; latest <code class="text-emerald-400">{{ dig }}</code>
+          {% endif %}
+        </p>
+        {% if let Some(summary) = update_status.latest_summary %}
+          <p class="truncate text-xs text-zinc-400">{{ summary }}</p>
+        {% endif %}
+      {% else %}
+        <p class="font-mono text-xs text-zinc-400">
+          build <code class="text-zinc-200">{{ update_status.current_version }}</code>
+          {% if let Some(dig) = update_status.current_digest_short() %}
+            &middot; digest <code class="text-zinc-300">{{ dig }}</code>
+          {% endif %}
+          &middot; {{ update_status.image }}
+        </p>
+      {% endif %}
+    </div>
+
+    {% if !update_status.upgrading %}
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <button
+          type="button"
+          hx-post="/node/update/check"
+          hx-target="#homebody_update_card"
+          hx-swap="outerHTML"
+          hx-disabled-elt="this"
+          data-tooltip="Check for updates"
+          aria-label="Check for updates"
+          class="btn-secondary p-1.5"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+            <path d="M21 3v5h-5" />
+          </svg>
+        </button>
+
+        {% if update_status.update_available %}
+          {% if update_status.can_self_update %}
+            <button
+              type="button"
+              hx-post="/node/update/install"
+              hx-target="#homebody_update_card"
+              hx-swap="outerHTML"
+              hx-disabled-elt="this"
+              hx-confirm="Pull the latest Homebody image and restart Homebody? Your apps and Postgres database stay running."
+              class="btn-primary px-3.5 py-1.5 text-xs"
+            >
+              Install Update
+            </button>
+          {% else %}
+            <button
+              type="button"
+              data-copy-text="curl -fsSL https://homebody.cloud/install.sh | sh"
+              class="btn-secondary px-3 py-1.5 text-xs"
+            >
+              Copy Upgrade Command
+            </button>
+          {% endif %}
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+</div>

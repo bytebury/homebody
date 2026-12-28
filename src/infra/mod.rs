@@ -25,6 +25,7 @@ pub mod push;
 pub mod rate_limit;
 pub mod scheduler;
 pub mod security;
+pub mod self_update;
 pub mod seo;
 pub mod site;
 pub mod source_picker;

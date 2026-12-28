@@ -23,6 +23,21 @@ pub fn routes() -> Router<SharedState> {
         .route("/service-worker.js", get(service_worker_js))
         .route("/install.sh", get(install_script))
         .route("/docker-compose.yml", get(docker_compose_yml))
+        .route("/api/version", get(api_version))
+}
+
+async fn api_version() -> impl IntoResponse {
+    let body = serde_json::json!({
+        "version": crate::infra::self_update::current_short_version(),
+        "ready": true
+    });
+    (
+        [
+            (CONTENT_TYPE, "application/json; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        body.to_string(),
+    )
 }
 
 #[derive(Template, WebTemplate)]

@@ -59,6 +59,11 @@
       </div>
     </section>
 
+    {# Automatic Update Detection + 1-Click Self-Upgrade #}
+    {% if !connect_relay_enabled && is_admin %}
+      {% include "node/_update_card.html" %}
+    {% endif %}
+
     {# Live Security & Readiness Checklist #}
     <section class="grid gap-4 md:grid-cols-2">
       {% for check in p.checks %}

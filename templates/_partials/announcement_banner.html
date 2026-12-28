@@ -9,3 +9,18 @@
     </div>
   </div>
 {% endif %}
+{% if shared.homebody_update_available() %}
+  <div class="border-b border-emerald-500/30 bg-emerald-950/40" role="region" aria-label="Homebody Update Available">
+    <div class="container-page flex flex-wrap items-center justify-center gap-x-3 gap-y-1 py-2 text-center font-mono text-xs text-emerald-200">
+      <span class="inline-flex items-center gap-2">
+        <span class="led led-building" aria-hidden="true"></span>
+        <span>
+          Homebody update available{% if let Some(ver) = shared.homebody_latest_version() %} (<code class="text-emerald-300">{{ ver }}</code>){% endif %}
+        </span>
+      </span>
+      <a href="/node#homebody_update_card" class="font-semibold text-emerald-300 underline decoration-emerald-400/60 underline-offset-2 hover:text-emerald-100">
+        Install update &rarr;
+      </a>
+    </div>
+  </div>
+{% endif %}

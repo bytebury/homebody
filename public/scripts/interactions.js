@@ -118,6 +118,51 @@ document.addEventListener("drop", function (event) {
     input.dispatchEvent(new Event("change", { bubbles: true }));
 });
 
+// Self-update restart watcher (`data-self-update-watch="<old-version>"`):
+// polls `/api/version` after a 1-click container upgrade and reloads once the
+// freshly started container responds.
+function startSelfUpdateWatchers() {
+    const el = document.querySelector("[data-self-update-watch]");
+    if (!el || el.dataset.watching === "1") {
+        return;
+    }
+    el.dataset.watching = "1";
+    const oldVersion = el.getAttribute("data-self-update-watch") || "";
+    const startedAt = Date.now();
+    let sawRestart = false;
+
+    const poll = function () {
+        fetch("/api/version", { cache: "no-store" })
+            .then(function (resp) {
+                if (!resp.ok) {
+                    sawRestart = true;
+                    return null;
+                }
+                return resp.json();
+            })
+            .then(function (data) {
+                if (!data || !data.ready) {
+                    sawRestart = true;
+                    return;
+                }
+                const elapsed = Date.now() - startedAt;
+                const versionChanged =
+                    data.version && oldVersion && data.version !== oldVersion;
+                if (versionChanged || (sawRestart && elapsed >= 3000) || elapsed >= 20000) {
+                    window.location.reload();
+                }
+            })
+            .catch(function () {
+                sawRestart = true;
+            });
+    };
+
+    setInterval(poll, 2000);
+}
+
+document.addEventListener("DOMContentLoaded", startSelfUpdateWatchers);
+document.addEventListener("htmx:afterSwap", startSelfUpdateWatchers);
+
 // Cooldown countdown for buttons like "Send a new code" (`data-cooldown="60"`),
 // matching the server's 60-second resend window so clicks always land.
 function initCooldowns() {
