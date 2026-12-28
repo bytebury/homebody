@@ -59,6 +59,7 @@
     hx-select="#project-canvas"
     hx-target="#project-canvas"
     hx-swap="outerHTML"
+    hx-disinherit="*"
   >
     {% if services.is_empty() %}
       <div class="flex flex-col items-center justify-center py-14 text-center">

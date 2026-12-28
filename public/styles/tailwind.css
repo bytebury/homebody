@@ -435,36 +435,29 @@
         background-color: #14141b;
     }
 
-    /* Animated orthogonal connection arrows between linked services */
+    /* Minimal dashed dependency arrows between linked services */
     .canvas-link-group {
+        opacity: 0.7;
         transition: opacity 140ms ease;
+    }
+    .canvas-link-group.is-active {
+        opacity: 1;
     }
     .canvas-link-group.is-dimmed {
         opacity: 0.2;
     }
-    .canvas-link-halo {
-        stroke: #0d0d11;
-        stroke-width: 5px;
-        stroke-linejoin: miter;
-    }
     .canvas-link-path {
         stroke: var(--hb-accent);
-        stroke-width: 1.75px;
-        stroke-dasharray: 5 4;
+        stroke-width: 1.5px;
+        stroke-dasharray: 4 4;
         stroke-linejoin: miter;
-        animation: canvas-flow 0.85s linear infinite;
     }
     .canvas-link-group.is-active .canvas-link-path {
         stroke: #6ee7b7;
-        stroke-width: 2.25px;
-    }
-    .canvas-link-port {
-        fill: var(--hb-accent);
-        stroke: #0a0a0d;
-        stroke-width: 1px;
+        animation: canvas-flow 1.2s linear infinite;
     }
     @keyframes canvas-flow {
-        from { stroke-dashoffset: 18; }
+        from { stroke-dashoffset: 16; }
         to   { stroke-dashoffset: 0; }
     }
 
