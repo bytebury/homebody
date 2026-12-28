@@ -36,7 +36,7 @@
           </label>
         {% endif %}
         <div class="flex items-center justify-between gap-4">
-          <span class="text-xs text-gray-500">Updated <time id="toggle_updated_{{ toggle.id }}" data-utc="{{ toggle.updated_at }}"></time></span>
+          <span class="text-xs text-zinc-400">Updated <time id="toggle_updated_{{ toggle.id }}" data-utc="{{ toggle.updated_at }}"></time></span>
           {% if feature.value_label().is_some() %}
             <button type="submit" class="btn-primary">Save</button>
           {% endif %}

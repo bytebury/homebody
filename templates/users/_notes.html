@@ -12,21 +12,21 @@
     <button type="submit" class="btn-primary">Add note</button>
   </form>
   {% if notes.is_empty() %}
-    <p class="text-sm text-gray-500">No notes yet.</p>
+    <p class="text-sm text-zinc-400">No notes yet.</p>
   {% else %}
     <ol class="space-y-3">
       {% for note in notes %}
-        <li class="note rounded-md border border-gray-100 bg-gray-50 p-3">
+        <li class="note rounded-md border border-zinc-800 bg-[#0d0d11] p-3">
           <div class="flex items-start justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-2 text-xs text-gray-500">
+            <div class="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
               {% if let Some(image_url) = note.author_image_url %}
                 <img src="{{ image_url }}" alt="" width="20" height="20" class="h-5 w-5 rounded-full" referrerpolicy="no-referrer" />
               {% endif %}
-              <strong class="text-gray-700">{% if let Some(name) = note.author_name %}{{ name }}{% else %}Former admin{% endif %}</strong>
+              <strong class="text-zinc-200">{% if let Some(name) = note.author_name %}{{ name }}{% else %}Former admin{% endif %}</strong>
               <span aria-hidden="true">·</span>
               <time data-utc="{{ note.created_at }}"></time>
             </div>
-            <button type="button" class="btn-ghost px-1.5 py-0.5 text-red-600" aria-label="Delete note" data-tooltip="Delete note"
+            <button type="button" class="btn-ghost px-1.5 py-0.5 text-rose-400" aria-label="Delete note" data-tooltip="Delete note"
                     hx-delete="/users/{{ user.id }}/notes/{{ note.id }}" hx-target="#notes" hx-confirm="Delete this note?">&times;</button>
           </div>
           <p class="note-body mt-1 whitespace-pre-wrap text-sm">{{ note.body }}</p>

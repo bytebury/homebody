@@ -9,7 +9,7 @@
 {% macro pager(paged, base, target = "") %}
 {% if paged.has_previous_page || paged.has_next_page %}
 <nav class="mt-4 flex items-center justify-between text-sm">
-  <span class="text-gray-500">Page {{ paged.page }} of {{ paged.total_pages() }}</span>
+  <span class="font-mono text-xs text-zinc-400">Page {{ paged.page }} of {{ paged.total_pages() }}</span>
   <div class="flex gap-2">
     {% if paged.has_previous_page %}
       {% if target.is_empty() %}

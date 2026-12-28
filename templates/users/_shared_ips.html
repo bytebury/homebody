@@ -6,24 +6,24 @@
 </div>
 <div class="card-body">
   {% if suggestions.is_empty() %}
-    <p class="text-sm text-gray-500">No other accounts have used their IPs.</p>
+    <p class="text-sm text-zinc-400">No other accounts have used their IPs.</p>
   {% else %}
-    <ul class="divide-y divide-gray-100">
+    <ul class="divide-y divide-zinc-800">
       {% for suggestion in suggestions %}
         <li class="py-2">
           <a href="/users/{{ suggestion.user.id }}" class="flex min-w-0 items-center gap-2 user-row-name">
             <img src="{{ suggestion.user.image_url }}" alt="" width="24" height="24" class="h-6 w-6 rounded-full" referrerpolicy="no-referrer" />
             <span class="min-w-0">
               <span class="block truncate text-sm font-medium">{{ suggestion.user.full_name }}{% if suggestion.user.locked %} <span class="badge-danger">locked</span>{% endif %}</span>
-              <span class="block truncate text-xs text-gray-500">{{ suggestion.user.email }}</span>
-              <span class="block truncate font-mono text-xs text-gray-500">{{ suggestion.shared_ips.join(", ") }}</span>
+              <span class="block truncate text-xs text-zinc-400">{{ suggestion.user.email }}</span>
+              <span class="block truncate font-mono text-xs text-zinc-400">{{ suggestion.shared_ips.join(", ") }}</span>
             </span>
           </a>
         </li>
       {% endfor %}
     </ul>
     {% if suggestion_total > suggestions.len() as i64 %}
-      <p class="mt-2 text-xs text-gray-500">Showing the {{ suggestions.len() }} newest of {{ suggestion_total }}.</p>
+      <p class="mt-2 text-xs text-zinc-400">Showing the {{ suggestions.len() }} newest of {{ suggestion_total }}.</p>
     {% endif %}
   {% endif %}
 </div>

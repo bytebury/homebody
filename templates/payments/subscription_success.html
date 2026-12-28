@@ -15,15 +15,15 @@
 
   <section class="mt-8">
     <header class="text-center">
-      <h2 class="text-lg font-semibold text-gray-900">Here's what you just unlocked</h2>
-      <p class="text-sm text-gray-500">Everything below is now available on your account.</p>
+      <h2 class="text-lg font-semibold text-zinc-100">Here's what you just unlocked</h2>
+      <p class="text-sm text-zinc-400">Everything below is now available on your account.</p>
     </header>
     <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
       {% for (title, blurb) in features %}
         <div class="card">
           <div class="card-body">
-            <strong class="block text-gray-900">{{ title }}</strong>
-            <span class="block text-sm text-gray-500">{{ blurb }}</span>
+            <strong class="block text-zinc-100">{{ title }}</strong>
+            <span class="block text-sm text-zinc-400">{{ blurb }}</span>
           </div>
         </div>
       {% endfor %}

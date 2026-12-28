@@ -2,21 +2,21 @@
     Expects `email`, `ttl_minutes`, `resent`, and `sign_up` (true when the code
     verifies a new account rather than signing an existing one in). -#}
 {% if resent %}
-<div class="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-center text-sm text-emerald-900" role="status">
+<div class="border border-emerald-500/35 bg-emerald-950/50 px-3 py-2 text-center text-xs text-emerald-200" role="status">
   If <strong>{{ email }}</strong> has an account, we sent a new 6-digit code.
 </div>
 {% else if sign_up %}
-<p class="text-center text-sm text-gray-700">
+<p class="text-center text-sm text-zinc-300">
   We emailed a 6-digit code to <strong>{{ email }}</strong>. Enter it below to
   verify your email. It expires in {{ ttl_minutes }} minutes.
 </p>
 {% else %}
-<p class="text-center text-sm text-gray-700">
+<p class="text-center text-sm text-zinc-300">
   If <strong>{{ email }}</strong> has an account, we just emailed it a 6-digit code.
   It expires in {{ ttl_minutes }} minutes.
 </p>
 {% endif %}
-<div class="rounded-md border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900" id="otp_delivery_help">
+<div class="border border-zinc-800 bg-[#0d0d12] px-3 py-2 text-xs text-zinc-300" id="otp_delivery_help">
   <strong>Don't see it?</strong> Check your spam or junk folder. Some organizations
   filter out email from outside senders, so if it never arrives, ask your IT team
   to allow email from {{ shared.app_name() }}, or continue with Google instead.
@@ -39,7 +39,7 @@
     {% if sign_up %}
     <input type="hidden" name="sign_up" value="true" />
     {% endif %}
-    <button type="submit" class="btn-link disabled:cursor-not-allowed disabled:text-gray-400 disabled:no-underline" data-cooldown="60">Send a new code</button>
+    <button type="submit" class="btn-link disabled:cursor-not-allowed disabled:text-zinc-500 disabled:no-underline" data-cooldown="60">Send a new code</button>
   </form>
   <a href="{% if sign_up %}/sign-up{% else %}/sign-in{% endif %}" class="btn-link">Use a different email</a>
 </div>

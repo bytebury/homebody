@@ -8,9 +8,9 @@
   </div>
   <div class="card-body">
     {% if sign_ins.data.is_empty() %}
-      <p class="text-sm text-gray-500">No sign-ins recorded yet.</p>
+      <p class="text-sm text-zinc-400">No sign-ins recorded yet.</p>
     {% else %}
-      <ul class="divide-y divide-gray-100">
+      <ul class="divide-y divide-zinc-800">
         {% for sign_in in sign_ins.data %}
           <li class="sign-in-row flex items-start justify-between gap-3 py-2 text-sm">
             <div class="flex min-w-0 items-start gap-2">
@@ -22,7 +22,7 @@
                 <a class="btn-link font-mono text-xs" target="_blank" rel="noopener noreferrer" href="https://ip-api.com/#{{ sign_in.ip }}">{{ sign_in.ip }}</a>
               </div>
             </div>
-            <div class="shrink-0 text-right text-xs text-gray-500">
+            <div class="shrink-0 text-right text-xs text-zinc-400">
               <p>{{ sign_in.sign_in_count }} {% if sign_in.sign_in_count == 1 %}sign-in{% else %}sign-ins{% endif %}</p>
               <time data-utc="{{ sign_in.last_signed_in_at }}"></time>
             </div>

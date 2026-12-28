@@ -4,16 +4,16 @@
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-3">
         <span class="monitoring-dot" aria-hidden="true"></span>
-        <h2 class="text-base font-semibold text-gray-900">
+        <h2 class="text-base font-semibold text-zinc-100">
           {% if status.has_critical() %}Needs attention{% else if !status.is_healthy() %}Running, with warnings{% else %}All systems normal{% endif %}
         </h2>
       </div>
-      <span class="text-xs text-gray-500">Checked {{ now.format("%H:%M:%S UTC") }}</span>
+      <span class="text-xs text-zinc-400">Checked {{ now.format("%H:%M:%S UTC") }}</span>
     </div>
     {% if !status.issues.is_empty() %}
-    <ul class="mt-3 space-y-2 border-t border-black/5 pt-3">
+    <ul class="mt-3 space-y-2 border-t border-white/10 pt-3">
       {% for issue in status.issues %}
-      <li class="flex items-baseline gap-2.5 text-sm text-gray-700">
+      <li class="flex items-baseline gap-2.5 text-sm text-zinc-200">
         {% if issue.is_critical() %}<span class="badge-danger">Critical</span>{% else %}<span class="badge-warning">Warning</span>{% endif %}
         <span>{{ issue.message }}</span>
       </li>
@@ -24,51 +24,51 @@
 
   <section class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
     <div class="card card-body kpi">
-      <p class="text-xs text-gray-500">Uptime</p>
+      <p class="text-xs text-zinc-400">Uptime</p>
       <p class="text-2xl font-semibold">{{ status.uptime() }}</p>
-      <p class="text-xs text-gray-500" title="{{ status.version }}">Since {{ status.started_at.format("%b %-d, %H:%M UTC") }} · build <code>{{ status.short_version() }}</code></p>
+      <p class="text-xs text-zinc-400" title="{{ status.version }}">Since {{ status.started_at.format("%b %-d, %H:%M UTC") }} · build <code>{{ status.short_version() }}</code></p>
     </div>
     <div class="card card-body kpi">
-      <p class="text-xs text-gray-500">Requests since start</p>
+      <p class="text-xs text-zinc-400">Requests since start</p>
       <p class="text-2xl font-semibold">{{ self.int(status.requests.total) }}</p>
-      <p class="text-xs text-gray-500">
+      <p class="text-xs text-zinc-400">
         avg {{ status.requests.average_millis() }} ms · max {{ self.int(status.requests.max_millis) }} ms ·
-        <span {% if status.requests.status_5xx > 0 %}class="text-red-700"{% endif %}>{{ self.int(status.requests.status_5xx) }} 5xx</span> ·
+        <span {% if status.requests.status_5xx > 0 %}class="text-rose-400"{% endif %}>{{ self.int(status.requests.status_5xx) }} 5xx</span> ·
         {{ self.int(status.requests.status_4xx) }} 4xx
       </p>
     </div>
     <div class="card card-body kpi">
-      <p class="text-xs text-gray-500">Memory</p>
+      <p class="text-xs text-zinc-400">Memory</p>
       <p class="text-2xl font-semibold">{% if let Some(memory) = status.memory() %}{{ memory }}{% else %}n/a{% endif %}</p>
-      <p class="text-xs text-gray-500">
+      <p class="text-xs text-zinc-400">
         {% if let Some(threads) = status.threads %}{{ threads }} threads · {% endif %}{{ status.log_errors }} error{% if status.log_errors != 1 %}s{% endif %}, {{ status.log_warnings }} warning{% if status.log_warnings != 1 %}s{% endif %} in the last {{ self.int(status.log_lines) }} log lines
       </p>
     </div>
     <div class="card card-body kpi">
-      <p class="text-xs text-gray-500">Database</p>
+      <p class="text-xs text-zinc-400">Database</p>
       {% if let Some(db) = status.database %}
       <p class="text-2xl font-semibold">{{ db.ping() }}</p>
-      <p class="text-xs text-gray-500">Postgres {{ db.server_version }} · {{ db.size() }} · {{ db.connections }}/{{ db.max_connections }} connections</p>
+      <p class="text-xs text-zinc-400">Postgres {{ db.server_version }} · {{ db.size() }} · {{ db.connections }}/{{ db.max_connections }} connections</p>
       {% else %}
-      <p class="text-2xl font-semibold text-red-700">Down</p>
-      <p class="text-xs text-gray-500">The database didn't answer a ping.</p>
+      <p class="text-2xl font-semibold text-rose-400">Down</p>
+      <p class="text-xs text-zinc-400">The database didn't answer a ping.</p>
       {% endif %}
     </div>
     <div class="card card-body kpi">
-      <p class="text-xs text-gray-500">Connection pool</p>
+      <p class="text-xs text-zinc-400">Connection pool</p>
       <p class="text-2xl font-semibold">{{ status.pool.size }} / {{ status.pool.max }}</p>
-      <p class="text-xs text-gray-500">open on this server · {{ status.pool.idle }} idle</p>
+      <p class="text-xs text-zinc-400">open on this server · {{ status.pool.idle }} idle</p>
     </div>
     <div class="card card-body kpi">
-      <p class="text-xs text-gray-500">Daily jobs</p>
+      <p class="text-xs text-zinc-400">Daily jobs</p>
       {% if let Some(scheduler) = status.scheduler %}
-      <p class="text-2xl font-semibold {% if status.scheduler_is_stale() %}text-red-700{% endif %}">
+      <p class="text-2xl font-semibold {% if status.scheduler_is_stale() %}text-rose-400{% endif %}">
         {% if scheduler.running %}Running{% else %}{{ status.scheduler_ago() }} ago{% endif %}
       </p>
-      <p class="text-xs text-gray-500">Last tick {{ scheduler.last_run_at.format("%b %-d, %H:%M UTC") }}</p>
+      <p class="text-xs text-zinc-400">Last tick {{ scheduler.last_run_at.format("%b %-d, %H:%M UTC") }}</p>
       {% else %}
       <p class="text-2xl font-semibold">Never</p>
-      <p class="text-xs text-gray-500">The daily jobs haven't run against this database.</p>
+      <p class="text-xs text-zinc-400">The daily jobs haven't run against this database.</p>
       {% endif %}
     </div>
   </section>
@@ -80,9 +80,9 @@
         <p class="card-subtitle">Requests per minute on this server. Server errors in red. Static files aren't counted.</p>
       </div>
       <div class="flex gap-5 text-sm">
-        <div><strong>{{ status.requests_last_hour() }}</strong> <span class="text-gray-500">requests</span></div>
-        <div><strong>{{ status.peak_requests_per_minute() }}</strong> <span class="text-gray-500">peak / min</span></div>
-        <div><strong {% if status.errors_last_hour() > 0 %}class="text-red-700"{% endif %}>{{ status.errors_last_hour() }}</strong> <span class="text-gray-500">errors</span></div>
+        <div><strong>{{ status.requests_last_hour() }}</strong> <span class="text-zinc-400">requests</span></div>
+        <div><strong>{{ status.peak_requests_per_minute() }}</strong> <span class="text-zinc-400">peak / min</span></div>
+        <div><strong {% if status.errors_last_hour() > 0 %}class="text-rose-400"{% endif %}>{{ status.errors_last_hour() }}</strong> <span class="text-zinc-400">errors</span></div>
       </div>
     </div>
     <svg class="monitoring-traffic" viewBox="0 0 60 48" preserveAspectRatio="none" role="img" aria-label="Requests per minute over the last hour">
@@ -97,18 +97,18 @@
       </g>
       {% endfor %}
     </svg>
-    <div class="flex justify-between text-xs text-gray-500"><span>60 min ago</span><span>now</span></div>
+    <div class="flex justify-between text-xs text-zinc-400"><span>60 min ago</span><span>now</span></div>
   </section>
 
   {% if let Some(pulse) = status.pulse %}
   <section class="card card-body space-y-2">
     <h2 class="card-title">Last 24 hours</h2>
     <div class="flex flex-wrap gap-x-6 gap-y-2">
-      <div><strong class="text-lg">{{ self.int(pulse.active_users) }}</strong> <span class="text-sm text-gray-500">active users</span></div>
-      <div><strong class="text-lg">{{ self.int(pulse.sign_ins) }}</strong> <span class="text-sm text-gray-500">sign-ins</span></div>
-      <div><strong class="text-lg">{{ self.int(pulse.new_users) }}</strong> <span class="text-sm text-gray-500">new users</span></div>
-      <div><strong class="text-lg">{{ self.int(pulse.unverified_sign_ups) }}</strong> <span class="text-sm text-gray-500">of them unverified</span></div>
-      <div><strong class="text-lg">{{ self.int(pulse.pro_users) }}</strong> <span class="text-sm text-gray-500">Professional users (all time)</span></div>
+      <div><strong class="text-lg">{{ self.int(pulse.active_users) }}</strong> <span class="text-sm text-zinc-400">active users</span></div>
+      <div><strong class="text-lg">{{ self.int(pulse.sign_ins) }}</strong> <span class="text-sm text-zinc-400">sign-ins</span></div>
+      <div><strong class="text-lg">{{ self.int(pulse.new_users) }}</strong> <span class="text-sm text-zinc-400">new users</span></div>
+      <div><strong class="text-lg">{{ self.int(pulse.unverified_sign_ups) }}</strong> <span class="text-sm text-zinc-400">of them unverified</span></div>
+      <div><strong class="text-lg">{{ self.int(pulse.pro_users) }}</strong> <span class="text-sm text-zinc-400">Professional users (all time)</span></div>
     </div>
   </section>
   {% endif %}
@@ -125,7 +125,7 @@
           <tbody>
             {% for r in status.requests.recent_errors %}
             <tr>
-              <td class="whitespace-nowrap text-xs text-gray-500">{{ r.at.format("%b %-d %H:%M:%S") }}</td>
+              <td class="whitespace-nowrap text-xs text-zinc-400">{{ r.at.format("%b %-d %H:%M:%S") }}</td>
               <td><code class="break-all">{{ r.method }} {{ r.path }}</code></td>
               <td class="text-right"><span class="badge-danger">{{ r.status }}</span></td>
             </tr>
@@ -146,8 +146,8 @@
           <tbody>
             {% for r in status.requests.recent_slow %}
             <tr>
-              <td class="whitespace-nowrap text-xs text-gray-500">{{ r.at.format("%b %-d %H:%M:%S") }}</td>
-              <td><code class="break-all">{{ r.method }} {{ r.path }}</code> <span class="text-xs text-gray-500">{{ r.status }}</span></td>
+              <td class="whitespace-nowrap text-xs text-zinc-400">{{ r.at.format("%b %-d %H:%M:%S") }}</td>
+              <td><code class="break-all">{{ r.method }} {{ r.path }}</code> <span class="text-xs text-zinc-400">{{ r.status }}</span></td>
               <td class="whitespace-nowrap text-right">{{ self.int(r.millis) }} ms</td>
             </tr>
             {% endfor %}
@@ -162,7 +162,7 @@
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Largest tables</h2>
-        <span class="text-xs text-gray-500">Row counts are Postgres's estimates</span>
+        <span class="text-xs text-zinc-400">Row counts are Postgres's estimates</span>
       </div>
       {% if status.tables.is_empty() %}
       <p class="table-empty">Couldn't read table sizes.</p>
@@ -188,15 +188,15 @@
         <h2 class="card-title">Migrations</h2>
         {% if let Some(m) = status.migrations %}
         <p class="text-sm">
-          <strong>{{ m.applied }}</strong> of {{ m.bundled }} applied{% if m.pending() > 0 %}, <span class="text-red-700">{{ m.pending() }} pending</span>{% endif %}{% if m.failed > 0 %}, <span class="text-red-700">{{ m.failed }} failed</span>{% endif %}.
+          <strong>{{ m.applied }}</strong> of {{ m.bundled }} applied{% if m.pending() > 0 %}, <span class="text-rose-400">{{ m.pending() }} pending</span>{% endif %}{% if m.failed > 0 %}, <span class="text-rose-400">{{ m.failed }} failed</span>{% endif %}.
         </p>
         {% if let Some(description) = m.latest_description %}
-        <p class="text-xs text-gray-500">
+        <p class="text-xs text-zinc-400">
           Latest: <code>{% if let Some(v) = m.latest_version %}{{ v }}{% endif %}</code> {{ description }}{% if let Some(at) = m.latest_installed_at %}, applied {{ at.format("%b %-d, %Y") }}{% endif %}
         </p>
         {% endif %}
         {% else %}
-        <p class="text-sm text-gray-500">Couldn't read the migrations table.</p>
+        <p class="text-sm text-zinc-400">Couldn't read the migrations table.</p>
         {% endif %}
       </div>
       <div class="card card-body space-y-2">
@@ -209,14 +209,14 @@
           <li class="flex flex-wrap items-center gap-2">
             <span class="monitoring-check {% if check.set %}is-set{% else if check.required %}is-missing{% else %}is-optional{% endif %}" aria-label="{% if check.set %}Set{% else %}Not set{% endif %}">{% if check.set %}✓{% else %}✕{% endif %}</span>
             <code class="text-sm">{{ check.name }}</code>
-            <span class="text-xs text-gray-500">{{ check.purpose }}{% if !check.required %} (optional){% endif %}</span>
+            <span class="text-xs text-zinc-400">{{ check.purpose }}{% if !check.required %} (optional){% endif %}</span>
           </li>
           {% endfor %}
           {% if status.test_auth_enabled() %}
           <li class="flex flex-wrap items-center gap-2">
             <span class="monitoring-check is-missing" aria-label="On">!</span>
             <code class="text-sm">ENABLE_TEST_AUTH</code>
-            <span class="text-xs text-red-700">Test sign-in shim is on</span>
+            <span class="text-xs text-rose-400">Test sign-in shim is on</span>
           </li>
           {% endif %}
         </ul>
