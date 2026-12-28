@@ -20,7 +20,8 @@ use crate::prelude::*;
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -37,7 +38,12 @@ pub fn webhook_routes() -> Router<SharedState> {
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
-        .route("/projects", get(list_projects).post(create_project))
+        .route(
+            "/projects",
+            get(list_projects)
+                .post(create_project)
+                .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
         .route("/projects/new", get(new_project_modal))
         .route("/projects/browse-dir", get(browse_dir_partial))
         .route("/projects/pick-local-folder", post(pick_local_folder))
@@ -45,6 +51,13 @@ pub fn routes() -> Router<SharedState> {
         .route("/projects/github/login", post(github_login_partial))
         .route("/projects/github/logout", post(github_logout_partial))
         .route("/projects/{id}", get(show_project).delete(delete_project))
+        .route(
+            "/projects/{id}/logo",
+            get(serve_project_logo)
+                .post(upload_project_logo)
+                .delete(delete_project_logo)
+                .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
+        )
         .route(
             "/projects/{id}/settings",
             get(project_settings_modal).post(update_project_settings),
@@ -261,49 +274,151 @@ async fn new_project_modal(
     })
 }
 
-#[derive(Deserialize)]
-struct CreateProjectForm {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    logo: String,
-    #[serde(default)]
-    team_id: String,
-    #[serde(default)]
-    default_provider_id: String,
-}
-
-impl Validate for CreateProjectForm {
-    fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() {
-            return Err(AppError::BadRequest("Project name is required.".into()));
-        }
-        Ok(())
-    }
-}
-
 async fn create_project(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     headers: HeaderMap,
-    ValidatedForm(form): ValidatedForm<CreateProjectForm>,
+    mut multipart: Multipart,
 ) -> Result<impl IntoResponse> {
-    let provider_id = form.default_provider_id.trim().parse::<PrimaryKey>().ok();
-    let team_id = form.team_id.trim().parse::<PrimaryKey>().ok();
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut logo = String::new();
+    let mut team_id_raw = String::new();
+    let mut provider_id_raw = String::new();
+    let mut logo_bytes: Option<Vec<u8>> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Invalid form upload: {e}")))?
+    {
+        let field_name = field.name().unwrap_or_default().to_string();
+        if field_name == "logo_file" {
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Failed reading logo upload: {e}")))?;
+            if !bytes.is_empty() {
+                if bytes.len() > crate::domain::project::MAX_PROJECT_LOGO_BYTES {
+                    return Err(AppError::BadRequest(
+                        "Project logo must be 2 MiB or smaller.".into(),
+                    ));
+                }
+                if crate::domain::project::detect_raster_image_mime(&bytes).is_none() {
+                    return Err(AppError::BadRequest(
+                        "Unsupported image format. Upload a PNG, JPEG, WebP, or GIF image.".into(),
+                    ));
+                }
+                logo_bytes = Some(bytes.to_vec());
+            }
+        } else {
+            let text = field.text().await.unwrap_or_default();
+            match field_name.as_str() {
+                "name" => name = text,
+                "description" => description = text,
+                "logo" => logo = text,
+                "team_id" => team_id_raw = text,
+                "default_provider_id" => provider_id_raw = text,
+                _ => {}
+            }
+        }
+    }
+
+    if name.trim().is_empty() {
+        return Err(AppError::BadRequest("Project name is required.".into()));
+    }
+
+    let provider_id = provider_id_raw.trim().parse::<PrimaryKey>().ok();
+    let team_id = team_id_raw.trim().parse::<PrimaryKey>().ok();
     let project = state
         .orchestrator
-        .create_project_with_options(
-            &user,
-            &form.name,
-            &form.description,
-            &form.logo,
-            team_id,
-            provider_id,
-        )
+        .create_project_with_options(&user, &name, &description, &logo, team_id, provider_id)
         .await?;
+
+    if let Some(bytes) = logo_bytes {
+        Project::save_custom_logo(state.db.as_ref(), project.id, &bytes).await?;
+    }
+
     let url = format!("/projects/{}", project.id);
     Ok(redirect!(&url, &headers))
+}
+
+async fn serve_project_logo(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    Project::ensure_user_access(state.db.as_ref(), &user, &project).await?;
+    let Some((content_type, data, _hash)) =
+        Project::load_custom_logo(state.db.as_ref(), project.id).await?
+    else {
+        return Err(AppError::NotFound("Custom logo not found.".into()));
+    };
+    Ok((
+        [
+            (CONTENT_TYPE, content_type),
+            (
+                CACHE_CONTROL,
+                "private, max-age=31536000, immutable".to_string(),
+            ),
+            (
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff".to_string(),
+            ),
+        ],
+        data,
+    ))
+}
+
+async fn upload_project_logo(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    user.ensure_can_write(&project)?;
+
+    let mut uploaded: Option<Vec<u8>> = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Invalid logo upload: {e}")))?
+    {
+        if field.name() == Some("logo_file") {
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Failed reading logo file: {e}")))?;
+            if !bytes.is_empty() {
+                uploaded = Some(bytes.to_vec());
+            }
+            break;
+        }
+    }
+
+    let Some(bytes) = uploaded else {
+        return Err(AppError::BadRequest(
+            "Choose a PNG, JPEG, WebP, or GIF image to upload.".into(),
+        ));
+    };
+
+    Project::save_custom_logo(state.db.as_ref(), project.id, &bytes).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn delete_project_logo(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    user.ensure_can_write(&project)?;
+    Project::clear_custom_logo(state.db.as_ref(), project.id).await?;
+    Ok(refresh!(&headers))
 }
 
 #[derive(Template, WebTemplate)]

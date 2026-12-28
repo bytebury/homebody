@@ -2,8 +2,9 @@
 <div class="space-y-5">
   <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
     <div class="flex min-w-0 items-center gap-3">
-      <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
-        {% call logos_macro::project_logo(project.logo.as_str(), "h-5 w-5") %}{% endcall %}
+      <div class="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+        {% let modal_custom_logo = project.custom_logo_url() %}
+        {% call logos_macro::project_icon(project.logo.as_str(), modal_custom_logo.as_str(), "h-6 w-6") %}{% endcall %}
       </div>
       <div class="min-w-0">
         <h2 class="truncate text-base font-semibold text-zinc-100">Project Settings</h2>
@@ -13,11 +14,57 @@
     <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
   </div>
 
+  {# Custom Logo Upload Bar #}
+  <div class="flex flex-wrap items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] p-3">
+    <div class="min-w-0">
+      <div class="text-xs font-medium text-zinc-100">Custom Project Logo</div>
+      <p class="font-mono text-[10px] text-zinc-400">PNG, JPEG, WebP, or GIF &middot; max 2 MB</p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <form
+        hx-post="/projects/{{ project.id }}/logo"
+        hx-encoding="multipart/form-data"
+        hx-swap="none"
+        hx-disabled-elt="find button"
+        class="flex flex-wrap items-center gap-2"
+      >
+        <input
+          type="file"
+          name="logo_file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          required
+          aria-label="Upload custom project logo"
+          class="max-w-[12rem] cursor-pointer font-mono text-[11px] text-zinc-300 file:mr-2 file:cursor-pointer file:border file:border-zinc-700 file:bg-[#111116] file:px-2 file:py-1 file:font-mono file:text-[10px] file:text-zinc-200"
+        />
+        <button type="submit" class="btn-mint px-2.5 py-1 text-xs">Upload</button>
+      </form>
+      {% if project.is_custom_logo() %}
+        <button
+          type="button"
+          hx-delete="/projects/{{ project.id }}/logo"
+          hx-swap="none"
+          hx-disabled-elt="this"
+          class="btn-ghost border border-zinc-800 px-2 py-1 text-xs text-zinc-400 hover:text-rose-300"
+        >
+          Remove
+        </button>
+      {% endif %}
+    </div>
+  </div>
+
   <form hx-post="/projects/{{ project.id }}/settings" hx-swap="none" hx-disabled-elt="find button" class="space-y-5">
     {# Project Logo Picker #}
     <div class="space-y-2">
-      <span class="label">Project Logo</span>
+      <span class="label">Or Choose a Pixel Icon</span>
       <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Project logo">
+        {% if project.is_custom_logo() %}
+          {% let custom_tile_url = project.custom_logo_url() %}
+          <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+            <input type="radio" name="logo" value="{{ project.logo }}" class="sr-only" checked />
+            <img src="{{ custom_tile_url }}" alt="" class="h-5 w-5 shrink-0 object-cover" />
+            <span class="font-mono text-[10px] text-emerald-300">Custom</span>
+          </label>
+        {% endif %}
         {% for choice in logos %}
           <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
             <input

@@ -119,8 +119,9 @@
           {% for proj in projects %}
             <a href="/projects/{{ proj.id }}" class="flex min-w-0 items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] p-3.5 transition-colors hover:border-zinc-600">
               <div class="flex min-w-0 items-center gap-3">
-                <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
-                  {% call logos_macro::project_logo(proj.logo.as_str(), "h-5 w-5") %}{% endcall %}
+                <div class="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden border border-zinc-800 bg-[#0a0a0d]">
+                  {% let team_proj_custom = proj.custom_logo_url() %}
+                  {% call logos_macro::project_icon(proj.logo.as_str(), team_proj_custom.as_str(), "h-6 w-6") %}{% endcall %}
                 </div>
                 <div class="min-w-0">
                   <div class="truncate text-sm font-medium text-zinc-100">{{ proj.name }}</div>

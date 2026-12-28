@@ -477,3 +477,11 @@
   {% endif %}
 </svg>
 {% endmacro %}
+
+{% macro project_icon(logo_slug, custom_url, class = "h-6 w-6") %}
+  {% if !custom_url.is_empty() %}
+    <img src="{{ custom_url }}" alt="" class="shrink-0 object-cover {{ class }}" />
+  {% else %}
+    {% call project_logo(logo_slug, class) %}{% endcall %}
+  {% endif %}
+{% endmacro %}

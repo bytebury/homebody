@@ -8,8 +8,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
 use rand::RngExt;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+
+/// Maximum custom project logo upload size (2 MiB).
+pub const MAX_PROJECT_LOGO_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LogoChoice {
@@ -77,6 +80,36 @@ pub fn normalize_logo(raw: &str, default: &'static str) -> &'static str {
         .unwrap_or(default)
 }
 
+/// Preserves a valid `custom:<hex>` logo marker on project updates; otherwise
+/// falls back to the preset icon allowlist.
+pub fn normalize_logo_preserving_custom(raw: &str, default: &'static str) -> String {
+    let trimmed = raw.trim();
+    if let Some(hash) = trimmed.strip_prefix("custom:")
+        && !hash.is_empty()
+        && hash.len() <= 32
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return format!("custom:{}", hash.to_ascii_lowercase());
+    }
+    normalize_logo(trimmed, default).to_string()
+}
+
+/// Validates raster image magic bytes for custom project logos. Explicitly
+/// rejects SVG/HTML/arbitrary files to prevent stored XSS.
+pub fn detect_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Project {
     pub id: PrimaryKey,
@@ -123,6 +156,22 @@ pub struct UpdateProject {
 }
 
 impl Project {
+    pub fn is_custom_logo(&self) -> bool {
+        self.logo.starts_with("custom:")
+    }
+
+    /// Cache-busted local URL for an uploaded custom logo, or `""` when using
+    /// a built-in pixel icon.
+    pub fn custom_logo_url(&self) -> String {
+        if let Some(hash) = self.logo.strip_prefix("custom:")
+            && !hash.is_empty()
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return format!("/projects/{}/logo?v={hash}", self.id);
+        }
+        String::new()
+    }
+
     pub fn has_default_provider(&self, id: &PrimaryKey) -> bool {
         self.default_provider_id == Some(*id)
     }
@@ -351,7 +400,7 @@ impl Project {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
-        let logo = normalize_logo(&req.logo, "rocket");
+        let logo = normalize_logo_preserving_custom(&req.logo, "rocket");
         let row = sqlx::query_as!(
             Project,
             r#"
@@ -411,6 +460,89 @@ impl Project {
         Ok(secret)
     }
 
+    pub async fn save_custom_logo(
+        db: &PgPool,
+        project_id: PrimaryKey,
+        bytes: &[u8],
+    ) -> Result<String> {
+        if bytes.is_empty() {
+            return Err(AppError::BadRequest(
+                "Please select an image file to upload.".to_string(),
+            ));
+        }
+        if bytes.len() > MAX_PROJECT_LOGO_BYTES {
+            return Err(AppError::BadRequest(
+                "Project logo must be 2 MiB or smaller.".to_string(),
+            ));
+        }
+        let Some(content_type) = detect_raster_image_mime(bytes) else {
+            return Err(AppError::BadRequest(
+                "Unsupported image format. Upload a PNG, JPEG, WebP, or GIF image.".to_string(),
+            ));
+        };
+
+        let digest = Sha256::digest(bytes);
+        let version_hash: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+        let marker = format!("custom:{version_hash}");
+
+        sqlx::query!(
+            r#"
+            INSERT INTO project_logos (project_id, content_type, data, version_hash, updated_at)
+            VALUES ($1, $2, $3, $4, NOW())
+            ON CONFLICT (project_id) DO UPDATE SET
+                content_type = EXCLUDED.content_type,
+                data = EXCLUDED.data,
+                version_hash = EXCLUDED.version_hash,
+                updated_at = NOW()
+            "#,
+            project_id,
+            content_type,
+            bytes,
+            version_hash,
+        )
+        .execute(db)
+        .await?;
+
+        sqlx::query!(
+            "UPDATE projects SET logo = $1, updated_at = NOW() WHERE id = $2",
+            marker,
+            project_id,
+        )
+        .execute(db)
+        .await?;
+
+        Ok(version_hash)
+    }
+
+    pub async fn load_custom_logo(
+        db: &PgPool,
+        project_id: PrimaryKey,
+    ) -> Result<Option<(String, Vec<u8>, String)>> {
+        let row = sqlx::query!(
+            "SELECT content_type, data, version_hash FROM project_logos WHERE project_id = $1",
+            project_id,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row.map(|r| (r.content_type, r.data, r.version_hash)))
+    }
+
+    pub async fn clear_custom_logo(db: &PgPool, project_id: PrimaryKey) -> Result<()> {
+        sqlx::query!(
+            "DELETE FROM project_logos WHERE project_id = $1",
+            project_id,
+        )
+        .execute(db)
+        .await?;
+        sqlx::query!(
+            "UPDATE projects SET logo = 'rocket', updated_at = NOW() WHERE id = $1 AND logo LIKE 'custom:%'",
+            project_id,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     pub async fn delete<'e, E>(exec: E, id: PrimaryKey) -> Result<()>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
@@ -441,6 +573,38 @@ mod tests {
         assert_eq!(normalize_logo("ROCKET", "bolt"), "rocket");
         assert_eq!(normalize_logo("coffee", "rocket"), "coffee");
         assert_eq!(normalize_logo("unknown-icon", "rocket"), "rocket");
+        assert_eq!(
+            normalize_logo_preserving_custom("custom:a1b2c3d4e5f6", "rocket"),
+            "custom:a1b2c3d4e5f6"
+        );
+        assert_eq!(
+            normalize_logo_preserving_custom("custom:../bad", "rocket"),
+            "rocket"
+        );
+    }
+
+    #[test]
+    fn detects_safe_raster_image_magic_bytes_and_rejects_svg() {
+        assert_eq!(
+            detect_raster_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_raster_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_raster_image_mime(b"GIF89a\x01\x00"),
+            Some("image/gif")
+        );
+        assert_eq!(
+            detect_raster_image_mime(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(
+            detect_raster_image_mime(b"<svg onload=alert(1)></svg>"),
+            None
+        );
     }
 
     #[test]
