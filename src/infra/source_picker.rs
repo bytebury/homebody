@@ -595,7 +595,7 @@ pub async fn start_github_device_login(db: PgPool) -> Result<GitHubLoginChalleng
             "https",
             "--web",
             "--scopes",
-            "repo,read:org",
+            "repo,read:org,read:packages",
         ])
         .env("BROWSER", "true")
         .stdin(Stdio::piped())

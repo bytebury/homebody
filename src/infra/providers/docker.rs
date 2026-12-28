@@ -412,6 +412,18 @@ impl DockerDriver {
             log_tx,
             &format!("[docker] building image '{image_tag}'..."),
         );
+        if let Some((avail_mb, used_pct)) = disk_usage_root().await
+            && (avail_mb < 2560 || used_pct >= 85)
+        {
+            emit(
+                logs,
+                log_tx,
+                &format!(
+                    "[docker] low disk space ({avail_mb} MiB free, {used_pct}% used) — automatically reclaiming old build cache..."
+                ),
+            );
+            let _ = auto_reclaim_disk_if_needed(true).await;
+        }
         let has_buildx = tokio::time::timeout(
             Duration::from_secs(3),
             Self::command(provider).args(["buildx", "version"]).output(),
@@ -498,15 +510,29 @@ impl DockerDriver {
         match status_res {
             Ok(Ok(status)) if status.success() => {
                 emit(logs, log_tx, &format!("[build] image ready: {image_tag}"));
+                let prov_clone = provider.clone();
+                let spec_clone = spec.clone();
+                let keep_tag = image_tag.clone();
+                tokio::spawn(async move {
+                    Self::prune_superseded_service_images(&prov_clone, &spec_clone, &keep_tag)
+                        .await;
+                });
                 Ok(image_tag)
             }
             Ok(Ok(_)) => {
                 let summary = summarize_build_failure(&build_lines);
                 if summary.contains("out of disk space") {
                     let _ = tokio::time::timeout(
-                        Duration::from_secs(10),
+                        Duration::from_secs(15),
                         Self::command(provider)
-                            .args(["builder", "prune", "-f", "--keep-storage", "512MB"])
+                            .args(["builder", "prune", "-af"])
+                            .output(),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        Self::command(provider)
+                            .args(["image", "prune", "-f"])
                             .output(),
                     )
                     .await;
@@ -528,6 +554,57 @@ impl DockerDriver {
     /// Inspects an image's `EXPOSE` ports so repo Dockerfiles that listen on
     /// e.g. port 80 (Nginx/Apache) or 3000 (Node) automatically route instead
     /// of 502'ing when the service still has the default port 8080.
+    /// Deletes superseded `hb-build/<project>-<env>-<svc>:<old_sha>` tags after
+    /// a successful rollout so redeployments never leak disk space, while
+    /// preserving the active tag and `:latest`.
+    async fn prune_superseded_service_images(
+        provider: &ComputeProvider,
+        spec: &DeploySpec,
+        keep_tag: &str,
+    ) {
+        let repo_prefix = format!(
+            "hb-build/{}-{}-{}",
+            spec.project_slug, spec.environment_slug, spec.service_slug
+        );
+        let latest_tag = Self::latest_image_tag(spec);
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            Self::command(provider)
+                .args([
+                    "images",
+                    "--format",
+                    "{{.Repository}}:{{.Tag}}",
+                    &repo_prefix,
+                ])
+                .output(),
+        )
+        .await
+            && out.status.success()
+        {
+            for tag in String::from_utf8_lossy(&out.stdout).lines() {
+                let tag = tag.trim();
+                if !tag.is_empty()
+                    && tag.starts_with(&repo_prefix)
+                    && tag != keep_tag
+                    && tag != latest_tag
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        Self::command(provider).args(["rmi", "--", tag]).output(),
+                    )
+                    .await;
+                }
+            }
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            Self::command(provider)
+                .args(["image", "prune", "-f"])
+                .output(),
+        )
+        .await;
+    }
+
     async fn detect_exposed_port(
         provider: &ComputeProvider,
         image: &str,
@@ -628,6 +705,41 @@ impl DockerDriver {
                     succeeded: false,
                     runtime_ref: String::new(),
                     summary: err,
+                    logs,
+                    access_url: None,
+                    retiring_runtime_id: None,
+                    preserve_existing_on_failure: active_existing.is_some(),
+                });
+            }
+            if img.starts_with("ghcr.io/")
+                && let Some(token) = resolve_github_token(&spec.env_vars).await
+            {
+                let _ = docker_login_ghcr(provider, &token).await;
+            }
+            emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
+            let pull = tokio::time::timeout(
+                Duration::from_secs(180),
+                Self::command(provider).args(["pull", "--", img]).output(),
+            )
+            .await;
+            if let Ok(Ok(out)) = pull
+                && !out.status.success()
+                && !Self::image_exists_locally(provider, img).await
+            {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let first = stderr
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("failed to pull image");
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!("[docker] pull failed: {first}"),
+                );
+                return Ok(DeployOutcome {
+                    succeeded: false,
+                    runtime_ref: String::new(),
+                    summary: format!("Failed to pull image: {first}"),
                     logs,
                     access_url: None,
                     retiring_runtime_id: None,
@@ -1467,6 +1579,100 @@ fn extract_published_container_port(ports_json: &str) -> Option<i32> {
     None
 }
 
+async fn docker_login_ghcr(provider: &ComputeProvider, token: &str) -> bool {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = DockerDriver::command(provider);
+    cmd.args(["login", "ghcr.io", "-u", "homebody", "--password-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(token.as_bytes()).await;
+        let _ = stdin.write_all(b"\n").await;
+        let _ = stdin.shutdown().await;
+    }
+    tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some_and(|s| s.success())
+}
+
+/// Returns `(available_mib, used_percent)` for the root filesystem `/`.
+pub async fn disk_usage_root() -> Option<(u64, u8)> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new("df").args(["-Pk", "/"]).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_df_root_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_df_root_output(raw: &str) -> Option<(u64, u8)> {
+    let line = raw.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 5 {
+        return None;
+    }
+    let avail_kb: u64 = cols[3].parse().ok()?;
+    let pct: u8 = cols[4].trim_end_matches('%').parse().ok()?;
+    Some((avail_kb / 1024, pct))
+}
+
+/// Automatic background disk hygiene for small VPSes & Raspberry Pis.
+/// - When `only_if_tight` is true: prunes BuildKit cache (`--keep-storage=256MB`)
+///   and dangling images ONLY when `< 2.5 GiB` is free or disk usage `>= 85%`.
+/// - When `only_if_tight` is false: gently prunes BuildKit cache older than 7 days
+///   and dangling images even when disk space is healthy.
+///
+/// Never touches running containers or named database volumes.
+pub async fn auto_reclaim_disk_if_needed(only_if_tight: bool) -> bool {
+    let tight = disk_usage_root()
+        .await
+        .is_some_and(|(avail_mb, pct)| avail_mb < 2560 || pct >= 85);
+
+    if only_if_tight && !tight {
+        return false;
+    }
+
+    if tight {
+        info!("low disk pressure detected — running automatic Docker cache & dangling image prune");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30),
+            Command::new("docker")
+                .args(["builder", "prune", "-af", "--keep-storage", "256MB"])
+                .output(),
+        )
+        .await;
+    } else {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            Command::new("docker")
+                .args(["builder", "prune", "-f", "--filter", "until=168h"])
+                .output(),
+        )
+        .await;
+    }
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(20),
+        Command::new("docker")
+            .args(["image", "prune", "-f"])
+            .output(),
+    )
+    .await;
+
+    true
+}
+
 fn host_total_memory_mb() -> Option<u64> {
     let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in raw.lines() {
@@ -1909,6 +2115,13 @@ fn pick_exposed_port(exposed_json: &str, configured_port: i32) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_df_root_disk_usage() {
+        let sample = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/vda1          9070000 4260000   4400000      50% /\n";
+        assert_eq!(parse_df_root_output(sample), Some((4296, 50)));
+        assert_eq!(parse_df_root_output("invalid"), None);
+    }
 
     #[test]
     fn summarizes_common_docker_build_failures() {

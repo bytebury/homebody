@@ -685,6 +685,14 @@ pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
             if tick_count == 1 || tick_count.is_multiple_of(2) {
                 reconcile_published_service_ports(&db).await;
             }
+
+            // Automatic zero-click disk hygiene: check for tight disk every 15m
+            // (and once on startup), plus gentle >7d cache trim every 6h.
+            if tick_count == 1 || tick_count.is_multiple_of(30) {
+                let _ = crate::infra::providers::docker::auto_reclaim_disk_if_needed(true).await;
+            } else if tick_count.is_multiple_of(720) {
+                let _ = crate::infra::providers::docker::auto_reclaim_disk_if_needed(false).await;
+            }
         }
     });
 }
