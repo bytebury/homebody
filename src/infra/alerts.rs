@@ -8,17 +8,24 @@
 //! 3. Records the alert in `notification_events` (in-app alert feed).
 //! 4. Delivers an RFC 8291 Web Push notification to all subscribed devices.
 
-use crate::domain::notification_event::{self, AlertEvent, AlertSeverity};
+use crate::domain::notification_event::{
+    self, AlertEvent, AlertSeverity, ChannelKind, NotificationChannel,
+};
 use crate::infra::db::{DbPool, SharedDatabase};
 use crate::infra::push::{self, PushMessage};
-use crate::infra::{connect, node, project_metrics};
+use crate::infra::{connect, node, origin, project_metrics};
 use crate::prelude::*;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
+type HmacSha256 = Hmac<Sha256>;
+
 const MONITOR_INTERVAL: Duration = Duration::from_secs(60);
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(8);
 
 type CooldownMap = HashMap<(PrimaryKey, &'static str, String), Instant>;
 
@@ -110,7 +117,319 @@ pub async fn emit_for_user_now(
     if let Err(err) = push::send_to_user(db, user_id, &msg).await {
         tracing::warn!(user_id, event = event.key(), %err, "web push delivery failed");
     }
+
+    deliver_to_user_channels(db, user_id, event, severity, title, body, url).await;
     Ok(true)
+}
+
+async fn resolve_alert_url(db: &DbPool, url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    let base = if let Ok(Some(cfg)) = connect::load_client(db).await
+        && !cfg.dashboard_url.trim().is_empty()
+    {
+        cfg.dashboard_url
+    } else {
+        origin::resolve(None)
+    };
+    let base = base.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        base.to_string()
+    } else if trimmed.starts_with('/') {
+        format!("{base}{trimmed}")
+    } else {
+        format!("{base}/{trimmed}")
+    }
+}
+
+/// Computes `sha256=<hex>` HMAC-SHA256 signature for custom webhook delivery.
+pub fn sign_webhook_payload(secret: &str, body: &[u8]) -> String {
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key");
+    mac.update(body);
+    let digest = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(7 + digest.len() * 2);
+    hex.push_str("sha256=");
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn build_discord_payload(
+    event: AlertEvent,
+    severity: AlertSeverity,
+    title: &str,
+    body: &str,
+    full_url: &str,
+    timestamp: &str,
+) -> serde_json::Value {
+    let color: u32 = match severity {
+        AlertSeverity::Critical => 0xF43F5E, // rose-500
+        AlertSeverity::Warning => 0xF59E0B,  // amber-500
+        AlertSeverity::Info => 0x34D399,     // emerald-400
+    };
+    let mut embed = serde_json::json!({
+        "title": title,
+        "description": body,
+        "color": color,
+        "fields": [
+            { "name": "Event", "value": event.spec().title, "inline": true },
+            { "name": "Severity", "value": severity.as_str().to_uppercase(), "inline": true }
+        ],
+        "footer": { "text": "Homebody Alerts" },
+        "timestamp": timestamp
+    });
+    if full_url.starts_with("http://") || full_url.starts_with("https://") {
+        embed["url"] = serde_json::json!(full_url);
+    }
+    serde_json::json!({
+        "username": "Homebody",
+        "embeds": [embed]
+    })
+}
+
+pub fn build_slack_payload(
+    event: AlertEvent,
+    severity: AlertSeverity,
+    title: &str,
+    body: &str,
+    full_url: &str,
+    _timestamp: &str,
+) -> serde_json::Value {
+    let icon = match severity {
+        AlertSeverity::Critical => "🔴",
+        AlertSeverity::Warning => "🟡",
+        AlertSeverity::Info => "🟢",
+    };
+    let header_text: String = format!("{icon} {title}").chars().take(150).collect();
+    let context_line = if full_url.starts_with("http://") || full_url.starts_with("https://") {
+        format!(
+            "*Event:* {}  |  *Severity:* {}  |  <{}|Open in Homebody>",
+            event.spec().title,
+            severity.as_str().to_uppercase(),
+            full_url
+        )
+    } else {
+        format!(
+            "*Event:* {}  |  *Severity:* {}",
+            event.spec().title,
+            severity.as_str().to_uppercase()
+        )
+    };
+    serde_json::json!({
+        "text": format!("{icon} {title} — {body}"),
+        "blocks": [
+            {
+                "type": "header",
+                "text": { "type": "plain_text", "text": header_text, "emoji": true }
+            },
+            {
+                "type": "section",
+                "text": { "type": "mrkdwn", "text": body }
+            },
+            {
+                "type": "context",
+                "elements": [
+                    { "type": "mrkdwn", "text": context_line }
+                ]
+            }
+        ]
+    })
+}
+
+pub fn build_webhook_payload(
+    event: AlertEvent,
+    severity: AlertSeverity,
+    title: &str,
+    body: &str,
+    full_url: &str,
+    timestamp: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "source": "homebody",
+        "event": event.key(),
+        "event_title": event.spec().title,
+        "severity": severity.as_str(),
+        "title": title,
+        "body": body,
+        "url": full_url,
+        "timestamp": timestamp
+    })
+}
+
+async fn verify_dns_is_public(url: &url::Url) -> std::result::Result<(), String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "error: webhook URL missing host".to_string())?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "error: DNS lookup timed out".to_string())?
+    .map_err(|e| format!("error: DNS lookup failed ({e})"))?;
+
+    let mut resolved = false;
+    for addr in addrs {
+        resolved = true;
+        if notification_event::is_disallowed_webhook_ip(addr.ip()) {
+            return Err("error: webhook host resolved to a private/loopback IP".into());
+        }
+    }
+    if !resolved {
+        return Err("error: webhook host did not resolve".into());
+    }
+    Ok(())
+}
+
+async fn deliver_to_channel(
+    channel: &NotificationChannel,
+    event: AlertEvent,
+    severity: AlertSeverity,
+    title: &str,
+    body: &str,
+    full_url: &str,
+) -> std::result::Result<String, String> {
+    let kind = channel.parsed_kind();
+    let raw_url = channel
+        .decrypt_url()
+        .map_err(|_| "error: failed to decrypt webhook URL".to_string())?;
+    let valid_url = notification_event::validate_webhook_url(kind, &raw_url)
+        .map_err(|e| format!("error: {e}"))?;
+    let parsed_url =
+        url::Url::parse(&valid_url).map_err(|_| "error: invalid webhook URL".to_string())?;
+    verify_dns_is_public(&parsed_url).await?;
+
+    let timestamp = Utc::now().to_rfc3339();
+    let payload = match kind {
+        ChannelKind::Discord => {
+            build_discord_payload(event, severity, title, body, full_url, &timestamp)
+        }
+        ChannelKind::Slack => {
+            build_slack_payload(event, severity, title, body, full_url, &timestamp)
+        }
+        ChannelKind::Webhook => {
+            build_webhook_payload(event, severity, title, body, full_url, &timestamp)
+        }
+    };
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("error: failed to serialize payload ({e})"))?;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(WEBHOOK_TIMEOUT)
+        .user_agent("Homebody-Alerts/1.0")
+        .build()
+        .map_err(|e| format!("error: HTTP client init failed ({e})"))?;
+
+    let mut req = client
+        .post(valid_url)
+        .header("Content-Type", "application/json")
+        .header("X-Homebody-Event", event.key())
+        .header("X-Homebody-Severity", severity.as_str());
+
+    if kind == ChannelKind::Webhook
+        && let Ok(secret) = channel.decrypt_secret()
+        && !secret.is_empty()
+    {
+        let sig = sign_webhook_payload(&secret, &body_bytes);
+        req = req.header("X-Homebody-Signature-256", sig);
+    }
+
+    let resp = req
+        .body(body_bytes)
+        .send()
+        .await
+        .map_err(|e| format!("error: request failed ({e})"))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        Ok(format!("HTTP {} OK", status.as_u16()))
+    } else {
+        Err(format!("HTTP {}", status.as_u16()))
+    }
+}
+
+async fn deliver_to_user_channels(
+    db: &DbPool,
+    user_id: PrimaryKey,
+    event: AlertEvent,
+    severity: AlertSeverity,
+    title: &str,
+    body: &str,
+    url: &str,
+) {
+    let channels = match notification_event::list_channels_for_user(db, user_id).await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(user_id, %err, "failed to load notification channels");
+            return;
+        }
+    };
+    let active: Vec<NotificationChannel> = channels.into_iter().filter(|c| c.enabled).collect();
+    if active.is_empty() {
+        return;
+    }
+
+    let full_url = resolve_alert_url(db, url).await;
+    for ch in active {
+        let status_text =
+            match deliver_to_channel(&ch, event, severity, title, body, &full_url).await {
+                Ok(ok_status) => ok_status,
+                Err(err_status) => {
+                    tracing::warn!(
+                        user_id,
+                        channel_id = ch.id,
+                        channel_kind = %ch.kind,
+                        status = %err_status,
+                        "webhook alert delivery failed"
+                    );
+                    err_status
+                }
+            };
+        let _ = notification_event::record_channel_delivery(db, ch.id, &status_text).await;
+    }
+}
+
+/// Sends a one-off test alert to a single user-owned delivery channel and
+/// updates its `last_status` / `last_sent_at`.
+pub async fn send_test_to_channel(
+    db: &DbPool,
+    user_id: PrimaryKey,
+    channel_id: PrimaryKey,
+) -> Result<(bool, String)> {
+    let channel = notification_event::find_channel_for_user(db, user_id, channel_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Delivery channel not found.".into()))?;
+    let full_url = resolve_alert_url(db, "/settings#notification-channels").await;
+    let res = deliver_to_channel(
+        &channel,
+        AlertEvent::DeploySucceeded,
+        AlertSeverity::Info,
+        "Homebody test alert",
+        &format!(
+            "Your {} channel \"{}\" is connected! Subscribed Homebody events will be delivered here.",
+            channel.parsed_kind().label(),
+            channel.name
+        ),
+        &full_url,
+    )
+    .await;
+    match res {
+        Ok(status) => {
+            let _ = notification_event::record_channel_delivery(db, channel.id, &status).await;
+            Ok((true, format!("Delivered ({status})")))
+        }
+        Err(err) => {
+            let _ = notification_event::record_channel_delivery(db, channel.id, &err).await;
+            Ok((false, err))
+        }
+    }
 }
 
 /// Starts the 60-second background monitor that checks real user latency, 5xx
@@ -452,5 +771,46 @@ mod tests {
             "sign-in",
             now + Duration::from_secs(1)
         ));
+    }
+
+    #[test]
+    fn builds_discord_slack_and_signed_webhook_payloads() {
+        let discord = build_discord_payload(
+            AlertEvent::HighLatency,
+            AlertSeverity::Warning,
+            "High latency on api",
+            "p95 hit 820 ms",
+            "https://homebody.cloud/projects/1",
+            "2026-12-28T19:00:00Z",
+        );
+        assert_eq!(discord["username"], "Homebody");
+        assert_eq!(discord["embeds"][0]["color"], 0xF59E0B);
+        assert_eq!(discord["embeds"][0]["title"], "High latency on api");
+
+        let slack = build_slack_payload(
+            AlertEvent::DeployFailed,
+            AlertSeverity::Critical,
+            "Deploy failed",
+            "Dockerfile exit code 1",
+            "https://homebody.cloud/projects/1",
+            "2026-12-28T19:00:00Z",
+        );
+        assert!(slack["text"].as_str().unwrap().contains("Deploy failed"));
+        assert_eq!(slack["blocks"].as_array().unwrap().len(), 3);
+
+        let webhook = build_webhook_payload(
+            AlertEvent::SignIn,
+            AlertSeverity::Info,
+            "New sign-in",
+            "Signed in via GitHub",
+            "https://homebody.cloud/settings",
+            "2026-12-28T19:00:00Z",
+        );
+        assert_eq!(webhook["event"], "auth.sign_in");
+        assert_eq!(webhook["severity"], "info");
+
+        let sig = sign_webhook_payload("whsec_test_123", b"{\"hello\":\"world\"}");
+        assert!(sig.starts_with("sha256="));
+        assert_eq!(sig.len(), 7 + 64);
     }
 }

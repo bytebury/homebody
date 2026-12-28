@@ -1,9 +1,11 @@
 use crate::domain::avatar::{self, AvatarChoice, PIXEL_AVATARS};
 use crate::domain::notification_event::{
-    self, ALERT_EVENT_SPECS, NotificationCategoryGroup, NotificationEvent,
+    self, ALERT_EVENT_SPECS, ChannelKind, NotificationCategoryGroup, NotificationChannelView,
+    NotificationEvent,
 };
 use crate::domain::push_subscription::PushSubscription;
 use crate::domain::user::{NameForm, NameUpdate, User};
+use crate::infra::alerts;
 use crate::infra::api::SharedContext;
 use crate::infra::api::auth::clear_auth_cookie;
 use crate::infra::api::extract::current_user::CurrentUser;
@@ -51,10 +53,31 @@ pub fn routes() -> Router<SharedState> {
             post(save_notification_preferences),
         )
         .route(
+            "/settings/notifications/bell-badge",
+            get(notifications_bell_badge),
+        )
+        .route("/settings/notifications/feed", get(notifications_bell_feed))
+        .route(
             "/settings/notifications/read-all",
             post(mark_notifications_read),
         )
         .route("/settings/notifications", delete(clear_notifications))
+        .route(
+            "/settings/notifications/channels",
+            post(create_notification_channel),
+        )
+        .route(
+            "/settings/notifications/channels/{id}/toggle",
+            post(toggle_notification_channel),
+        )
+        .route(
+            "/settings/notifications/channels/{id}/test",
+            post(test_notification_channel),
+        )
+        .route(
+            "/settings/notifications/channels/{id}",
+            delete(delete_notification_channel),
+        )
 }
 
 #[derive(Template, WebTemplate)]
@@ -67,6 +90,10 @@ struct SettingsTemplate {
     notification_groups: Vec<NotificationCategoryGroup>,
     active_notification_count: usize,
     total_notification_count: usize,
+    notification_channels: Vec<NotificationChannelView>,
+    enabled_channel_count: usize,
+    channel_notice: Option<String>,
+    channel_error: Option<String>,
     recent_alerts: Vec<NotificationEvent>,
     unread_alert_count: usize,
     pixel_avatars: &'static [AvatarChoice],
@@ -79,6 +106,11 @@ async fn settings_page(
     let push_subscriptions = PushSubscription::list_for_user(state.db.as_ref(), user.id).await?;
     let (notification_groups, active_notification_count) =
         notification_event::list_preferences_grouped(state.db.as_ref(), user.id).await?;
+    let notification_channels =
+        notification_event::list_channel_views_for_user(state.db.as_ref(), user.id)
+            .await
+            .unwrap_or_default();
+    let enabled_channel_count = notification_channels.iter().filter(|c| c.enabled).count();
     let recent_alerts = notification_event::list_recent_for_user(state.db.as_ref(), user.id, 25)
         .await
         .unwrap_or_default();
@@ -96,6 +128,10 @@ async fn settings_page(
         notification_groups,
         active_notification_count,
         total_notification_count: ALERT_EVENT_SPECS.len(),
+        notification_channels,
+        enabled_channel_count,
+        channel_notice: None,
+        channel_error: None,
         recent_alerts,
         unread_alert_count,
         pixel_avatars: &PIXEL_AVATARS,
@@ -346,13 +382,67 @@ async fn save_notification_preferences(
     Ok(refresh!(&headers))
 }
 
+#[derive(Template, WebTemplate)]
+#[template(path = "_partials/_bell_badge.html")]
+struct BellBadgeTemplate {
+    unread_count: i64,
+}
+
+async fn notifications_bell_badge(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
+    let unread_count = notification_event::count_unread_for_user(state.db.as_ref(), user.id)
+        .await
+        .unwrap_or(0);
+    Ok(BellBadgeTemplate { unread_count })
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "settings/_bell_feed.html")]
+struct BellFeedTemplate {
+    alerts: Vec<NotificationEvent>,
+    unread_count: usize,
+    clear_badge_oob: bool,
+}
+
+async fn notifications_bell_feed(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
+    let alerts = notification_event::list_recent_for_user(state.db.as_ref(), user.id, 10)
+        .await
+        .unwrap_or_default();
+    let unread_count = alerts.iter().filter(|a| a.is_unread()).count();
+    Ok(BellFeedTemplate {
+        alerts,
+        unread_count,
+        clear_badge_oob: false,
+    })
+}
+
 async fn mark_notifications_read(
     State(state): State<SharedState>,
     CurrentUser(user): CurrentUser,
     headers: HeaderMap,
-) -> Result<impl IntoResponse> {
+) -> Result<axum::response::Response> {
     notification_event::mark_all_read(state.db.as_ref(), user.id).await?;
-    Ok(refresh!(&headers))
+    let is_bell = headers
+        .get("HX-Target")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t == "nav-bell-feed");
+    if is_bell {
+        let alerts = notification_event::list_recent_for_user(state.db.as_ref(), user.id, 10)
+            .await
+            .unwrap_or_default();
+        return Ok(BellFeedTemplate {
+            alerts,
+            unread_count: 0,
+            clear_badge_oob: true,
+        }
+        .into_response());
+    }
+    Ok(refresh!(&headers).into_response())
 }
 
 async fn clear_notifications(
@@ -362,4 +452,150 @@ async fn clear_notifications(
 ) -> Result<impl IntoResponse> {
     notification_event::clear_all_for_user(state.db.as_ref(), user.id).await?;
     Ok(refresh!(&headers))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "settings/_channels_card.html")]
+struct ChannelsCardTemplate {
+    notification_channels: Vec<NotificationChannelView>,
+    enabled_channel_count: usize,
+    channel_notice: Option<String>,
+    channel_error: Option<String>,
+}
+
+async fn render_channels_card(
+    db: &crate::infra::db::DbPool,
+    user_id: PrimaryKey,
+    channel_notice: Option<String>,
+    channel_error: Option<String>,
+) -> Result<ChannelsCardTemplate> {
+    let notification_channels =
+        notification_event::list_channel_views_for_user(db, user_id).await?;
+    let enabled_channel_count = notification_channels.iter().filter(|c| c.enabled).count();
+    Ok(ChannelsCardTemplate {
+        notification_channels,
+        enabled_channel_count,
+        channel_notice,
+        channel_error,
+    })
+}
+
+#[derive(Deserialize)]
+struct CreateChannelForm {
+    kind: String,
+    #[serde(default)]
+    name: String,
+    url: String,
+    #[serde(default)]
+    secret: String,
+}
+
+async fn create_notification_channel(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Form(form): Form<CreateChannelForm>,
+) -> Result<impl IntoResponse> {
+    let outcome = match ChannelKind::parse(&form.kind) {
+        Ok(kind) => {
+            notification_event::create_channel(
+                state.db.as_ref(),
+                user.id,
+                kind,
+                &form.name,
+                &form.url,
+                &form.secret,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    match outcome {
+        Ok(ch) => {
+            render_channels_card(
+                state.db.as_ref(),
+                user.id,
+                Some(format!(
+                    "Added {} channel \"{}\". Click Test to verify delivery.",
+                    ch.parsed_kind().label(),
+                    ch.name
+                )),
+                None,
+            )
+            .await
+        }
+        Err(err) => {
+            render_channels_card(state.db.as_ref(), user.id, None, Some(err.to_string())).await
+        }
+    }
+}
+
+async fn toggle_notification_channel(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    match notification_event::toggle_channel(state.db.as_ref(), user.id, id).await {
+        Ok(enabled) => {
+            let msg = if enabled {
+                "Channel enabled."
+            } else {
+                "Channel paused."
+            };
+            render_channels_card(state.db.as_ref(), user.id, Some(msg.into()), None).await
+        }
+        Err(err) => {
+            render_channels_card(state.db.as_ref(), user.id, None, Some(err.to_string())).await
+        }
+    }
+}
+
+async fn test_notification_channel(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    match alerts::send_test_to_channel(state.db.as_ref(), user.id, id).await {
+        Ok((true, msg)) => {
+            render_channels_card(
+                state.db.as_ref(),
+                user.id,
+                Some(format!("Test alert sent: {msg}")),
+                None,
+            )
+            .await
+        }
+        Ok((false, err)) => {
+            render_channels_card(
+                state.db.as_ref(),
+                user.id,
+                None,
+                Some(format!("Test delivery failed: {err}")),
+            )
+            .await
+        }
+        Err(err) => {
+            render_channels_card(state.db.as_ref(), user.id, None, Some(err.to_string())).await
+        }
+    }
+}
+
+async fn delete_notification_channel(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    match notification_event::delete_channel(state.db.as_ref(), user.id, id).await {
+        Ok(()) => {
+            render_channels_card(
+                state.db.as_ref(),
+                user.id,
+                Some("Delivery channel removed.".into()),
+                None,
+            )
+            .await
+        }
+        Err(err) => {
+            render_channels_card(state.db.as_ref(), user.id, None, Some(err.to_string())).await
+        }
+    }
 }

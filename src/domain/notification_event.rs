@@ -2,9 +2,12 @@
 //! (including customizable performance/latency thresholds), and persistent
 //! alert history feed.
 
+use crate::infra::encryption;
 use crate::prelude::*;
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
+use url::{Host, Url};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlertEvent {
@@ -507,6 +510,483 @@ pub async fn clear_all_for_user(db: &PgPool, user_id: PrimaryKey) -> Result<()> 
     Ok(())
 }
 
+pub async fn count_unread_for_user(db: &PgPool, user_id: PrimaryKey) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM notification_events WHERE user_id = $1 AND read_at IS NULL",
+        user_id
+    )
+    .fetch_one(db)
+    .await?
+    .unwrap_or(0);
+    Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// Outbound Delivery Channels (Discord, Slack, Custom Webhooks)
+// ---------------------------------------------------------------------------
+
+pub const MAX_CHANNELS_PER_USER: i64 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelKind {
+    Discord,
+    Slack,
+    Webhook,
+}
+
+impl ChannelKind {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "discord" => Ok(Self::Discord),
+            "slack" => Ok(Self::Slack),
+            "webhook" => Ok(Self::Webhook),
+            _ => Err(AppError::BadRequest(
+                "Channel type must be Discord, Slack, or Custom Webhook.".into(),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::Slack => "slack",
+            Self::Webhook => "webhook",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Discord => "Discord",
+            Self::Slack => "Slack",
+            Self::Webhook => "Webhook",
+        }
+    }
+
+    pub fn badge_class(self) -> &'static str {
+        match self {
+            Self::Discord => "badge-info",
+            Self::Slack => "badge-warning",
+            Self::Webhook => "badge-neutral",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationChannel {
+    pub id: PrimaryKey,
+    pub kind: String,
+    pub name: String,
+    pub url_encrypted: String,
+    pub secret_encrypted: String,
+    pub enabled: bool,
+    pub last_status: String,
+    pub last_sent_at: Option<DateTime<Utc>>,
+}
+
+impl NotificationChannel {
+    pub fn parsed_kind(&self) -> ChannelKind {
+        ChannelKind::parse(&self.kind).unwrap_or(ChannelKind::Webhook)
+    }
+
+    pub fn decrypt_url(&self) -> Result<String> {
+        encryption::decrypt(&self.url_encrypted)
+    }
+
+    pub fn decrypt_secret(&self) -> Result<String> {
+        if self.secret_encrypted.is_empty() {
+            return Ok(String::new());
+        }
+        encryption::decrypt(&self.secret_encrypted)
+    }
+}
+
+/// Safe view of a delivery channel for HTML templates — never exposes the full
+/// webhook token or HMAC secret.
+#[derive(Debug, Clone)]
+pub struct NotificationChannelView {
+    pub id: PrimaryKey,
+    pub kind_label: &'static str,
+    pub badge_class: &'static str,
+    pub name: String,
+    pub masked_url: String,
+    pub has_secret: bool,
+    pub enabled: bool,
+    pub last_status: String,
+    pub last_sent_at: Option<DateTime<Utc>>,
+}
+
+impl NotificationChannelView {
+    pub fn from_channel(ch: NotificationChannel) -> Self {
+        let kind = ch.parsed_kind();
+        let masked_url = ch
+            .decrypt_url()
+            .map(|u| mask_webhook_url(&u))
+            .unwrap_or_else(|_| "(encrypted)".into());
+        Self {
+            id: ch.id,
+            kind_label: kind.label(),
+            badge_class: kind.badge_class(),
+            name: ch.name,
+            masked_url,
+            has_secret: !ch.secret_encrypted.is_empty(),
+            enabled: ch.enabled,
+            last_status: ch.last_status,
+            last_sent_at: ch.last_sent_at,
+        }
+    }
+
+    pub fn last_status_is_error(&self) -> bool {
+        let s = self.last_status.to_ascii_lowercase();
+        s.starts_with("error")
+            || s.starts_with("failed")
+            || s.starts_with("http 4")
+            || s.starts_with("http 5")
+    }
+}
+
+/// Returns `true` if `ip` is loopback, private, link-local, CGNAT, metadata,
+/// multicast, or otherwise unsafe for outbound user-supplied webhook delivery.
+pub fn is_disallowed_webhook_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ipv4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || a == 0
+        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT 100.64.0.0/10
+        || (a == 192 && b == 0) // 192.0.0.0/24 & TEST-NET-1
+        || (a == 198 && (b == 18 || b == 19)) // benchmarking
+}
+
+/// Validates and normalizes a user-supplied webhook URL for `kind`, blocking
+/// non-HTTPS schemes and internal/private hosts to prevent SSRF.
+pub fn validate_webhook_url(kind: ChannelKind, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest("Webhook URL is required.".into()));
+    }
+    if trimmed.len() > 2048 {
+        return Err(AppError::BadRequest("Webhook URL is too long.".into()));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| AppError::BadRequest("Enter a valid HTTPS webhook URL.".into()))?;
+
+    if parsed.scheme() != "https" {
+        return Err(AppError::BadRequest(
+            "Webhook URLs must use https://.".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::BadRequest(
+            "Webhook URLs must not contain embedded credentials.".into(),
+        ));
+    }
+
+    let Some(host) = parsed.host() else {
+        return Err(AppError::BadRequest(
+            "Webhook URL must include a host.".into(),
+        ));
+    };
+
+    match host {
+        Host::Ipv4(ip) => {
+            if is_disallowed_webhook_ip(IpAddr::V4(ip)) {
+                return Err(AppError::BadRequest(
+                    "Webhook URL cannot target a private or loopback IP address.".into(),
+                ));
+            }
+        }
+        Host::Ipv6(ip) => {
+            if is_disallowed_webhook_ip(IpAddr::V6(ip)) {
+                return Err(AppError::BadRequest(
+                    "Webhook URL cannot target a private or loopback IP address.".into(),
+                ));
+            }
+        }
+        Host::Domain(domain) => {
+            let d = domain.trim_end_matches('.').to_ascii_lowercase();
+            if d.is_empty()
+                || d == "localhost"
+                || d.ends_with(".localhost")
+                || d.ends_with(".local")
+                || d.ends_with(".internal")
+                || d.ends_with(".home.arpa")
+                || !d.contains('.')
+            {
+                return Err(AppError::BadRequest(
+                    "Webhook URL must point to a public internet hostname.".into(),
+                ));
+            }
+        }
+    }
+
+    let host_lower = parsed
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let path = parsed.path();
+
+    match kind {
+        ChannelKind::Discord => {
+            let valid_host = matches!(
+                host_lower.as_str(),
+                "discord.com" | "discordapp.com" | "ptb.discord.com" | "canary.discord.com"
+            );
+            if !valid_host || !path.starts_with("/api/webhooks/") {
+                return Err(AppError::BadRequest(
+                    "Discord webhook URLs must start with https://discord.com/api/webhooks/."
+                        .into(),
+                ));
+            }
+        }
+        ChannelKind::Slack => {
+            let valid_host = matches!(
+                host_lower.as_str(),
+                "hooks.slack.com" | "hooks.slack-gov.com"
+            );
+            if !valid_host || !path.starts_with("/services/") {
+                return Err(AppError::BadRequest(
+                    "Slack webhook URLs must start with https://hooks.slack.com/services/.".into(),
+                ));
+            }
+        }
+        ChannelKind::Webhook => {}
+    }
+
+    Ok(parsed.to_string())
+}
+
+/// Produces a redacted URL preview suitable for displaying in settings.
+pub fn mask_webhook_url(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw) else {
+        return "https://…".into();
+    };
+    let host = parsed.host_str().unwrap_or("…");
+    let path = parsed.path().trim_matches('/');
+    if path.is_empty() {
+        return format!("{}://{}", parsed.scheme(), host);
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    let tail = segments.last().copied().unwrap_or("");
+    let suffix = if tail.len() > 6 {
+        &tail[tail.len() - 4..]
+    } else {
+        ""
+    };
+    if segments.len() >= 2 {
+        if suffix.is_empty() {
+            format!("{}://{}/{}/…", parsed.scheme(), host, segments[0])
+        } else {
+            format!("{}://{}/{}/…{}", parsed.scheme(), host, segments[0], suffix)
+        }
+    } else if suffix.is_empty() {
+        format!("{}://{}/…", parsed.scheme(), host)
+    } else {
+        format!("{}://{}/…{}", parsed.scheme(), host, suffix)
+    }
+}
+
+pub async fn list_channels_for_user(
+    db: &PgPool,
+    user_id: PrimaryKey,
+) -> Result<Vec<NotificationChannel>> {
+    let rows = sqlx::query_as!(
+        NotificationChannel,
+        r#"
+        SELECT id, kind, name, url_encrypted, secret_encrypted,
+               enabled, last_status, last_sent_at
+          FROM user_notification_channels
+         WHERE user_id = $1
+         ORDER BY created_at DESC, id DESC
+        "#,
+        user_id
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn list_channel_views_for_user(
+    db: &PgPool,
+    user_id: PrimaryKey,
+) -> Result<Vec<NotificationChannelView>> {
+    let channels = list_channels_for_user(db, user_id).await?;
+    Ok(channels
+        .into_iter()
+        .map(NotificationChannelView::from_channel)
+        .collect())
+}
+
+pub async fn find_channel_for_user(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    channel_id: PrimaryKey,
+) -> Result<Option<NotificationChannel>> {
+    let row = sqlx::query_as!(
+        NotificationChannel,
+        r#"
+        SELECT id, kind, name, url_encrypted, secret_encrypted,
+               enabled, last_status, last_sent_at
+          FROM user_notification_channels
+         WHERE id = $1 AND user_id = $2
+        "#,
+        channel_id,
+        user_id
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(row)
+}
+
+pub async fn create_channel(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    kind: ChannelKind,
+    raw_name: &str,
+    raw_url: &str,
+    raw_secret: &str,
+) -> Result<NotificationChannel> {
+    let existing_count: i64 = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM user_notification_channels WHERE user_id = $1",
+        user_id
+    )
+    .fetch_one(db)
+    .await?
+    .unwrap_or(0);
+    if existing_count >= MAX_CHANNELS_PER_USER {
+        return Err(AppError::BadRequest(format!(
+            "You can configure up to {MAX_CHANNELS_PER_USER} delivery channels."
+        )));
+    }
+
+    let normalized_url = validate_webhook_url(kind, raw_url)?;
+    let name = {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            format!("{} Alerts", kind.label())
+        } else if trimmed.chars().count() > 80 {
+            trimmed.chars().take(80).collect()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let secret = raw_secret.trim();
+    if secret.len() > 256 {
+        return Err(AppError::BadRequest(
+            "Signing secret must be 256 characters or fewer.".into(),
+        ));
+    }
+
+    let url_encrypted = encryption::encrypt(&normalized_url)?;
+    let secret_encrypted = if secret.is_empty() || kind != ChannelKind::Webhook {
+        String::new()
+    } else {
+        encryption::encrypt(secret)?
+    };
+
+    let row = sqlx::query_as!(
+        NotificationChannel,
+        r#"
+        INSERT INTO user_notification_channels
+            (user_id, kind, name, url_encrypted, secret_encrypted)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id, kind, name, url_encrypted, secret_encrypted,
+                  enabled, last_status, last_sent_at
+        "#,
+        user_id,
+        kind.as_str(),
+        name,
+        url_encrypted,
+        secret_encrypted,
+    )
+    .fetch_one(db)
+    .await?;
+
+    Ok(row)
+}
+
+pub async fn toggle_channel(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    channel_id: PrimaryKey,
+) -> Result<bool> {
+    let enabled = sqlx::query_scalar!(
+        r#"
+        UPDATE user_notification_channels
+           SET enabled = NOT enabled
+         WHERE id = $1 AND user_id = $2
+         RETURNING enabled
+        "#,
+        channel_id,
+        user_id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Delivery channel not found.".into()))?;
+    Ok(enabled)
+}
+
+pub async fn delete_channel(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    channel_id: PrimaryKey,
+) -> Result<()> {
+    let affected = sqlx::query!(
+        "DELETE FROM user_notification_channels WHERE id = $1 AND user_id = $2",
+        channel_id,
+        user_id
+    )
+    .execute(db)
+    .await?
+    .rows_affected();
+    if affected == 0 {
+        return Err(AppError::NotFound("Delivery channel not found.".into()));
+    }
+    Ok(())
+}
+
+pub async fn record_channel_delivery(
+    db: &PgPool,
+    channel_id: PrimaryKey,
+    status: &str,
+) -> Result<()> {
+    let clipped: String = status.chars().take(160).collect();
+    sqlx::query!(
+        r#"
+        UPDATE user_notification_channels
+           SET last_status = $2,
+               last_sent_at = NOW()
+         WHERE id = $1
+        "#,
+        channel_id,
+        clipped
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +1009,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validates_discord_slack_and_custom_webhook_urls_and_blocks_ssrf() {
+        assert!(
+            validate_webhook_url(
+                ChannelKind::Discord,
+                "https://discord.com/api/webhooks/123456789/abcdefTOKEN1234"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_webhook_url(ChannelKind::Discord, "https://example.com/api/webhooks/1/2")
+                .is_err()
+        );
+        assert!(
+            validate_webhook_url(
+                ChannelKind::Slack,
+                "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXX"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_webhook_url(ChannelKind::Slack, "https://slack.com/services/1/2/3").is_err()
+        );
+        assert!(
+            validate_webhook_url(ChannelKind::Webhook, "https://ops.example.com/hooks/alerts")
+                .is_ok()
+        );
+
+        // SSRF & insecure scheme rejections
+        for bad in [
+            "http://ops.example.com/hook",
+            "https://localhost/hook",
+            "https://127.0.0.1/hook",
+            "https://10.0.0.5/hook",
+            "https://192.168.1.1/hook",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/hook",
+            "https://postgres.homebody.internal/hook",
+            "https://mybox.local/hook",
+            "https://user:pass@ops.example.com/hook",
+        ] {
+            assert!(
+                validate_webhook_url(ChannelKind::Webhook, bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn masks_webhook_tokens_without_exposing_secrets() {
+        let masked =
+            mask_webhook_url("https://discord.com/api/webhooks/1234567890/super_secret_token_9876");
+        assert!(masked.starts_with("https://discord.com/api/"));
+        assert!(masked.ends_with("9876"));
+        assert!(!masked.contains("super_secret"));
     }
 }

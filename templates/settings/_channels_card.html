@@ -1,0 +1,151 @@
+<section id="notification-channels" class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Delivery Channels</h2>
+      <p class="card-subtitle">Forward subscribed alerts to Discord, Slack, or custom HTTPS webhooks in addition to the bell &amp; push.</p>
+    </div>
+    <span class="{% if enabled_channel_count > 0 %}badge-success{% else %}badge-neutral{% endif %}">
+      {{ enabled_channel_count }} active
+    </span>
+  </div>
+
+  <div class="card-body space-y-4">
+    {% if let Some(msg) = channel_notice %}
+      <div class="border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 font-mono text-xs text-emerald-300">
+        {{ msg }}
+      </div>
+    {% endif %}
+    {% if let Some(err) = channel_error %}
+      <div class="border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 font-mono text-xs text-rose-300">
+        {{ err }}
+      </div>
+    {% endif %}
+
+    {% if !notification_channels.is_empty() %}
+      <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+        {% for ch in notification_channels %}
+          <div class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="led {% if ch.enabled %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+                <span class="truncate text-xs font-medium text-zinc-100">{{ ch.name }}</span>
+                <span class="{{ ch.badge_class }} text-[10px]">{{ ch.kind_label }}</span>
+                {% if ch.has_secret %}
+                  <span class="badge-neutral text-[10px]">HMAC-SHA256</span>
+                {% endif %}
+                {% if !ch.enabled %}
+                  <span class="font-mono text-[10px] text-zinc-500">paused</span>
+                {% endif %}
+              </div>
+              <div class="truncate font-mono text-[11px] text-zinc-500">{{ ch.masked_url }}</div>
+              {% if !ch.last_status.is_empty() %}
+                <div class="font-mono text-[10px] {% if ch.last_status_is_error() %}text-rose-400{% else %}text-emerald-400/90{% endif %}">
+                  Last delivery: {{ ch.last_status }}
+                  {% if let Some(sent) = ch.last_sent_at %}
+                    &middot; <time data-utc="{{ sent }}" data-format="relative"></time>
+                  {% endif %}
+                </div>
+              {% endif %}
+            </div>
+
+            <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                hx-post="/settings/notifications/channels/{{ ch.id }}/test"
+                hx-target="#notification-channels"
+                hx-swap="outerHTML"
+                hx-disabled-elt="this"
+                class="btn-secondary px-2.5 py-1 text-xs"
+              >
+                Test
+              </button>
+              <button
+                type="button"
+                hx-post="/settings/notifications/channels/{{ ch.id }}/toggle"
+                hx-target="#notification-channels"
+                hx-swap="outerHTML"
+                hx-disabled-elt="this"
+                class="btn-ghost px-2.5 py-1 text-xs"
+              >
+                {% if ch.enabled %}Pause{% else %}Enable{% endif %}
+              </button>
+              <button
+                type="button"
+                hx-delete="/settings/notifications/channels/{{ ch.id }}"
+                hx-target="#notification-channels"
+                hx-swap="outerHTML"
+                hx-confirm="Remove delivery channel '{{ ch.name }}'?"
+                class="btn-danger px-2.5 py-1 text-xs"
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+
+    <form
+      hx-post="/settings/notifications/channels"
+      hx-target="#notification-channels"
+      hx-swap="outerHTML"
+      hx-disabled-elt="find button"
+      class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5"
+    >
+      <div class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+        Add Delivery Channel
+      </div>
+
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <label class="block">
+          <span class="label">Provider</span>
+          <select name="kind" class="input mt-1">
+            <option value="discord">Discord Webhook</option>
+            <option value="slack">Slack Incoming Webhook</option>
+            <option value="webhook">Custom HTTPS Webhook (JSON)</option>
+          </select>
+        </label>
+        <label class="block">
+          <span class="label">Label</span>
+          <input
+            type="text"
+            name="name"
+            maxlength="80"
+            placeholder="#ops-alerts"
+            class="input mt-1"
+          />
+        </label>
+      </div>
+
+      <label class="block">
+        <span class="label">Webhook URL</span>
+        <input
+          type="url"
+          name="url"
+          placeholder="https://discord.com/api/webhooks/... or https://hooks.slack.com/services/..."
+          class="input mt-1 font-mono text-xs"
+          required
+        />
+      </label>
+
+      <label class="block">
+        <span class="label">Signing Secret <span class="font-normal text-zinc-500">(optional, custom webhooks only)</span></span>
+        <input
+          type="password"
+          name="secret"
+          autocomplete="off"
+          maxlength="256"
+          placeholder="Sends X-Homebody-Signature-256: sha256=..."
+          class="input mt-1 font-mono text-xs"
+        />
+      </label>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <span class="font-mono text-[10px] text-zinc-500">
+          URLs &amp; secrets are AES-256-GCM encrypted at rest. Public HTTPS endpoints only.
+        </span>
+        <button type="submit" class="btn-primary px-3.5 py-1.5 text-xs">+ Add Channel</button>
+      </div>
+    </form>
+  </div>
+</section>

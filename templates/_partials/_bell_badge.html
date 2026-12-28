@@ -1,0 +1,4 @@
+{% if unread_count > 0 %}<span
+  class="pointer-events-none absolute -right-1 -top-1 flex min-w-4 items-center justify-center rounded-xs border border-[#0a0a0d] bg-emerald-400 px-1 font-mono text-[9px] font-bold leading-4 text-zinc-950"
+  aria-label="{{ unread_count }} unread notifications"
+>{% if unread_count > 99 %}99+{% else %}{{ unread_count }}{% endif %}</span>{% endif %}
