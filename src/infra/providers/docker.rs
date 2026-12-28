@@ -3,9 +3,37 @@ use crate::domain::value_objects::orchestrator::{ProviderKind, ProviderStatus};
 use crate::infra::providers::{ComputeDriver, DeployOutcome, DeploySpec, ProviderHealth};
 use crate::prelude::*;
 use async_trait::async_trait;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::process::Command;
 
+const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(90);
+const DOCKER_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_BUILD_LOG_LINES: usize = 80;
+
 pub struct DockerDriver;
+
+struct TempBuildDir(PathBuf);
+
+impl TempBuildDir {
+    fn create(prefix: &str) -> std::io::Result<Self> {
+        let base = std::env::temp_dir().join("homebody-builds");
+        std::fs::create_dir_all(&base)?;
+        let dir = base.join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempBuildDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 impl DockerDriver {
     fn command(provider: &ComputeProvider) -> Command {
@@ -26,6 +54,146 @@ impl DockerDriver {
 
     fn network_name(spec: &DeploySpec) -> String {
         format!("homebody-{}-{}", spec.project_slug, spec.environment_slug)
+    }
+
+    async fn build_from_git(
+        provider: &ComputeProvider,
+        spec: &DeploySpec,
+        logs: &mut String,
+    ) -> std::result::Result<String, String> {
+        let repo = spec.git_repo.trim();
+        let branch = if spec.git_branch.trim().is_empty() {
+            "main"
+        } else {
+            spec.git_branch.trim()
+        };
+        validate_git_source(repo, branch)?;
+
+        let safe_repo = scrub_git_url(repo);
+        logs.push_str(&format!(
+            "[git] cloning {safe_repo} (branch '{branch}')...\n"
+        ));
+
+        let build_dir = TempBuildDir::create(&Self::container_name(spec))
+            .map_err(|e| format!("Failed to create temporary build directory: {e}"))?;
+
+        let clone_fut = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                branch,
+                "--single-branch",
+                "--",
+                repo,
+            ])
+            .arg(build_dir.path())
+            .output();
+
+        let clone_out = match tokio::time::timeout(GIT_CLONE_TIMEOUT, clone_fut).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(err)) => {
+                logs.push_str(&format!("[git] failed to invoke git CLI: {err}\n"));
+                return Err("Git CLI unavailable on host".to_string());
+            }
+            Err(_) => {
+                logs.push_str("[git] clone timed out after 90s\n");
+                return Err("Git clone timed out".to_string());
+            }
+        };
+
+        if !clone_out.status.success() {
+            let stderr = scrub_git_output(&String::from_utf8_lossy(&clone_out.stderr));
+            logs.push_str(&format!("[git] clone failed:\n{}\n", stderr.trim()));
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("could not read username")
+                || lower.contains("authentication failed")
+                || lower.contains("repository not found")
+            {
+                logs.push_str("[git] tip: for private repos, include a read-only personal access token in the HTTPS URL (https://<token>@github.com/org/repo) or make the repo public.\n");
+                return Err(
+                    "Git clone failed (check repo URL, branch, or access token)".to_string()
+                );
+            }
+            return Err("Git clone failed".to_string());
+        }
+
+        let short_sha = match Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(build_dir.path())
+            .output()
+            .await
+        {
+            Ok(out) if out.status.success() => {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if s.is_empty() {
+                    "latest".to_string()
+                } else {
+                    s
+                }
+            }
+            _ => "latest".to_string(),
+        };
+        logs.push_str(&format!("[git] checked out commit {short_sha}\n"));
+
+        let image_tag = format!(
+            "hb-build/{}-{}-{}:{}",
+            spec.project_slug, spec.environment_slug, spec.service_slug, short_sha
+        );
+
+        let dockerfile_path =
+            match detect_or_generate_dockerfile(build_dir.path(), spec.internal_port) {
+                Ok((path, strategy)) => {
+                    logs.push_str(&format!("[build] {strategy}\n"));
+                    path
+                }
+                Err(err) => {
+                    logs.push_str(&format!("[build] {err}\n"));
+                    return Err(err);
+                }
+            };
+
+        logs.push_str(&format!("[docker] building image '{image_tag}'...\n"));
+        let mut build_cmd = Self::command(provider);
+        build_cmd
+            .arg("build")
+            .arg("-t")
+            .arg(&image_tag)
+            .arg("-f")
+            .arg(&dockerfile_path)
+            .arg(build_dir.path());
+
+        let build_out = match tokio::time::timeout(DOCKER_BUILD_TIMEOUT, build_cmd.output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(err)) => {
+                logs.push_str(&format!("[docker] build invocation failed: {err}\n"));
+                return Err("Docker build invocation failed".to_string());
+            }
+            Err(_) => {
+                logs.push_str("[docker] build timed out after 10 minutes\n");
+                return Err("Docker build timed out".to_string());
+            }
+        };
+
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+        let tail = tail_lines(&combined, MAX_BUILD_LOG_LINES);
+        if !tail.is_empty() {
+            logs.push_str(&tail);
+            logs.push('\n');
+        }
+
+        if !build_out.status.success() {
+            return Err("Docker image build failed (see build logs)".to_string());
+        }
+
+        logs.push_str(&format!("[build] image ready: {image_tag}\n"));
+        Ok(image_tag)
     }
 }
 
@@ -98,18 +266,31 @@ impl ComputeDriver for DockerDriver {
             }
         ));
 
-        if spec.image.trim().is_empty() {
-            logs.push_str(&format!(
-                "[homebody] git source '{}' (branch '{}') queued; configure a container image or build runner plugin to compile from Git.\n",
-                spec.git_repo, spec.git_branch
-            ));
+        let image_to_run = if !spec.image.trim().is_empty() {
+            spec.image.trim().to_string()
+        } else if !spec.git_repo.trim().is_empty() {
+            match Self::build_from_git(provider, spec, &mut logs).await {
+                Ok(built_tag) => built_tag,
+                Err(summary) => {
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary,
+                        logs,
+                    });
+                }
+            }
+        } else {
+            logs.push_str(
+                "[homebody] neither a container image nor a Git repository URL is configured.\n",
+            );
             return Ok(DeployOutcome {
                 succeeded: false,
                 runtime_ref: String::new(),
-                summary: "No container image set (Git builder plugin required)".to_string(),
+                summary: "No container image or Git repo configured".to_string(),
                 logs,
             });
-        }
+        };
 
         // Ensure isolated per-environment bridge network exists so sibling services
         // can reach each other by `<slug>.homebody.internal` alias.
@@ -188,7 +369,7 @@ impl ComputeDriver for DockerDriver {
             run.arg("-e").arg(format!("{k}={v}"));
         }
 
-        run.arg(&spec.image);
+        run.arg(&image_to_run);
         if !spec.start_command.trim().is_empty() {
             for part in spec.start_command.split_whitespace() {
                 run.arg(part);
@@ -197,7 +378,7 @@ impl ComputeDriver for DockerDriver {
 
         logs.push_str(&format!(
             "[docker] launching '{}' from image '{}' on internal port {}\n",
-            container, spec.image, spec.internal_port
+            container, image_to_run, spec.internal_port
         ));
 
         match run.output().await {
@@ -208,7 +389,7 @@ impl ComputeDriver for DockerDriver {
                 Ok(DeployOutcome {
                     succeeded: true,
                     runtime_ref: short_id,
-                    summary: format!("Deployed {} on Docker Engine", spec.image),
+                    summary: format!("Deployed {image_to_run} on Docker Engine"),
                     logs,
                 })
             }
@@ -252,5 +433,216 @@ impl ComputeDriver for DockerDriver {
             )),
             Err(err) => Ok(format!("Docker CLI unavailable while stopping: {err}")),
         }
+    }
+}
+
+fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), String> {
+    if repo.is_empty() || repo.starts_with('-') || repo.chars().any(char::is_whitespace) {
+        return Err("Invalid Git repository URL.".to_string());
+    }
+    let valid_scheme =
+        repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@");
+    if !valid_scheme {
+        return Err("Git repository URL must start with https://, http://, or git@.".to_string());
+    }
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || !branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return Err("Invalid Git branch name.".to_string());
+    }
+    Ok(())
+}
+
+/// Removes embedded `user:token@` credentials from Git URLs before logging.
+fn scrub_git_url(url: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(url)
+        && (!parsed.username().is_empty() || parsed.password().is_some())
+    {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
+    }
+    url.to_string()
+}
+
+fn scrub_git_output(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| {
+            if tok.starts_with("https://") || tok.starts_with("http://") {
+                scrub_git_url(tok.trim_matches('\''))
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn tail_lines(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() <= max_lines {
+        lines.join("\n")
+    } else {
+        let skipped = lines.len() - max_lines;
+        format!(
+            "... ({skipped} earlier build lines omitted)\n{}",
+            lines[lines.len() - max_lines..].join("\n")
+        )
+    }
+}
+
+/// Uses an existing Dockerfile if present, or auto-generates a smart default
+/// Dockerfile for Rust, Node.js, Go, Python, or Static sites.
+fn detect_or_generate_dockerfile(
+    repo_dir: &Path,
+    port: i32,
+) -> std::result::Result<(PathBuf, String), String> {
+    for candidate in ["Dockerfile", "dockerfile", "Containerfile"] {
+        let p = repo_dir.join(candidate);
+        if p.is_file() {
+            return Ok((p, format!("using repository {candidate}")));
+        }
+    }
+
+    let generated_path = repo_dir.join(".homebody.Dockerfile");
+    let (label, contents) = if repo_dir.join("Cargo.toml").is_file() {
+        (
+            "auto-detected Rust (Cargo.toml) — generated multi-stage Dockerfile",
+            format!(
+                r#"FROM rust:slim AS builder
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release && \
+    BIN=$(find target/release -maxdepth 1 -type f -executable ! -name '*.d' ! -name '*.so' | head -n 1) && \
+    cp "$BIN" /app/app-bin
+
+FROM debian:bookworm-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/app-bin /app/app-bin
+ENV PORT={port}
+EXPOSE {port}
+CMD ["/app/app-bin"]
+"#
+            ),
+        )
+    } else if repo_dir.join("package.json").is_file() {
+        (
+            "auto-detected Node.js (package.json) — generated Dockerfile",
+            format!(
+                r#"FROM node:22-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev 2>/dev/null || npm install
+COPY . .
+RUN npm run build --if-present
+ENV PORT={port}
+EXPOSE {port}
+CMD ["npm", "start"]
+"#
+            ),
+        )
+    } else if repo_dir.join("go.mod").is_file() {
+        (
+            "auto-detected Go (go.mod) — generated multi-stage Dockerfile",
+            format!(
+                r#"FROM golang:1.24-alpine AS builder
+WORKDIR /app
+COPY go.* ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -o /app/server ./...
+
+FROM alpine:3.21
+WORKDIR /app
+RUN apk add --no-cache ca-certificates
+COPY --from=builder /app/server /app/server
+ENV PORT={port}
+EXPOSE {port}
+CMD ["/app/server"]
+"#
+            ),
+        )
+    } else if repo_dir.join("requirements.txt").is_file()
+        || repo_dir.join("pyproject.toml").is_file()
+    {
+        (
+            "auto-detected Python — generated Dockerfile",
+            format!(
+                r#"FROM python:3.12-slim
+WORKDIR /app
+COPY . .
+RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; \
+    elif [ -f pyproject.toml ]; then pip install --no-cache-dir .; fi
+ENV PORT={port}
+EXPOSE {port}
+CMD ["sh", "-c", "if [ -f app.py ]; then python app.py; elif [ -f main.py ]; then python main.py; else python -m http.server $PORT; fi"]
+"#
+            ),
+        )
+    } else if repo_dir.join("index.html").is_file() {
+        (
+            "auto-detected Static site (index.html) — generated Nginx Dockerfile",
+            r#"FROM nginx:alpine
+COPY . /usr/share/nginx/html
+EXPOSE 80
+"#
+            .to_string(),
+        )
+    } else {
+        return Err(
+            "No Dockerfile found and project language could not be auto-detected (add a Dockerfile or configure a container image)."
+                .to_string(),
+        );
+    };
+
+    std::fs::write(&generated_path, contents)
+        .map_err(|e| format!("Failed to write generated Dockerfile: {e}"))?;
+    Ok((generated_path, label.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_git_sources_and_scrubs_tokens() {
+        assert!(validate_git_source("https://github.com/bytebury/homebody", "main").is_ok());
+        assert!(validate_git_source("git@github.com:bytebury/homebody.git", "feat/v2").is_ok());
+        assert!(validate_git_source("--upload-pack=evil", "main").is_err());
+        assert!(validate_git_source("file:///etc/passwd", "main").is_err());
+        assert!(validate_git_source("https://github.com/a/b", "--evil").is_err());
+        assert!(validate_git_source("https://github.com/a/b", "main..bad").is_err());
+
+        assert_eq!(
+            scrub_git_url("https://ghp_secret123@github.com/bytebury/homebody.git"),
+            "https://github.com/bytebury/homebody.git"
+        );
+        assert_eq!(
+            scrub_git_url("https://github.com/bytebury/homebody"),
+            "https://github.com/bytebury/homebody"
+        );
+    }
+
+    #[test]
+    fn detects_existing_dockerfile_or_generates_smart_default() {
+        let dir = TempBuildDir::create("test-detect").unwrap();
+        assert!(detect_or_generate_dockerfile(dir.path(), 8080).is_err());
+
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        let (path, strategy) = detect_or_generate_dockerfile(dir.path(), 3000).unwrap();
+        assert!(strategy.contains("Node.js"));
+        let df = std::fs::read_to_string(&path).unwrap();
+        assert!(df.contains("EXPOSE 3000"));
+
+        std::fs::write(dir.path().join("Dockerfile"), "FROM alpine:latest\n").unwrap();
+        let (path2, strategy2) = detect_or_generate_dockerfile(dir.path(), 3000).unwrap();
+        assert_eq!(path2.file_name().unwrap(), "Dockerfile");
+        assert!(strategy2.contains("Dockerfile"));
     }
 }
