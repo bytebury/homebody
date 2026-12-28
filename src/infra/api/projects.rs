@@ -820,6 +820,11 @@ struct CanvasServiceCard {
     linked_slugs: Vec<String>,
 }
 
+struct ProjectPluginOption {
+    plugin: Plugin,
+    installed_count: usize,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/show.html")]
 struct ProjectShowTemplate {
@@ -831,7 +836,7 @@ struct ProjectShowTemplate {
     active_tab: String,
     services: Vec<CanvasServiceCard>,
     scheduled_deletions: Vec<Service>,
-    plugins: Vec<Plugin>,
+    plugins: Vec<ProjectPluginOption>,
     any_deploying: bool,
     settings: Option<ProjectSettingsModal>,
 }
@@ -998,6 +1003,20 @@ async fn show_project(
         None
     };
 
+    let plugin_options: Vec<ProjectPluginOption> = plugins
+        .into_iter()
+        .map(|plugin| {
+            let installed_count = services
+                .iter()
+                .filter(|card| card.service.plugin_id == Some(plugin.id))
+                .count();
+            ProjectPluginOption {
+                plugin,
+                installed_count,
+            }
+        })
+        .collect();
+
     let title = format!("{} — Canvas", project.name);
     Ok(ProjectShowTemplate {
         shared: SharedContext::new(&state)
@@ -1012,7 +1031,7 @@ async fn show_project(
         active_tab,
         services,
         scheduled_deletions,
-        plugins,
+        plugins: plugin_options,
         any_deploying,
         settings,
     })

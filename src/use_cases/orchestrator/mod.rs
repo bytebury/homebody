@@ -724,11 +724,19 @@ impl OrchestratorUseCases {
                 .ok_or_else(|| AppError::NotFound("Project has no environments.".to_string()))?,
         };
 
-        let display_name = service_name
+        let base_name = service_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&plugin.name);
-        let slug = Slug::from_name(display_name)?;
+        let existing_slugs: std::collections::HashSet<String> = sqlx::query_scalar!(
+            "SELECT slug FROM services WHERE environment_id = $1",
+            target_env.id
+        )
+        .fetch_all(self.db.as_ref())
+        .await?
+        .into_iter()
+        .collect();
+        let (display_name, slug) = dedupe_service_name_and_slug(base_name, &existing_slugs)?;
         let env_vars = manifest.render_initial_env(slug.as_str(), config_overrides);
         let (image, port, start_command) = match &manifest.runtime {
             Some(rt) => (rt.image.clone(), rt.internal_port, rt.command.join(" ")),
@@ -804,7 +812,7 @@ impl OrchestratorUseCases {
                 plugin_id: Some(plugin.id),
                 plugin_version: plugin.version.clone(),
                 auto_upgrade: AutoUpgradePolicy::Security,
-                name: display_name.to_string(),
+                name: display_name,
                 slug,
                 source_kind: ServiceSourceKind::Plugin,
                 image,
@@ -2770,9 +2778,51 @@ fn git_repo_matches(service_repo: &str, candidates: &[String]) -> bool {
         .any(|c| normalize_git_repo_key(c) == target)
 }
 
+/// Picks a unique `(display_name, slug)` inside an environment when the user
+/// installs multiple instances of the same plugin (e.g. two Cron Schedulers or
+/// two Postgres databases): `"Cron Scheduler"` -> `"Cron Scheduler 2"` -> `"Cron Scheduler 3"`.
+fn dedupe_service_name_and_slug(
+    base_name: &str,
+    existing_slugs: &std::collections::HashSet<String>,
+) -> Result<(String, Slug)> {
+    let trimmed = base_name.trim();
+    let base_slug = Slug::from_name(trimmed)?;
+    if !existing_slugs.contains(base_slug.as_str()) {
+        return Ok((trimmed.to_string(), base_slug));
+    }
+    for n in 2..=999 {
+        let candidate_name = format!("{trimmed} {n}");
+        let candidate_slug = Slug::from_name(&candidate_name)?;
+        if !existing_slugs.contains(candidate_slug.as_str()) {
+            return Ok((candidate_name, candidate_slug));
+        }
+    }
+    Err(AppError::Conflict(
+        "Too many services with this name already exist in this environment.".to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedupes_multiple_plugin_installs_with_sequential_suffixes() {
+        let mut existing = std::collections::HashSet::new();
+        let (n1, s1) = dedupe_service_name_and_slug("Cron Scheduler", &existing).unwrap();
+        assert_eq!(n1, "Cron Scheduler");
+        assert_eq!(s1.as_str(), "cron-scheduler");
+        existing.insert(s1.to_string());
+
+        let (n2, s2) = dedupe_service_name_and_slug("Cron Scheduler", &existing).unwrap();
+        assert_eq!(n2, "Cron Scheduler 2");
+        assert_eq!(s2.as_str(), "cron-scheduler-2");
+        existing.insert(s2.to_string());
+
+        let (n3, s3) = dedupe_service_name_and_slug("Cron Scheduler", &existing).unwrap();
+        assert_eq!(n3, "Cron Scheduler 3");
+        assert_eq!(s3.as_str(), "cron-scheduler-3");
+    }
     use crate::domain::user::Role;
     use crate::infra::plugins;
     use crate::test_support::insert_user;
