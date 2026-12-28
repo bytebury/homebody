@@ -26,7 +26,7 @@ serde_json = "1.0.149"
 sha2 = "0.10.9"
 sqlx = { version = "0.9.0", features = ["chrono", "runtime-tokio", "tls-rustls-ring", "postgres", "macros", "migrate"] }
 tokio = { version = "1.49.0", features = ["rt-multi-thread", "signal", "process"] }
-tower-http = { version = "0.6.8", features = ["compression-full", "fs"] }
+tower-http = { version = "0.6.8", features = ["compression-gzip", "fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 url = "2.5.8"
@@ -44,6 +44,8 @@ argon2 = "0.6.0"
 mimalloc = "0.1"
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
+panic = "abort"

@@ -231,14 +231,10 @@ fn has_proxy_forwarding_headers(headers: &HeaderMap) -> bool {
 /// experience: requires a debug build, a loopback TCP peer, a direct localhost
 /// `Host` header, and no proxy/tunnel forwarding headers.
 fn is_local_dev_sign_in_allowed(headers: &HeaderMap, peer: SocketAddr) -> bool {
-    if !cfg!(debug_assertions)
-        || !peer.ip().is_loopback()
-        || has_proxy_forwarding_headers(headers)
-        || !origin::is_local_request(headers)
-    {
-        return false;
-    }
-    true
+    cfg!(debug_assertions)
+        && peer.ip().is_loopback()
+        && !has_proxy_forwarding_headers(headers)
+        && origin::is_local_request(headers)
 }
 
 /// True when a self-hosted Homebody server is being accessed remotely (e.g.

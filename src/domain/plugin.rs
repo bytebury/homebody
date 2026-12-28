@@ -122,24 +122,66 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     cand != curr && cand > curr
 }
 
+#[derive(Clone)]
+struct CachedManifestSummary {
+    runtime_image: String,
+    hook_count: usize,
+    export_count: usize,
+}
+
+static MANIFEST_SUMMARY_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, CachedManifestSummary>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 impl Plugin {
     pub fn parsed_manifest(&self) -> Result<PluginManifest> {
         PluginManifest::parse(&self.manifest_toml)
     }
 
+    fn manifest_summary(&self) -> CachedManifestSummary {
+        {
+            let guard = MANIFEST_SUMMARY_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&self.manifest_toml) {
+                return cached.clone();
+            }
+        }
+        let summary = match self.parsed_manifest() {
+            Ok(m) => CachedManifestSummary {
+                runtime_image: m
+                    .runtime
+                    .map(|r| r.image)
+                    .unwrap_or_else(|| "hooks-only".to_string()),
+                hook_count: m.hooks.len(),
+                export_count: m.exports.len(),
+            },
+            Err(_) => CachedManifestSummary {
+                runtime_image: "hooks-only".to_string(),
+                hook_count: 0,
+                export_count: 0,
+            },
+        };
+        let mut guard = MANIFEST_SUMMARY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(self.manifest_toml.clone(), summary.clone());
+        summary
+    }
+
     pub fn hook_count(&self) -> usize {
-        self.parsed_manifest().map(|m| m.hooks.len()).unwrap_or(0)
+        self.manifest_summary().hook_count
     }
 
     pub fn export_count(&self) -> usize {
-        self.parsed_manifest().map(|m| m.exports.len()).unwrap_or(0)
+        self.manifest_summary().export_count
     }
 
     pub fn runtime_image(&self) -> String {
-        self.parsed_manifest()
-            .ok()
-            .and_then(|m| m.runtime.map(|r| r.image))
-            .unwrap_or_else(|| "hooks-only".to_string())
+        self.manifest_summary().runtime_image
     }
 
     pub fn to_registry_entry(&self) -> RegistryPluginEntry {

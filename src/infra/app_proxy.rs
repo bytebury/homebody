@@ -30,7 +30,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
-const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RETRY_BUFFER_BYTES: usize = 1024 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const LOOP_GUARD_HEADER: &str = "x-homebody-proxy";
 const WAKE_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -531,15 +531,19 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
         Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
     };
 
-    let body_bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-    };
+    let content_len = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let is_chunked = parts.headers.contains_key(header::TRANSFER_ENCODING);
+    let can_buffer_for_retry =
+        !is_chunked && content_len.is_none_or(|len| len <= MAX_RETRY_BUFFER_BYTES);
 
-    let build_upstream_request = |force_close: bool| {
+    let build_base_request = |force_close: bool| {
         let mut req_builder = PROXY_CLIENT.request(req_method.clone(), &upstream_uri);
         for (name, value) in &parts.headers {
-            if is_hop_by_hop(name) || name == header::CONTENT_LENGTH {
+            if is_hop_by_hop(name) || (can_buffer_for_retry && name == header::CONTENT_LENGTH) {
                 continue;
             }
             req_builder = req_builder.header(name.as_str(), value.as_bytes());
@@ -553,73 +557,108 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
         if force_close {
             req_builder = req_builder.header(header::CONNECTION, "close");
         }
-        if !body_bytes.is_empty() {
-            req_builder = req_builder.body(body_bytes.clone());
-        }
         req_builder
     };
 
-    let first_attempt = build_upstream_request(false).send().await;
-    let upstream_resp = match first_attempt {
-        Ok(r) => r,
-        Err(first_err)
-            if first_err.is_connect() || first_err.is_request() || first_err.is_body() =>
-        {
-            // Stale keep-alive socket, brief container restart, or detached Docker
-            // bridge network: self-heal the network attachment and retry once on a
-            // fresh TCP connection before returning 502.
-            if node::is_container_mode() {
-                let net = SERVICE_NETWORKS
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&target.service_id)
-                    .cloned();
-                if let Some(network) = net {
-                    crate::infra::providers::docker::attach_self_to_network(&network).await;
+    let upstream_resp = if can_buffer_for_retry {
+        let body_bytes = match axum::body::to_bytes(body, MAX_RETRY_BUFFER_BYTES).await {
+            Ok(b) => b,
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        };
+
+        let send_buffered = |force_close: bool| {
+            let mut rb = build_base_request(force_close);
+            if !body_bytes.is_empty() {
+                rb = rb.body(body_bytes.clone());
+            }
+            rb.send()
+        };
+
+        match send_buffered(false).await {
+            Ok(r) => r,
+            Err(first_err)
+                if first_err.is_connect() || first_err.is_request() || first_err.is_body() =>
+            {
+                if node::is_container_mode() {
+                    let net = SERVICE_NETWORKS
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&target.service_id)
+                        .cloned();
+                    if let Some(network) = net {
+                        crate::infra::providers::docker::attach_self_to_network(&network).await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                match send_buffered(true).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if target.telemetry_enabled {
+                            let latency_ms = started.elapsed().as_millis() as u64;
+                            project_metrics::record_user_request(
+                                target.project_id,
+                                target.environment_id,
+                                target.service_id,
+                                StatusCode::BAD_GATEWAY.as_u16(),
+                                latency_ms,
+                            );
+                        }
+                        warn!(
+                            service_id = target.service_id,
+                            host = %host,
+                            error = %err.without_url(),
+                            "upstream app proxy request failed after retry"
+                        );
+                        return branded_502_response(&host, accept_header.as_deref());
+                    }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            match build_upstream_request(true).send().await {
-                Ok(r) => r,
-                Err(err) => {
-                    if target.telemetry_enabled {
-                        let latency_ms = started.elapsed().as_millis() as u64;
-                        project_metrics::record_user_request(
-                            target.project_id,
-                            target.environment_id,
-                            target.service_id,
-                            StatusCode::BAD_GATEWAY.as_u16(),
-                            latency_ms,
-                        );
-                    }
-                    warn!(
-                        service_id = target.service_id,
-                        host = %host,
-                        error = %err.without_url(),
-                        "upstream app proxy request failed after retry"
+            Err(err) => {
+                if target.telemetry_enabled {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    project_metrics::record_user_request(
+                        target.project_id,
+                        target.environment_id,
+                        target.service_id,
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        latency_ms,
                     );
-                    return branded_502_response(&host, accept_header.as_deref());
                 }
+                warn!(
+                    service_id = target.service_id,
+                    host = %host,
+                    error = %err.without_url(),
+                    "upstream app proxy request failed"
+                );
+                return branded_502_response(&host, accept_header.as_deref());
             }
         }
-        Err(err) => {
-            if target.telemetry_enabled {
-                let latency_ms = started.elapsed().as_millis() as u64;
-                project_metrics::record_user_request(
-                    target.project_id,
-                    target.environment_id,
-                    target.service_id,
-                    StatusCode::BAD_GATEWAY.as_u16(),
-                    latency_ms,
+    } else {
+        // Large or chunked request body (>1 MiB): stream straight to upstream
+        // without buffering multi-megabyte uploads in RAM on small hosts.
+        let req_builder =
+            build_base_request(false).body(reqwest::Body::wrap_stream(body.into_data_stream()));
+        match req_builder.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                if target.telemetry_enabled {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    project_metrics::record_user_request(
+                        target.project_id,
+                        target.environment_id,
+                        target.service_id,
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        latency_ms,
+                    );
+                }
+                warn!(
+                    service_id = target.service_id,
+                    host = %host,
+                    error = %err.without_url(),
+                    "upstream streamed app proxy request failed"
                 );
+                return branded_502_response(&host, accept_header.as_deref());
             }
-            warn!(
-                service_id = target.service_id,
-                host = %host,
-                error = %err.without_url(),
-                "upstream app proxy request failed"
-            );
-            return branded_502_response(&host, accept_header.as_deref());
         }
     };
 

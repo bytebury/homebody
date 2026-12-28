@@ -357,14 +357,13 @@ pub fn parse_github_owner_repo(raw: &str) -> Option<(String, String)> {
 
     let path = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
         rest
-    } else if let Some(idx) = trimmed.find("github.com/") {
+    } else {
+        let idx = trimmed.find("github.com/")?;
         let prefix = &trimmed[..idx];
         if !prefix.starts_with("https://") && !prefix.starts_with("http://") {
             return None;
         }
         &trimmed[idx + "github.com/".len()..]
-    } else {
-        return None;
     };
 
     let mut parts = path.split('/').filter(|s| !s.is_empty());

@@ -123,7 +123,22 @@ fn main() {
     // is not explicitly configured.
     Encryption::init();
 
+    // Cap worker threads (default 2..=4, overridable via HOMEBODY_WORKERS) and
+    // trim thread stacks to 1 MiB so multi-core hosts don't waste RAM on dozens
+    // of idle worker stacks and allocator arenas.
+    let default_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    let worker_threads = std::env::var("HOMEBODY_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_workers);
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(16)
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()
         .expect("Failed to start Tokio runtime");

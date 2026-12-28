@@ -48,6 +48,40 @@
     color-scheme: dark;
 }
 
+@view-transition {
+    navigation: auto;
+}
+
+::view-transition {
+    background-color: var(--hb-bg);
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+    animation-duration: 140ms;
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-group(hb-navbar),
+::view-transition-group(hb-mobile-nav) {
+    animation-duration: 0ms;
+}
+
+.navbar {
+    view-transition-name: hb-navbar;
+}
+
+.mobile-nav {
+    view-transition-name: hb-mobile-nav;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    ::view-transition-old(root),
+    ::view-transition-new(root) {
+        animation-duration: 0ms;
+    }
+}
+
 @layer base {
     html {
         background-color: var(--hb-bg);
