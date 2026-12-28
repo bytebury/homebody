@@ -62,7 +62,26 @@
             <p class="text-xs leading-relaxed text-zinc-400">{{ check.detail }}</p>
           </div>
 
-          {% if let Some(cmd) = check.fix_command %}
+          {% if let Some(slug) = check.action_slug %}
+            <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
+              {% if is_admin %}
+                <button
+                  type="button"
+                  hx-post="/node/actions/{{ slug }}"
+                  hx-swap="none"
+                  hx-disabled-elt="this"
+                  class="btn-mint px-3 py-1.5 text-xs"
+                >
+                  {% if let Some(lbl) = check.action_label %}{{ lbl }}{% else %}Fix Now{% endif %}
+                </button>
+              {% else %}
+                <span class="font-mono text-[11px] text-zinc-500">Admin role required for one-click fix</span>
+              {% endif %}
+              {% if let Some(cmd) = check.fix_command %}
+                <span class="font-mono text-[10px] text-zinc-500" data-tooltip="{{ cmd }}">view command</span>
+              {% endif %}
+            </div>
+          {% else if let Some(cmd) = check.fix_command %}
             <div class="terminal-box mt-4 flex items-center gap-2 overflow-x-auto px-3 py-2 text-[11px] text-emerald-300">
               <span class="select-none text-zinc-500">$</span>
               <code>{{ cmd }}</code>

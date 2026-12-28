@@ -7,10 +7,13 @@
 use std::env;
 use std::net::IpAddr;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const CMD_TIMEOUT: Duration = Duration::from_millis(1500);
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Returns the configured bind host for Homebody's HTTP listener.
 ///
@@ -106,6 +109,90 @@ pub struct PostureCheck {
     pub summary: String,
     pub detail: String,
     pub fix_command: Option<String>,
+    pub action_slug: Option<&'static str>,
+    pub action_label: Option<&'static str>,
+}
+
+/// Fixed, allow-listed one-click host remediation actions.
+/// Never accepts arbitrary shell commands from user input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeAction {
+    FixDocker,
+    EnableTailscaleServe,
+    LockdownFirewall,
+    EnableBoot,
+}
+
+impl NodeAction {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "fix-docker" => Some(Self::FixDocker),
+            "tailscale-serve" => Some(Self::EnableTailscaleServe),
+            "lockdown-firewall" => Some(Self::LockdownFirewall),
+            "enable-boot" => Some(Self::EnableBoot),
+            _ => None,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::FixDocker => "fix-docker",
+            Self::EnableTailscaleServe => "tailscale-serve",
+            Self::LockdownFirewall => "lockdown-firewall",
+            Self::EnableBoot => "enable-boot",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::FixDocker => "Fix Docker Engine Access",
+            Self::EnableTailscaleServe => "Enable Tailscale Private HTTPS",
+            Self::LockdownFirewall => "Lock Down Host Firewall",
+            Self::EnableBoot => "Enable Auto-Start on Boot",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::FixDocker => {
+                "Starts & enables Docker on boot, adds your user to the docker group, and grants immediate /var/run/docker.sock access without needing to log out."
+            }
+            Self::EnableTailscaleServe => {
+                "Configures Tailscale Serve to expose Homebody privately over HTTPS inside your tailnet with zero open router ports."
+            }
+            Self::LockdownFirewall => {
+                "Enables UFW with default-deny inbound, allows Tailscale mesh traffic, and guards Docker's DOCKER-USER iptables chain."
+            }
+            Self::EnableBoot => {
+                "Installs Homebody's hardened systemd unit and enables both homebody.service and docker.service to start automatically after reboots."
+            }
+        }
+    }
+
+    pub fn preview_command(self, port: &str, user: &str) -> String {
+        match self {
+            Self::FixDocker => format!(
+                "systemctl enable --now docker && usermod -aG docker {user} && setfacl -m u:{user}:rw /var/run/docker.sock"
+            ),
+            Self::EnableTailscaleServe => {
+                format!("tailscale serve --bg http://127.0.0.1:{port}")
+            }
+            Self::LockdownFirewall => {
+                format!("sudo PORT={port} bash scripts/lockdown-firewall.sh")
+            }
+            Self::EnableBoot => {
+                "systemctl daemon-reload && systemctl enable docker.service homebody.service"
+                    .to_string()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ActionOutcome {
+    Succeeded(String),
+    NeedsPassword,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -177,6 +264,8 @@ pub async fn inspect_node() -> NodePosture {
             summary: format!("Bound to wildcard {bind_host}:{port}"),
             detail: "Wildcard binding listens on every network interface. Switch HOMEBODY_BIND=127.0.0.1 and use Tailscale Serve for private remote access.".to_string(),
             fix_command: Some("HOMEBODY_BIND=127.0.0.1".to_string()),
+            action_slug: None,
+            action_label: None,
         }
     } else if is_private_bind(&bind_host) {
         PostureCheck {
@@ -186,6 +275,8 @@ pub async fn inspect_node() -> NodePosture {
             summary: format!("Locked to private interface {bind_host}:{port}"),
             detail: "Control plane refuses connections from the public internet. Containers launch with zero host port publishing and no-new-privileges.".to_string(),
             fix_command: None,
+            action_slug: None,
+            action_label: None,
         }
     } else {
         PostureCheck {
@@ -195,6 +286,8 @@ pub async fn inspect_node() -> NodePosture {
             summary: format!("Bound to custom address {bind_host}:{port}"),
             detail: "Verify this address is not routable from the public internet. Prefer 127.0.0.1 with Tailscale Serve.".to_string(),
             fix_command: Some("HOMEBODY_BIND=127.0.0.1".to_string()),
+            action_slug: None,
+            action_label: None,
         }
     };
     checks.push(bind_check);
@@ -212,6 +305,8 @@ pub async fn inspect_node() -> NodePosture {
             summary: format!("Private HTTPS active at {url}"),
             detail: "Reachable from your laptop and phone anywhere over WireGuard encryption with automatic TLS and zero open router ports.".to_string(),
             fix_command: None,
+            action_slug: None,
+            action_label: None,
         }
     } else if tailscale.running {
         PostureCheck {
@@ -222,8 +317,10 @@ pub async fn inspect_node() -> NodePosture {
                 "Tailscale connected ({}), serve proxy not configured yet",
                 tailscale.dns_name.as_deref().unwrap_or("tailnet active")
             ),
-            detail: "Run one command to publish Homebody privately over HTTPS inside your tailnet (required for mobile PWA push notifications).".to_string(),
+            detail: "Click once to publish Homebody privately over HTTPS inside your tailnet (enables mobile PWA push alerts).".to_string(),
             fix_command: Some(format!("tailscale serve --bg http://127.0.0.1:{port}")),
+            action_slug: Some(NodeAction::EnableTailscaleServe.slug()),
+            action_label: Some("Enable Private HTTPS"),
         }
     } else if tailscale.installed {
         PostureCheck {
@@ -235,6 +332,8 @@ pub async fn inspect_node() -> NodePosture {
             fix_command: Some(format!(
                 "sudo tailscale up && tailscale serve --bg http://127.0.0.1:{port}"
             )),
+            action_slug: None,
+            action_label: None,
         }
     } else {
         PostureCheck {
@@ -244,6 +343,8 @@ pub async fn inspect_node() -> NodePosture {
             summary: "Tailscale not detected on this host".to_string(),
             detail: "Install Tailscale to reach your home server from web & mobile with zero open router ports and automatic HTTPS for PWA push alerts.".to_string(),
             fix_command: Some("curl -fsSL https://tailscale.com/install.sh | sh".to_string()),
+            action_slug: None,
+            action_label: None,
         }
     };
     checks.push(ts_check);
@@ -258,6 +359,8 @@ pub async fn inspect_node() -> NodePosture {
             detail: "Inbound WAN traffic is blocked and Docker cannot bypass host firewall rules."
                 .to_string(),
             fix_command: None,
+            action_slug: None,
+            action_label: None,
         }
     } else if firewall_active {
         PostureCheck {
@@ -265,8 +368,10 @@ pub async fn inspect_node() -> NodePosture {
             title: "Host Firewall & Docker Isolation",
             status: CheckStatus::Warn,
             summary: format!("{firewall_name} active — DOCKER-USER guard not confirmed"),
-            detail: "Docker can bypass UFW if a container publishes ports. Run Homebody's lockdown script to add the DOCKER-USER guard.".to_string(),
+            detail: "Docker can bypass UFW if a container publishes ports. Click below to add the DOCKER-USER guard automatically.".to_string(),
             fix_command: Some("sudo bash scripts/lockdown-firewall.sh".to_string()),
+            action_slug: Some(NodeAction::LockdownFirewall.slug()),
+            action_label: Some("Lock Down Firewall"),
         }
     } else {
         PostureCheck {
@@ -274,8 +379,10 @@ pub async fn inspect_node() -> NodePosture {
             title: "Host Firewall & Docker Isolation",
             status: CheckStatus::Warn,
             summary: "Host firewall (UFW / nftables / firewalld) not confirmed active".to_string(),
-            detail: "Apply Homebody's zero-exposure firewall preset: deny all inbound WAN ports, allow loopback & Tailscale only, and guard DOCKER-USER.".to_string(),
+            detail: "Apply Homebody's zero-exposure firewall preset in one click: deny all inbound WAN ports, allow loopback & Tailscale only, and guard DOCKER-USER.".to_string(),
             fix_command: Some("sudo bash scripts/lockdown-firewall.sh".to_string()),
+            action_slug: Some(NodeAction::LockdownFirewall.slug()),
+            action_label: Some("Lock Down Firewall"),
         }
     };
     checks.push(fw_check);
@@ -289,6 +396,8 @@ pub async fn inspect_node() -> NodePosture {
             summary: "homebody.service & docker.service enabled on boot".to_string(),
             detail: "After a power outage or reboot, Homebody and all containers (--restart unless-stopped) come right back up automatically.".to_string(),
             fix_command: None,
+            action_slug: None,
+            action_label: None,
         }
     } else {
         let missing = match (systemd_enabled, docker_boot_enabled) {
@@ -304,6 +413,8 @@ pub async fn inspect_node() -> NodePosture {
             summary: missing.to_string(),
             detail: "Install Homebody's hardened systemd unit so your home server automatically recovers after reboots without touching a terminal.".to_string(),
             fix_command: Some("sudo bash scripts/install.sh".to_string()),
+            action_slug: Some(NodeAction::EnableBoot.slug()),
+            action_label: Some("Enable Auto-Start"),
         }
     };
     checks.push(boot_check);
@@ -317,6 +428,8 @@ pub async fn inspect_node() -> NodePosture {
             summary: docker_summary,
             detail: "Ready to run isolated project environments and plugins locally with automatic container recovery.".to_string(),
             fix_command: None,
+            action_slug: None,
+            action_label: None,
         }
     } else {
         PostureCheck {
@@ -324,8 +437,10 @@ pub async fn inspect_node() -> NodePosture {
             title: "In-House Docker Engine",
             status: CheckStatus::Warn,
             summary: docker_summary,
-            detail: "Install and enable Docker Engine (or run scripts/install.sh) to deploy services and plugins on this machine.".to_string(),
+            detail: "Click once to start Docker on boot and grant Homebody immediate access to /var/run/docker.sock.".to_string(),
             fix_command: Some("sudo systemctl enable --now docker".to_string()),
+            action_slug: Some(NodeAction::FixDocker.slug()),
+            action_label: Some("Fix Docker Access"),
         }
     };
     checks.push(docker_check);
@@ -613,6 +728,169 @@ echo "           tailscale serve --bg http://127.0.0.1:{port}"
     )
 }
 
+/// Returns the current OS username running Homebody (validated to safe POSIX chars).
+pub async fn current_os_user() -> String {
+    if let Some((true, out)) = run_cmd("whoami", &[]).await
+        && is_safe_username(&out)
+    {
+        return out;
+    }
+    env::var("USER")
+        .ok()
+        .filter(|u| is_safe_username(u))
+        .unwrap_or_else(|| "homebody".to_string())
+}
+
+fn is_safe_username(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 64
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Runs one of Homebody's fixed, allow-listed host remediation actions.
+///
+/// Never interpolates untrusted strings into shell commands and never logs or
+/// persists `sudo_password`.
+pub async fn execute_action(action: NodeAction, sudo_password: Option<&str>) -> ActionOutcome {
+    let port_num: u16 = match configured_port().parse() {
+        Ok(p) if p > 0 => p,
+        _ => return ActionOutcome::Failed("Invalid PORT configuration.".to_string()),
+    };
+    let port = port_num.to_string();
+    let user = current_os_user().await;
+
+    // Tailscale serve can often succeed without root if the user is a Tailscale operator.
+    if action == NodeAction::EnableTailscaleServe && sudo_password.is_none() {
+        let target = format!("http://127.0.0.1:{port}");
+        if let Some((true, _)) = run_cmd("tailscale", &["serve", "--bg", &target]).await {
+            return ActionOutcome::Succeeded(
+                "Tailscale private HTTPS proxy is now active.".to_string(),
+            );
+        }
+    }
+
+    let (program, args): (&str, Vec<String>) = match action {
+        NodeAction::FixDocker => (
+            "bash",
+            vec![
+                "-c".to_string(),
+                r#"set -euo pipefail
+systemctl enable --now docker
+usermod -aG docker "$1"
+if [ -S /var/run/docker.sock ]; then
+  if command -v setfacl >/dev/null 2>&1; then
+    setfacl -m "u:$1:rw" /var/run/docker.sock
+  else
+    chgrp docker /var/run/docker.sock
+    chmod g+rw /var/run/docker.sock
+  fi
+fi
+"#
+                .to_string(),
+                "--".to_string(),
+                user,
+            ],
+        ),
+        NodeAction::EnableTailscaleServe => (
+            "tailscale",
+            vec![
+                "serve".to_string(),
+                "--bg".to_string(),
+                format!("http://127.0.0.1:{port}"),
+            ],
+        ),
+        NodeAction::LockdownFirewall => {
+            let script = render_firewall_script(&port);
+            ("bash", vec!["-c".to_string(), script])
+        }
+        NodeAction::EnableBoot => {
+            let unit = render_systemd_unit(&port, &configured_bind_host());
+            (
+                "bash",
+                vec![
+                    "-c".to_string(),
+                    r#"set -euo pipefail
+if [ ! -f /etc/systemd/system/homebody.service ]; then
+  printf '%s' "$1" > /etc/systemd/system/homebody.service
+fi
+systemctl daemon-reload
+systemctl enable docker.service homebody.service
+"#
+                    .to_string(),
+                    "--".to_string(),
+                    unit,
+                ],
+            )
+        }
+    };
+
+    run_elevated(program, &args, sudo_password).await
+}
+
+async fn run_elevated(
+    program: &str,
+    args: &[String],
+    sudo_password: Option<&str>,
+) -> ActionOutcome {
+    let mut cmd = Command::new("sudo");
+    let has_pw = sudo_password.is_some_and(|p| !p.is_empty());
+
+    if has_pw {
+        cmd.args(["-S", "-p", "", "--", program]);
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.args(["-n", "--", program]);
+        cmd.stdin(Stdio::null());
+    }
+    cmd.args(args);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return ActionOutcome::Failed(format!("Failed to invoke sudo: {err}")),
+    };
+
+    if let Some(pw) = sudo_password.filter(|p| !p.is_empty())
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(pw.as_bytes()).await;
+        let _ = stdin.write_all(b"\n").await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let output = match tokio::time::timeout(ACTION_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) => return ActionOutcome::Failed(format!("Host action failed: {err}")),
+        Err(_) => return ActionOutcome::Failed("Host action timed out after 30s.".to_string()),
+    };
+
+    if output.status.success() {
+        return ActionOutcome::Succeeded("Host configuration updated.".to_string());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let lower = stderr.to_ascii_lowercase();
+    if !has_pw
+        && (lower.contains("password is required")
+            || lower.contains("a terminal is required")
+            || lower.contains("no tty present"))
+    {
+        return ActionOutcome::NeedsPassword;
+    }
+    if has_pw && (lower.contains("incorrect password") || lower.contains("sorry, try again")) {
+        return ActionOutcome::Failed("Incorrect system password. Please try again.".to_string());
+    }
+
+    let first_line = stderr
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("Command exited with a non-zero status.")
+        .to_string();
+    ActionOutcome::Failed(first_line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +928,20 @@ mod tests {
         assert!(script.contains("ufw allow in on tailscale0"));
         assert!(script.contains("DOCKER-USER"));
         assert!(script.contains("tailscale serve --bg http://127.0.0.1:9090"));
+    }
+
+    #[test]
+    fn node_action_allowlist_and_username_validation() {
+        assert_eq!(NodeAction::parse("fix-docker"), Some(NodeAction::FixDocker));
+        assert_eq!(
+            NodeAction::parse("lockdown-firewall"),
+            Some(NodeAction::LockdownFirewall)
+        );
+        assert_eq!(NodeAction::parse("rm -rf /"), None);
+
+        assert!(is_safe_username("marcello"));
+        assert!(is_safe_username("homebody-svc_1"));
+        assert!(!is_safe_username(""));
+        assert!(!is_safe_username("marcello; id"));
     }
 }

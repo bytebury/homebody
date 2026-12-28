@@ -62,9 +62,22 @@
               {% endif %}
             </div>
 
-            <div class="mt-5 flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
-              {% let check_url = format!("/providers/{}/check", provider.id) %}
-              {% call ui::spinner_button("post", check_url.as_str(), "Test Connection", "btn-secondary px-2.5 py-1 text-xs") %}{% endcall %}
+            <div class="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
+              <div class="flex flex-wrap items-center gap-2">
+                {% if _user.is_admin() && provider.kind.as_str() == "self_hosted" && provider.status.as_str() != "connected" %}
+                  <button
+                    type="button"
+                    hx-post="/node/actions/fix-docker"
+                    hx-swap="none"
+                    hx-disabled-elt="this"
+                    class="btn-mint px-2.5 py-1 text-xs"
+                  >
+                    Fix Docker Access
+                  </button>
+                {% endif %}
+                {% let check_url = format!("/providers/{}/check", provider.id) %}
+                {% call ui::spinner_button("post", check_url.as_str(), "Test Connection", "btn-secondary px-2.5 py-1 text-xs") %}{% endcall %}
+              </div>
 
               {% let delete_url = format!("/providers/{}", provider.id) %}
               {% call ui::spinner_button("delete", delete_url.as_str(), "Remove", "btn-danger px-2.5 py-1 text-xs", "Remove this compute provider?") %}{% endcall %}
