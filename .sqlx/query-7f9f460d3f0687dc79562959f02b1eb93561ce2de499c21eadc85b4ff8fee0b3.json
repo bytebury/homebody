@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            INSERT INTO plugins (\n                owner_user_id, slug, name, version, author, description,\n                category, source_kind, source_url, icon, manifest_toml, is_official\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)\n            RETURNING id, owner_user_id,\n                      slug as \"slug: Slug\",\n                      name, version, author, description,\n                      category as \"category: PluginCategory\",\n                      source_kind as \"source_kind: PluginSourceKind\",\n                      source_url, icon, manifest_toml,\n                      is_official, enabled, install_count, created_at, updated_at\n            ",
+  "query": "\n            SELECT id, owner_user_id,\n                   slug as \"slug: Slug\",\n                   name, version, author, description,\n                   category as \"category: PluginCategory\",\n                   source_kind as \"source_kind: PluginSourceKind\",\n                   source_url, icon, manifest_toml,\n                   is_official, enabled, install_count,\n                   is_security_update, security_advisory, registry_updated_at,\n                   created_at, updated_at\n              FROM plugins\n             WHERE slug = $1\n            ",
   "describe": {
     "columns": [
       {
@@ -170,6 +170,39 @@
       },
       {
         "ordinal": 15,
+        "name": "is_security_update",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "is_security_update"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "security_advisory",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "security_advisory"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "registry_updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "registry_updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -180,7 +213,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 19,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -193,18 +226,7 @@
     ],
     "parameters": {
       "Left": [
-        "Int4",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Bool"
+        "Text"
       ]
     },
     "nullable": [
@@ -224,8 +246,11 @@
       false,
       false,
       false,
+      false,
+      false,
+      false,
       false
     ]
   },
-  "hash": "7ab31e630c9ec1af4816c6c10422e41126f83f22e239c29f0c056a085efd76dd"
+  "hash": "7f9f460d3f0687dc79562959f02b1eb93561ce2de499c21eadc85b4ff8fee0b3"
 }

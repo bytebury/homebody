@@ -49,6 +49,29 @@ pub async fn run_tick(state: &SharedState) {
         Err(error) => error!(%error, "blog image pruning job failed"),
     }
 
+    if !crate::infra::connect::is_relay_enabled() {
+        match state
+            .orchestrator
+            .sync_plugin_registry_and_auto_upgrade()
+            .await
+        {
+            Ok(report) => {
+                if report.plugins_updated > 0 || report.services_auto_upgraded > 0 {
+                    info!(
+                        plugins_checked = report.plugins_checked,
+                        plugins_updated = report.plugins_updated,
+                        services_auto_upgraded = report.services_auto_upgraded,
+                        cve_alerts_sent = report.cve_alerts_sent,
+                        "synced official plugins from registry"
+                    );
+                }
+            }
+            Err(error) => {
+                warn!(%error, "plugin registry sync skipped");
+            }
+        }
+    }
+
     release_tick_lock(state.db.as_ref(), lease).await;
     info!("scheduler tick done");
 }

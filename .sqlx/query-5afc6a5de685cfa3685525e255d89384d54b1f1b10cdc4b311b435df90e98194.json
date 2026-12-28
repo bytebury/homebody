@@ -1,0 +1,254 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT id, owner_user_id,\n                   slug as \"slug: Slug\",\n                   name, version, author, description,\n                   category as \"category: PluginCategory\",\n                   source_kind as \"source_kind: PluginSourceKind\",\n                   source_url, icon, manifest_toml,\n                   is_official, enabled, install_count,\n                   is_security_update, security_advisory, registry_updated_at,\n                   created_at, updated_at\n              FROM plugins\n             ORDER BY is_official DESC, install_count DESC, name ASC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_user_id",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "owner_user_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "slug: Slug",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "author",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "author"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "category: PluginCategory",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "category"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "source_kind: PluginSourceKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "source_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "source_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "source_url"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "icon",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "icon"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "manifest_toml",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "manifest_toml"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "is_official",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "is_official"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "install_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "install_count"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "is_security_update",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "is_security_update"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "security_advisory",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "security_advisory"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "registry_updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "registry_updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "plugins",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "5afc6a5de685cfa3685525e255d89384d54b1f1b10cdc4b311b435df90e98194"
+}

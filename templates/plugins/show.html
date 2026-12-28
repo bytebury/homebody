@@ -29,22 +29,53 @@
       </div>
     </div>
 
-    {% if can_manage %}
-      <div class="flex items-center gap-2">
-        {% let toggle_url = format!("/plugins/{}/toggle", self.plugin.slug) %}
-        {% if plugin.enabled %}
-          {% call ui::spinner_button("post", toggle_url.as_str(), "Disable", "btn-secondary") %}{% endcall %}
-        {% else %}
-          {% call ui::spinner_button("post", toggle_url.as_str(), "Enable", "btn-mint") %}{% endcall %}
+    {% if can_manage || (shared.can_publish_official_plugins() && plugin.is_official) %}
+      <div class="flex flex-wrap items-center gap-2">
+        {% if shared.can_publish_official_plugins() && plugin.is_official %}
+          <button
+            type="button"
+            hx-get="/plugins/{{ plugin.slug }}/edit"
+            hx-target="#modal"
+            class="btn-primary"
+          >
+            Release Update
+          </button>
         {% endif %}
 
-        {% if !plugin.is_official %}
-          {% let delete_url = format!("/plugins/{}", self.plugin.slug) %}
-          {% call ui::spinner_button("delete", delete_url.as_str(), "Delete", "btn-danger", "Delete this community plugin?") %}{% endcall %}
+        {% if can_manage %}
+          {% let toggle_url = format!("/plugins/{}/toggle", self.plugin.slug) %}
+          {% if plugin.enabled %}
+            {% call ui::spinner_button("post", toggle_url.as_str(), "Disable", "btn-secondary") %}{% endcall %}
+          {% else %}
+            {% call ui::spinner_button("post", toggle_url.as_str(), "Enable", "btn-mint") %}{% endcall %}
+          {% endif %}
+
+          {% if !plugin.is_official %}
+            {% let delete_url = format!("/plugins/{}", self.plugin.slug) %}
+            {% call ui::spinner_button("delete", delete_url.as_str(), "Delete", "btn-danger", "Delete this community plugin?") %}{% endcall %}
+          {% endif %}
         {% endif %}
       </div>
     {% endif %}
   </div>
+
+  {% if plugin.is_security_update %}
+    <div class="flex flex-wrap items-center justify-between gap-3 border border-rose-500/40 bg-rose-500/10 px-4 py-3">
+      <div class="space-y-0.5">
+        <div class="flex items-center gap-2">
+          <span class="badge-danger">Security Update</span>
+          <span class="font-mono text-xs font-medium text-rose-200">v{{ plugin.version }}</span>
+        </div>
+        <p class="text-xs text-rose-100/90">
+          {% if !plugin.security_advisory.is_empty() %}
+            {{ plugin.security_advisory }}
+          {% else %}
+            This release includes a security patch. Self-hosted nodes with auto-upgrade enabled apply it automatically.
+          {% endif %}
+        </p>
+      </div>
+    </div>
+  {% endif %}
 
   <div class="grid gap-6 lg:grid-cols-12">
     <div class="space-y-6 lg:col-span-8">

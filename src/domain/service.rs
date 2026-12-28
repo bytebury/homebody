@@ -1,4 +1,7 @@
-use crate::domain::value_objects::orchestrator::{ServiceSourceKind, ServiceStatus};
+use crate::domain::plugin::{Plugin, is_newer_version};
+use crate::domain::value_objects::orchestrator::{
+    AutoUpgradePolicy, ServiceSourceKind, ServiceStatus,
+};
 use crate::domain::value_objects::slug::Slug;
 use crate::infra::encryption;
 use crate::prelude::*;
@@ -11,6 +14,8 @@ pub struct Service {
     pub environment_id: PrimaryKey,
     pub provider_id: Option<PrimaryKey>,
     pub plugin_id: Option<PrimaryKey>,
+    pub plugin_version: String,
+    pub auto_upgrade: AutoUpgradePolicy,
     pub name: String,
     pub slug: Slug,
     pub source_kind: ServiceSourceKind,
@@ -39,6 +44,8 @@ struct ServiceRow {
     environment_id: PrimaryKey,
     provider_id: Option<PrimaryKey>,
     plugin_id: Option<PrimaryKey>,
+    plugin_version: String,
+    auto_upgrade: AutoUpgradePolicy,
     name: String,
     slug: Slug,
     source_kind: ServiceSourceKind,
@@ -75,6 +82,8 @@ impl ServiceRow {
             environment_id: self.environment_id,
             provider_id: self.provider_id,
             plugin_id: self.plugin_id,
+            plugin_version: self.plugin_version,
+            auto_upgrade: self.auto_upgrade,
             name: self.name,
             slug: self.slug,
             source_kind: self.source_kind,
@@ -105,6 +114,8 @@ pub struct CreateService {
     pub environment_id: PrimaryKey,
     pub provider_id: Option<PrimaryKey>,
     pub plugin_id: Option<PrimaryKey>,
+    pub plugin_version: String,
+    pub auto_upgrade: AutoUpgradePolicy,
     pub name: String,
     pub slug: Slug,
     pub source_kind: ServiceSourceKind,
@@ -116,6 +127,18 @@ pub struct CreateService {
     pub public_domain: String,
     pub env_vars: BTreeMap<String, String>,
     pub plugin_config_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginUpdateNotice {
+    pub plugin_slug: String,
+    pub plugin_name: String,
+    pub current_version: String,
+    pub latest_version: String,
+    pub current_image: String,
+    pub latest_image: String,
+    pub is_security_update: bool,
+    pub security_advisory: String,
 }
 
 impl Service {
@@ -215,6 +238,48 @@ impl Service {
         Ok(map)
     }
 
+    /// Returns an update notice if this plugin-backed service is behind its
+    /// catalog plugin (newer version or updated container image).
+    pub fn update_notice(&self, plugin: &Plugin) -> Option<PluginUpdateNotice> {
+        if self.plugin_id != Some(plugin.id) || !plugin.enabled {
+            return None;
+        }
+        let latest_image = plugin.runtime_image();
+        let normalized_latest_image = if latest_image == "hooks-only" {
+            String::new()
+        } else {
+            latest_image
+        };
+
+        let version_is_newer = !self.plugin_version.trim().is_empty()
+            && is_newer_version(&plugin.version, &self.plugin_version);
+        let service_is_ahead = !self.plugin_version.trim().is_empty()
+            && is_newer_version(&self.plugin_version, &plugin.version);
+        let image_differs = !normalized_latest_image.is_empty()
+            && !self.image.is_empty()
+            && self.image != normalized_latest_image
+            && !service_is_ahead;
+
+        if !version_is_newer && !image_differs {
+            return None;
+        }
+
+        Some(PluginUpdateNotice {
+            plugin_slug: plugin.slug.to_string(),
+            plugin_name: plugin.name.clone(),
+            current_version: if self.plugin_version.is_empty() {
+                "installed".to_string()
+            } else {
+                self.plugin_version.clone()
+            },
+            latest_version: plugin.version.clone(),
+            current_image: self.image.clone(),
+            latest_image: normalized_latest_image,
+            is_security_update: plugin.is_security_update,
+            security_advisory: plugin.security_advisory.clone(),
+        })
+    }
+
     pub async fn find_by_id<'e, E>(exec: E, id: PrimaryKey) -> Result<Self>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
@@ -223,6 +288,8 @@ impl Service {
             ServiceRow,
             r#"
             SELECT id, project_id, environment_id, provider_id, plugin_id,
+                   plugin_version,
+                   auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    name, slug as "slug: Slug",
                    source_kind as "source_kind: ServiceSourceKind",
                    image, git_repo, git_branch, start_command,
@@ -251,6 +318,8 @@ impl Service {
             ServiceRow,
             r#"
             SELECT id, project_id, environment_id, provider_id, plugin_id,
+                   plugin_version,
+                   auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    name, slug as "slug: Slug",
                    source_kind as "source_kind: ServiceSourceKind",
                    image, git_repo, git_branch, start_command,
@@ -263,6 +332,33 @@ impl Service {
              ORDER BY created_at ASC, id ASC
             "#,
             environment_id
+        )
+        .fetch_all(exec)
+        .await?;
+        rows.into_iter().map(ServiceRow::decrypt).collect()
+    }
+
+    pub async fn list_plugin_services<'e, E>(exec: E) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT id, project_id, environment_id, provider_id, plugin_id,
+                   plugin_version,
+                   auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   name, slug as "slug: Slug",
+                   source_kind as "source_kind: ServiceSourceKind",
+                   image, git_repo, git_branch, start_command,
+                   internal_port, public_domain, local_url, replicas,
+                   status as "status: ServiceStatus",
+                   runtime_id, env_vars_encrypted, plugin_config_json,
+                   canvas_x, canvas_y, last_deployed_at, created_at, updated_at
+              FROM services
+             WHERE plugin_id IS NOT NULL
+             ORDER BY id ASC
+            "#
         )
         .fetch_all(exec)
         .await?;
@@ -295,12 +391,15 @@ impl Service {
             r#"
             INSERT INTO services (
                 project_id, environment_id, provider_id, plugin_id,
+                plugin_version, auto_upgrade,
                 name, slug, source_kind, image, git_repo, git_branch,
                 start_command, internal_port, public_domain,
                 env_vars_encrypted, plugin_config_json
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
             RETURNING id, project_id, environment_id, provider_id, plugin_id,
+                      plugin_version,
+                      auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                       name, slug as "slug: Slug",
                       source_kind as "source_kind: ServiceSourceKind",
                       image, git_repo, git_branch, start_command,
@@ -313,6 +412,8 @@ impl Service {
             req.environment_id,
             req.provider_id,
             req.plugin_id,
+            req.plugin_version,
+            req.auto_upgrade.as_str(),
             req.name,
             req.slug.as_str(),
             req.source_kind.as_str(),
@@ -328,6 +429,55 @@ impl Service {
         .fetch_one(exec)
         .await?;
         row.decrypt()
+    }
+
+    pub async fn update_auto_upgrade<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        policy: AutoUpgradePolicy,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            "UPDATE services SET auto_upgrade = $1 WHERE id = $2",
+            policy.as_str(),
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn apply_plugin_upgrade<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        image: &str,
+        start_command: &str,
+        internal_port: i32,
+        plugin_version: &str,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            r#"
+            UPDATE services
+               SET image = $1,
+                   start_command = $2,
+                   internal_port = $3,
+                   plugin_version = $4
+             WHERE id = $5
+            "#,
+            image,
+            start_command,
+            internal_port,
+            plugin_version,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
     }
 
     pub async fn update_env_vars<'e, E>(
@@ -786,6 +936,8 @@ mod tests {
             environment_id: 1,
             provider_id: None,
             plugin_id: None,
+            plugin_version: String::new(),
+            auto_upgrade: AutoUpgradePolicy::Security,
             name: slug.to_string(),
             slug: Slug::parse(slug).unwrap(),
             source_kind: ServiceSourceKind::Image,

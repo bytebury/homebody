@@ -3,14 +3,15 @@ use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::Plugin;
 use crate::domain::project::Project;
-use crate::domain::service::{ActiveEnvLink, Service, SiblingVarGroup};
-use crate::domain::value_objects::orchestrator::ServiceSourceKind;
+use crate::domain::service::{ActiveEnvLink, PluginUpdateNotice, Service, SiblingVarGroup};
+use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::cloudflare::{self, CloudflareConfig};
 use crate::infra::connect::{self, ClientPollOutcome, ConnectClientConfig, PendingConnect};
 use crate::infra::log_format::{self, FormattedLogLine};
+use crate::infra::project_metrics::{self, HostDiskStats, ProjectUsageSnapshot, ServiceUsageRow};
 use crate::infra::seo::PageMeta;
 use crate::infra::source_picker::{self, DirListing, GitHubLoginChallenge, GitHubReposState};
 use crate::prelude::*;
@@ -30,6 +31,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/projects/github/repos", get(github_repos_partial))
         .route("/projects/github/login", post(github_login_partial))
         .route("/projects/{id}", get(show_project).delete(delete_project))
+        .route("/projects/{id}/usage", get(project_usage_partial))
         .route(
             "/projects/{id}/environments/new",
             get(new_environment_modal),
@@ -42,12 +44,24 @@ pub fn routes() -> Router<SharedState> {
             get(inspect_service_modal).delete(delete_service),
         )
         .route(
+            "/projects/{id}/services/{service_id}/usage",
+            get(service_usage_partial),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/deployments",
             get(service_deployments_partial),
         )
         .route(
             "/projects/{id}/services/{service_id}/deploy",
             post(deploy_service),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/upgrade",
+            post(upgrade_service_plugin),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/auto-upgrade",
+            post(update_service_auto_upgrade),
         )
         .route(
             "/projects/{id}/services/{service_id}/stop",
@@ -193,6 +207,11 @@ struct ProjectQuery {
     env: Option<PrimaryKey>,
 }
 
+struct CanvasServiceCard {
+    service: Service,
+    update_notice: Option<PluginUpdateNotice>,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/show.html")]
 struct ProjectShowTemplate {
@@ -200,7 +219,7 @@ struct ProjectShowTemplate {
     project: Project,
     environments: Vec<Environment>,
     active_env: Environment,
-    services: Vec<Service>,
+    services: Vec<CanvasServiceCard>,
     plugins: Vec<Plugin>,
     any_deploying: bool,
 }
@@ -227,9 +246,22 @@ async fn show_project(
             .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?,
     };
 
-    let services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
-    let any_deploying = services.iter().any(|s| s.status.is_in_progress());
+    let raw_services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
+    let any_deploying = raw_services.iter().any(|s| s.status.is_in_progress());
     let plugins = Plugin::list_enabled(state.db.as_ref()).await?;
+    let services: Vec<CanvasServiceCard> = raw_services
+        .into_iter()
+        .map(|service| {
+            let update_notice = service
+                .plugin_id
+                .and_then(|pid| plugins.iter().find(|p| p.id == pid))
+                .and_then(|plugin| service.update_notice(plugin));
+            CanvasServiceCard {
+                service,
+                update_notice,
+            }
+        })
+        .collect();
 
     let title = format!("{} — Canvas", project.name);
     Ok(ProjectShowTemplate {
@@ -255,6 +287,94 @@ async fn delete_project(
 ) -> Result<impl IntoResponse> {
     state.orchestrator.delete_project(&user, id).await?;
     Ok(redirect!("/projects", &headers))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_project_usage.html")]
+struct ProjectUsagePartial {
+    project: Project,
+    active_env: Environment,
+    usage: ProjectUsageSnapshot,
+}
+
+async fn project_usage_partial(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    Query(query): Query<ProjectQuery>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    user.ensure_can_read(&project)?;
+
+    let environments = Environment::list_for_project(state.db.as_ref(), project.id).await?;
+    let active_env = match query.env {
+        Some(env_id) => environments
+            .iter()
+            .find(|e| e.id == env_id)
+            .cloned()
+            .unwrap_or_else(|| environments[0].clone()),
+        None => environments
+            .first()
+            .cloned()
+            .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?,
+    };
+
+    let services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
+    let provider = match project.default_provider_id {
+        Some(pid) => ComputeProvider::find_by_id(state.db.as_ref(), pid)
+            .await
+            .ok(),
+        None => None,
+    };
+    let usage = project_metrics::collect_project_usage(
+        project.id,
+        active_env.id,
+        provider.as_ref(),
+        &services,
+    )
+    .await;
+
+    Ok(ProjectUsagePartial {
+        project,
+        active_env,
+        usage,
+    })
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_service_usage.html")]
+struct ServiceUsagePartial {
+    project: Project,
+    service: Service,
+    usage: ServiceUsageRow,
+    host_disk: Option<HostDiskStats>,
+}
+
+async fn service_usage_partial(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_read(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let provider = match service.provider_id.or(project.default_provider_id) {
+        Some(pid) => ComputeProvider::find_by_id(state.db.as_ref(), pid)
+            .await
+            .ok(),
+        None => None,
+    };
+    let (usage, host_disk) =
+        project_metrics::collect_service_usage(provider.as_ref(), &service).await;
+    Ok(ServiceUsagePartial {
+        project,
+        service,
+        usage,
+        host_disk,
+    })
 }
 
 #[derive(Template, WebTemplate)]
@@ -496,6 +616,8 @@ fn format_deployments(deployments: Vec<Deployment>) -> Vec<FormattedDeployment> 
 struct InspectServiceModal {
     project: Project,
     service: Service,
+    update_notice: Option<PluginUpdateNotice>,
+    auto_upgrade_policies: &'static [AutoUpgradePolicy],
     deployments: Vec<FormattedDeployment>,
     runtime_log_lines: Vec<FormattedLogLine>,
     env_text: String,
@@ -558,10 +680,19 @@ async fn load_inspect_modal(
         Some(hc) => hc.default_app_subdomain(service.slug.as_str()),
         None => service.slug.to_string(),
     };
+    let update_notice = match service.plugin_id {
+        Some(pid) => Plugin::find_by_id(state.db.as_ref(), pid)
+            .await
+            .ok()
+            .and_then(|plugin| service.update_notice(&plugin)),
+        None => None,
+    };
     let env_text = service.env_vars_text();
     Ok(InspectServiceModal {
         project,
         service,
+        update_notice,
+        auto_upgrade_policies: AutoUpgradePolicy::ALL,
         deployments,
         runtime_log_lines,
         env_text,
@@ -649,6 +780,78 @@ async fn deploy_service(
             .into_response());
     }
     Ok(refresh!(&headers).into_response())
+}
+
+async fn upgrade_service_plugin(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    Query(query): Query<DeployQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project_id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    state
+        .orchestrator
+        .upgrade_plugin_service(&user, service.id)
+        .await?;
+    if query.modal == Some(1) {
+        let modal = load_inspect_modal(&state, &user, project, service.id, "logs", None).await?;
+        return Ok((
+            [
+                ("HX-Retarget", "#modal"),
+                ("HX-Reswap", "innerHTML"),
+                ("HX-Trigger", "canvasUpdated"),
+            ],
+            modal,
+        )
+            .into_response());
+    }
+    Ok(refresh!(&headers).into_response())
+}
+
+#[derive(Deserialize)]
+struct AutoUpgradeForm {
+    auto_upgrade: String,
+}
+
+impl Validate for AutoUpgradeForm {
+    fn validate(&self) -> Result<()> {
+        AutoUpgradePolicy::parse(&self.auto_upgrade)?;
+        Ok(())
+    }
+}
+
+async fn update_service_auto_upgrade(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<AutoUpgradeForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let policy = AutoUpgradePolicy::parse(&form.auto_upgrade)?;
+    state
+        .orchestrator
+        .set_service_auto_upgrade(&user, service.id, policy)
+        .await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
 }
 
 async fn stop_service(

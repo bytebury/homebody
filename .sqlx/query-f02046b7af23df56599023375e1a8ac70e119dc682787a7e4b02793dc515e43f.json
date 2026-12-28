@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            INSERT INTO services (\n                project_id, environment_id, provider_id, plugin_id,\n                name, slug, source_kind, image, git_repo, git_branch,\n                start_command, internal_port, public_domain,\n                env_vars_encrypted, plugin_config_json\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)\n            RETURNING id, project_id, environment_id, provider_id, plugin_id,\n                      name, slug as \"slug: Slug\",\n                      source_kind as \"source_kind: ServiceSourceKind\",\n                      image, git_repo, git_branch, start_command,\n                      internal_port, public_domain, local_url, replicas,\n                      status as \"status: ServiceStatus\",\n                      runtime_id, env_vars_encrypted, plugin_config_json,\n                      canvas_x, canvas_y, last_deployed_at, created_at, updated_at\n            ",
+  "query": "\n            SELECT id, project_id, environment_id, provider_id, plugin_id,\n                   plugin_version,\n                   auto_upgrade as \"auto_upgrade: AutoUpgradePolicy\",\n                   name, slug as \"slug: Slug\",\n                   source_kind as \"source_kind: ServiceSourceKind\",\n                   image, git_repo, git_branch, start_command,\n                   internal_port, public_domain, local_url, replicas,\n                   status as \"status: ServiceStatus\",\n                   runtime_id, env_vars_encrypted, plugin_config_json,\n                   canvas_x, canvas_y, last_deployed_at, created_at, updated_at\n              FROM services\n             WHERE environment_id = $1\n             ORDER BY created_at ASC, id ASC\n            ",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,28 @@
       },
       {
         "ordinal": 5,
+        "name": "plugin_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "plugin_version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "auto_upgrade: AutoUpgradePolicy",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "auto_upgrade"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "name",
         "type_info": "Text",
         "origin": {
@@ -70,7 +92,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 8,
         "name": "slug: Slug",
         "type_info": "Text",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "source_kind: ServiceSourceKind",
         "type_info": "Text",
         "origin": {
@@ -92,7 +114,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "image",
         "type_info": "Text",
         "origin": {
@@ -103,7 +125,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 11,
         "name": "git_repo",
         "type_info": "Text",
         "origin": {
@@ -114,7 +136,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 12,
         "name": "git_branch",
         "type_info": "Text",
         "origin": {
@@ -125,7 +147,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 13,
         "name": "start_command",
         "type_info": "Text",
         "origin": {
@@ -136,7 +158,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 14,
         "name": "internal_port",
         "type_info": "Int4",
         "origin": {
@@ -147,7 +169,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 15,
         "name": "public_domain",
         "type_info": "Text",
         "origin": {
@@ -158,7 +180,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 16,
         "name": "local_url",
         "type_info": "Text",
         "origin": {
@@ -169,7 +191,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 17,
         "name": "replicas",
         "type_info": "Int4",
         "origin": {
@@ -180,7 +202,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 18,
         "name": "status: ServiceStatus",
         "type_info": "Text",
         "origin": {
@@ -191,7 +213,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 19,
         "name": "runtime_id",
         "type_info": "Text",
         "origin": {
@@ -202,7 +224,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 20,
         "name": "env_vars_encrypted",
         "type_info": "Text",
         "origin": {
@@ -213,7 +235,7 @@
         }
       },
       {
-        "ordinal": 19,
+        "ordinal": 21,
         "name": "plugin_config_json",
         "type_info": "Text",
         "origin": {
@@ -224,7 +246,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 22,
         "name": "canvas_x",
         "type_info": "Int4",
         "origin": {
@@ -235,7 +257,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 23,
         "name": "canvas_y",
         "type_info": "Int4",
         "origin": {
@@ -246,7 +268,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 24,
         "name": "last_deployed_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -257,7 +279,7 @@
         }
       },
       {
-        "ordinal": 23,
+        "ordinal": 25,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -268,7 +290,7 @@
         }
       },
       {
-        "ordinal": 24,
+        "ordinal": 26,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -281,21 +303,7 @@
     ],
     "parameters": {
       "Left": [
-        "Int4",
-        "Int4",
-        "Int4",
-        "Int4",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Int4",
-        "Text",
-        "Text",
-        "Text"
+        "Int4"
       ]
     },
     "nullable": [
@@ -321,10 +329,12 @@
       false,
       false,
       false,
+      false,
+      false,
       true,
       false,
       false
     ]
   },
-  "hash": "5fc56956ec51d13f8d6fcf8a7bcb17327fdf70a0adfa79327e58dd96b0699c96"
+  "hash": "f02046b7af23df56599023375e1a8ac70e119dc682787a7e4b02793dc515e43f"
 }

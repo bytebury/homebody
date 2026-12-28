@@ -1,0 +1,165 @@
+<section
+  id="project-usage-panel"
+  class="card"
+  hx-get="/projects/{{ project.id }}/usage?env={{ active_env.id }}"
+  hx-trigger="every 5s"
+  hx-target="#project-usage-panel"
+  hx-swap="outerHTML"
+>
+  <div class="card-header">
+    <div class="flex flex-wrap items-center gap-2.5">
+      <span class="led {% if usage.running_count > 0 %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+      <div>
+        <h2 class="card-title">Monitoring &amp; Usage</h2>
+        <p class="card-subtitle">
+          Live CPU, RAM, disk footprint, network egress &amp; probe latency for <code class="text-zinc-300">{{ active_env.name }}</code>.
+        </p>
+      </div>
+    </div>
+    <div class="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-500">
+      <span class="badge-neutral">{{ usage.running_count }}/{{ usage.total_services }} live</span>
+      <span>5s refresh</span>
+    </div>
+  </div>
+
+  <div class="card-body space-y-5">
+    {# Top-Level KPI Cards with Live Rolling Sparklines #}
+    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+      {# CPU #}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+        <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+          <span>CPU</span>
+          <span class="text-emerald-400">total</span>
+        </div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.cpu_display() }}</div>
+        {% if !usage.cpu_sparkline.is_empty() %}
+          <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
+            <polyline fill="none" stroke="#34d399" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.cpu_sparkline }}" />
+          </svg>
+        {% endif %}
+        <div class="font-mono text-[10px] text-zinc-500">across {{ usage.running_count }} container(s)</div>
+      </div>
+
+      {# Memory / RAM #}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+        <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+          <span>Memory / RAM</span>
+          <span class="text-zinc-300">{{ usage.mem_pct_display() }}</span>
+        </div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.mem_used_human() }}</div>
+        <svg viewBox="0 0 100 4" class="h-1 w-full" preserveAspectRatio="none" aria-hidden="true">
+          <rect x="0" y="0" width="100" height="4" fill="#27272a" />
+          <rect x="0" y="0" width="{{ usage.mem_bar_width() }}" height="4" fill="#34d399" />
+        </svg>
+        <div class="font-mono text-[10px] text-zinc-500">limit {{ usage.mem_limit_human() }}</div>
+      </div>
+
+      {# Disk Space #}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+        <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+          <span>Disk Space</span>
+          <span class="text-zinc-400">rw + img</span>
+        </div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.disk_virtual_human() }}</div>
+        {% if let Some(host_disk) = usage.host_disk %}
+          <svg viewBox="0 0 100 4" class="h-1 w-full" preserveAspectRatio="none" aria-hidden="true">
+            <rect x="0" y="0" width="100" height="4" fill="#27272a" />
+            <rect x="0" y="0" width="{{ host_disk.bar_width() }}" height="4" fill="#60a5fa" />
+          </svg>
+          <div class="font-mono text-[10px] text-zinc-500">
+            {{ usage.disk_writable_human() }} rw &middot; {{ host_disk.avail_human() }} host free
+          </div>
+        {% else %}
+          <div class="font-mono text-[10px] text-zinc-500">{{ usage.disk_writable_human() }} writable layer</div>
+        {% endif %}
+      </div>
+
+      {# Network Egress / Ingress #}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+        <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+          <span>Net Egress</span>
+          <span class="text-sky-400">TX</span>
+        </div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.net_egress_human() }}</div>
+        {% if !usage.egress_sparkline.is_empty() %}
+          <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
+            <polyline fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.egress_sparkline }}" />
+          </svg>
+        {% endif %}
+        <div class="font-mono text-[10px] text-zinc-500">RX ingress {{ usage.net_ingress_human() }}</div>
+      </div>
+
+      {# Latency #}
+      <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+        <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+          <span>Latency</span>
+          <span class="text-amber-400">avg</span>
+        </div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.avg_latency_display() }}</div>
+        {% if !usage.latency_sparkline.is_empty() %}
+          <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
+            <polyline fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.latency_sparkline }}" />
+          </svg>
+        {% endif %}
+        <div class="font-mono text-[10px] text-zinc-500">live HTTP / TCP probe</div>
+      </div>
+    </div>
+
+    {# Per-Service Resource Breakdown Table #}
+    {% if !usage.services.is_empty() %}
+      <div class="overflow-x-auto border border-zinc-800 bg-[#0a0a0d]">
+        <table class="w-full text-left font-mono text-xs">
+          <thead class="border-b border-zinc-800 bg-[#111116] text-[10px] uppercase tracking-wider text-zinc-500">
+            <tr>
+              <th class="px-3.5 py-2.5">Service</th>
+              <th class="px-3 py-2.5">CPU</th>
+              <th class="px-3 py-2.5">RAM</th>
+              <th class="px-3 py-2.5">Disk (RW / Total)</th>
+              <th class="px-3 py-2.5">Net (In / Egress)</th>
+              <th class="px-3 py-2.5">Latency</th>
+              <th class="px-3 py-2.5 text-right">Uptime</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-zinc-800/70">
+            {% for row in usage.services %}
+              <tr class="hover:bg-zinc-900/40">
+                <td class="px-3.5 py-2.5">
+                  <div class="flex items-center gap-2">
+                    <span class="led led-{{ row.status }}" aria-hidden="true"></span>
+                    <button
+                      type="button"
+                      hx-get="/projects/{{ project.id }}/services/{{ row.service_id }}"
+                      hx-target="#modal"
+                      class="font-medium text-zinc-100 hover:text-emerald-300 hover:underline"
+                    >
+                      {{ row.name }}
+                    </button>
+                  </div>
+                </td>
+                <td class="px-3 py-2.5 text-zinc-200">{{ row.cpu_display() }}</td>
+                <td class="px-3 py-2.5 text-zinc-200">
+                  {{ row.mem_used_human() }}
+                  <span class="text-[10px] text-zinc-500">({{ row.mem_pct_display() }})</span>
+                </td>
+                <td class="px-3 py-2.5 text-zinc-300">
+                  {{ row.disk_writable_human() }}
+                  <span class="text-[10px] text-zinc-500">/ {{ row.disk_virtual_human() }}</span>
+                </td>
+                <td class="px-3 py-2.5 text-zinc-300">
+                  {{ row.net_ingress_human() }} / <span class="text-sky-300">{{ row.net_egress_human() }}</span>
+                </td>
+                <td class="px-3 py-2.5">
+                  <span class="text-zinc-100">{{ row.latency_display() }}</span>
+                  {% if row.latency_ms.is_some() %}
+                    <span class="ml-1 text-[10px] text-zinc-500">{{ row.probe_kind }}</span>
+                  {% endif %}
+                </td>
+                <td class="px-3 py-2.5 text-right text-[11px] text-zinc-500">{{ row.uptime }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+  </div>
+</section>

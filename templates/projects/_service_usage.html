@@ -1,0 +1,90 @@
+<div
+  id="service-usage-panel"
+  class="space-y-3"
+  hx-get="/projects/{{ project.id }}/services/{{ service.id }}/usage"
+  hx-trigger="every 5s"
+  hx-target="#service-usage-panel"
+  hx-swap="outerHTML"
+>
+  <div class="grid gap-2.5 sm:grid-cols-2">
+    <div class="space-y-1.5 border border-zinc-800 bg-[#0d0d11] p-3">
+      <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+        <span>CPU Usage</span>
+        <span class="text-zinc-400">{{ usage.pids }} PIDs</span>
+      </div>
+      <div class="font-mono text-base font-semibold text-zinc-100">{{ usage.cpu_display() }}</div>
+      {% if !usage.cpu_sparkline.is_empty() %}
+        <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
+          <polyline fill="none" stroke="#34d399" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.cpu_sparkline }}" />
+        </svg>
+      {% endif %}
+    </div>
+
+    <div class="space-y-1.5 border border-zinc-800 bg-[#0d0d11] p-3">
+      <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+        <span>Memory / RAM</span>
+        <span class="text-zinc-300">{{ usage.mem_pct_display() }}</span>
+      </div>
+      <div class="font-mono text-base font-semibold text-zinc-100">
+        {{ usage.mem_used_human() }}
+        <span class="text-[11px] font-normal text-zinc-500">/ {{ usage.mem_limit_human() }}</span>
+      </div>
+      <svg viewBox="0 0 100 4" class="h-1 w-full" preserveAspectRatio="none" aria-hidden="true">
+        <rect x="0" y="0" width="100" height="4" fill="#27272a" />
+        <rect x="0" y="0" width="{{ usage.mem_bar_width() }}" height="4" fill="#34d399" />
+      </svg>
+    </div>
+
+    <div class="space-y-1.5 border border-zinc-800 bg-[#0d0d11] p-3">
+      <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+        <span>Network Egress &amp; Ingress</span>
+        <span class="text-sky-400">TX / RX</span>
+      </div>
+      <div class="font-mono text-sm font-semibold text-zinc-100">
+        <span class="text-sky-300">{{ usage.net_egress_human() }}</span>
+        <span class="text-xs font-normal text-zinc-500">out &middot;</span>
+        {{ usage.net_ingress_human() }}
+        <span class="text-xs font-normal text-zinc-500">in</span>
+      </div>
+      {% if !usage.egress_sparkline.is_empty() %}
+        <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
+          <polyline fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.egress_sparkline }}" />
+        </svg>
+      {% endif %}
+    </div>
+
+    <div class="space-y-1.5 border border-zinc-800 bg-[#0d0d11] p-3">
+      <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+        <span>Latency</span>
+        <span class="text-amber-400">{{ usage.probe_kind }}</span>
+      </div>
+      <div class="font-mono text-base font-semibold text-zinc-100">{{ usage.latency_display() }}</div>
+      {% if !usage.latency_sparkline.is_empty() %}
+        <svg viewBox="0 0 120 26" class="h-6 w-full overflow-visible" aria-hidden="true">
+          <polyline fill="none" stroke="#fbbf24" stroke-width="1.5" stroke-linejoin="round" points="{{ usage.latency_sparkline }}" />
+        </svg>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11] font-mono text-xs">
+    <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+      <span class="text-[11px] text-zinc-500">Disk Space (Container RW / Total)</span>
+      <span class="text-zinc-200">{{ usage.disk_writable_human() }} / {{ usage.disk_virtual_human() }}</span>
+    </div>
+    <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+      <span class="text-[11px] text-zinc-500">Block I/O (Read / Write)</span>
+      <span class="text-zinc-200">{{ usage.block_read_human() }} / {{ usage.block_write_human() }}</span>
+    </div>
+    <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+      <span class="text-[11px] text-zinc-500">Uptime</span>
+      <span class="text-zinc-200">{{ usage.uptime }}</span>
+    </div>
+    {% if let Some(hd) = host_disk %}
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+        <span class="text-[11px] text-zinc-500">Host Disk</span>
+        <span class="text-zinc-200">{{ hd.used_human() }} / {{ hd.total_human() }} ({{ hd.avail_human() }} free)</span>
+      </div>
+    {% endif %}
+  </div>
+</div>

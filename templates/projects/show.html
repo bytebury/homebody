@@ -80,7 +80,8 @@
           aria-hidden="true"
         ></svg>
         <div class="relative z-10 grid gap-10 md:grid-cols-2 lg:grid-cols-3">
-          {% for svc in services %}
+          {% for card in services %}
+            {% let svc = card.service %}
             <article
               class="service-node"
               data-service-id="{{ svc.id }}"
@@ -106,7 +107,16 @@
                       </div>
                     </div>
                   </div>
-                  <span class="{{ svc.status.badge_class() }}" data-service-badge>{{ svc.status }}</span>
+                  <div class="flex shrink-0 flex-col items-end gap-1">
+                    <span class="{{ svc.status.badge_class() }}" data-service-badge>{{ svc.status }}</span>
+                    {% if let Some(notice) = card.update_notice %}
+                      {% if notice.is_security_update %}
+                        <span class="badge-danger text-[10px]">CVE &middot; v{{ notice.latest_version }}</span>
+                      {% else %}
+                        <span class="badge-warning text-[10px]">update &middot; v{{ notice.latest_version }}</span>
+                      {% endif %}
+                    {% endif %}
+                  </div>
                 </div>
 
               <div class="terminal-box px-3 py-2 text-[11px]">
@@ -166,6 +176,26 @@
         </div>
       </div>
     {% endif %}
+  </section>
+
+  {# Live Project Monitoring & Usage (CPU, RAM, Disk, Network Egress, Latency) #}
+  <section
+    id="project-usage-panel"
+    class="card"
+    hx-get="/projects/{{ project.id }}/usage?env={{ active_env.id }}"
+    hx-trigger="load"
+    hx-target="#project-usage-panel"
+    hx-swap="outerHTML"
+  >
+    <div class="card-header">
+      <div class="flex items-center gap-2.5">
+        <span class="led led-stopped" aria-hidden="true"></span>
+        <div>
+          <h2 class="card-title">Monitoring &amp; Usage</h2>
+          <p class="card-subtitle">Loading live CPU, RAM, disk, network egress &amp; latency...</p>
+        </div>
+      </div>
+    </div>
   </section>
 
   {# Quick-Add Plugins #}

@@ -1,21 +1,36 @@
 use crate::domain::compute_provider::{ComputeProvider, CreateComputeProvider};
 use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
-use crate::domain::plugin::{Plugin, UpsertPlugin};
+use crate::domain::plugin::{Plugin, RegistryPluginEntry, UpdateOfficialPlugin, UpsertPlugin};
 use crate::domain::project::{CreateProject, Project};
 use crate::domain::service::{CreateService, Service};
 use crate::domain::user::User;
 use crate::domain::value_objects::orchestrator::{
-    DeploymentStatus, PluginSourceKind, ProviderKind, ServiceSourceKind, ServiceStatus,
+    AutoUpgradePolicy, DeploymentStatus, PluginSourceKind, ProviderKind, ServiceSourceKind,
+    ServiceStatus,
 };
 use crate::domain::value_objects::plugin_manifest::{HookEvent, PluginManifest};
 use crate::domain::value_objects::slug::Slug;
+use crate::infra::connect;
 use crate::infra::db::SharedDatabase;
 use crate::infra::plugins::hooks::{HookDispatcher, HookPayload};
 use crate::infra::providers::{DeploySpec, DriverRegistry};
 use crate::infra::push::{self, PushMessage};
 use crate::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Debug, Clone, Default)]
+pub struct PluginSyncReport {
+    pub plugins_checked: usize,
+    pub plugins_updated: usize,
+    pub services_auto_upgraded: usize,
+    pub cve_alerts_sent: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegistryFeedResponse {
+    plugins: Vec<RegistryPluginEntry>,
+}
 
 pub struct OrchestratorUseCases {
     db: SharedDatabase,
@@ -296,6 +311,8 @@ impl OrchestratorUseCases {
                 environment_id: env.id,
                 provider_id: resolved_provider,
                 plugin_id: None,
+                plugin_version: String::new(),
+                auto_upgrade: AutoUpgradePolicy::Security,
                 name: name.to_string(),
                 slug,
                 source_kind,
@@ -375,6 +392,8 @@ impl OrchestratorUseCases {
                 environment_id: target_env.id,
                 provider_id: project.default_provider_id,
                 plugin_id: Some(plugin.id),
+                plugin_version: plugin.version.clone(),
+                auto_upgrade: AutoUpgradePolicy::Security,
                 name: display_name.to_string(),
                 slug,
                 source_kind: ServiceSourceKind::Plugin,
@@ -1132,6 +1151,322 @@ impl OrchestratorUseCases {
         user.ensure_can_write(&plugin)?;
         Plugin::delete(self.db.as_ref(), plugin.id).await
     }
+
+    /// Publishes an official plugin update on the hosted `homebody.cloud` hub.
+    /// Strictly limited to actual Homebody admins (`connect::is_relay_enabled() && user.is_admin()`).
+    pub async fn admin_update_official_plugin(
+        &self,
+        user: &User,
+        slug: &str,
+        manifest_toml: &str,
+        source_url: &str,
+        is_security_update: bool,
+        security_advisory: &str,
+    ) -> Result<Plugin> {
+        crate::infra::api::ensure_cloud_hub_admin(user)?;
+        let plugin = Plugin::find_by_slug(self.db.as_ref(), slug).await?;
+        if !plugin.is_official {
+            return Err(AppError::BadRequest(
+                "Only official Homebody plugins can be updated through the official release flow."
+                    .to_string(),
+            ));
+        }
+
+        let manifest = PluginManifest::parse(manifest_toml)?;
+        if manifest.plugin.slug != plugin.slug.as_str() {
+            return Err(AppError::BadRequest(format!(
+                "Manifest slug '{}' must stay '{}' when releasing an update.",
+                manifest.plugin.slug, plugin.slug
+            )));
+        }
+        let advisory = security_advisory.trim();
+        if advisory.chars().count() > 500 {
+            return Err(AppError::BadRequest(
+                "Security advisory must be 500 characters or fewer.".to_string(),
+            ));
+        }
+
+        let updated = Plugin::admin_update(
+            self.db.as_ref(),
+            plugin.id,
+            &UpdateOfficialPlugin {
+                name: manifest.plugin.name,
+                version: manifest.plugin.version,
+                author: manifest.plugin.author,
+                description: manifest.plugin.description,
+                category: manifest.plugin.category,
+                source_url: source_url.trim().to_string(),
+                icon: manifest.plugin.icon,
+                manifest_toml: manifest_toml.trim().to_string(),
+                is_security_update,
+                security_advisory: advisory.to_string(),
+            },
+        )
+        .await?;
+
+        info!(
+            plugin_slug = %updated.slug,
+            version = %updated.version,
+            is_security_update = updated.is_security_update,
+            admin_user_id = user.id,
+            "official plugin updated"
+        );
+        Ok(updated)
+    }
+
+    pub async fn set_service_auto_upgrade(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        policy: AutoUpgradePolicy,
+    ) -> Result<()> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+        Service::update_auto_upgrade(self.db.as_ref(), service.id, policy).await
+    }
+
+    /// Upgrades a plugin-backed service to its catalog plugin's latest image &
+    /// version and triggers a fresh deployment (pulling the new image).
+    pub async fn upgrade_plugin_service(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+    ) -> Result<Deployment> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        user.ensure_can_write(&project)?;
+
+        let plugin_id = service.plugin_id.ok_or_else(|| {
+            AppError::BadRequest("This service is not backed by a plugin.".to_string())
+        })?;
+        let plugin = Plugin::find_by_id(self.db.as_ref(), plugin_id).await?;
+        let manifest = plugin.parsed_manifest()?;
+
+        let (image, port, start_command) = match &manifest.runtime {
+            Some(rt) => (rt.image.clone(), rt.internal_port, rt.command.join(" ")),
+            None => (
+                service.image.clone(),
+                service.internal_port,
+                service.start_command.clone(),
+            ),
+        };
+
+        Service::apply_plugin_upgrade(
+            self.db.as_ref(),
+            service.id,
+            &image,
+            &start_command,
+            port,
+            &plugin.version,
+        )
+        .await?;
+
+        info!(
+            service_id = service.id,
+            plugin_slug = %plugin.slug,
+            new_version = %plugin.version,
+            new_image = %image,
+            "upgrading plugin service"
+        );
+        self.deploy_service_with_options(user, service.id, false)
+            .await
+    }
+
+    /// Syncs official plugin definitions from `homebody.cloud/api/plugins/registry`
+    /// and applies any eligible automatic upgrades (e.g. CVE security patches).
+    pub async fn sync_plugin_registry_and_auto_upgrade(&self) -> Result<PluginSyncReport> {
+        if connect::is_relay_enabled() {
+            return Ok(PluginSyncReport::default());
+        }
+
+        let feed_url = format!("{}/api/plugins/registry", connect::relay_url());
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .user_agent("homebody-plugin-sync/1")
+            .build()
+            .map_err(|e| AppError::Internal(format!("HTTP client init failed: {e}")))?;
+
+        let resp = client.get(&feed_url).send().await.map_err(|e| {
+            AppError::Internal(format!("Could not reach plugin registry ({feed_url}): {e}"))
+        })?;
+        if !resp.status().is_success() {
+            return Err(AppError::Internal(format!(
+                "Plugin registry returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let feed: RegistryFeedResponse = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Internal(format!("Invalid plugin registry JSON: {e}")))?;
+
+        self.apply_registry_entries(&feed.plugins).await
+    }
+
+    /// Applies fetched registry entries to the local catalog and triggers
+    /// automatic upgrades / CVE alerts for installed plugin services.
+    pub async fn apply_registry_entries(
+        &self,
+        entries: &[RegistryPluginEntry],
+    ) -> Result<PluginSyncReport> {
+        let mut report = PluginSyncReport {
+            plugins_checked: entries.len(),
+            ..Default::default()
+        };
+
+        let mut changed_slugs: HashSet<String> = HashSet::new();
+        for entry in entries {
+            match Plugin::sync_from_registry(self.db.as_ref(), entry).await {
+                Ok(true) => {
+                    report.plugins_updated += 1;
+                    changed_slugs.insert(entry.slug.clone());
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(plugin_slug = %entry.slug, %err, "skipping invalid registry entry");
+                }
+            }
+        }
+
+        let plugins = Plugin::list_all(self.db.as_ref()).await?;
+        let plugin_by_id: BTreeMap<PrimaryKey, Plugin> =
+            plugins.into_iter().map(|p| (p.id, p)).collect();
+
+        let plugin_services = Service::list_plugin_services(self.db.as_ref()).await?;
+        for svc in plugin_services {
+            let Some(pid) = svc.plugin_id else {
+                continue;
+            };
+            let Some(plugin) = plugin_by_id.get(&pid) else {
+                continue;
+            };
+            let Some(notice) = svc.update_notice(plugin) else {
+                continue;
+            };
+            if svc.status.is_in_progress() {
+                continue;
+            }
+
+            let Ok(project) = Project::find_by_id(self.db.as_ref(), svc.project_id).await else {
+                continue;
+            };
+            let Ok(owner) = User::find_by_id(self.db.as_ref(), project.user_id).await else {
+                continue;
+            };
+
+            let should_auto_upgrade = match svc.auto_upgrade {
+                AutoUpgradePolicy::All => true,
+                AutoUpgradePolicy::Security => notice.is_security_update,
+                AutoUpgradePolicy::Manual => false,
+            };
+
+            let deep_link = format!("/projects/{}?env={}", project.id, svc.environment_id);
+
+            if should_auto_upgrade {
+                let was_deployed = svc.status == ServiceStatus::Running
+                    || svc.last_deployed_at.is_some()
+                    || !svc.runtime_id.is_empty();
+
+                if was_deployed {
+                    match self.upgrade_plugin_service(&owner, svc.id).await {
+                        Ok(_) => {
+                            report.services_auto_upgraded += 1;
+                            let title = if notice.is_security_update {
+                                format!("Security patch applied: {}", svc.name)
+                            } else {
+                                format!("Auto-upgraded {}", svc.name)
+                            };
+                            let detail = if notice.security_advisory.is_empty() {
+                                format!(
+                                    "{} upgraded to v{} ({})",
+                                    plugin.name, plugin.version, notice.latest_image
+                                )
+                            } else {
+                                format!(
+                                    "{} v{}: {}",
+                                    plugin.name, plugin.version, notice.security_advisory
+                                )
+                            };
+                            let msg = if notice.is_security_update {
+                                PushMessage::alert(
+                                    title,
+                                    detail,
+                                    deep_link,
+                                    format!("plugin-upgrade-{}", svc.id),
+                                )
+                            } else {
+                                PushMessage::info(
+                                    title,
+                                    detail,
+                                    deep_link,
+                                    format!("plugin-upgrade-{}", svc.id),
+                                )
+                            };
+                            push::notify_user_background(self.db.clone(), owner.id, msg);
+                        }
+                        Err(err) => {
+                            error!(
+                                service_id = svc.id,
+                                plugin_slug = %plugin.slug,
+                                %err,
+                                "auto-upgrade failed"
+                            );
+                        }
+                    }
+                } else if let Ok(manifest) = plugin.parsed_manifest() {
+                    // Never deployed yet: bump the image & version in DB quietly without starting it.
+                    let (image, port, cmd) = match &manifest.runtime {
+                        Some(rt) => (rt.image.clone(), rt.internal_port, rt.command.join(" ")),
+                        None => (
+                            svc.image.clone(),
+                            svc.internal_port,
+                            svc.start_command.clone(),
+                        ),
+                    };
+                    if Service::apply_plugin_upgrade(
+                        self.db.as_ref(),
+                        svc.id,
+                        &image,
+                        &cmd,
+                        port,
+                        &plugin.version,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        report.services_auto_upgraded += 1;
+                    }
+                }
+            } else if notice.is_security_update && changed_slugs.contains(plugin.slug.as_str()) {
+                report.cve_alerts_sent += 1;
+                let detail = if notice.security_advisory.is_empty() {
+                    format!(
+                        "{} v{} security patch is ready. Open Homebody to upgrade.",
+                        plugin.name, plugin.version
+                    )
+                } else {
+                    format!(
+                        "{} v{}: {}",
+                        plugin.name, plugin.version, notice.security_advisory
+                    )
+                };
+                push::notify_user_background(
+                    self.db.clone(),
+                    owner.id,
+                    PushMessage::alert(
+                        format!("Security update available: {}", svc.name),
+                        detail,
+                        deep_link,
+                        format!("plugin-cve-{}", svc.id),
+                    ),
+                );
+            }
+        }
+
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
@@ -1312,5 +1647,96 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
             uc.delete_plugin(&intruder, community.id).await,
             Err(AppError::Forbidden(_))
         ));
+    }
+
+    #[sqlx::test]
+    async fn plugin_registry_sync_respects_auto_upgrade_policies_and_never_downgrades(
+        pool: sqlx::PgPool,
+    ) {
+        plugins::seed_builtin_plugins(&pool).await.unwrap();
+        let owner = insert_user(&pool, "ops@example.com", Role::Admin, "127.0.0.1").await;
+        let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
+
+        let project = uc
+            .create_project(&owner, "Ops Stack", "", None)
+            .await
+            .unwrap();
+        let pg_auto = uc
+            .install_plugin(
+                &owner,
+                "postgres",
+                project.id,
+                None,
+                Some("PG Auto"),
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let pg_manual = uc
+            .install_plugin(
+                &owner,
+                "postgres",
+                project.id,
+                None,
+                Some("PG Manual"),
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+
+        // Default is Security; switch pg_manual to Manual.
+        assert_eq!(pg_auto.auto_upgrade, AutoUpgradePolicy::Security);
+        uc.set_service_auto_upgrade(&owner, pg_manual.id, AutoUpgradePolicy::Manual)
+            .await
+            .unwrap();
+
+        // Simulate a CVE security patch published on homebody.cloud for postgres.
+        let pg_before = Plugin::find_by_slug(&pool, "postgres").await.unwrap();
+        let patched_toml = pg_before
+            .manifest_toml
+            .replace(
+                &format!("version = \"{}\"", pg_before.version),
+                "version = \"17.99.1\"",
+            )
+            .replace("postgres:17-alpine", "postgres:17.99-alpine");
+        let entry = RegistryPluginEntry {
+            slug: "postgres".to_string(),
+            name: pg_before.name.clone(),
+            version: "17.99.1".to_string(),
+            author: pg_before.author.clone(),
+            description: pg_before.description.clone(),
+            category: pg_before.category,
+            source_url: pg_before.source_url.clone(),
+            icon: pg_before.icon.clone(),
+            manifest_toml: patched_toml,
+            runtime_image: "postgres:17.99-alpine".to_string(),
+            is_security_update: true,
+            security_advisory: "CVE-2026-9999: Patched memory bug".to_string(),
+            updated_at: Utc::now(),
+        };
+
+        let report = uc.apply_registry_entries(&[entry]).await.unwrap();
+        assert_eq!(report.plugins_updated, 1);
+        assert_eq!(report.services_auto_upgraded, 1);
+        assert_eq!(report.cve_alerts_sent, 1);
+
+        // Restarting / re-seeding built-ins MUST NOT downgrade 17.99.1 back to builtin.
+        plugins::seed_builtin_plugins(&pool).await.unwrap();
+        let pg_after = Plugin::find_by_slug(&pool, "postgres").await.unwrap();
+        assert_eq!(pg_after.version, "17.99.1");
+        assert!(pg_after.is_security_update);
+
+        // pg_auto was upgraded quietly; pg_manual still shows a pending CVE update notice.
+        let pg_auto_after = Service::find_by_id(&pool, pg_auto.id).await.unwrap();
+        assert_eq!(pg_auto_after.plugin_version, "17.99.1");
+        assert_eq!(pg_auto_after.image, "postgres:17.99-alpine");
+        assert!(pg_auto_after.update_notice(&pg_after).is_none());
+
+        let pg_manual_after = Service::find_by_id(&pool, pg_manual.id).await.unwrap();
+        let notice = pg_manual_after
+            .update_notice(&pg_after)
+            .expect("manual service should have pending CVE notice");
+        assert!(notice.is_security_update);
+        assert_eq!(notice.latest_version, "17.99.1");
     }
 }

@@ -142,6 +142,22 @@ pub fn routes(state: SharedState) -> Router<SharedState> {
     router
 }
 
+/// Ensures the caller is an admin on the hosted `homebody.cloud` hub (never
+/// a self-hosted installation). Used to gate official plugin registry releases.
+pub(crate) fn ensure_cloud_hub_admin(user: &User) -> Result<()> {
+    if !crate::infra::connect::is_relay_enabled() {
+        return Err(AppError::Forbidden(
+            "Official plugin updates can only be published from homebody.cloud.".into(),
+        ));
+    }
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Only Homebody administrators can publish official plugin updates.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Ensures the caller is an admin on a self-hosted Homebody installation
 /// (never on the hosted `homebody.cloud` Connect hub).
 pub(crate) fn ensure_local_host_admin(user: &User) -> Result<()> {
@@ -258,6 +274,12 @@ impl SharedContext {
     /// hub rather than a user's self-hosted home server.
     pub fn is_cloud_hub(&self) -> bool {
         crate::infra::connect::is_relay_enabled()
+    }
+
+    /// Whether the current visitor is a Homebody admin on the hosted
+    /// `homebody.cloud` hub and may release official plugin updates.
+    pub fn can_publish_official_plugins(&self) -> bool {
+        self.is_cloud_hub() && self.user.as_ref().is_some_and(|u| u.is_admin())
     }
 
     /// Whether the current visitor can manage local host orchestration

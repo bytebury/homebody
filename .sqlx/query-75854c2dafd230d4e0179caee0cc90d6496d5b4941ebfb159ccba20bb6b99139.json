@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    UPDATE plugins\n                       SET name = $1,\n                           version = $2,\n                           author = $3,\n                           description = $4,\n                           category = $5,\n                           source_url = $6,\n                           icon = $7,\n                           manifest_toml = $8,\n                           is_security_update = $9,\n                           security_advisory = $10,\n                           registry_updated_at = $11\n                     WHERE id = $12 AND is_official = TRUE\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Timestamptz",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "75854c2dafd230d4e0179caee0cc90d6496d5b4941ebfb159ccba20bb6b99139"
+}

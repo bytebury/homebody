@@ -4,6 +4,7 @@ use crate::domain::value_objects::orchestrator::{PluginCategory, PluginSourceKin
 use crate::domain::value_objects::plugin_manifest::PluginManifest;
 use crate::domain::value_objects::slug::Slug;
 use crate::prelude::*;
+use sqlx::PgPool;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Plugin {
@@ -22,6 +23,9 @@ pub struct Plugin {
     pub is_official: bool,
     pub enabled: bool,
     pub install_count: i32,
+    pub is_security_update: bool,
+    pub security_advisory: String,
+    pub registry_updated_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -40,6 +44,82 @@ pub struct UpsertPlugin {
     pub icon: String,
     pub manifest_toml: String,
     pub is_official: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateOfficialPlugin {
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub category: PluginCategory,
+    pub source_url: String,
+    pub icon: String,
+    pub manifest_toml: String,
+    pub is_security_update: bool,
+    pub security_advisory: String,
+}
+
+/// Public JSON entry exposed by `homebody.cloud` at `GET /api/plugins/registry`
+/// so self-hosted Homebody instances can pull official updates & CVE advisories
+/// without needing an account or API key.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RegistryPluginEntry {
+    pub slug: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub category: PluginCategory,
+    pub source_url: String,
+    pub icon: String,
+    pub manifest_toml: String,
+    pub runtime_image: String,
+    pub is_security_update: bool,
+    pub security_advisory: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Compares dotted semantic versions (`17.4.1` > `17.2.0`, `17.10.0` > `17.2.0`).
+/// Leading `v`/`V` prefixes and `-prerelease` suffixes are tolerated cleanly.
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let cand = candidate.trim().trim_start_matches(['v', 'V']);
+    let curr = current.trim().trim_start_matches(['v', 'V']);
+    if cand.is_empty() || cand == curr {
+        return false;
+    }
+    if curr.is_empty() {
+        return true;
+    }
+
+    let parse_nums = |s: &str| -> Option<Vec<u64>> {
+        let core = s.split(['-', '+']).next().unwrap_or(s);
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.is_empty() {
+            return None;
+        }
+        parts.into_iter().map(|p| p.parse::<u64>().ok()).collect()
+    };
+
+    if let (Some(a), Some(b)) = (parse_nums(cand), parse_nums(curr)) {
+        let max_len = a.len().max(b.len());
+        for i in 0..max_len {
+            let av = a.get(i).copied().unwrap_or(0);
+            let bv = b.get(i).copied().unwrap_or(0);
+            if av != bv {
+                return av > bv;
+            }
+        }
+        // Numeric core equal: stable release (no `-`) is newer than pre-release (`-rc1`)
+        let a_pre = cand.contains('-');
+        let b_pre = curr.contains('-');
+        if a_pre != b_pre {
+            return !a_pre;
+        }
+        return cand > curr;
+    }
+
+    cand != curr && cand > curr
 }
 
 impl Plugin {
@@ -62,6 +142,24 @@ impl Plugin {
             .unwrap_or_else(|| "hooks-only".to_string())
     }
 
+    pub fn to_registry_entry(&self) -> RegistryPluginEntry {
+        RegistryPluginEntry {
+            slug: self.slug.to_string(),
+            name: self.name.clone(),
+            version: self.version.clone(),
+            author: self.author.clone(),
+            description: self.description.clone(),
+            category: self.category,
+            source_url: self.source_url.clone(),
+            icon: self.icon.clone(),
+            manifest_toml: self.manifest_toml.clone(),
+            runtime_image: self.runtime_image(),
+            is_security_update: self.is_security_update,
+            security_advisory: self.security_advisory.clone(),
+            updated_at: self.registry_updated_at,
+        }
+    }
+
     pub async fn list_all<'e, E>(exec: E) -> Result<Vec<Self>>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
@@ -75,7 +173,9 @@ impl Plugin {
                    category as "category: PluginCategory",
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
-                   is_official, enabled, install_count, created_at, updated_at
+                   is_official, enabled, install_count,
+                   is_security_update, security_advisory, registry_updated_at,
+                   created_at, updated_at
               FROM plugins
              ORDER BY is_official DESC, install_count DESC, name ASC
             "#
@@ -98,10 +198,38 @@ impl Plugin {
                    category as "category: PluginCategory",
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
-                   is_official, enabled, install_count, created_at, updated_at
+                   is_official, enabled, install_count,
+                   is_security_update, security_advisory, registry_updated_at,
+                   created_at, updated_at
               FROM plugins
              WHERE enabled = TRUE
              ORDER BY is_official DESC, install_count DESC, name ASC
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_official_enabled<'e, E>(exec: E) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            Plugin,
+            r#"
+            SELECT id, owner_user_id,
+                   slug as "slug: Slug",
+                   name, version, author, description,
+                   category as "category: PluginCategory",
+                   source_kind as "source_kind: PluginSourceKind",
+                   source_url, icon, manifest_toml,
+                   is_official, enabled, install_count,
+                   is_security_update, security_advisory, registry_updated_at,
+                   created_at, updated_at
+              FROM plugins
+             WHERE is_official = TRUE AND enabled = TRUE
+             ORDER BY slug ASC
             "#
         )
         .fetch_all(exec)
@@ -122,13 +250,41 @@ impl Plugin {
                    category as "category: PluginCategory",
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
-                   is_official, enabled, install_count, created_at, updated_at
+                   is_official, enabled, install_count,
+                   is_security_update, security_advisory, registry_updated_at,
+                   created_at, updated_at
               FROM plugins
              WHERE slug = $1
             "#,
             slug
         )
         .fetch_one(exec)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn find_by_slug_optional<'e, E>(exec: E, slug: &str) -> Result<Option<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            Plugin,
+            r#"
+            SELECT id, owner_user_id,
+                   slug as "slug: Slug",
+                   name, version, author, description,
+                   category as "category: PluginCategory",
+                   source_kind as "source_kind: PluginSourceKind",
+                   source_url, icon, manifest_toml,
+                   is_official, enabled, install_count,
+                   is_security_update, security_advisory, registry_updated_at,
+                   created_at, updated_at
+              FROM plugins
+             WHERE slug = $1
+            "#,
+            slug
+        )
+        .fetch_optional(exec)
         .await?;
         Ok(row)
     }
@@ -146,7 +302,9 @@ impl Plugin {
                    category as "category: PluginCategory",
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
-                   is_official, enabled, install_count, created_at, updated_at
+                   is_official, enabled, install_count,
+                   is_security_update, security_advisory, registry_updated_at,
+                   created_at, updated_at
               FROM plugins
              WHERE id = $1
             "#,
@@ -175,7 +333,9 @@ impl Plugin {
                       category as "category: PluginCategory",
                       source_kind as "source_kind: PluginSourceKind",
                       source_url, icon, manifest_toml,
-                      is_official, enabled, install_count, created_at, updated_at
+                      is_official, enabled, install_count,
+                      is_security_update, security_advisory, registry_updated_at,
+                      created_at, updated_at
             "#,
             req.owner_user_id,
             req.slug.as_str(),
@@ -195,10 +355,37 @@ impl Plugin {
         Ok(row)
     }
 
-    pub async fn seed_official<'e, E>(exec: E, req: &UpsertPlugin) -> Result<()>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
+    /// Seeds a built-in official plugin without ever downgrading a newer
+    /// version published by `homebody.cloud` admins or synced from the registry.
+    pub async fn seed_official(db: &PgPool, req: &UpsertPlugin) -> Result<()> {
+        if let Some(existing) = Self::find_by_slug_optional(db, req.slug.as_str()).await? {
+            if existing.is_official && is_newer_version(&req.version, &existing.version) {
+                sqlx::query!(
+                    r#"
+                    UPDATE plugins
+                       SET name = $1,
+                           version = $2,
+                           description = $3,
+                           category = $4,
+                           icon = $5,
+                           manifest_toml = $6,
+                           registry_updated_at = NOW()
+                     WHERE id = $7 AND is_official = TRUE
+                    "#,
+                    req.name,
+                    req.version,
+                    req.description,
+                    req.category.as_str(),
+                    req.icon,
+                    req.manifest_toml,
+                    existing.id,
+                )
+                .execute(db)
+                .await?;
+            }
+            return Ok(());
+        }
+
         sqlx::query!(
             r#"
             INSERT INTO plugins (
@@ -206,14 +393,7 @@ impl Plugin {
                 category, source_kind, source_url, icon, manifest_toml, is_official
             )
             VALUES (NULL, $1, $2, $3, $4, $5, $6, 'builtin', $7, $8, $9, TRUE)
-            ON CONFLICT (slug) DO UPDATE SET
-                name = EXCLUDED.name,
-                version = EXCLUDED.version,
-                description = EXCLUDED.description,
-                category = EXCLUDED.category,
-                icon = EXCLUDED.icon,
-                manifest_toml = EXCLUDED.manifest_toml
-            WHERE plugins.is_official = TRUE
+            ON CONFLICT (slug) DO NOTHING
             "#,
             req.slug.as_str(),
             req.name,
@@ -225,9 +405,156 @@ impl Plugin {
             req.icon,
             req.manifest_toml,
         )
-        .execute(exec)
+        .execute(db)
         .await?;
         Ok(())
+    }
+
+    /// Updates an official plugin from the `homebody.cloud` admin release UI.
+    pub async fn admin_update<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        req: &UpdateOfficialPlugin,
+    ) -> Result<Self>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            Plugin,
+            r#"
+            UPDATE plugins
+               SET name = $1,
+                   version = $2,
+                   author = $3,
+                   description = $4,
+                   category = $5,
+                   source_url = $6,
+                   icon = $7,
+                   manifest_toml = $8,
+                   is_security_update = $9,
+                   security_advisory = $10,
+                   registry_updated_at = NOW()
+             WHERE id = $11 AND is_official = TRUE
+            RETURNING id, owner_user_id,
+                      slug as "slug: Slug",
+                      name, version, author, description,
+                      category as "category: PluginCategory",
+                      source_kind as "source_kind: PluginSourceKind",
+                      source_url, icon, manifest_toml,
+                      is_official, enabled, install_count,
+                      is_security_update, security_advisory, registry_updated_at,
+                      created_at, updated_at
+            "#,
+            req.name,
+            req.version,
+            req.author,
+            req.description,
+            req.category.as_str(),
+            req.source_url,
+            req.icon,
+            req.manifest_toml,
+            req.is_security_update,
+            req.security_advisory,
+            id,
+        )
+        .fetch_one(exec)
+        .await?;
+        Ok(row)
+    }
+
+    /// Applies an official plugin entry fetched from `homebody.cloud/api/plugins/registry`.
+    /// Returns `Ok(true)` if the local catalog was inserted or updated.
+    pub async fn sync_from_registry(db: &PgPool, entry: &RegistryPluginEntry) -> Result<bool> {
+        let slug = Slug::parse(&entry.slug)?;
+        let manifest = PluginManifest::parse(&entry.manifest_toml)?;
+        if manifest.plugin.slug != slug.as_str() {
+            return Err(AppError::BadRequest(format!(
+                "Registry manifest slug '{}' does not match entry slug '{}'.",
+                manifest.plugin.slug, slug
+            )));
+        }
+
+        let advisory = entry.security_advisory.trim();
+        let manifest_trimmed = entry.manifest_toml.trim();
+
+        match Self::find_by_slug_optional(db, slug.as_str()).await? {
+            None => {
+                sqlx::query!(
+                    r#"
+                    INSERT INTO plugins (
+                        owner_user_id, slug, name, version, author, description,
+                        category, source_kind, source_url, icon, manifest_toml,
+                        is_official, is_security_update, security_advisory, registry_updated_at
+                    )
+                    VALUES (NULL, $1, $2, $3, $4, $5, $6, 'builtin', $7, $8, $9, TRUE, $10, $11, $12)
+                    ON CONFLICT (slug) DO NOTHING
+                    "#,
+                    slug.as_str(),
+                    manifest.plugin.name,
+                    manifest.plugin.version,
+                    manifest.plugin.author,
+                    manifest.plugin.description,
+                    manifest.plugin.category.as_str(),
+                    entry.source_url.trim(),
+                    manifest.plugin.icon,
+                    manifest_trimmed,
+                    entry.is_security_update,
+                    advisory,
+                    entry.updated_at,
+                )
+                .execute(db)
+                .await?;
+                Ok(true)
+            }
+            Some(existing) => {
+                if !existing.is_official {
+                    return Ok(false);
+                }
+                if is_newer_version(&existing.version, &manifest.plugin.version) {
+                    return Ok(false);
+                }
+                let changed = is_newer_version(&manifest.plugin.version, &existing.version)
+                    || existing.manifest_toml.trim() != manifest_trimmed
+                    || existing.is_security_update != entry.is_security_update
+                    || existing.security_advisory.trim() != advisory
+                    || existing.description.trim() != manifest.plugin.description.trim();
+                if !changed {
+                    return Ok(false);
+                }
+                sqlx::query!(
+                    r#"
+                    UPDATE plugins
+                       SET name = $1,
+                           version = $2,
+                           author = $3,
+                           description = $4,
+                           category = $5,
+                           source_url = $6,
+                           icon = $7,
+                           manifest_toml = $8,
+                           is_security_update = $9,
+                           security_advisory = $10,
+                           registry_updated_at = $11
+                     WHERE id = $12 AND is_official = TRUE
+                    "#,
+                    manifest.plugin.name,
+                    manifest.plugin.version,
+                    manifest.plugin.author,
+                    manifest.plugin.description,
+                    manifest.plugin.category.as_str(),
+                    entry.source_url.trim(),
+                    manifest.plugin.icon,
+                    manifest_trimmed,
+                    entry.is_security_update,
+                    advisory,
+                    entry.updated_at,
+                    existing.id,
+                )
+                .execute(db)
+                .await?;
+                Ok(true)
+            }
+        }
     }
 
     pub async fn increment_installs<'e, E>(exec: E, id: PrimaryKey) -> Result<()>
@@ -274,5 +601,22 @@ impl Access<Plugin> for User {
             return true;
         }
         !entity.is_official && entity.owner_user_id == Some(self.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_versions_accurately() {
+        assert!(is_newer_version("17.4.1", "17.2.0"));
+        assert!(is_newer_version("17.10.0", "17.2.0"));
+        assert!(is_newer_version("v18.0.0", "17.9.9"));
+        assert!(is_newer_version("1.2.3", "1.2.3-rc1"));
+        assert!(!is_newer_version("17.2.0", "17.2.0"));
+        assert!(!is_newer_version("17.2.0", "17.4.1"));
+        assert!(!is_newer_version("", "17.2.0"));
+        assert!(is_newer_version("17.2.0", ""));
     }
 }

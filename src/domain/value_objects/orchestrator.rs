@@ -309,3 +309,63 @@ impl Display for DeploymentStatus {
         f.write_str(self.as_str())
     }
 }
+
+/// Controls how a plugin-backed service handles official plugin updates synced
+/// from the Homebody registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, sqlx::Type)]
+#[sqlx(type_name = "TEXT", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum AutoUpgradePolicy {
+    /// Automatically upgrade and redeploy when a plugin update is flagged as a
+    /// security / CVE patch (default).
+    Security,
+    /// Automatically upgrade and redeploy on any official plugin release.
+    All,
+    /// Never auto-upgrade; show an update banner and wait for manual approval.
+    Manual,
+}
+
+impl AutoUpgradePolicy {
+    pub const ALL: &'static [Self] = &[Self::Security, Self::All, Self::Manual];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Security => "security",
+            Self::All => "all",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Security => "Security / CVE patches (Recommended)",
+            Self::All => "All official updates",
+            Self::Manual => "Manual only",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Security => "auto (CVE)",
+            Self::All => "auto (all)",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "security" | "cve" => Ok(Self::Security),
+            "all" | "auto" => Ok(Self::All),
+            "manual" | "off" | "none" => Ok(Self::Manual),
+            _ => Err(AppError::BadRequest(
+                "Auto-upgrade policy must be security, all, or manual.".to_string(),
+            )),
+        }
+    }
+}
+
+impl Display for AutoUpgradePolicy {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}

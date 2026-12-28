@@ -10,15 +10,34 @@
         Declarative <code class="text-xs text-zinc-200">homebody-plugin.toml</code> services + hybrid WASM &amp; webhook lifecycle hooks.
       </p>
     </div>
-    {% match shared.user %}
-      {% when Some with (_user) %}
-        <button type="button" hx-get="/plugins/new" hx-target="#modal" class="btn-primary">
-          + Publish Plugin
+    <div class="flex flex-wrap items-center gap-2">
+      {% if shared.can_manage_local_host() %}
+        <button
+          type="button"
+          hx-post="/plugins/sync"
+          hx-swap="none"
+          hx-disabled-elt="this"
+          class="btn-secondary"
+        >
+          Check for Updates
         </button>
-      {% when None %}
-        <a href="/sign-in" class="btn-primary">Sign in to Publish</a>
-    {% endmatch %}
+      {% endif %}
+      {% match shared.user %}
+        {% when Some with (_user) %}
+          <button type="button" hx-get="/plugins/new" hx-target="#modal" class="btn-primary">
+            + Publish Plugin
+          </button>
+        {% when None %}
+          <a href="/sign-in" class="btn-primary">Sign in to Publish</a>
+      {% endmatch %}
+    </div>
   </div>
+
+  {% if let Some(notice) = sync_notice %}
+    <div class="border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-200">
+      {{ notice }}
+    </div>
+  {% endif %}
 
   <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
     <div class="flex flex-wrap items-center gap-2">
@@ -76,13 +95,18 @@
                   <div class="mt-0.5 font-mono text-[11px] text-zinc-500">by {{ plugin.author }} &middot; v{{ plugin.version }}</div>
                 </div>
               </div>
-              {% if !plugin.enabled %}
-                <span class="badge-danger shrink-0">disabled</span>
-              {% else if plugin.is_official %}
-                <span class="badge-success shrink-0">official</span>
-              {% else %}
-                <span class="badge-neutral shrink-0">community</span>
-              {% endif %}
+              <div class="flex shrink-0 flex-wrap items-center justify-end gap-1">
+                {% if plugin.is_security_update %}
+                  <span class="badge-danger shrink-0">CVE patch</span>
+                {% endif %}
+                {% if !plugin.enabled %}
+                  <span class="badge-danger shrink-0">disabled</span>
+                {% else if plugin.is_official %}
+                  <span class="badge-success shrink-0">official</span>
+                {% else %}
+                  <span class="badge-neutral shrink-0">community</span>
+                {% endif %}
+              </div>
             </div>
 
             <p class="text-xs leading-relaxed text-zinc-400">{{ plugin.description }}</p>

@@ -1,5 +1,5 @@
 use crate::domain::Access;
-use crate::domain::plugin::Plugin;
+use crate::domain::plugin::{Plugin, RegistryPluginEntry};
 use crate::domain::project::Project;
 use crate::domain::value_objects::orchestrator::PluginCategory;
 use crate::domain::value_objects::plugin_manifest::PluginManifest;
@@ -9,26 +9,55 @@ use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
+use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
+use axum::http::header::CACHE_CONTROL;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use std::collections::BTreeMap;
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
+        .route("/api/plugins/registry", get(registry_feed))
         .route("/plugins", get(list_plugins).post(register_plugin))
+        .route("/plugins/sync", post(sync_official_plugins))
         .route("/plugins/new", get(new_plugin_modal))
         .route("/plugins/{slug}", get(show_plugin).delete(delete_plugin))
+        .route("/plugins/{slug}/edit", get(edit_plugin_modal))
+        .route("/plugins/{slug}/update", post(update_official_plugin))
         .route("/plugins/{slug}/install", post(install_plugin))
         .route("/plugins/{slug}/toggle", post(toggle_plugin))
+}
+
+#[derive(Serialize)]
+struct RegistryFeedBody {
+    plugins: Vec<RegistryPluginEntry>,
+}
+
+/// Public read-only registry feed served by `homebody.cloud` so self-hosted
+/// Homebody instances can pull official plugin updates & CVE patches without
+/// requiring an account or API key.
+async fn registry_feed(State(state): State<SharedState>) -> Result<impl IntoResponse> {
+    let plugins: Vec<RegistryPluginEntry> = Plugin::list_official_enabled(state.db.as_ref())
+        .await?
+        .into_iter()
+        .map(|p| p.to_registry_entry())
+        .collect();
+    Ok((
+        [(CACHE_CONTROL, "public, max-age=60")],
+        Json(RegistryFeedBody { plugins }),
+    ))
 }
 
 #[derive(Deserialize, Default)]
 struct PluginFilterQuery {
     category: Option<String>,
     q: Option<String>,
+    synced: Option<u8>,
+    updated: Option<usize>,
+    upgraded: Option<usize>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -39,6 +68,7 @@ struct PluginsIndexTemplate {
     active_category: String,
     search_query: String,
     categories: &'static [PluginCategory],
+    sync_notice: Option<String>,
 }
 
 async fn list_plugins(
@@ -77,6 +107,20 @@ async fn list_plugins(
         });
     }
 
+    let sync_notice = if query.synced == Some(1) {
+        let updated = query.updated.unwrap_or(0);
+        let upgraded = query.upgraded.unwrap_or(0);
+        Some(if updated == 0 && upgraded == 0 {
+            "All official plugins are already up to date.".to_string()
+        } else {
+            format!(
+                "Synced official registry: {updated} plugin update(s) fetched, {upgraded} service(s) auto-upgraded."
+            )
+        })
+    } else {
+        None
+    };
+
     Ok(PluginsIndexTemplate {
         shared: SharedContext::new(&state)
             .await
@@ -89,7 +133,90 @@ async fn list_plugins(
         active_category,
         search_query,
         categories: PluginCategory::ALL,
+        sync_notice,
     })
+}
+
+async fn sync_official_plugins(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_local_host_admin(&user)?;
+    let report = state
+        .orchestrator
+        .sync_plugin_registry_and_auto_upgrade()
+        .await?;
+    let url = format!(
+        "/plugins?synced=1&updated={}&upgraded={}",
+        report.plugins_updated, report.services_auto_upgraded
+    );
+    Ok(redirect!(&url, &headers))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "plugins/_edit_plugin.html")]
+struct EditPluginModal {
+    plugin: Plugin,
+}
+
+async fn edit_plugin_modal(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_cloud_hub_admin(&user)?;
+    let plugin = Plugin::find_by_slug(state.db.as_ref(), &slug).await?;
+    if !plugin.is_official {
+        return Err(AppError::BadRequest(
+            "Only official plugins can be updated from the official release flow.".into(),
+        ));
+    }
+    Ok(EditPluginModal { plugin })
+}
+
+#[derive(Deserialize)]
+struct UpdateOfficialPluginForm {
+    manifest_toml: String,
+    #[serde(default)]
+    source_url: String,
+    #[serde(default)]
+    is_security_update: String,
+    #[serde(default)]
+    security_advisory: String,
+}
+
+impl Validate for UpdateOfficialPluginForm {
+    fn validate(&self) -> Result<()> {
+        PluginManifest::parse(&self.manifest_toml)?;
+        Ok(())
+    }
+}
+
+async fn update_official_plugin(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<UpdateOfficialPluginForm>,
+) -> Result<impl IntoResponse> {
+    let is_security = matches!(
+        form.is_security_update.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    let updated = state
+        .orchestrator
+        .admin_update_official_plugin(
+            &user,
+            &slug,
+            &form.manifest_toml,
+            &form.source_url,
+            is_security,
+            &form.security_advisory,
+        )
+        .await?;
+    let url = format!("/plugins/{}", updated.slug);
+    Ok(redirect!(&url, &headers))
 }
 
 const SAMPLE_MANIFEST: &str = r#"[plugin]

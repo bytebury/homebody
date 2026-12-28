@@ -52,10 +52,49 @@
     {% endif %}
   </div>
 
+  {% if let Some(notice) = update_notice %}
+    <div class="flex flex-wrap items-center justify-between gap-3 border {% if notice.is_security_update %}border-rose-500/40 bg-rose-500/10{% else %}border-amber-500/35 bg-amber-500/10{% endif %} px-3.5 py-2.5">
+      <div class="min-w-0 space-y-0.5">
+        <div class="flex flex-wrap items-center gap-2">
+          {% if notice.is_security_update %}
+            <span class="badge-danger text-[10px]">Security Patch (CVE)</span>
+          {% else %}
+            <span class="badge-warning text-[10px]">Plugin Update</span>
+          {% endif %}
+          <span class="font-mono text-xs font-medium text-zinc-100">
+            {{ notice.current_version }} &rarr; v{{ notice.latest_version }}
+          </span>
+        </div>
+        {% if !notice.security_advisory.is_empty() %}
+          <p class="text-[11px] text-zinc-200">{{ notice.security_advisory }}</p>
+        {% else if !notice.latest_image.is_empty() %}
+          <p class="font-mono text-[11px] text-zinc-400">Image: {{ notice.latest_image }}</p>
+        {% endif %}
+      </div>
+      {% if service.status.is_in_progress() %}
+        <button type="button" class="btn-primary shrink-0 px-3 py-1 text-xs opacity-60" disabled>Upgrading...</button>
+      {% else %}
+        <button
+          type="button"
+          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/upgrade?modal=1"
+          hx-target="#modal"
+          hx-swap="innerHTML"
+          hx-disabled-elt="this"
+          class="btn-primary shrink-0 px-3 py-1 text-xs"
+        >
+          Upgrade Now
+        </button>
+      {% endif %}
+    </div>
+  {% endif %}
+
   {# Tab Strip — keeps every view focused & zero-scroll! #}
   <div class="modal-tabs" role="tablist" aria-label="Service inspector sections">
     <button type="button" role="tab" data-inspect-tab="logs" class="modal-tab {% if active_tab == "logs" %}modal-tab-active{% endif %}">
       Logs &amp; Deploys
+    </button>
+    <button type="button" role="tab" data-inspect-tab="usage" class="modal-tab {% if active_tab == "usage" %}modal-tab-active{% endif %}">
+      Usage
     </button>
     <button type="button" role="tab" data-inspect-tab="variables" class="modal-tab {% if active_tab == "variables" %}modal-tab-active{% endif %}">
       Variables ({{ service.env_vars.len() }})
@@ -71,6 +110,20 @@
   {# TAB 1: Deployments & Live Numbered Logs #}
   <div data-inspect-panel="logs" {% if active_tab != "logs" %}hidden{% endif %}>
     {% include "projects/_service_deployments.html" %}
+  </div>
+
+  {# TAB 1B: Live Resource Usage (CPU, RAM, Disk, Net Egress, Latency) #}
+  <div data-inspect-panel="usage" {% if active_tab != "usage" %}hidden{% endif %}>
+    <div
+      id="service-usage-panel"
+      hx-get="/projects/{{ project.id }}/services/{{ service.id }}/usage"
+      hx-trigger="load"
+      hx-target="#service-usage-panel"
+      hx-swap="outerHTML"
+      class="border border-zinc-800 bg-[#0d0d11] p-4 font-mono text-xs text-zinc-500"
+    >
+      Sampling CPU, RAM, disk, network egress &amp; latency...
+    </div>
   </div>
 
   {# TAB 2: Variables & One-Click Sibling Links #}
@@ -333,6 +386,35 @@
       />
       <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Rename</button>
     </form>
+
+    {% if service.plugin_id.is_some() %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/auto-upgrade"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <label for="service-auto-upgrade" class="label">Plugin Auto-Upgrade</label>
+            <p class="text-[11px] text-zinc-400">
+              Installed: <code class="text-zinc-200">v{% if service.plugin_version.is_empty() %}latest{% else %}{{ service.plugin_version }}{% endif %}</code> &middot; synced automatically from <code class="text-zinc-300">homebody.cloud</code>
+            </p>
+          </div>
+          <span class="badge-neutral text-[10px]">{{ service.auto_upgrade.short_label() }}</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <select id="service-auto-upgrade" name="auto_upgrade" class="input min-w-0 flex-1 py-1.5 font-mono text-xs">
+            {% for policy in auto_upgrade_policies %}
+              <option value="{{ policy.as_str() }}" {% if service.auto_upgrade == *policy %}selected{% endif %}>
+                {{ policy.label() }}
+              </option>
+            {% endfor %}
+          </select>
+          <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Save Policy</button>
+        </div>
+      </form>
+    {% endif %}
 
     <form
       hx-post="/projects/{{ project.id }}/services/{{ service.id }}/source"

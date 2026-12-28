@@ -18,6 +18,7 @@ pub mod origin;
 pub mod pagination;
 pub mod payments;
 pub mod plugins;
+pub mod project_metrics;
 pub mod providers;
 pub mod push;
 pub mod rate_limit;
