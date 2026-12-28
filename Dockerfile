@@ -59,8 +59,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
+RUN useradd --system --uid 10001 --create-home --home-dir /home/app --shell /usr/sbin/nologin app \
+    && mkdir -p /home/app/.docker \
+    && chown -R app:app /home/app
+ENV HOME=/home/app
+ENV DOCKER_CONFIG=/home/app/.docker
 ENV DOCKER_BUILDKIT=1
-RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin app
 WORKDIR /app
 
 # Templates are compiled into the binary by askama, so only the binary and
