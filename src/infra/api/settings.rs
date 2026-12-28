@@ -1,3 +1,4 @@
+use crate::domain::avatar::{self, AvatarChoice, PIXEL_AVATARS};
 use crate::domain::push_subscription::PushSubscription;
 use crate::domain::user::{NameForm, NameUpdate, User};
 use crate::infra::api::SharedContext;
@@ -20,6 +21,7 @@ use axum_extra::extract::CookieJar;
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/settings", get(settings_page).patch(update_name))
+        .route("/settings/avatar", post(choose_pixel_avatar))
         .route("/settings/sessions", delete(sign_out_everywhere))
         .route(
             "/settings/photo",
@@ -42,6 +44,7 @@ struct SettingsTemplate {
     user: User,
     vapid_public_key: &'static str,
     push_subscriptions: Vec<PushSubscription>,
+    pixel_avatars: &'static [AvatarChoice],
 }
 
 async fn settings_page(
@@ -59,7 +62,25 @@ async fn settings_page(
         user,
         vapid_public_key: push::public_vapid_key(),
         push_subscriptions,
+        pixel_avatars: &PIXEL_AVATARS,
     })
+}
+
+#[derive(Deserialize)]
+struct PixelAvatarForm {
+    slug: String,
+}
+
+async fn choose_pixel_avatar(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    Form(form): Form<PixelAvatarForm>,
+) -> Result<impl IntoResponse> {
+    let url = avatar::preset_url(&form.slug)
+        .ok_or_else(|| AppError::BadRequest("Unknown pixel avatar.".into()))?;
+    User::set_image_url(state.db.as_ref(), user.id, &url).await?;
+    Ok(refresh!(&headers))
 }
 
 async fn update_name(

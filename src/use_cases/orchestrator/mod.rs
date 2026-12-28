@@ -431,6 +431,16 @@ impl OrchestratorUseCases {
     }
 
     pub async fn deploy_service(&self, user: &User, service_id: PrimaryKey) -> Result<Deployment> {
+        self.deploy_service_with_options(user, service_id, false)
+            .await
+    }
+
+    pub async fn deploy_service_with_options(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        reuse_cached_image: bool,
+    ) -> Result<Deployment> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         user.ensure_can_write(&project)?;
@@ -494,13 +504,19 @@ impl OrchestratorUseCases {
         )
         .await?;
 
+        let initial_summary = if reuse_cached_image {
+            "Restarting with updated env vars..."
+        } else {
+            "Building & deploying..."
+        };
+
         let deployment = Deployment::create(
             self.db.as_ref(),
             service.id,
             Some(user.id),
             provider.kind,
             DeploymentStatus::Deploying,
-            "Building & deploying...",
+            initial_summary,
             &initial_logs,
             "",
         )
@@ -518,6 +534,7 @@ impl OrchestratorUseCases {
             internal_port: service.internal_port,
             public_domain: service.public_domain.clone(),
             expose_loopback,
+            reuse_cached_image,
             replicas: service.replicas,
             env_vars: resolved_env.resolved,
         };
@@ -785,7 +802,8 @@ impl OrchestratorUseCases {
                 || service.status == ServiceStatus::Running
                 || !service.runtime_id.is_empty());
         if should_redeploy {
-            self.deploy_service(user, service.id).await?;
+            self.deploy_service_with_options(user, service.id, true)
+                .await?;
             return Ok(true);
         }
         Ok(false)
@@ -826,6 +844,28 @@ impl OrchestratorUseCases {
         Service::rename(self.db.as_ref(), service.id, trimmed, &new_slug).await?;
 
         if new_slug != old_slug {
+            // Update the live container's private Docker DNS alias immediately so sibling
+            // services can resolve `<new_slug>.homebody.internal` without restarting it.
+            if !service.runtime_id.trim().is_empty()
+                && let Ok(env) =
+                    Environment::find_by_id(self.db.as_ref(), service.environment_id).await
+                && let Some(pid) = service.provider_id.or(project.default_provider_id)
+                && let Ok(provider) = ComputeProvider::find_by_id(self.db.as_ref(), pid).await
+            {
+                let _ = self
+                    .drivers
+                    .driver_for(provider.kind)
+                    .update_network_alias(
+                        &provider,
+                        project.slug.as_str(),
+                        env.slug.as_str(),
+                        &service.runtime_id,
+                        old_slug.as_str(),
+                        new_slug.as_str(),
+                    )
+                    .await;
+            }
+
             // Keep self-referenced internal hostnames (e.g. DATABASE_URL / PGHOST) in sync.
             let old_host = format!("{old_slug}.homebody.internal");
             let new_host = format!("{new_slug}.homebody.internal");

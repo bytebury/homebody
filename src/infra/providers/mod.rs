@@ -27,6 +27,7 @@ pub struct DeploySpec {
     pub internal_port: i32,
     pub public_domain: String,
     pub expose_loopback: bool,
+    pub reuse_cached_image: bool,
     pub replicas: i32,
     pub env_vars: BTreeMap<String, String>,
 }
@@ -70,6 +71,19 @@ pub trait ComputeDriver: Send + Sync {
         _runtime_id: &str,
     ) -> Option<String> {
         None
+    }
+    /// Adds a new private DNS alias on the environment network for an already-running
+    /// container when a service is renamed, preserving uptime and data.
+    async fn update_network_alias(
+        &self,
+        _provider: &ComputeProvider,
+        _project_slug: &str,
+        _environment_slug: &str,
+        _runtime_id: &str,
+        _old_slug: &str,
+        _new_slug: &str,
+    ) -> Result<()> {
+        Ok(())
     }
 }
 

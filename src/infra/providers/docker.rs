@@ -75,6 +75,57 @@ impl DockerDriver {
         format!("homebody-{}-{}", spec.project_slug, spec.environment_slug)
     }
 
+    fn latest_image_tag(spec: &DeploySpec) -> String {
+        format!(
+            "hb-build/{}-{}-{}:latest",
+            spec.project_slug, spec.environment_slug, spec.service_slug
+        )
+    }
+
+    async fn image_exists_locally(provider: &ComputeProvider, image: &str) -> bool {
+        if image.trim().is_empty() {
+            return false;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            Self::command(provider)
+                .args(["image", "inspect", image])
+                .output(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some_and(|out| out.status.success())
+    }
+
+    /// Resolves an already-built local image for this service so env-only updates
+    /// can recreate the container immediately without cloning or rebuilding.
+    async fn find_cached_image(
+        provider: &ComputeProvider,
+        container: &str,
+        latest_tag: &str,
+    ) -> Option<String> {
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            Self::command(provider)
+                .args(["inspect", "--format", "{{.Config.Image}}", container])
+                .output(),
+        )
+        .await
+            && out.status.success()
+        {
+            let existing = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !existing.is_empty() && Self::image_exists_locally(provider, &existing).await {
+                return Some(existing);
+            }
+        }
+
+        if Self::image_exists_locally(provider, latest_tag).await {
+            return Some(latest_tag.to_string());
+        }
+        None
+    }
+
     async fn build_from_git(
         provider: &ComputeProvider,
         spec: &DeploySpec,
@@ -215,6 +266,7 @@ impl DockerDriver {
             "hb-build/{}-{}-{}:{}",
             spec.project_slug, spec.environment_slug, spec.service_slug, short_sha
         );
+        let latest_tag = Self::latest_image_tag(spec);
 
         let dockerfile_path =
             match detect_or_generate_dockerfile(&context_dir, build_dir.path(), spec.internal_port)
@@ -240,6 +292,8 @@ impl DockerDriver {
             .arg("--progress=plain")
             .arg("-t")
             .arg(&image_tag)
+            .arg("-t")
+            .arg(&latest_tag)
             .arg("-f")
             .arg(&dockerfile_path)
             .arg(&context_dir)
@@ -372,16 +426,31 @@ impl DockerDriver {
         let image_to_run = if !spec.image.trim().is_empty() {
             spec.image.trim().to_string()
         } else if !spec.git_repo.trim().is_empty() {
-            match Self::build_from_git(provider, spec, &mut logs, &log_tx).await {
-                Ok(built_tag) => built_tag,
-                Err(summary) => {
-                    return Ok(DeployOutcome {
-                        succeeded: false,
-                        runtime_ref: String::new(),
-                        summary,
-                        logs,
-                        access_url: None,
-                    });
+            let latest_tag = Self::latest_image_tag(spec);
+            if spec.reuse_cached_image
+                && let Some(cached) =
+                    Self::find_cached_image(provider, &container, &latest_tag).await
+            {
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!(
+                        "[docker] env-only update — reusing cached image '{cached}' (skipping build)"
+                    ),
+                );
+                cached
+            } else {
+                match Self::build_from_git(provider, spec, &mut logs, &log_tx).await {
+                    Ok(built_tag) => built_tag,
+                    Err(summary) => {
+                        return Ok(DeployOutcome {
+                            succeeded: false,
+                            runtime_ref: String::new(),
+                            summary,
+                            logs,
+                            access_url: None,
+                        });
+                    }
                 }
             }
         } else {
@@ -487,6 +556,18 @@ impl DockerDriver {
         if spec.expose_loopback {
             run.arg("-p")
                 .arg(format!("127.0.0.1::{}", spec.internal_port));
+            // Host side stays strictly locked to 127.0.0.1, while inside the isolated
+            // container the app must listen on all container interfaces (0.0.0.0) so
+            // Docker's loopback port forwarder can reach it.
+            if !spec.env_vars.contains_key("PORT") {
+                run.arg("-e").arg(format!("PORT={}", spec.internal_port));
+            }
+            if !spec.env_vars.contains_key("HOST") {
+                run.arg("-e").arg("HOST=0.0.0.0");
+            }
+            if !spec.env_vars.contains_key("HOMEBODY_BIND") {
+                run.arg("-e").arg("HOMEBODY_BIND=0.0.0.0");
+            }
         }
 
         for (k, v) in &spec.env_vars {
@@ -688,6 +769,44 @@ impl ComputeDriver for DockerDriver {
         } else {
             Some(trimmed)
         }
+    }
+
+    async fn update_network_alias(
+        &self,
+        provider: &ComputeProvider,
+        project_slug: &str,
+        environment_slug: &str,
+        runtime_id: &str,
+        old_slug: &str,
+        new_slug: &str,
+    ) -> Result<()> {
+        let id = runtime_id.trim();
+        if id.is_empty() || old_slug == new_slug {
+            return Ok(());
+        }
+        let network = format!("homebody-{project_slug}-{environment_slug}");
+        let new_alias = format!("{new_slug}.homebody.internal");
+        let old_alias = format!("{old_slug}.homebody.internal");
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            Self::command(provider)
+                .args(["network", "disconnect", &network, id])
+                .output(),
+        )
+        .await;
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            Self::command(provider)
+                .args([
+                    "network", "connect", "--alias", &new_alias, "--alias", &old_alias, &network,
+                    id,
+                ])
+                .output(),
+        )
+        .await;
+        Ok(())
     }
 }
 

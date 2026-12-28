@@ -1190,9 +1190,14 @@
         @apply relative inline-block h-18 w-18 shrink-0 cursor-pointer rounded-full transition-shadow;
     }
     .avatar-picker-img {
-        @apply h-18 w-18 rounded-full object-cover transition-opacity;
+        @apply h-18 w-18 rounded-xs object-cover transition-opacity;
         border: 1px solid var(--hb-border-hi);
         background-color: var(--hb-surface-2);
+        image-rendering: pixelated;
+    }
+    img[src*="/images/avatars/"] {
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
     }
     .avatar-picker-overlay {
         @apply pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/55 opacity-0 transition-opacity group-hover:opacity-100;

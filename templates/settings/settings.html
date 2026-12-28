@@ -112,13 +112,34 @@
         {% else %}
           <div class="flex items-center gap-4">
             <img src="{{ user.image_url }}" alt="{{ user.full_name }}" width="72" height="72"
-                 class="h-16 w-16 shrink-0 border border-zinc-700 bg-zinc-900 object-cover" referrerpolicy="no-referrer" />
+                 class="pixel-art h-16 w-16 shrink-0 border border-zinc-700 bg-zinc-900 object-cover" referrerpolicy="no-referrer" />
             <div class="min-w-0">
               <div class="truncate text-base font-semibold text-zinc-100">{{ user.full_name }}</div>
               <div class="font-mono text-xs text-zinc-500">Member since <time data-utc="{{ user.created_at }}" data-format="date"></time></div>
             </div>
           </div>
         {% endif %}
+
+        {# 1-Click Pixel Avatar Picker #}
+        <div class="space-y-2 border-t border-zinc-800/80 pt-4">
+          <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Pick a Pixel Avatar</div>
+          <div class="grid grid-cols-4 gap-2 sm:grid-cols-8">
+            {% for av in pixel_avatars %}
+              {% let av_url = av.url() %}
+              <form hx-post="/settings/avatar" hx-swap="none">
+                <input type="hidden" name="slug" value="{{ av.slug }}" />
+                <button
+                  type="submit"
+                  title="{{ av.label }}"
+                  aria-label="Choose {{ av.label }} avatar"
+                  class="group flex w-full flex-col items-center gap-1 border p-1.5 transition-colors {% if user.image_url == av_url %}border-emerald-400 bg-emerald-500/10{% else %}border-zinc-800 bg-[#0d0d11] hover:border-zinc-600{% endif %}"
+                >
+                  <img src="{{ av_url }}" alt="{{ av.label }}" width="36" height="36" class="pixel-art h-9 w-9" />
+                </button>
+              </form>
+            {% endfor %}
+          </div>
+        </div>
 
         <form hx-patch="/settings" hx-swap="none" hx-disabled-elt="find button" class="space-y-4">
           <div class="grid grid-cols-2 gap-3">
