@@ -205,18 +205,36 @@ pub fn routes() -> Router<SharedState> {
     router
 }
 
-/// Whether the request is eligible for the localhost development sign-in
-/// experience: requires a debug build, a loopback TCP peer, a localhost `Host`
-/// header, and no non-loopback `X-Real-IP`.
-fn is_local_dev_sign_in_allowed(headers: &HeaderMap, peer: SocketAddr) -> bool {
-    if !cfg!(debug_assertions) || !peer.ip().is_loopback() || !origin::is_local_request(headers) {
-        return false;
+/// Returns `true` if the request carries proxy/tunnel forwarding headers
+/// indicating it came through Cloudflare Tunnel or a reverse proxy rather than
+/// directly from the local machine's browser.
+fn has_proxy_forwarding_headers(headers: &HeaderMap) -> bool {
+    if headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("cf-ray")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-host")
+    {
+        return true;
     }
     if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
         && !real_ip
             .trim()
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether the request is eligible for the localhost development sign-in
+/// experience: requires a debug build, a loopback TCP peer, a direct localhost
+/// `Host` header, and no proxy/tunnel forwarding headers.
+fn is_local_dev_sign_in_allowed(headers: &HeaderMap, peer: SocketAddr) -> bool {
+    if !cfg!(debug_assertions)
+        || !peer.ip().is_loopback()
+        || has_proxy_forwarding_headers(headers)
+        || !origin::is_local_request(headers)
     {
         return false;
     }
@@ -242,21 +260,21 @@ fn ensure_cloud_hub() -> Result<()> {
 }
 
 /// Extracts `("localhost" | "127.0.0.1", port)` strictly when the request arrived
-/// over a local loopback `Host` header, so `homebody.cloud` can bounce first-time
-/// setup straight back to `http://localhost:<port>/auth/cloud-sso?token=...`.
-fn extract_local_return_params(headers: &HeaderMap) -> Option<(&'static str, u16)> {
-    if !origin::is_local_request(headers) {
+/// directly from a loopback TCP peer with a loopback `Host` header and NO
+/// proxy/tunnel headers, preventing remote attackers over Cloudflare Tunnel from
+/// spoofing localhost to claim an unlinked home server.
+fn extract_local_return_params(
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> Option<(&'static str, u16)> {
+    if !peer.ip().is_loopback() || has_proxy_forwarding_headers(headers) {
         return None;
     }
-    let last = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next_back())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-    };
-    let host = last("x-forwarded-host").or_else(|| last("host"))?;
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?;
     let (bare, port_str) = match host.rsplit_once(':') {
         Some((h, p)) if !host.starts_with('[') => (h, Some(p)),
         _ => (host, None),
@@ -356,7 +374,7 @@ async fn start_cloud_sso(
     }
 
     let db = state.db.as_ref();
-    let local_return = extract_local_return_params(&headers);
+    let local_return = extract_local_return_params(&headers, peer);
     let show_dev = local_return.is_some() && is_local_dev_sign_in_allowed(&headers, peer);
 
     let mut cfg = connect::load_client(db).await?;
@@ -1211,23 +1229,47 @@ mod tests {
 
     #[test]
     fn extract_local_return_params_only_accepts_loopback_hosts() {
+        let local_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51234);
+        let remote_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 51234);
         assert_eq!(
-            extract_local_return_params(&headers(&[("host", "localhost:9090")])),
+            extract_local_return_params(&headers(&[("host", "localhost:9090")]), local_peer),
             Some(("localhost", 9090))
         );
         assert_eq!(
-            extract_local_return_params(&headers(&[("host", "127.0.0.1:8080")])),
+            extract_local_return_params(&headers(&[("host", "127.0.0.1:8080")]), local_peer),
             Some(("127.0.0.1", 8080))
         );
+        // Remote TCP peer rejected even with spoofed Host header
         assert_eq!(
-            extract_local_return_params(&headers(&[("host", "omarchy.homebody.nexus")])),
+            extract_local_return_params(&headers(&[("host", "localhost:9090")]), remote_peer),
+            None
+        );
+        // Cloudflare Tunnel / proxy headers rejected even from loopback cloudflared peer
+        assert_eq!(
+            extract_local_return_params(
+                &headers(&[
+                    ("host", "localhost:8080"),
+                    ("cf-connecting-ip", "203.0.113.5"),
+                ]),
+                local_peer,
+            ),
             None
         );
         assert_eq!(
-            extract_local_return_params(&headers(&[
-                ("host", "localhost:8080"),
-                ("x-forwarded-host", "omarchy.homebody.nexus"),
-            ])),
+            extract_local_return_params(
+                &headers(&[("host", "omarchy.homebody.nexus")]),
+                local_peer
+            ),
+            None
+        );
+        assert_eq!(
+            extract_local_return_params(
+                &headers(&[
+                    ("host", "localhost:8080"),
+                    ("x-forwarded-host", "omarchy.homebody.nexus"),
+                ]),
+                local_peer,
+            ),
             None
         );
     }

@@ -339,22 +339,27 @@ pub async fn append_job_logs(
     .await;
 
     if chunk.is_empty() {
-        let _ = sqlx::query!(
-            "UPDATE homebody_build_jobs SET updated_at = NOW() WHERE id = $1 AND worker_id = $2",
+        let updated = sqlx::query!(
+            "UPDATE homebody_build_jobs SET updated_at = NOW() WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
             job_id,
             worker_id
         )
         .execute(db)
-        .await;
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(AppError::Forbidden(
+                "Build job not found or not active for this worker.".into(),
+            ));
+        }
         return Ok(());
     }
     let clipped: String = chunk.chars().take(32_768).collect();
-    sqlx::query!(
+    let updated = sqlx::query!(
         r#"
         UPDATE homebody_build_jobs
            SET logs = RIGHT(logs || $3, $4),
                updated_at = NOW()
-         WHERE id = $1 AND worker_id = $2
+         WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')
         "#,
         job_id,
         worker_id,
@@ -363,6 +368,11 @@ pub async fn append_job_logs(
     )
     .execute(db)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::Forbidden(
+            "Build job not found or not active for this worker.".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -451,7 +461,7 @@ pub async fn complete_job(
     .execute(db)
     .await;
     let row = sqlx::query!(
-        "SELECT id, image_tag FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2",
+        "SELECT id, image_tag FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
         job_id,
         worker_id
     )
@@ -622,7 +632,8 @@ pub async fn run_paired_worker_build(
         .or(source_picker::resolve_github_token(db).await);
 
     let token_encrypted = match token_opt {
-        Some(t) => encryption::encrypt(&t).unwrap_or_default(),
+        Some(t) => encryption::encrypt(&t)
+            .map_err(|e| format!("Failed to encrypt GitHub token for build job: {e}"))?,
         None => String::new(),
     };
 

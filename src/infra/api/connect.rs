@@ -28,8 +28,9 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/register", post(api_register_instant))
         .route("/api/connect/device/start", post(api_device_start))
         .route("/api/connect/sso/verify", post(api_verify_sso))
-        .route("/connect/approve", post(approve_submit))
-        .route("/connect/claim", post(claim_submit));
+        .route("/connect/approve", get(approve_page).post(approve_submit))
+        .route("/connect/claim", get(claim_page).post(claim_submit))
+        .route("/link", get(claim_page));
     if !auth_test::is_enabled() {
         rate_limited = rate_limited.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
     }
@@ -47,9 +48,6 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/unlink", post(api_unlink_node))
         .route("/api/connect/node", delete(api_disconnect_node))
         .route("/connect", get(connect_dashboard))
-        .route("/connect/approve", get(approve_page))
-        .route("/connect/claim", get(claim_page))
-        .route("/link", get(claim_page))
         .route("/connect/nodes/{id}/open", get(open_node_sso))
         .route("/connect/nodes/{id}/team", post(update_node_team))
         .route("/connect/nodes/{id}/unlink", post(unlink_node_from_web))
@@ -447,12 +445,15 @@ async fn approve_page(
     let relay_enabled = connect::is_relay_enabled();
     let domain = connect::relay_domain();
     let code_input = connect::normalize_user_code(&query.code);
-    let challenge = if relay_enabled && !code_input.is_empty() {
+    // Do not disclose node metadata or confirm challenge validity to
+    // unauthenticated callers (prevents connect-code probing/enumeration).
+    let challenge = if user.is_some() && relay_enabled && !code_input.is_empty() {
         connect::relay_lookup_pending_challenge(state.db.as_ref(), &code_input).await?
     } else {
         None
     };
-    let error = if relay_enabled && !code_input.is_empty() && challenge.is_none() {
+    let error = if user.is_some() && relay_enabled && !code_input.is_empty() && challenge.is_none()
+    {
         Some(
             "That connect code is invalid or expired. Click Connect again on your home server."
                 .to_string(),
@@ -595,7 +596,9 @@ async fn claim_page(
     }
     let sign_in_href = sign_in_redirect_with_next(&next_path);
 
-    let lookup = if relay_enabled && !code_input.is_empty() {
+    // Do not disclose node names/hostnames or confirm claim-code validity
+    // before the user authenticates.
+    let lookup = if user.is_some() && relay_enabled && !code_input.is_empty() {
         connect::relay_lookup_node_claim(state.db.as_ref(), &code_input).await?
     } else {
         None
@@ -604,7 +607,11 @@ async fn claim_page(
         Some((node, _)) => (Some(node.name), Some(node.dashboard_hostname)),
         None => (None, None),
     };
-    let error = if relay_enabled && !code_input.is_empty() && dashboard_hostname.is_none() {
+    let error = if user.is_some()
+        && relay_enabled
+        && !code_input.is_empty()
+        && dashboard_hostname.is_none()
+    {
         Some(format!(
             "Code \"{code_input}\" was not found or expired. Check for typos (wrapped terminal URLs can clip the code) and enter the full HB-XXXX-XXXX code below."
         ))

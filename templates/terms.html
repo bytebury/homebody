@@ -5,177 +5,227 @@
 {% block content %}
   <article class="card">
     <div class="card-body">
-      <header class="mb-6">
-        <h1 class="page-title">Terms of Service</h1>
-        <p class="page-subtitle">Effective date: <strong>[EFFECTIVE DATE]</strong></p>
+      <header class="mb-6 border-b border-zinc-800 pb-5">
+        <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Legal</div>
+        <h1 class="page-title mt-1">Terms of Service</h1>
+        <p class="page-subtitle mt-1">
+          Effective date: <strong>December 28, 2026</strong> &middot; Operated by <strong>Bytebury</strong>
+        </p>
       </header>
-
-      <div class="mb-6 rounded border border-yellow-200 bg-yellow-50 p-4 text-sm text-yellow-900">
-        <strong>Template notice — replace before launch.</strong> This page is
-        boilerplate, not legal advice. Have a lawyer review and customize it
-        for your jurisdiction and the specifics of what {{ shared.app_name() }}
-        actually does. Replace every <code>[BRACKETED]</code> placeholder.
-      </div>
 
       <div class="prose">
         <p>
-          These Terms of Service ("Terms") govern your access to and use of the
-          {{ shared.app_name() }} website and service (the "Service") operated by
-          {{ shared.app_name() }} ("we", "us", "our"). By using the Service, you
-          agree to these Terms. If you don't agree, don't use the Service.
+          These Terms of Service ("Terms") govern your access to and use of
+          <strong>{{ shared.app_name() }}</strong>, including the hosted control plane at
+          <code>homebody.cloud</code>, the Homebody Connect tunnel relay
+          (<code>*.homebody.nexus</code>), related APIs, and any official
+          {{ shared.app_name() }} software provided by Bytebury ("we", "us", "our")
+          (collectively, the "Service"). By creating an account, linking a server,
+          or using the Service, you agree to these Terms.
         </p>
 
-        <h2>Eligibility</h2>
+        <h2>1. Eligibility</h2>
         <p>
-          You must be at least <strong>[AGE, e.g. 13]</strong> years old to use
-          the Service. If you're under the age of majority in your jurisdiction,
-          you must have a parent or legal guardian's permission. By using the
-          Service you represent that you have the legal capacity to enter into
-          these Terms.
+          You must be at least 13 years old (or the minimum age of digital consent in
+          your jurisdiction) to use the Service. If you are under the age of majority
+          where you live, you may use the Service only with the consent of a parent or
+          legal guardian. If you use the Service on behalf of an organization or team,
+          you represent that you have authority to bind that organization to these Terms.
         </p>
 
-        <h2>Your account</h2>
+        <h2>2. Hosted Control Plane vs. Self-Hosted Software</h2>
         <p>
-          You're responsible for everything that happens under your account,
-          including keeping access to the email address or Google account you
-          sign in with secure, since that is how we sign you in. Notify us
-          immediately at <strong>[CONTACT EMAIL]</strong> if you suspect
-          unauthorized access. We may suspend or terminate accounts that
-          violate these Terms or appear to be compromised.
+          {{ shared.app_name() }} can be run in two ways:
         </p>
-
-        <h2>Plans and payments</h2>
-        <p>
-          Some features require a paid plan. Payments are processed by Stripe
-          under its own terms; we don't receive or store your card details.
-          Prices, billing periods, renewal, and refunds are described at
-          <strong>[PRICING PAGE OR POLICY]</strong>. If a paid plan ends or a
-          payment fails, your account may return to the free plan.
-        </p>
-
-        <h2>Acceptable use</h2>
-        <p>You agree not to:</p>
         <ul>
-          <li>Use the Service to violate any law or regulation.</li>
-          <li>Post content that is unlawful, fraudulent, defamatory, obscene,
-            infringing, or that incites violence or harassment.</li>
-          <li>Attempt to gain unauthorized access to the Service, other users'
-            accounts, or our infrastructure.</li>
-          <li>Interfere with or disrupt the Service (e.g. via denial-of-service
-            attacks, scraping at abusive rates, or injecting malware).</li>
-          <li>Use the Service to send unsolicited bulk communications.</li>
-          <li>Resell, sublicense, or otherwise commercially exploit the Service
-            without our written permission.</li>
+          <li>
+            <strong>Self-Hosted Nodes:</strong> When you install {{ shared.app_name() }}
+            on your own computer, Raspberry Pi, home server, or VPS, you are the sole
+            operator of that hardware, its Docker containers, its PostgreSQL database,
+            its backups, and its encryption keys (including <code>ENCRYPTION_KEY</code>).
+            You are responsible for securing your host, maintaining independent backups,
+            and complying with all laws applicable to the applications you deploy.
+          </li>
+          <li>
+            <strong>Homebody Cloud &amp; Homebody Connect:</strong> When you sign in to
+            <code>homebody.cloud</code> or pair a self-hosted node with Homebody Connect,
+            we provide account management, team synchronization, one-click SSO, and
+            Cloudflare Tunnel routing for <code>*.homebody.nexus</code> subdomains.
+          </li>
         </ul>
 
-        <h2>User content</h2>
+        <h2>3. Accounts, Authentication &amp; Teams</h2>
         <p>
-          You retain ownership of content you submit to the Service ("Your
-          Content"). By submitting Your Content, you grant us a worldwide,
-          non-exclusive, royalty-free license to host, store, display, and
-          process Your Content as needed to operate and improve the Service. You
-          represent that you have the rights necessary to grant this license
-          and that Your Content does not violate these Terms or any law.
+          You may sign in using an email one-time passcode, Google OAuth, or GitHub OAuth.
+          You are responsible for all activity that occurs under your account and for
+          keeping your linked email, OAuth accounts, API tokens, and paired nodes secure.
+          Notify us promptly at <a href="mailto:support@homebody.cloud">support@homebody.cloud</a>
+          if you suspect unauthorized access.
         </p>
         <p>
-          We may remove content that violates these Terms or that we determine,
-          in our reasonable discretion, harms the Service or its users.
-        </p>
-
-        <h2>Our intellectual property</h2>
-        <p>
-          The Service, including its software, branding, and content we create,
-          is owned by us or our licensors and is protected by copyright,
-          trademark, and other laws. These Terms don't grant you any right to
-          use our trademarks or branding without our prior written consent.
+          Team owners and administrators are responsible for managing team membership,
+          roles, and shared server access. We may suspend or lock accounts or disconnect
+          linked nodes that violate these Terms or show signs of compromise or abuse.
         </p>
 
-        <h2>Third-party services</h2>
+        <h2>4. Plans, Billing &amp; Subscriptions</h2>
         <p>
-          The Service may link to or interoperate with third-party services
-          (for example, Google for sign-in and Stripe for payments). We are not
-          responsible for those
-          services, their availability, or their terms.
+          Core self-hosting and the standard Free tier are available at no cost.
+          Additional capabilities — such as Teams, expanded Homebody Connect node limits,
+          and future managed features — require a paid Professional subscription.
+        </p>
+        <ul>
+          <li>
+            <strong>Payment Processing:</strong> Paid plans are billed in advance and
+            processed securely by Stripe under Stripe's terms. We never receive or store
+            your raw payment card number.
+          </li>
+          <li>
+            <strong>Renewals &amp; Cancellations:</strong> Subscriptions renew
+            automatically at the end of each billing cycle unless canceled beforehand
+            through your billing portal. Cancellations take effect at the end of the
+            current paid period.
+          </li>
+          <li>
+            <strong>Downgrades &amp; Failed Payments:</strong> If a subscription ends or
+            payment fails after retries, your account reverts to the Free plan; your
+            self-hosted infrastructure remains yours and continues running on your hardware.
+          </li>
+        </ul>
+
+        <h2>5. Acceptable Use</h2>
+        <p>
+          When using <code>homebody.cloud</code>, Homebody Connect
+          (<code>*.homebody.nexus</code>), or any shared infrastructure operated by us,
+          you agree not to:
+        </p>
+        <ul>
+          <li>Violate any applicable local, national, or international law or regulation.</li>
+          <li>
+            Host, distribute, or proxy malware, phishing pages, credential harvesters,
+            command-and-control infrastructure, or fraudulent impersonation sites over
+            <code>*.homebody.nexus</code>.
+          </li>
+          <li>
+            Attempt to gain unauthorized access to other users' accounts, teams, nodes,
+            tunnels, or our underlying infrastructure.
+          </li>
+          <li>
+            Interfere with, overload, or disrupt the Service, including denial-of-service
+            attacks, abusive automated scraping, or unauthorized load testing against
+            <code>homebody.cloud</code>.
+          </li>
+          <li>
+            Send unsolicited bulk email or spam, or abuse shared relay bandwidth for
+            unauthorized cryptocurrency mining or open public proxies.
+          </li>
+          <li>
+            Resell or sublicense Homebody Connect relay tunnels as a standalone hosting
+            service without our prior written permission.
+          </li>
+        </ul>
+        <p>
+          We reserve the right to immediately revoke tunnel routes, reclaim
+          <code>*.homebody.nexus</code> subdomains, or suspend accounts engaged in abuse
+          or security threats.
         </p>
 
-        <h2>Security and privacy</h2>
+        <h2>6. Your Content, Code &amp; Data</h2>
         <p>
-          We maintain technical and organizational safeguards aligned with the
-          <strong>NIST Cybersecurity Framework (CSF)</strong> and
-          <strong>NIST SP 800-53</strong>, including post-quantum resistant
-          <strong>AES-256-GCM</strong> application-level encryption at rest for
-          personal account fields using keys managed separately from the
-          database, <strong>HMAC-SHA256</strong> keyed cryptographic hashes for
-          account lookups, and HTTPS/TLS for data in transit. See our
-          <a href="/privacy">Privacy Policy</a> for details on how we collect,
-          protect, and use your information. Because no system is completely
-          secure, we cannot guarantee absolute security, and you remain
-          responsible for protecting access to your sign-in accounts.
+          You retain 100% ownership of your source code, container images, environment
+          variables, databases, backups, project/team logos, and other materials you
+          deploy or upload ("Your Content"). You grant us only the limited, non-exclusive
+          right to transmit, store, and process Your Content as strictly necessary to
+          operate the features you enable (such as routing tunnel traffic, displaying
+          logos, or syncing team metadata).
+        </p>
+        <p>
+          <strong>Deletions &amp; Backups:</strong> Services deleted in the dashboard are
+          placed in a 7-day scheduled deletion window unless you explicitly purge them
+          immediately. Automated and manual backups are provided as a convenience; you
+          are solely responsible for testing restores and safeguarding your encryption
+          keys and off-site backups.
         </p>
 
-        <h2>Termination</h2>
+        <h2>7. Third-Party Services &amp; Integrations</h2>
         <p>
-          You can stop using the Service at any time. We may suspend or
-          terminate your access, with or without notice, if you violate these
-          Terms, create risk or legal exposure for us, or if continued
-          operation becomes commercially impractical. Sections of these Terms
-          that by their nature should survive termination will survive.
+          The Service integrates with optional third-party providers at your direction,
+          including Cloudflare, GitHub, Google, Stripe, DigitalOcean, S3-compatible
+          object storage, Discord, Slack, and custom webhooks. Your use of those
+          third-party services is governed by their respective terms and privacy policies,
+          and we are not responsible for their availability, pricing, or actions.
         </p>
 
-        <h2>Disclaimers</h2>
+        <h2>8. Intellectual Property</h2>
         <p>
-          THE SERVICE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTIES
-          OF ANY KIND, EITHER EXPRESS OR IMPLIED, INCLUDING WITHOUT LIMITATION
-          IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
-          PURPOSE, TITLE, AND NON-INFRINGEMENT. WE DO NOT WARRANT THAT THE
-          SERVICE WILL BE UNINTERRUPTED, ERROR-FREE, SECURE, OR FREE FROM
-          HARMFUL COMPONENTS, OR THAT ANY CONTENT IS ACCURATE OR RELIABLE.
+          The {{ shared.app_name() }} name, logos, visual assets, and hosted platform
+          are owned by Bytebury and protected by intellectual property laws. Any open-source
+          components published in our repositories are governed by their respective
+          open-source licenses, which control to the extent of any conflict for local
+          self-hosted use.
         </p>
 
-        <h2>Limitation of liability</h2>
+        <h2>9. Service Availability &amp; Changes</h2>
         <p>
-          TO THE MAXIMUM EXTENT PERMITTED BY LAW, IN NO EVENT WILL WE BE LIABLE
-          FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, OR PUNITIVE
-          DAMAGES, OR ANY LOSS OF PROFITS, REVENUE, DATA, OR GOODWILL, ARISING
-          OUT OF OR RELATING TO YOUR USE OF THE SERVICE. OUR TOTAL LIABILITY
-          FOR ANY CLAIM ARISING OUT OF OR RELATING TO THESE TERMS OR THE
-          SERVICE WILL NOT EXCEED THE GREATER OF (A) THE AMOUNTS YOU PAID US
-          FOR THE SERVICE IN THE TWELVE MONTHS BEFORE THE EVENT GIVING RISE TO
-          LIABILITY OR (B) <strong>[FALLBACK AMOUNT, e.g. USD 100]</strong>.
-          Some jurisdictions don't allow these limits; in those places, our
-          liability is limited to the smallest amount permitted by law.
+          We strive to keep <code>homebody.cloud</code> and Homebody Connect reliable,
+          but the Service is provided on a best-effort basis without guaranteed uptime
+          SLAs. We may modify, suspend, or discontinue features with reasonable notice
+          where practicable, or immediately to address security vulnerabilities or legal
+          requirements.
         </p>
 
-        <h2>Indemnification</h2>
+        <h2>10. Disclaimer of Warranties</h2>
         <p>
-          You agree to indemnify and hold us (and our officers, directors,
-          employees, and agents) harmless from any claims, damages, losses, or
-          expenses (including reasonable attorneys' fees) arising out of (a)
-          Your Content, (b) your use of the Service, or (c) your violation of
-          these Terms or any law.
+          THE SERVICE AND SOFTWARE ARE PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT
+          WARRANTIES OF ANY KIND, WHETHER EXPRESS, IMPLIED, OR STATUTORY, INCLUDING
+          IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE,
+          AND NON-INFRINGEMENT. WE DO NOT WARRANT THAT THE SERVICE WILL BE UNINTERRUPTED,
+          ERROR-FREE, OR COMPLETELY FREE OF SECURITY VULNERABILITIES.
         </p>
 
-        <h2>Governing law and disputes</h2>
+        <h2>11. Limitation of Liability</h2>
         <p>
-          These Terms are governed by the laws of
-          <strong>[GOVERNING JURISDICTION]</strong>, without regard to its
-          conflict-of-laws rules. The exclusive venue for any dispute will be
-          the courts located in <strong>[VENUE]</strong>, and you consent to
-          personal jurisdiction there.
+          TO THE MAXIMUM EXTENT PERMITTED BY LAW, BYTEBURY AND ITS AFFILIATES, OFFICERS,
+          AND CONTRIBUTORS WILL NOT BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL,
+          CONSEQUENTIAL, OR PUNITIVE DAMAGES, OR ANY LOSS OF DATA, PROFITS, REVENUE, OR
+          GOODWILL, ARISING OUT OF OR RELATED TO YOUR USE OF THE SERVICE OR SELF-HOSTED
+          SOFTWARE. OUR TOTAL AGGREGATE LIABILITY FOR ANY CLAIMS ARISING UNDER THESE
+          TERMS WILL NOT EXCEED THE GREATER OF (A) THE AMOUNT YOU PAID US FOR THE SERVICE
+          IN THE 12 MONTHS PRECEDING THE CLAIM OR (B) $100 USD.
         </p>
 
-        <h2>Changes to these Terms</h2>
+        <h2>12. Indemnification</h2>
         <p>
-          We may update these Terms from time to time. We will post the new
-          effective date at the top of this page and, for material changes,
-          provide additional notice. Your continued use of the Service after a
-          change becomes effective means you accept the updated Terms.
+          You agree to defend, indemnify, and hold harmless Bytebury from any third-party
+          claims, damages, liabilities, and reasonable legal fees arising from Your
+          Content, applications you host or expose through Homebody Connect, your
+          violation of these Terms, or your violation of any law or third-party rights.
         </p>
 
-        <h2>Contact us</h2>
+        <h2>13. Termination</h2>
         <p>
-          Questions about these Terms? Contact us at
-          <strong>[CONTACT EMAIL]</strong> or <strong>[MAILING ADDRESS]</strong>.
+          You may stop using the Service, unlink your self-hosted nodes, or request
+          account deletion at any time. We may suspend or terminate your access to
+          <code>homebody.cloud</code> if you materially breach these Terms. Sections that
+          by their nature should survive termination (including ownership, disclaimers,
+          liability limits, and indemnification) will survive.
+        </p>
+
+        <h2>14. Governing Law &amp; Changes</h2>
+        <p>
+          These Terms are governed by the laws of the State of Delaware, United States,
+          without regard to conflict-of-law principles, except where mandatory consumer
+          protection laws in your jurisdiction apply. We may update these Terms from time
+          to time by posting the revised version here and updating the effective date.
+          Continued use of the Service after changes take effect constitutes acceptance
+          of the updated Terms.
+        </p>
+
+        <h2>15. Contact</h2>
+        <p>
+          Questions about these Terms or abuse reports regarding
+          <code>*.homebody.nexus</code>? Contact us at
+          <a href="mailto:support@homebody.cloud">support@homebody.cloud</a>.
         </p>
       </div>
     </div>

@@ -431,7 +431,9 @@ pub async fn record_event(
     body: &str,
     url: &str,
 ) -> Result<NotificationEvent> {
-    let row = sqlx::query_as!(
+    let title_enc = encryption::encrypt(title)?;
+    let body_enc = encryption::encrypt(body)?;
+    let mut row = sqlx::query_as!(
         NotificationEvent,
         r#"
         INSERT INTO notification_events (user_id, event_key, severity, title, body, url)
@@ -441,12 +443,14 @@ pub async fn record_event(
         user_id,
         event.key(),
         severity.as_str(),
-        title,
-        body,
+        title_enc,
+        body_enc,
         url,
     )
     .fetch_one(db)
     .await?;
+    row.title = title.to_string();
+    row.body = body.to_string();
 
     // Trim to the latest 100 alerts per user so the table stays tiny forever.
     let _ = sqlx::query!(
@@ -487,7 +491,13 @@ pub async fn list_recent_for_user(
     )
     .fetch_all(db)
     .await?;
-    Ok(rows)
+    rows.into_iter()
+        .map(|mut r| {
+            r.title = encryption::decrypt(&r.title)?;
+            r.body = encryption::decrypt(&r.body)?;
+            Ok(r)
+        })
+        .collect()
 }
 
 pub async fn mark_all_read(db: &PgPool, user_id: PrimaryKey) -> Result<()> {

@@ -7,11 +7,16 @@
 //!
 //! # Key rotation
 //! Set `ENCRYPTION_KEY_PREVIOUS` to the old key and `ENCRYPTION_KEY` to the new
-//! key, then deploy. On startup, `AppState::new` runs `encrypt_unencrypted_rows`
-//! across `users`, `user_sign_ins`, `one_time_passcodes`, `user_notes`, and
-//! `app_secrets` to decrypt rows still under the previous key, re-encrypt them
-//! under `ENCRYPTION_KEY`, and refresh every blind index (idempotent across
-//! restarts). Once deployed, remove `ENCRYPTION_KEY_PREVIOUS` and redeploy.
+//! key, then restart. On startup, `AppState::new` runs `encrypt_unencrypted_rows`
+//! across core auth tables (`users`, `user_sign_ins`, `one_time_passcodes`,
+//! `user_notes`, `app_secrets`) and `encryption_rotation::encrypt_and_rotate_all`
+//! across all 17 auxiliary encrypted tables (VAPID keys, push subscriptions,
+//! team memberships, provider credentials, service env vars, webhook secrets,
+//! notification channels/events, Cloudflare/Connect/GitHub/Builds/Backups
+//! secrets, and feature toggle values) to decrypt rows still under the previous
+//! key, re-encrypt them under `ENCRYPTION_KEY`, and refresh every blind index
+//! (idempotent across restarts). Once deployed, remove `ENCRYPTION_KEY_PREVIOUS`
+//! and restart.
 
 use crate::prelude::*;
 use aes_gcm::aead::Aead;
@@ -159,6 +164,10 @@ impl KeyRing {
 
     pub(crate) fn stripe_customer_id_hash(&self, customer_id: &str) -> String {
         blind_index_with(&self.primary, "stripe_customer_id", customer_id)
+    }
+
+    pub(crate) fn push_endpoint_hash(&self, endpoint: &str) -> String {
+        blind_index_with(&self.primary, "push_endpoint", endpoint.trim())
     }
 }
 
@@ -383,6 +392,10 @@ pub fn image_url_hash(url: &str) -> String {
 
 pub fn stripe_customer_id_hash(customer_id: &str) -> String {
     key_ring().stripe_customer_id_hash(customer_id)
+}
+
+pub fn push_endpoint_hash(endpoint: &str) -> String {
+    key_ring().push_endpoint_hash(endpoint)
 }
 
 #[cfg(test)]

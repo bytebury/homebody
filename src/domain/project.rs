@@ -191,7 +191,17 @@ impl Project {
         if trimmed.is_empty() {
             return String::new();
         }
-        encryption::decrypt(trimmed).unwrap_or_else(|_| trimmed.to_string())
+        match encryption::decrypt(trimmed) {
+            Ok(plain) => plain,
+            Err(err) => {
+                tracing::error!(
+                    project_id = self.id,
+                    error = %err,
+                    "Failed to decrypt project webhook secret; refusing to return raw ciphertext"
+                );
+                String::new()
+            }
+        }
     }
 
     /// Constant-time GitHub `X-Hub-Signature-256: sha256=<hex>` verification.
@@ -318,7 +328,7 @@ impl Project {
         if user.is_admin() {
             return Self::list_all(db).await;
         }
-        let email = user.email.trim().to_ascii_lowercase();
+        let email_hash = encryption::email_hash(&user.email);
         let rows = sqlx::query_as!(
             Project,
             r#"
@@ -333,18 +343,20 @@ impl Project {
              WHERE p.user_id = $1
                 OR t.owner_user_id = $1
                 OR m.user_id = $1
-                OR LOWER(m.email) = $2
+                OR m.email_hash = $2
              ORDER BY p.updated_at DESC, p.id DESC
             "#,
             user.id,
-            email,
+            email_hash,
         )
         .fetch_all(db)
         .await?;
         Ok(rows)
     }
 
-    pub async fn ensure_user_access(db: &PgPool, user: &User, project: &Project) -> Result<()> {
+    /// Grants read access to the project owner, site admins, and members of
+    /// the project's assigned team.
+    pub async fn ensure_user_can_read(db: &PgPool, user: &User, project: &Project) -> Result<()> {
         if user.can_read(project) {
             return Ok(());
         }
@@ -356,6 +368,28 @@ impl Project {
         Err(AppError::Forbidden(
             "You do not have access to this project.".to_string(),
         ))
+    }
+
+    /// Grants write/admin access to the project owner, site admins, and team
+    /// owners/admins of the project's assigned team (read-only team members
+    /// cannot mutate project settings, logos, or webhook secrets).
+    pub async fn ensure_user_can_write(db: &PgPool, user: &User, project: &Project) -> Result<()> {
+        if user.can_write(project) {
+            return Ok(());
+        }
+        if let Some(team_id) = project.team_id
+            && let Ok(team) = Team::find_by_id(db, team_id).await
+            && Team::can_manage(db, &team, user).await?
+        {
+            return Ok(());
+        }
+        Err(AppError::Forbidden(
+            "You do not have permission to modify this project.".to_string(),
+        ))
+    }
+
+    pub async fn ensure_user_access(db: &PgPool, user: &User, project: &Project) -> Result<()> {
+        Self::ensure_user_can_read(db, user, project).await
     }
 
     pub async fn create<'e, E>(exec: E, req: &CreateProject) -> Result<Self>

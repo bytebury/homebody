@@ -5,229 +5,207 @@
 {% block content %}
   <article class="card">
     <div class="card-body">
-      <header class="mb-6">
-        <h1 class="page-title">Privacy Policy</h1>
-        <p class="page-subtitle">Effective date: <strong>[EFFECTIVE DATE]</strong></p>
+      <header class="mb-6 border-b border-zinc-800 pb-5">
+        <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Legal</div>
+        <h1 class="page-title mt-1">Privacy Policy</h1>
+        <p class="page-subtitle mt-1">
+          Effective date: <strong>December 28, 2026</strong> &middot; Operated by <strong>Bytebury</strong>
+        </p>
       </header>
-
-      <div class="mb-6 rounded border border-yellow-200 bg-yellow-50 p-4 text-sm text-yellow-900">
-        <strong>Template notice — replace before launch.</strong> This page is a
-        starting point, not legal advice. Have a lawyer review and customize it
-        for your jurisdiction and the specifics of what {{ shared.app_name() }}
-        actually does before relying on it. Replace every <code>[BRACKETED]</code>
-        placeholder.
-      </div>
 
       <div class="prose">
         <p>
-          {{ shared.app_name() }} ("we", "us", "our") operates the
-          {{ shared.app_name() }} website and service (the "Service"). This page
-          explains what information we collect, how we use it, and the choices
-          you have.
+          Bytebury ("we", "us", "our") operates <strong>{{ shared.app_name() }}</strong>
+          (including <code>homebody.cloud</code> and the Homebody Connect relay) and
+          publishes the self-hosted {{ shared.app_name() }} server software (collectively,
+          the "Service"). This Privacy Policy explains what information we collect, how
+          we encrypt and protect it, when it is shared, and the choices you have.
         </p>
 
-        <h2>Information we collect</h2>
+        <h2>1. Self-Hosted Privacy Architecture</h2>
+        <p>
+          {{ shared.app_name() }} is designed to be local-first. When you self-host
+          {{ shared.app_name() }} on your own hardware, your projects, Docker containers,
+          databases, environment variables, runtime logs, and encrypted backup archives
+          live exclusively on your own server and database.
+        </p>
+        <p>
+          If you choose to link your server to <code>homebody.cloud</code> using Homebody
+          Connect, only the minimal metadata required to operate your tunnel, SSO sign-in,
+          and team sharing (such as your node name, tunnel identifier,
+          <code>*.homebody.nexus</code> hostname, and synced team membership) is stored
+          on <code>homebody.cloud</code>.
+        </p>
+
+        <h2>2. Information We Collect</h2>
         <p>When you create an account, sign in, or use the Service, we collect:</p>
         <ul>
           <li>
-            <strong>Account information</strong> — your first name, last name,
-            and email address. If you sign up with your email, we assign you a
-            default avatar and email you a one-time code to confirm the address
-            and to sign you in; we keep only a hashed copy of each code, and it
-            expires after 10 minutes.
+            <strong>Account &amp; Profile Information:</strong> Your name, email address,
+            optional profile avatar or uploaded project/team logos, and account role/plan.
+            If you sign in with an email one-time passcode, we store only a cryptographic
+            hash of the code and expire it automatically after 10 minutes.
           </li>
           <li>
-            <strong>Information from Google</strong> — if you sign in with
-            Google, we receive your name, email address, and profile picture
-            URL, and use them in place of what you entered. We never receive
-            your Google password.
+            <strong>OAuth Sign-In Information (Google &amp; GitHub):</strong> If you sign
+            in with Google or GitHub, we receive your verified email address, display
+            name, and profile avatar URL from the provider. We never receive your Google
+            or GitHub password. If you optionally connect GitHub for repository deploys
+            or webhook sync, we store the GitHub OAuth token encrypted at rest solely to
+            list repositories, clone deployments, and register project webhooks you
+            authorize.
           </li>
           <li>
-            <strong>Sign-in and network information</strong> — your IP address
-            each time you sign in and the last IP address you used the Service
-            from. We look up the approximate city, region, and country of the
-            IP address you sign in from using a geolocation database. Each
-            sign-in (time, IP address, and location) is kept in a sign-in
-            history for 30 days; your most recent sign-in is kept for as long
-            as your account exists.
+            <strong>Sign-In, IP Address &amp; Approximate Location:</strong> Each time
+            you sign in, we record the timestamp, your IP address, and an approximate
+            city/region/country lookup (using Bytebury Geo IP lookup when configured) so
+            we can send you real-time sign-in security alerts and detect account takeover
+            or abuse. Detailed sign-in history is pruned after 30 days; your most recent
+            sign-in IP is retained while your account exists.
           </li>
           <li>
-            <strong>Activity information</strong> — when you were last active,
-            and a record of each day on which you used the Service while signed
-            in. We use this to measure how the Service is used.
+            <strong>Teams &amp; Shared Nodes:</strong> Team names, slugs, logos, member
+            email addresses and roles, and which self-hosted nodes are shared with a team.
           </li>
           <li>
-            <strong>Billing information</strong> — if you buy a paid plan,
-            payments are processed by Stripe. We store your Stripe customer
-            identifier and your plan. Your card details are entered with and
-            held by Stripe; they never reach our servers.
+            <strong>Notifications &amp; Alert Delivery Channels:</strong> Your alert
+            event preferences and thresholds, the latest 100 notification alerts in your
+            account history, Web Push subscription endpoints and encryption keys
+            (<code>p256dh</code> / <code>auth</code>), and any Discord, Slack, or custom
+            webhook URLs and signing secrets you configure.
           </li>
           <li>
-            <strong>Content you submit</strong> — anything you post to the
-            Service and your account settings.
+            <strong>Infrastructure &amp; Integration Credentials:</strong> On instances
+            where you connect Cloudflare, DigitalOcean, remote build workers, or
+            S3-compatible backup storage, we store those API tokens and service
+            environment variables encrypted at rest solely to execute deployments, DNS/tunnel
+            routing, and backups you request.
           </li>
           <li>
-            <strong>Cookies</strong> — see the cookies section below.
+            <strong>Billing Information:</strong> Paid subscriptions are processed by
+            Stripe. We store your Stripe customer identifier and subscription status;
+            your credit card number and billing security code never touch our servers.
+          </li>
+          <li>
+            <strong>Activity &amp; Operational Metrics:</strong> Last-active timestamp,
+            daily active dates, and (on your self-hosted node) local container/host
+            health telemetry used to render dashboards and trigger alerts you subscribe to.
           </li>
         </ul>
 
-        <h2>Who can see it</h2>
+        <h2>3. Encryption at Rest &amp; Security Controls</h2>
         <p>
-          Our administrators can see your account information, sign-in history,
-          locations, and activity, and can look up which accounts have signed in
-          from a given IP address. They may also keep private notes and flags on
-          an account. We use this to support you and to detect and prevent
-          fraud and abuse — for example, accounts that sign in from an IP
-          address tied to a suspended account, or from <strong>[RESTRICTED
-          COUNTRIES, if any]</strong>, may be suspended automatically.
-        </p>
-
-        <h2>How we use information</h2>
-        <ul>
-          <li>To create and authenticate your account, including emailing you
-            sign-in codes.</li>
-          <li>To process payments and manage your plan.</li>
-          <li>To operate, maintain, and improve the Service.</li>
-          <li>To detect, investigate, and prevent fraud or abuse.</li>
-          <li>To comply with legal obligations and enforce our terms.</li>
-          <li>To send you essential service messages (e.g. security notices).</li>
-        </ul>
-
-        <h2>How we share information</h2>
-        <p>
-          We do not sell your personal information. We share limited information
-          with:
+          Protecting your data and credentials is foundational to {{ shared.app_name() }}:
         </p>
         <ul>
           <li>
-            <strong>Service providers</strong> who run the Service on our
-            behalf: <strong>[HOSTING PROVIDER]</strong> for hosting and our
-            database, Google for sign-in (if you choose it), Stripe for
-            payments, and <strong>[EMAIL PROVIDER]</strong> for sending email.
-            They may use the data only to provide their service to us.
+            <strong>Application-Level AES-256-GCM Encryption:</strong> Sensitive personal
+            data and secrets stored in PostgreSQL — including user names, emails, sign-in
+            IP addresses, team member emails, Web Push endpoints and keys, notification
+            alert titles/bodies and webhook URLs/secrets, service environment variables,
+            GitHub/Cloudflare/DigitalOcean/Connect tokens, webhook secrets, backup
+            configurations, and binary backup snapshots — are encrypted with AES-256-GCM
+            using a fresh random 96-bit nonce per write.
           </li>
           <li>
-            <strong>Legal and safety</strong> recipients when required by law,
-            valid legal process, or to protect the rights, property, or safety
-            of any person.
+            <strong>Keyed Blind Indexes &amp; Key Rotation:</strong> Exact-match lookups
+            on encrypted fields (such as email addresses, IPs, Stripe IDs, and push
+            endpoints) use domain-separated HMAC-SHA256 blind indexes derived from a
+            separate subkey. Zero-downtime key rotation is supported via
+            <code>ENCRYPTION_KEY_PREVIOUS</code> and <code>ENCRYPTION_KEY</code>.
           </li>
           <li>
-            <strong>Successors</strong> in a merger, acquisition, or sale of all
-            or part of our business.
+            <strong>Transport &amp; Web Hardening:</strong> Traffic is protected with
+            TLS/HTTPS, <code>HttpOnly</code> <code>SameSite=Lax</code> signed session
+            cookies, CSRF validation, strict Content Security Policy (CSP), rate limiting
+            on authentication and pairing endpoints, and per-resource ownership/role
+            authorization checks.
           </li>
         </ul>
 
-        <h2>Cookies and similar technologies</h2>
-        <p>We use a small set of strictly necessary cookies:</p>
+        <h2>4. How We Use Information</h2>
         <ul>
-          <li>
-            <code>auth_token</code> — a signed token that keeps you signed in
-            for up to a year, or until you sign out. HttpOnly, SameSite=Lax,
-            and Secure when the Service runs over HTTPS.
-          </li>
-          <li>
-            <code>oauth_nonce</code> — a random value set when you start
-            signing in with Google and removed when you finish. It ties the
-            sign-in to your browser to defend against cross-site request
-            forgery.
-          </li>
+          <li>To authenticate your account, deliver sign-in codes, and enable SSO to your linked nodes.</li>
+          <li>To provision and route Homebody Connect tunnels and custom domains you configure.</li>
+          <li>To process subscriptions, manage Pro features, and send billing receipts via Stripe.</li>
+          <li>To deliver real-time security, deployment, backup, and performance alerts you subscribe to.</li>
+          <li>To detect, investigate, and prevent unauthorized access, fraud, and tunnel abuse.</li>
+          <li>To comply with legal obligations and enforce our <a href="/terms">Terms of Service</a>.</li>
         </ul>
-        {#- Follows the Google Analytics feature toggle, so the policy matches what the site loads. -#}
-        {% if shared.google_analytics_tag().is_some() %}
-          <p>
-            We also use Google Analytics to understand how the Service is used.
-            It sets its own cookies (<code>_ga</code> and <code>_ga_*</code>)
-            and sends usage data to Google, which processes it under
-            <a href="https://policies.google.com/privacy">Google's privacy policy</a>.
-          </p>
-        {% else %}
-          <p>
-            We do not use third-party analytics, advertising or cross-site
-            tracking cookies.
-          </p>
-        {% endif %}
 
-        <h2>Data retention</h2>
+        <h2>5. Cookies &amp; Optional Analytics</h2>
         <p>
-          We retain account information for as long as your account is active.
-          Sign-in history older than 30 days is deleted automatically, except
-          your most recent sign-in. Deleting your account deletes its sign-in
-          history and activity records and the customer record we created at
-          Stripe.
-          You can request deletion at any time by contacting us at
-          <strong>[CONTACT EMAIL]</strong>; we will delete or anonymize your
-          personal data within <strong>[RETENTION WINDOW, e.g. 30 days]</strong>,
-          except where we are required to keep it for legal, accounting, or
-          security reasons.
+          We use strictly necessary cookies to keep you signed in (a signed
+          <code>HttpOnly</code> session cookie) and to protect forms against Cross-Site
+          Request Forgery (CSRF). We do not use third-party advertising trackers or
+          cross-site behavioral profiling. An instance administrator may optionally enable
+          Google Analytics via the admin feature toggle; if disabled (the default on
+          self-hosted nodes), no third-party analytics scripts are loaded.
         </p>
 
-        <h2>Your rights</h2>
+        <h2>6. How We Share Information</h2>
         <p>
-          Depending on where you live, you may have the right to access,
-          correct, export, or delete the personal information we hold about
-          you, and to object to or restrict certain processing. To exercise any
-          of these rights, contact <strong>[CONTACT EMAIL]</strong>.
-        </p>
-
-        <h2>Children</h2>
-        <p>
-          The Service is not directed to children under <strong>[AGE, e.g. 13]
-          </strong>. We do not knowingly collect personal information from
-          children. If you believe we have, please contact us and we will
-          delete it.
-        </p>
-
-        <h2>International transfers</h2>
-        <p>
-          Our infrastructure and service providers may be located in countries
-          other than the one where you live. By using the Service, you
-          acknowledge that your information may be transferred to and processed
-          in <strong>[PRIMARY JURISDICTION]</strong> and other jurisdictions.
-        </p>
-
-        <h2>Security</h2>
-        <p>
-          We design and maintain our security controls in alignment with the
-          <strong>NIST Cybersecurity Framework (CSF)</strong> and
-          <strong>NIST SP 800-53</strong>, including:
+          We <strong>never sell</strong> your personal information. We share limited data
+          only with the infrastructure and service providers needed to deliver features
+          you use:
         </p>
         <ul>
-          <li>
-            <strong>Post-quantum resistant encryption at rest</strong> — personal
-            account fields stored in our database (your name, email address,
-            profile picture URL, last known IP address, and Stripe customer
-            identifier) are encrypted at the application layer with
-            <strong>AES-256-GCM</strong> using a unique random nonce for each
-            write, with encryption keys kept separate from the database and
-            supporting zero-downtime rotation.
-          </li>
-          <li>
-            <strong>Keyed cryptographic lookup indexes</strong> — exact-match
-            lookups (such as signing in by email) use domain-separated
-            <strong>HMAC-SHA256</strong> hashes derived from a dedicated key
-            rather than plaintext database indexes.
-          </li>
-          <li>
-            <strong>Transport and session protection</strong> — TLS for data in
-            transit, signed HttpOnly session cookies, short-lived hashed
-            one-time sign-in codes, and access controls on our infrastructure.
-          </li>
+          <li><strong>Cloudflare:</strong> Tunnel termination, DNS routing, and DDoS/edge protection for <code>homebody.cloud</code> and <code>*.homebody.nexus</code>.</li>
+          <li><strong>Stripe:</strong> Subscription billing and payment processing for paid plans.</li>
+          <li><strong>Google &amp; GitHub:</strong> Only when you choose to sign in via OAuth or link GitHub repositories.</li>
+          <li><strong>Bytebury Services:</strong> IP geolocation lookup for sign-in location alerts and transactional email delivery for one-time sign-in codes.</li>
+          <li><strong>User-Configured Destinations:</strong> Discord, Slack, custom webhooks, Web Push gateways, S3 backup buckets, or compute providers that you explicitly configure.</li>
+          <li><strong>Legal Compliance:</strong> If required by valid legal process or to protect the safety, rights, or security of users and our infrastructure.</li>
+        </ul>
+
+        <h2>7. Data Retention</h2>
+        <ul>
+          <li><strong>Account &amp; Team Data:</strong> Retained while your account is active and deleted upon verified deletion request, subject to minimal legal/billing record obligations.</li>
+          <li><strong>Sign-In History:</strong> Rolling 30-day retention for detailed sign-in events.</li>
+          <li><strong>Notification History:</strong> Automatically trimmed to the most recent 100 alerts per user; you can clear your alert history at any time in Settings.</li>
+          <li><strong>One-Time Passcodes &amp; Device Pairing Codes:</strong> Automatically expire within minutes and are purged on cleanup.</li>
+          <li><strong>Scheduled Service Deletions:</strong> Kept for 7 days on your node unless purged immediately by you.</li>
+        </ul>
+
+        <h2>8. Your Privacy Rights &amp; Choices</h2>
+        <p>
+          Depending on where you live (including the EEA, UK, Switzerland, and US states
+          such as California), you have the right to:
+        </p>
+        <ul>
+          <li>Access and receive a copy of the personal data we hold about you.</li>
+          <li>Correct inaccurate profile or account information directly in <a href="/settings">Settings</a>.</li>
+          <li>Delete your account, unlink connected nodes, revoke OAuth/webhook integrations, or clear alert history.</li>
+          <li>Object to or restrict certain processing, or withdraw consent for optional notifications (such as Web Push or alert channels) at any time.</li>
         </ul>
         <p>
-          No system is perfectly secure; we cannot guarantee absolute security.
+          To exercise any of these rights for your <code>homebody.cloud</code> account,
+          email <a href="mailto:support@homebody.cloud">support@homebody.cloud</a> from
+          your account email address. For data stored solely on a self-hosted Homebody
+          node, you have direct administrative control over the server and PostgreSQL
+          database.
         </p>
 
-        <h2>Changes to this policy</h2>
+        <h2>9. Children's Privacy</h2>
         <p>
-          We may update this policy from time to time. We will post the new
-          effective date at the top of this page and, for material changes,
-          provide additional notice (such as an in-app banner or email).
+          The Service is not directed to children under 13, and we do not knowingly
+          collect personal information from children under 13. If you believe a child has
+          provided personal information to us, contact
+          <a href="mailto:support@homebody.cloud">support@homebody.cloud</a> so we can
+          promptly remove it.
         </p>
 
-        <h2>Contact us</h2>
+        <h2>10. Changes to This Policy</h2>
         <p>
-          Questions about this policy? Contact us at
-          <strong>[CONTACT EMAIL]</strong> or <strong>[MAILING ADDRESS]</strong>.
+          We may update this Privacy Policy as {{ shared.app_name() }} evolves. When we
+          make material changes, we will update the effective date at the top of this
+          page and provide notice where required by law.
+        </p>
+
+        <h2>11. Contact</h2>
+        <p>
+          For privacy questions, data requests, or security disclosures, contact us at
+          <a href="mailto:support@homebody.cloud">support@homebody.cloud</a>.
         </p>
       </div>
     </div>

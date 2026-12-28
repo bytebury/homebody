@@ -732,6 +732,11 @@ async fn inspect_section_modal(
     CurrentUser(user): CurrentUser,
     Path(section): Path<String>,
 ) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to inspect host node details.".into(),
+        ));
+    }
     let details = node::inspect_section(&section)
         .await
         .ok_or_else(|| AppError::NotFound("Unknown node section.".to_string()))?;
@@ -1006,9 +1011,14 @@ async fn run_node_action(
     }
 }
 
-async fn download_systemd_unit(CurrentUser(_user): CurrentUser) -> impl IntoResponse {
+async fn download_systemd_unit(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to export host configs.".into(),
+        ));
+    }
     let body = node::render_systemd_unit(&node::configured_port(), &node::configured_bind_host());
-    (
+    Ok((
         [
             (CONTENT_TYPE, "text/plain; charset=utf-8"),
             (
@@ -1017,12 +1027,17 @@ async fn download_systemd_unit(CurrentUser(_user): CurrentUser) -> impl IntoResp
             ),
         ],
         body,
-    )
+    ))
 }
 
-async fn download_firewall_script(CurrentUser(_user): CurrentUser) -> impl IntoResponse {
+async fn download_firewall_script(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to export host configs.".into(),
+        ));
+    }
     let body = node::render_firewall_script(&node::configured_port());
-    (
+    Ok((
         [
             (CONTENT_TYPE, "text/x-shellscript; charset=utf-8"),
             (
@@ -1031,5 +1046,5 @@ async fn download_firewall_script(CurrentUser(_user): CurrentUser) -> impl IntoR
             ),
         ],
         body,
-    )
+    ))
 }

@@ -398,7 +398,7 @@ async fn upload_project_logo(
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
 
     let mut uploaded: Option<Vec<u8>> = None;
     while let Some(field) = multipart
@@ -435,7 +435,7 @@ async fn delete_project_logo(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     Project::clear_custom_logo(state.db.as_ref(), project.id).await?;
     Ok(refresh!(&headers))
 }
@@ -544,7 +544,7 @@ async fn project_settings_modal(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), id).await?;
-    Project::ensure_user_access(state.db.as_ref(), &user, &project).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     render_project_settings_modal(&state, &user, project, &headers).await
 }
 
@@ -617,7 +617,7 @@ async fn rotate_project_webhook(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let project = Project::find_by_id(db, id).await?;
-    Project::ensure_user_access(db, &user, &project).await?;
+    Project::ensure_user_can_write(db, &user, &project).await?;
     let new_secret = Project::rotate_webhook_secret(db, project.id).await?;
     let webhook_url = resolve_project_webhook_url(db, project.id, &headers).await;
     let _ = source_picker::sync_project_github_webhooks(
@@ -651,7 +651,7 @@ async fn sync_project_webhook(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let project = Project::find_by_id(db, id).await?;
-    Project::ensure_user_access(db, &user, &project).await?;
+    Project::ensure_user_can_write(db, &user, &project).await?;
     let secret = Project::ensure_webhook_secret(db, &project).await?;
     let webhook_url = resolve_project_webhook_url(db, project.id, &headers).await;
     let _ =
@@ -1070,7 +1070,7 @@ async fn project_usage_partial(
     Query(query): Query<ProjectQuery>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), id).await?;
-    user.ensure_can_read(&project)?;
+    Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
 
     let environments = Environment::list_for_project(state.db.as_ref(), project.id).await?;
     let active_env = match query.env {
@@ -1134,7 +1134,7 @@ async fn service_usage_partial(
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_read(&project)?;
+    Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -1192,7 +1192,7 @@ async fn service_database_partial(
     Query(query): Query<DatabaseBrowseQuery>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_read(&project)?;
+    Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -1890,8 +1890,11 @@ async fn inspect_service_modal(
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_read(&project)?;
+    Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
     let svc = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if svc.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
     let default_tab = if svc.is_database_service()
         && svc.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
     {
@@ -1908,7 +1911,7 @@ async fn service_deployments_partial(
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_read(&project)?;
+    Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -2209,7 +2212,7 @@ async fn run_service_backup_now(
     ValidatedForm(form): ValidatedForm<RunBackupForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -2218,7 +2221,7 @@ async fn run_service_backup_now(
     let (notice, err) = if form.target_service_id > 0 {
         match state
             .orchestrator
-            .trigger_service_backup(&user, project.id, form.target_service_id)
+            .trigger_service_backup(&user, project.id, service.id, form.target_service_id)
             .await
         {
             Ok(b) => (Some(b.summary), None),
@@ -2237,7 +2240,7 @@ async fn run_service_backup_now(
             for tid in ids {
                 match state
                     .orchestrator
-                    .trigger_service_backup(&user, project.id, tid)
+                    .trigger_service_backup(&user, project.id, service.id, tid)
                     .await
                 {
                     Ok(_) => ok_count += 1,
@@ -2262,7 +2265,7 @@ async fn run_service_backup_now(
     } else {
         match state
             .orchestrator
-            .trigger_service_backup(&user, project.id, service.id)
+            .trigger_service_backup(&user, project.id, service.id, service.id)
             .await
         {
             Ok(b) => (Some(b.summary), None),
@@ -2296,10 +2299,14 @@ async fn restore_service_backup_handler(
     Query(query): Query<BackupActionQuery>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
     let (notice, err) = match state
         .orchestrator
-        .restore_service_backup(&user, project.id, backup_id)
+        .restore_service_backup(&user, project.id, service.id, backup_id)
         .await
     {
         Ok(msg) => (Some(msg), None),
@@ -2311,7 +2318,7 @@ async fn restore_service_backup_handler(
         "logs"
     };
     let modal =
-        load_inspect_modal_ext(&state, &user, project, service_id, tab, None, notice, err).await?;
+        load_inspect_modal_ext(&state, &user, project, service.id, tab, None, notice, err).await?;
     Ok((
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
@@ -2321,11 +2328,11 @@ async fn restore_service_backup_handler(
 async fn download_service_backup_handler(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
-    Path((project_id, _service_id, backup_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+    Path((project_id, service_id, backup_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
 ) -> Result<impl IntoResponse> {
     let (filename, bytes) = state
         .orchestrator
-        .download_service_backup(&user, project_id, backup_id)
+        .download_service_backup(&user, project_id, service_id, backup_id)
         .await?;
     let disposition = format!("attachment; filename=\"{filename}\"");
     Ok((
@@ -2347,10 +2354,14 @@ async fn delete_service_backup_handler(
     Query(query): Query<BackupActionQuery>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
     let (notice, err) = match state
         .orchestrator
-        .delete_service_backup(&user, project.id, backup_id)
+        .delete_service_backup(&user, project.id, service.id, backup_id)
         .await
     {
         Ok(_) => (Some("Backup snapshot deleted.".to_string()), None),
@@ -2362,7 +2373,7 @@ async fn delete_service_backup_handler(
         "logs"
     };
     let modal =
-        load_inspect_modal_ext(&state, &user, project, service_id, tab, None, notice, err).await?;
+        load_inspect_modal_ext(&state, &user, project, service.id, tab, None, notice, err).await?;
     Ok((
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
@@ -2945,11 +2956,15 @@ async fn start_service_connect(
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
     let err = match connect::instant_client_connect(state.db.as_ref(), None, None, None).await {
         Ok((_, warn)) => warn,
         Err(e) => Some(e.to_string()),
     };
-    let modal = load_inspect_modal(&state, &user, project, service_id, "networking", err).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
     Ok((
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
@@ -2968,6 +2983,10 @@ async fn poll_service_connect(
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
     let err = match connect::poll_client_connect(state.db.as_ref()).await {
         Ok(ClientPollOutcome::Connected { tunnel_warning, .. }) => tunnel_warning,
         Ok(ClientPollOutcome::Pending(_)) | Ok(ClientPollOutcome::None) => None,
@@ -2976,7 +2995,7 @@ async fn poll_service_connect(
         }
         Err(e) => Some(e.to_string()),
     };
-    let modal = load_inspect_modal(&state, &user, project, service_id, "networking", err).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
     Ok((
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
@@ -2996,11 +3015,15 @@ async fn connect_service_cloudflare(
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
     let err = match cloudflare::connect_with_api_token(state.db.as_ref(), &form.api_token).await {
         Ok(_) => None,
         Err(e) => Some(e.to_string()),
     };
-    let modal = load_inspect_modal(&state, &user, project, service_id, "networking", err).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
     Ok((
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
@@ -3019,8 +3042,12 @@ async fn disconnect_service_cloudflare(
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
     let _ = cloudflare::disconnect_config(state.db.as_ref()).await;
-    let modal = load_inspect_modal(&state, &user, project, service_id, "networking", None).await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", None).await?;
     Ok((
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
@@ -3114,39 +3141,56 @@ async fn publish_custom_domain(
             Some(zone) => match cloudflare::build_hostname(&form.subdomain, &zone.name) {
                 Err(e) => Some(e.to_string()),
                 Ok(hostname) => {
-                    match cloudflare::publish_hostname(&cf, &zone.id, &hostname, &tunnel_target)
-                        .await
+                    if let Some(owner_id) =
+                        Service::find_domain_owner(state.db.as_ref(), &hostname).await?
+                        && owner_id != service.id
                     {
-                        Ok(https_url) => {
-                            Service::upsert_domain(
-                                state.db.as_ref(),
-                                service.id,
-                                &hostname,
-                                &https_url,
-                                "cloudflare",
-                                &zone.id,
-                            )
-                            .await?;
-                            if use_app_proxy {
-                                let upstream =
-                                    crate::infra::app_proxy::resolve_upstream_for_service(
-                                        state.db.as_ref(),
-                                        service.id,
-                                        &service.local_url,
-                                    )
-                                    .await;
-                                crate::infra::app_proxy::register_route(
-                                    &https_url,
+                        Some(format!(
+                            "Domain '{hostname}' is already attached to another service."
+                        ))
+                    } else if connect::load_client(state.db.as_ref())
+                        .await?
+                        .and_then(|hc| cloudflare::hostname_from_url(&hc.dashboard_url))
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
+                    {
+                        Some(format!(
+                            "Domain '{hostname}' is reserved for the Homebody dashboard."
+                        ))
+                    } else {
+                        match cloudflare::publish_hostname(&cf, &zone.id, &hostname, &tunnel_target)
+                            .await
+                        {
+                            Ok(https_url) => {
+                                Service::upsert_domain(
+                                    state.db.as_ref(),
                                     service.id,
-                                    project.id,
-                                    service.environment_id,
-                                    &upstream,
-                                    telemetry_active,
-                                );
+                                    &hostname,
+                                    &https_url,
+                                    "cloudflare",
+                                    &zone.id,
+                                )
+                                .await?;
+                                if use_app_proxy {
+                                    let upstream =
+                                        crate::infra::app_proxy::resolve_upstream_for_service(
+                                            state.db.as_ref(),
+                                            service.id,
+                                            &service.local_url,
+                                        )
+                                        .await;
+                                    crate::infra::app_proxy::register_route(
+                                        &https_url,
+                                        service.id,
+                                        project.id,
+                                        service.environment_id,
+                                        &upstream,
+                                        telemetry_active,
+                                    );
+                                }
+                                None
                             }
-                            None
+                            Err(e) => Some(e.to_string()),
                         }
-                        Err(e) => Some(e.to_string()),
                     }
                 }
             },
@@ -3197,42 +3241,64 @@ async fn publish_service_domain(
         service.local_url.clone()
     };
 
-    let err = if connect::load_client(state.db.as_ref()).await?.is_some() {
-        match connect::publish_app_route(state.db.as_ref(), &form.subdomain, &tunnel_target).await {
-            Ok(https_url) => {
-                if let Some(hostname) = cloudflare::hostname_from_url(&https_url) {
-                    Service::upsert_domain(
-                        state.db.as_ref(),
-                        service.id,
-                        &hostname,
-                        &https_url,
-                        "connect",
-                        "",
-                    )
-                    .await?;
-                } else {
-                    Service::update_public_domain(state.db.as_ref(), service.id, &https_url)
+    let err = if let Some(hc) = connect::load_client(state.db.as_ref()).await? {
+        let candidate_host = format!(
+            "{}.{}",
+            form.subdomain.trim().trim_matches('.').to_ascii_lowercase(),
+            hc.domain.to_ascii_lowercase()
+        );
+        if let Some(owner_id) =
+            Service::find_domain_owner(state.db.as_ref(), &candidate_host).await?
+            && owner_id != service.id
+        {
+            Some(format!(
+                "Domain '{candidate_host}' is already attached to another service."
+            ))
+        } else if cloudflare::hostname_from_url(&hc.dashboard_url)
+            .is_some_and(|h| h.eq_ignore_ascii_case(&candidate_host))
+        {
+            Some(format!(
+                "Domain '{candidate_host}' is reserved for the Homebody dashboard."
+            ))
+        } else {
+            match connect::publish_app_route(state.db.as_ref(), &form.subdomain, &tunnel_target)
+                .await
+            {
+                Ok(https_url) => {
+                    if let Some(hostname) = cloudflare::hostname_from_url(&https_url) {
+                        Service::upsert_domain(
+                            state.db.as_ref(),
+                            service.id,
+                            &hostname,
+                            &https_url,
+                            "connect",
+                            "",
+                        )
                         .await?;
+                    } else {
+                        Service::update_public_domain(state.db.as_ref(), service.id, &https_url)
+                            .await?;
+                    }
+                    if use_app_proxy {
+                        let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
+                            state.db.as_ref(),
+                            service.id,
+                            &service.local_url,
+                        )
+                        .await;
+                        crate::infra::app_proxy::register_route(
+                            &https_url,
+                            service.id,
+                            project.id,
+                            service.environment_id,
+                            &upstream,
+                            telemetry_active,
+                        );
+                    }
+                    None
                 }
-                if use_app_proxy {
-                    let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
-                        state.db.as_ref(),
-                        service.id,
-                        &service.local_url,
-                    )
-                    .await;
-                    crate::infra::app_proxy::register_route(
-                        &https_url,
-                        service.id,
-                        project.id,
-                        service.environment_id,
-                        &upstream,
-                        telemetry_active,
-                    );
-                }
-                None
+                Err(e) => Some(e.to_string()),
             }
-            Err(e) => Some(e.to_string()),
         }
     } else {
         Some(format!(
@@ -3277,6 +3343,18 @@ async fn remove_service_domain(
 
     let mut err = None;
     if let Some(hostname) = target_hostname {
+        let owned_domains = Service::list_domains(state.db.as_ref(), service.id).await?;
+        let owns_target = owned_domains
+            .iter()
+            .any(|d| d.hostname.eq_ignore_ascii_case(&hostname))
+            || cloudflare::hostname_from_url(&service.public_domain)
+                .is_some_and(|h| h.eq_ignore_ascii_case(&hostname));
+        if !owns_target {
+            return Err(AppError::NotFound(
+                "Domain not found on this service.".into(),
+            ));
+        }
+
         if let Some(hc) = connect::load_client(state.db.as_ref()).await?
             && hc.owns_zone_hostname(&hostname)
         {

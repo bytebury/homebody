@@ -144,7 +144,16 @@ pub async fn load_config(db: &PgPool) -> Result<HomebodyBuildsConfig> {
     let registry_token = if r.registry_token_encrypted.is_empty() {
         String::new()
     } else {
-        encryption::decrypt(&r.registry_token_encrypted).unwrap_or_default()
+        match encryption::decrypt(&r.registry_token_encrypted) {
+            Ok(plain) => plain,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "Failed to decrypt Homebody Builds registry token (check ENCRYPTION_KEY / ENCRYPTION_KEY_PREVIOUS)"
+                );
+                String::new()
+            }
+        }
     };
 
     Ok(HomebodyBuildsConfig {

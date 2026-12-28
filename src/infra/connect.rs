@@ -1488,7 +1488,7 @@ pub async fn relay_user_can_access_node(
 }
 
 pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<ConnectNodeSummary>> {
-    let email = user.email.trim().to_ascii_lowercase();
+    let email_hash = encryption::email_hash(&user.email);
     let rows = sqlx::query_as!(
         ConnectNodeRow,
         r#"
@@ -1501,11 +1501,11 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
         WHERE n.user_id = $1
            OR t.owner_user_id = $1
            OR m.user_id = $1
-           OR LOWER(m.email) = $2
+           OR m.email_hash = $2
         ORDER BY n.created_at DESC
         "#,
         user.id,
-        email,
+        email_hash,
     )
     .fetch_all(db)
     .await?;
@@ -1703,7 +1703,10 @@ pub async fn relay_complete_node_claim(
         ConnectNodeRow,
         r#"
         UPDATE connect_nodes
-        SET user_id = $1, updated_at = NOW(), last_seen_at = NOW()
+        SET user_id = $1,
+            team_id = CASE WHEN user_id IS DISTINCT FROM $1 THEN NULL ELSE team_id END,
+            updated_at = NOW(),
+            last_seen_at = NOW()
         WHERE id = $2
         RETURNING
             id, user_id, team_id, slug, name, tunnel_id, tunnel_name,
@@ -1726,7 +1729,7 @@ pub async fn relay_complete_node_claim(
 
 pub async fn relay_unlink_node(db: &PgPool, node: &ConnectNodeRow) -> Result<()> {
     sqlx::query!(
-        "UPDATE connect_nodes SET user_id = NULL, updated_at = NOW() WHERE id = $1",
+        "UPDATE connect_nodes SET user_id = NULL, team_id = NULL, updated_at = NOW() WHERE id = $1",
         node.id
     )
     .execute(db)
@@ -1852,6 +1855,11 @@ pub async fn relay_verify_sso_token(
     .ok_or(AppError::Unauthorized)?;
 
     let user = User::find_by_id(db, row.user_id).await?;
+    if user.locked || !user.verified {
+        return Err(AppError::Forbidden(
+            "This homebody.cloud account is locked or unverified.".into(),
+        ));
+    }
     if !relay_user_can_access_node(db, &user, node).await? {
         return Err(AppError::Forbidden(
             "You no longer have access to this home server on homebody.cloud.".into(),
@@ -2095,13 +2103,18 @@ pub async fn load_client(db: &PgPool) -> Result<Option<ConnectClientConfig>> {
     };
     let node_token = encryption::decrypt(&r.node_token_encrypted)?;
     let tunnel_token = encryption::decrypt(&r.tunnel_token_encrypted)?;
+    let linked_account_email = if r.linked_account_email.is_empty() {
+        String::new()
+    } else {
+        encryption::decrypt(&r.linked_account_email)?
+    };
     Ok(Some(ConnectClientConfig {
         relay_url: r.relay_url,
         domain: r.domain,
         node_id: r.node_id,
         node_slug: r.node_slug,
         dashboard_url: r.dashboard_url,
-        linked_account_email: r.linked_account_email,
+        linked_account_email,
         node_token,
         tunnel_token,
     }))
@@ -2686,9 +2699,14 @@ pub async fn sync_client_link_status(db: &PgPool) -> Result<Option<String>> {
     if let Ok(parsed) = resp.json::<NodeStatusResponse>().await {
         let email = parsed.linked_email.unwrap_or_default();
         if email != config.linked_account_email {
+            let stored_email = if email.is_empty() {
+                String::new()
+            } else {
+                encryption::encrypt(&email)?
+            };
             let _ = sqlx::query!(
                 "UPDATE homebody_connect_client SET linked_account_email = $1, updated_at = NOW() WHERE id = 1",
-                email
+                stored_email
             )
             .execute(db)
             .await;
@@ -2743,9 +2761,14 @@ pub async fn verify_client_sso_token(db: &PgPool, raw_token: &str) -> Result<Sso
     let payload: SsoUserPayload = serde_json::from_str(&text)
         .map_err(|e| AppError::BadRequest(format!("Invalid SSO verification response: {e}")))?;
 
+    let stored_email = if payload.email.trim().is_empty() {
+        String::new()
+    } else {
+        encryption::encrypt(payload.email.trim())?
+    };
     let _ = sqlx::query!(
         "UPDATE homebody_connect_client SET linked_account_email = $1, updated_at = NOW() WHERE id = 1",
-        payload.email
+        stored_email
     )
     .execute(db)
     .await;

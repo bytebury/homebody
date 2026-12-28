@@ -15,6 +15,7 @@ pub mod db;
 pub mod db_viewer;
 pub mod email;
 pub mod encryption;
+pub mod encryption_rotation;
 pub mod geolocation;
 pub mod images;
 pub mod log_format;

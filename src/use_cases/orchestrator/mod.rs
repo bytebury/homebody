@@ -261,12 +261,18 @@ impl OrchestratorUseCases {
         req: UpdateProject,
     ) -> Result<Project> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        Project::ensure_user_access(self.db.as_ref(), user, &project).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
 
         let name = req.name.trim();
         if name.is_empty() || name.chars().count() > 80 {
             return Err(AppError::BadRequest(
                 "Project name must be between 1 and 80 characters.".to_string(),
+            ));
+        }
+
+        if req.team_id != project.team_id && project.user_id != user.id && !user.is_admin() {
+            return Err(AppError::Forbidden(
+                "Only the project owner or an admin can change the assigned team.".to_string(),
             ));
         }
 
@@ -278,7 +284,9 @@ impl OrchestratorUseCases {
             ));
         }
 
-        if let Some(pid) = req.default_provider_id {
+        if req.default_provider_id != project.default_provider_id
+            && let Some(pid) = req.default_provider_id
+        {
             let p = ComputeProvider::find_by_id(self.db.as_ref(), pid).await?;
             user.ensure_can_read(&p)?;
         }
@@ -1475,7 +1483,7 @@ impl OrchestratorUseCases {
     ) -> Result<Option<String>> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_read(&project)?;
+        Project::ensure_user_can_read(self.db.as_ref(), user, &project).await?;
         if service.runtime_id.trim().is_empty() {
             return Ok(None);
         }
@@ -2306,12 +2314,24 @@ impl OrchestratorUseCases {
         &self,
         user: &User,
         project_id: PrimaryKey,
+        service_id: PrimaryKey,
         target_service_id: PrimaryKey,
     ) -> Result<crate::infra::backups::ServiceBackup> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        if service.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
         let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
         if target.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
+        if service.is_backups_plugin() {
+            if target.environment_id != service.environment_id {
+                return Err(AppError::NotFound("Service not found.".into()));
+            }
+        } else if target.id != service.id {
             return Err(AppError::NotFound("Service not found.".into()));
         }
         let env = Environment::find_by_id(self.db.as_ref(), target.environment_id).await?;
@@ -2325,20 +2345,47 @@ impl OrchestratorUseCases {
         .await
     }
 
+    async fn load_verified_backup_for_service(
+        &self,
+        project_id: PrimaryKey,
+        service_id: PrimaryKey,
+        backup_id: PrimaryKey,
+    ) -> Result<(crate::infra::backups::ServiceBackup, Service)> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        if service.project_id != project_id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
+        let backup =
+            crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id).await?;
+        if backup.project_id != project_id {
+            return Err(AppError::NotFound("Backup not found.".into()));
+        }
+        let target = Service::find_by_id(self.db.as_ref(), backup.service_id).await?;
+        if target.project_id != project_id {
+            return Err(AppError::NotFound("Backup not found.".into()));
+        }
+        if service.is_backups_plugin() {
+            if target.environment_id != service.environment_id {
+                return Err(AppError::NotFound("Backup not found.".into()));
+            }
+        } else if backup.service_id != service.id {
+            return Err(AppError::NotFound("Backup not found.".into()));
+        }
+        Ok((backup, target))
+    }
+
     pub async fn restore_service_backup(
         &self,
         user: &User,
         project_id: PrimaryKey,
+        service_id: PrimaryKey,
         backup_id: PrimaryKey,
     ) -> Result<String> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_write(&project)?;
-        let backup =
-            crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id).await?;
-        if backup.project_id != project.id {
-            return Err(AppError::NotFound("Backup not found.".into()));
-        }
-        let target = Service::find_by_id(self.db.as_ref(), backup.service_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let (backup, target) = self
+            .load_verified_backup_for_service(project.id, service_id, backup_id)
+            .await?;
         let env = Environment::find_by_id(self.db.as_ref(), target.environment_id).await?;
         crate::infra::backups::restore_service_backup(
             self.db.as_ref(),
@@ -2354,15 +2401,14 @@ impl OrchestratorUseCases {
         &self,
         user: &User,
         project_id: PrimaryKey,
+        service_id: PrimaryKey,
         backup_id: PrimaryKey,
     ) -> Result<()> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_write(&project)?;
-        let backup =
-            crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id).await?;
-        if backup.project_id != project.id {
-            return Err(AppError::NotFound("Backup not found.".into()));
-        }
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let (backup, _target) = self
+            .load_verified_backup_for_service(project.id, service_id, backup_id)
+            .await?;
         crate::infra::backups::delete_backup(self.db.as_ref(), &backup).await
     }
 
@@ -2370,15 +2416,14 @@ impl OrchestratorUseCases {
         &self,
         user: &User,
         project_id: PrimaryKey,
+        service_id: PrimaryKey,
         backup_id: PrimaryKey,
     ) -> Result<(String, Vec<u8>)> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_read(&project)?;
-        let backup =
-            crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id).await?;
-        if backup.project_id != project.id {
-            return Err(AppError::NotFound("Backup not found.".into()));
-        }
+        Project::ensure_user_can_read(self.db.as_ref(), user, &project).await?;
+        let (backup, _target) = self
+            .load_verified_backup_for_service(project.id, service_id, backup_id)
+            .await?;
         crate::infra::backups::download_backup_bytes(self.db.as_ref(), &backup).await
     }
 
@@ -3309,5 +3354,179 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
         uc.delete_service(&owner, svc2.id).await.unwrap();
         uc.purge_service_now(&owner, svc2.id).await.unwrap();
         assert!(Service::find_by_id(&pool, svc2.id).await.is_err());
+    }
+
+    #[sqlx::test]
+    async fn idor_regression_team_roles_domains_and_backups(pool: sqlx::PgPool) {
+        let owner = insert_user(
+            &pool,
+            "idor-owner@example.com",
+            Role::Professional,
+            "127.0.0.1",
+        )
+        .await;
+        let team_admin =
+            insert_user(&pool, "idor-admin@example.com", Role::Free, "127.0.0.2").await;
+        let team_member =
+            insert_user(&pool, "idor-member@example.com", Role::Free, "127.0.0.3").await;
+        let outsider =
+            insert_user(&pool, "idor-outsider@example.com", Role::Free, "127.0.0.4").await;
+
+        let team = Team::create(&pool, &owner, "Security Team", "shield")
+            .await
+            .unwrap();
+        Team::add_member(&pool, team.id, &team_admin.email, "admin")
+            .await
+            .unwrap();
+        Team::add_member(&pool, team.id, &team_member.email, "member")
+            .await
+            .unwrap();
+
+        let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
+        let project = uc
+            .create_project_with_options(&owner, "Team App", "Desc", "rocket", Some(team.id), None)
+            .await
+            .unwrap();
+
+        // Read vs Write RBAC for team roles:
+        Project::ensure_user_can_read(&pool, &team_member, &project)
+            .await
+            .expect("team member can read team project");
+        assert!(matches!(
+            Project::ensure_user_can_write(&pool, &team_member, &project).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            Project::ensure_user_can_read(&pool, &outsider, &project).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Read-only member cannot mutate project settings; team admin can edit name/desc
+        // but cannot reassign team_id.
+        let base_update = UpdateProject {
+            name: "Renamed".to_string(),
+            description: "Updated".to_string(),
+            logo: "rocket".to_string(),
+            team_id: Some(team.id),
+            default_provider_id: project.default_provider_id,
+            auto_deploy: true,
+            pr_environments: false,
+            cdn_caching: true,
+        };
+        assert!(matches!(
+            uc.update_project(&team_member, project.id, base_update.clone())
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+        let admin_updated = uc
+            .update_project(&team_admin, project.id, base_update.clone())
+            .await
+            .expect("team admin can edit project settings");
+        assert_eq!(admin_updated.name, "Renamed");
+
+        let mut steal_team = base_update;
+        steal_team.team_id = None;
+        assert!(matches!(
+            uc.update_project(&team_admin, project.id, steal_team).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Cross-service domain hijacking is blocked with Conflict.
+        let envs = Environment::list_for_project(&pool, project.id)
+            .await
+            .unwrap();
+        let env_id = envs[0].id;
+        let svc_a = uc
+            .create_service(
+                &owner,
+                project.id,
+                env_id,
+                None,
+                "Service A",
+                ServiceSourceKind::Image,
+                "nginx:alpine",
+                "",
+                "main",
+                "",
+                8080,
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+        let svc_b = uc
+            .create_service(
+                &owner,
+                project.id,
+                env_id,
+                None,
+                "Service B",
+                ServiceSourceKind::Image,
+                "nginx:alpine",
+                "",
+                "main",
+                "",
+                8080,
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+
+        Service::upsert_domain(
+            &pool,
+            svc_a.id,
+            "app.example.com",
+            "https://app.example.com",
+            "cloudflare",
+            "zone-1",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            Service::upsert_domain(
+                &pool,
+                svc_b.id,
+                "app.example.com",
+                "https://app.example.com",
+                "cloudflare",
+                "zone-1",
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+
+        // Backup parent-child IDOR: triggering or deleting a backup for svc_a via svc_b's path is rejected.
+        assert!(matches!(
+            uc.trigger_service_backup(&owner, project.id, svc_b.id, svc_a.id)
+                .await,
+            Err(AppError::NotFound(_))
+        ));
+        let backup_id: i32 = sqlx::query_scalar!(
+            r#"
+            INSERT INTO service_backups (
+                project_id, environment_id, service_id, service_name, engine,
+                trigger_kind, status, storage_backend, storage_key, size_bytes, encrypted, summary, logs
+            )
+            VALUES ($1, $2, $3, 'Service A', 'volume', 'manual', 'succeeded', 'local', 'missing.hbbk', 0, TRUE, 'ok', '')
+            RETURNING id
+            "#,
+            project.id,
+            env_id,
+            svc_a.id,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            uc.delete_service_backup(&owner, project.id, svc_b.id, backup_id)
+                .await,
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            uc.download_service_backup(&outsider, project.id, svc_a.id, backup_id)
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
     }
 }

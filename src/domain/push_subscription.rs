@@ -3,7 +3,6 @@ use crate::domain::user::User;
 use crate::infra::db::DbPool;
 use crate::infra::encryption;
 use crate::prelude::*;
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
 pub struct PushSubscription {
@@ -44,8 +43,8 @@ impl PushSubscriptionRow {
             id: self.id,
             user_id: self.user_id,
             endpoint: encryption::decrypt(&self.endpoint)?,
-            p256dh: self.p256dh,
-            auth: self.auth,
+            p256dh: encryption::decrypt(&self.p256dh)?,
+            auth: encryption::decrypt(&self.auth)?,
             device_label: self.device_label,
             created_at: self.created_at,
             last_used_at: self.last_used_at,
@@ -54,13 +53,7 @@ impl PushSubscriptionRow {
 }
 
 fn hash_endpoint(endpoint: &str) -> String {
-    let digest = Sha256::digest(endpoint.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    encryption::push_endpoint_hash(endpoint)
 }
 
 impl PushSubscription {
@@ -98,6 +91,8 @@ impl PushSubscription {
 
         let endpoint_hash = hash_endpoint(endpoint);
         let encrypted_endpoint = encryption::encrypt(endpoint)?;
+        let encrypted_p256dh = encryption::encrypt(p256dh)?;
+        let encrypted_auth = encryption::encrypt(auth)?;
 
         let row = sqlx::query_as!(
             PushSubscriptionRow,
@@ -115,8 +110,8 @@ impl PushSubscription {
             user_id,
             endpoint_hash,
             encrypted_endpoint,
-            p256dh,
-            auth,
+            encrypted_p256dh,
+            encrypted_auth,
             device_label,
         )
         .fetch_one(db)

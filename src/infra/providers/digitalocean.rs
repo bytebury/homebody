@@ -24,8 +24,6 @@ struct DoAccountEnvelope {
 #[derive(Deserialize)]
 struct DoAccount {
     #[serde(default)]
-    email: String,
-    #[serde(default)]
     status: String,
     #[serde(default)]
     droplet_limit: i64,
@@ -85,11 +83,6 @@ impl ComputeDriver for DigitalOceanDriver {
         {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(env) = resp.json::<DoAccountEnvelope>().await {
-                    let who = if env.account.email.is_empty() {
-                        "DigitalOcean account".to_string()
-                    } else {
-                        env.account.email
-                    };
                     let status_note = if env.account.status.is_empty() {
                         "active".to_string()
                     } else {
@@ -98,7 +91,7 @@ impl ComputeDriver for DigitalOceanDriver {
                     ProviderHealth {
                         status: ProviderStatus::Connected,
                         message: format!(
-                            "Verified {who} ({status_note}, {limit} droplet quota) in {region}",
+                            "Verified DigitalOcean account ({status_note}, {limit} droplet quota) in {region}",
                             limit = env.account.droplet_limit
                         ),
                     }

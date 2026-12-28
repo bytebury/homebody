@@ -161,17 +161,21 @@ impl Team {
         .await?;
 
         let owner_email = owner.email.trim().to_ascii_lowercase();
+        let owner_email_hash = crate::infra::encryption::email_hash(&owner_email);
+        let owner_email_enc = crate::infra::encryption::encrypt(&owner_email)?;
         sqlx::query!(
             r#"
-            INSERT INTO team_members (team_id, user_id, email, role)
-            VALUES ($1, $2, $3, 'owner')
-            ON CONFLICT (team_id, email) DO UPDATE
+            INSERT INTO team_members (team_id, user_id, email, email_hash, role)
+            VALUES ($1, $2, $3, $4, 'owner')
+            ON CONFLICT (team_id, email_hash) WHERE email_hash <> '' DO UPDATE
                SET user_id = EXCLUDED.user_id,
+                   email = EXCLUDED.email,
                    role = 'owner'
             "#,
             team.id,
             owner.id,
-            owner_email,
+            owner_email_enc,
+            owner_email_hash,
         )
         .execute(&mut *tx)
         .await?;
@@ -305,11 +309,11 @@ impl Team {
     /// Binds any pending email invitations matching `user.email` to `user.id`,
     /// then lists every team `user` owns or belongs to.
     pub async fn list_for_user(db: &PgPool, user: &User) -> Result<Vec<Self>> {
-        let email = user.email.trim().to_ascii_lowercase();
+        let email_hash = crate::infra::encryption::email_hash(&user.email);
         let _ = sqlx::query!(
-            "UPDATE team_members SET user_id = $1 WHERE user_id IS NULL AND LOWER(email) = $2",
+            "UPDATE team_members SET user_id = $1 WHERE user_id IS NULL AND email_hash = $2",
             user.id,
-            email,
+            email_hash,
         )
         .execute(db)
         .await;
@@ -324,11 +328,11 @@ impl Team {
               LEFT JOIN team_members m ON m.team_id = t.id
              WHERE t.owner_user_id = $1
                 OR m.user_id = $1
-                OR LOWER(m.email) = $2
+                OR m.email_hash = $2
              ORDER BY t.updated_at DESC, t.id DESC
             "#,
             user.id,
-            email,
+            email_hash,
         )
         .fetch_all(db)
         .await?;
@@ -377,7 +381,12 @@ impl Team {
         )
         .fetch_all(db)
         .await?;
-        Ok(rows)
+        rows.into_iter()
+            .map(|mut m| {
+                m.email = crate::infra::encryption::decrypt(&m.email)?;
+                Ok(m)
+            })
+            .collect()
     }
 
     /// Packages all teams `user` owns or belongs to (with member lists) so
@@ -433,8 +442,9 @@ impl Team {
             }
             let safe_logo = normalize_logo(&ct.logo, "bolt");
 
-            // Match by cloud_team_id first, then fall back to adopting an existing
-            // local team with the exact same slug.
+            // Match by cloud_team_id first, then only adopt an unlinked local
+            // team with the same slug if it is owned by the acting user so
+            // syncing cannot hijack another local user's team.
             let existing_id: Option<PrimaryKey> =
                 sqlx::query_scalar!("SELECT id FROM teams WHERE cloud_team_id = $1", ct.cloud_id)
                     .fetch_optional(db)
@@ -444,8 +454,9 @@ impl Team {
                 Some(id) => Some(id),
                 None => {
                     sqlx::query_scalar!(
-                        "SELECT id FROM teams WHERE slug = $1 AND cloud_team_id IS NULL",
-                        ct.slug
+                        "SELECT id FROM teams WHERE slug = $1 AND cloud_team_id IS NULL AND owner_user_id = $2",
+                        ct.slug,
+                        acting_user.id,
                     )
                     .fetch_optional(db)
                     .await?
@@ -515,22 +526,26 @@ impl Team {
                     _ => "member",
                 };
                 let matched_uid = User::find_by_email(db, &email).await.ok().map(|u| u.id);
+                let email_hash = crate::infra::encryption::email_hash(&email);
+                let email_enc = crate::infra::encryption::encrypt(&email)?;
                 sqlx::query!(
                     r#"
-                    INSERT INTO team_members (team_id, user_id, email, role)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (team_id, email) DO UPDATE SET
+                    INSERT INTO team_members (team_id, user_id, email, email_hash, role)
+                    VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (team_id, email_hash) WHERE email_hash <> '' DO UPDATE SET
                         user_id = COALESCE(EXCLUDED.user_id, team_members.user_id),
+                        email = EXCLUDED.email,
                         role = EXCLUDED.role
                     "#,
                     local_team_id,
                     matched_uid,
-                    email,
+                    email_enc,
+                    email_hash,
                     role,
                 )
                 .execute(db)
                 .await?;
-                active_emails.push(email);
+                active_emails.push(email_hash);
             }
 
             if !active_emails.is_empty() {
@@ -538,7 +553,7 @@ impl Team {
                     r#"
                     DELETE FROM team_members
                      WHERE team_id = $1
-                       AND LOWER(email) <> ALL($2)
+                       AND email_hash <> ALL($2)
                     "#,
                     local_team_id,
                     &active_emails,
@@ -554,18 +569,18 @@ impl Team {
         if team.owner_user_id == user.id {
             return Ok(Some("owner".to_string()));
         }
-        let email = user.email.trim().to_ascii_lowercase();
+        let email_hash = crate::infra::encryption::email_hash(&user.email);
         let role = sqlx::query_scalar!(
             r#"
             SELECT role
               FROM team_members
              WHERE team_id = $1
-               AND (user_id = $2 OR LOWER(email) = $3)
+               AND (user_id = $2 OR email_hash = $3)
              LIMIT 1
             "#,
             team.id,
             user.id,
-            email,
+            email_hash,
         )
         .fetch_optional(db)
         .await?;
@@ -573,19 +588,19 @@ impl Team {
     }
 
     pub async fn is_member(db: &PgPool, team_id: PrimaryKey, user: &User) -> Result<bool> {
-        let email = user.email.trim().to_ascii_lowercase();
+        let email_hash = crate::infra::encryption::email_hash(&user.email);
         let exists = sqlx::query_scalar!(
             r#"
             SELECT EXISTS(
                 SELECT 1 FROM teams t
                 LEFT JOIN team_members m ON m.team_id = t.id
                 WHERE t.id = $1
-                  AND (t.owner_user_id = $2 OR m.user_id = $2 OR LOWER(m.email) = $3)
+                  AND (t.owner_user_id = $2 OR m.user_id = $2 OR m.email_hash = $3)
             )
             "#,
             team_id,
             user.id,
-            email,
+            email_hash,
         )
         .fetch_one(db)
         .await?
@@ -610,6 +625,8 @@ impl Team {
         raw_role: &str,
     ) -> Result<TeamMember> {
         let email = Email::parse(raw_email)?;
+        let email_hash = crate::infra::encryption::email_hash(email.as_str());
+        let email_enc = crate::infra::encryption::encrypt(email.as_str())?;
         let role = match raw_role.trim().to_ascii_lowercase().as_str() {
             "admin" => "admin",
             _ => "member",
@@ -624,10 +641,10 @@ impl Team {
             r#"
             SELECT id, team_id, user_id, email, role, created_at
               FROM team_members
-             WHERE team_id = $1 AND LOWER(email) = $2
+             WHERE team_id = $1 AND email_hash = $2
             "#,
             team_id,
-            email.as_str(),
+            email_hash,
         )
         .fetch_optional(db)
         .await?;
@@ -643,20 +660,22 @@ impl Team {
             )));
         }
 
-        let member = sqlx::query_as!(
+        let mut member = sqlx::query_as!(
             TeamMember,
             r#"
-            INSERT INTO team_members (team_id, user_id, email, role)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO team_members (team_id, user_id, email, email_hash, role)
+            VALUES ($1, $2, $3, $4, $5)
             RETURNING id, team_id, user_id, email, role, created_at
             "#,
             team_id,
             existing_user_id,
-            email.as_str(),
+            email_enc,
+            email_hash,
             role,
         )
         .fetch_one(db)
         .await?;
+        member.email = email.as_str().to_string();
 
         let _ = sqlx::query!("UPDATE teams SET updated_at = NOW() WHERE id = $1", team_id)
             .execute(db)

@@ -67,6 +67,9 @@ impl AppState {
         Jwt::encrypt_unencrypted_rows(db.as_ref())
             .await
             .expect("Failed to encrypt existing app_secrets rows");
+        infra::encryption_rotation::encrypt_and_rotate_all(db.as_ref())
+            .await
+            .expect("Failed to encrypt/rotate auxiliary sensitive rows");
         Jwt::init(db.as_ref()).await;
         infra::push::init(db.as_ref()).await;
         plugins::seed_builtin_plugins(db.as_ref())

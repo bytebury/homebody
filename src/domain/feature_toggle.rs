@@ -1,6 +1,7 @@
 use crate::domain::Access;
 use crate::domain::user::User;
 use crate::domain::value_objects::reviewer_emails::ReviewerEmails;
+use crate::infra::encryption;
 use crate::prelude::*;
 
 /// A feature an admin can switch on at `/admin/feature-toggles`. Each one has
@@ -128,6 +129,9 @@ impl FeatureToggle {
         )
         .fetch_all(exec)
         .await?;
+        for toggle in &mut toggles {
+            toggle.value = encryption::decrypt_opt(toggle.value.as_deref())?;
+        }
         toggles.retain(|toggle| toggle.feature().is_some());
         toggles.sort_by_key(|toggle| {
             Feature::ALL
@@ -149,7 +153,7 @@ impl FeatureToggle {
         )
         .fetch_optional(exec)
         .await?;
-        Ok(value.flatten())
+        encryption::decrypt_opt(value.flatten().as_deref())
     }
 
     /// Whether the feature is on, read from the database, for a write that
@@ -171,13 +175,14 @@ impl FeatureToggle {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
-        let toggle = sqlx::query_as!(
+        let mut toggle = sqlx::query_as!(
             FeatureToggle,
             "SELECT id, key, enabled, value, updated_at FROM feature_toggles WHERE id = $1",
             id
         )
         .fetch_one(exec)
         .await?;
+        toggle.value = encryption::decrypt_opt(toggle.value.as_deref())?;
         Ok(toggle)
     }
 
@@ -190,10 +195,14 @@ impl FeatureToggle {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
+        let encrypted_value = match value {
+            Some(v) if !v.is_empty() => Some(encryption::encrypt(v)?),
+            other => other.map(str::to_string),
+        };
         sqlx::query!(
             "UPDATE feature_toggles SET enabled = $1, value = $2 WHERE id = $3",
             enabled,
-            value,
+            encrypted_value.as_deref(),
             id
         )
         .execute(exec)

@@ -1308,8 +1308,27 @@ impl Service {
         Ok(rows)
     }
 
+    /// Returns the `service_id` currently owning `hostname`, if any.
+    pub async fn find_domain_owner(
+        db: &sqlx::PgPool,
+        hostname: &str,
+    ) -> Result<Option<PrimaryKey>> {
+        let host = hostname.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            return Ok(None);
+        }
+        let owner = sqlx::query_scalar!(
+            "SELECT service_id FROM service_domains WHERE LOWER(hostname) = $1",
+            host
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(owner)
+    }
+
     /// Attaches or updates an HTTPS domain on `service_id` and syncs the
     /// primary `services.public_domain` column (preferring custom domains).
+    /// Refuses to silently hijack a hostname already owned by another service.
     pub async fn upsert_domain(
         db: &sqlx::PgPool,
         service_id: PrimaryKey,
@@ -1319,15 +1338,23 @@ impl Service {
         zone_id: &str,
     ) -> Result<()> {
         let host = hostname.trim().to_ascii_lowercase();
-        sqlx::query!(
+        if let Some(existing_owner) = Self::find_domain_owner(db, &host).await?
+            && existing_owner != service_id
+        {
+            return Err(AppError::Conflict(format!(
+                "Domain '{host}' is already attached to another service."
+            )));
+        }
+
+        let res = sqlx::query!(
             r#"
             INSERT INTO service_domains (service_id, hostname, url, provider, zone_id)
             VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (hostname) DO UPDATE SET
-                service_id = EXCLUDED.service_id,
                 url = EXCLUDED.url,
                 provider = EXCLUDED.provider,
                 zone_id = EXCLUDED.zone_id
+             WHERE service_domains.service_id = EXCLUDED.service_id
             "#,
             service_id,
             host,
@@ -1337,6 +1364,12 @@ impl Service {
         )
         .execute(db)
         .await?;
+
+        if res.rows_affected() == 0 {
+            return Err(AppError::Conflict(format!(
+                "Domain '{host}' is already attached to another service."
+            )));
+        }
 
         Self::sync_primary_public_domain(db, service_id).await
     }

@@ -452,12 +452,18 @@ pub async fn load_config(db: &DbPool) -> Result<BackupsConfig> {
     if stored.is_empty() {
         return Ok(BackupsConfig::default());
     }
-    let decrypted = encryption::decrypt(&stored).unwrap_or(stored);
+    let decrypted = encryption::decrypt(&stored).map_err(|err| {
+        tracing::error!(
+            error = %err,
+            "Failed to decrypt homebody_backups_config (check ENCRYPTION_KEY / ENCRYPTION_KEY_PREVIOUS)"
+        );
+        err
+    })?;
     Ok(serde_json::from_str::<BackupsConfig>(&decrypted).unwrap_or_default())
 }
 
 pub async fn save_config(db: &DbPool, req: UpdateBackupsConfig) -> Result<BackupsConfig> {
-    let existing = load_config(db).await.unwrap_or_default();
+    let existing = load_config(db).await?;
 
     let s3_endpoint = req.s3_endpoint.trim().trim_end_matches('/').to_string();
     let s3_bucket = req.s3_bucket.trim().trim_matches('/').to_string();
