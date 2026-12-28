@@ -184,7 +184,7 @@
 
   {# Plugin Manifest Spotlight + Starter Plugins Table #}
   <section class="grid items-start gap-8 lg:grid-cols-12">
-    <div class="space-y-4 lg:col-span-5">
+    <div class="min-w-0 space-y-4 lg:col-span-5">
       <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Plugin specification</div>
       <h2 class="font-mono-dev text-xl font-bold tracking-[-0.03em] text-zinc-100">
         One manifest to ship any backing service.
@@ -192,7 +192,7 @@
       <p class="text-sm leading-relaxed text-zinc-400">
         Community plugins declare container images, typed configuration fields, exported environment variables, and lifecycle hooks—then snap into any project in one click.
       </p>
-      <div class="flex items-center gap-3 pt-1">
+      <div class="flex flex-wrap items-center gap-3 pt-1">
         <a href="/plugins" class="btn-secondary">Explore Plugin Hub</a>
         {% if shared.can_manage_local_host() %}
           <a href="/providers" class="btn-ghost">Providers &rarr;</a>
@@ -202,13 +202,13 @@
       </div>
     </div>
 
-    <div class="lg:col-span-7">
-      <div class="terminal-box overflow-hidden">
-        <div class="flex items-center justify-between border-b border-zinc-800/90 bg-[#0d0d12] px-3.5 py-2 font-mono text-[11px] text-zinc-500">
-          <span>homebody-plugin.toml</span>
-          <span class="text-emerald-400">postgres@17.2.0</span>
+    <div class="min-w-0 lg:col-span-7">
+      <div class="terminal-box max-w-full overflow-hidden">
+        <div class="flex items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#0d0d12] px-3.5 py-2 font-mono text-[11px] text-zinc-500">
+          <span class="truncate">homebody-plugin.toml</span>
+          <span class="shrink-0 text-emerald-400">postgres@17.2.0</span>
         </div>
-        <pre class="overflow-x-auto p-4 text-xs leading-relaxed text-zinc-300"><code><span class="text-zinc-500">[plugin]</span>
+        <pre class="max-w-full overflow-x-auto p-4 text-xs leading-relaxed text-zinc-300"><code><span class="text-zinc-500">[plugin]</span>
 slug = <span class="text-emerald-400">"postgres"</span>
 category = <span class="text-emerald-400">"database"</span>
 

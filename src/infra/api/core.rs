@@ -119,6 +119,7 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
     let icon_192 = state.assets.url("/assets/images/app-icon-192.png");
     let icon_512 = state.assets.url("/assets/images/app-icon-512.png");
     let icon_maskable_512 = state.assets.url("/assets/images/app-icon-maskable-512.png");
+    let badge_96 = state.assets.url("/assets/images/notification-badge.png");
     let shortcuts = if is_cloud {
         serde_json::json!([
             {
@@ -181,6 +182,12 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
                 "purpose": "maskable"
             },
             {
+                "src": badge_96,
+                "sizes": "96x96",
+                "type": "image/png",
+                "purpose": "monochrome"
+            },
+            {
                 "src": icon_svg,
                 "sizes": "any",
                 "type": "image/svg+xml",
@@ -200,6 +207,7 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
 
 async fn service_worker_js(State(state): State<SharedState>) -> impl IntoResponse {
     let icon_url = state.assets.url("/assets/images/app-icon-192.png");
+    let badge_url = state.assets.url("/assets/images/notification-badge.png");
     let default_url = if crate::infra::connect::is_relay_enabled() {
         "/connect"
     } else {
@@ -223,7 +231,7 @@ self.addEventListener("push", (event) => {{
     self.registration.showNotification(data.title, {{
       body: data.body,
       icon: "{icon_url}",
-      badge: "{icon_url}",
+      badge: "{badge_url}",
       tag: data.tag || "homebody",
       renotify: true,
       data: {{ url: data.url || "{default_url}" }},

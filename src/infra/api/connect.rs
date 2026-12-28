@@ -517,7 +517,6 @@ async fn approve_submit(
 #[template(path = "connect/claim.html")]
 struct ConnectClaimTemplate {
     shared: SharedContext,
-    relay_enabled: bool,
     code_input: String,
     node_name: Option<String>,
     dashboard_hostname: Option<String>,
@@ -548,7 +547,6 @@ async fn claim_page(
             .with_user(user)
             .with_canonical_path("/connect/claim")
             .with_meta(PageMeta::private("Link Home Server")),
-        relay_enabled,
         code_input,
         node_name,
         dashboard_hostname,
@@ -575,7 +573,6 @@ async fn claim_submit(
                 .with_user(Some(user))
                 .with_canonical_path("/connect/claim")
                 .with_meta(PageMeta::private("Home Server Linked")),
-            relay_enabled: true,
             code_input,
             node_name: Some(node.name.clone()),
             dashboard_hostname: Some(node.dashboard_hostname.clone()),
@@ -588,7 +585,6 @@ async fn claim_submit(
                 .with_user(Some(user))
                 .with_canonical_path("/connect/claim")
                 .with_meta(PageMeta::private("Link Home Server")),
-            relay_enabled: true,
             code_input,
             node_name: None,
             dashboard_hostname: None,
