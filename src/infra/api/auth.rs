@@ -213,6 +213,8 @@ fn has_proxy_forwarding_headers(headers: &HeaderMap) -> bool {
         || headers.contains_key("cf-ray")
         || headers.contains_key("x-forwarded-for")
         || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("x-forwarded-proto")
+        || headers.contains_key("forwarded")
     {
         return true;
     }
@@ -225,6 +227,25 @@ fn has_proxy_forwarding_headers(headers: &HeaderMap) -> bool {
         return true;
     }
     false
+}
+
+/// True for loopback peers AND private Docker bridge / LAN peers (when Homebody
+/// runs inside a container behind `127.0.0.1:4480->8080/tcp`, the TCP peer seen
+/// inside the container is the Docker bridge gateway such as `172.17.0.1`).
+/// Combined with `!has_proxy_forwarding_headers` and a strict `localhost` Host
+/// check, this allows Docker-hosted localhost sign-in while still blocking
+/// remote or Cloudflare-Tunneled spoofing.
+fn is_local_or_docker_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            } else {
+                v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+            }
+        }
+    }
 }
 
 /// Whether the request is eligible for the localhost development sign-in
@@ -256,14 +277,14 @@ fn ensure_cloud_hub() -> Result<()> {
 }
 
 /// Extracts `("localhost" | "127.0.0.1", port)` strictly when the request arrived
-/// directly from a loopback TCP peer with a loopback `Host` header and NO
-/// proxy/tunnel headers, preventing remote attackers over Cloudflare Tunnel from
-/// spoofing localhost to claim an unlinked home server.
+/// directly from a local/Docker-bridge TCP peer with a loopback `Host` header
+/// and NO proxy/tunnel headers, preventing remote attackers over Cloudflare
+/// Tunnel from spoofing localhost to claim an unlinked home server.
 fn extract_local_return_params(
     headers: &HeaderMap,
     peer: SocketAddr,
 ) -> Option<(&'static str, u16)> {
-    if !peer.ip().is_loopback() || has_proxy_forwarding_headers(headers) {
+    if !is_local_or_docker_peer(peer.ip()) || has_proxy_forwarding_headers(headers) {
         return None;
     }
     let host = headers
@@ -387,10 +408,14 @@ async fn start_cloud_sso(
         return Ok(axum::response::Redirect::temporary(&url).into_response());
     }
 
-    // Security: only someone physically on localhost can initialize and claim
-    // an unlinked home server.
+    // Security: only someone physically on localhost (or SSH-tunneled to the
+    // Docker host's loopback port) can initialize and claim an unlinked server.
     let Some((local_host, local_port)) = local_return else {
-        return Ok(redirect!("/sign-in", &headers));
+        let mut tpl = SignInTemplate::new(&state, show_dev, is_remote_self_hosted(&headers)).await;
+        tpl.error_message = Some(
+            "Open http://localhost:<port>/sign-in directly on this server (or via an SSH tunnel) to link and sign in for the first time.".to_string(),
+        );
+        return Ok(tpl.into_response());
     };
 
     if cfg.is_none()
@@ -1226,6 +1251,7 @@ mod tests {
     #[test]
     fn extract_local_return_params_only_accepts_loopback_hosts() {
         let local_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51234);
+        let docker_bridge_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 18, 0, 1)), 51234);
         let remote_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 51234);
         assert_eq!(
             extract_local_return_params(&headers(&[("host", "localhost:9090")]), local_peer),
@@ -1234,6 +1260,35 @@ mod tests {
         assert_eq!(
             extract_local_return_params(&headers(&[("host", "127.0.0.1:8080")]), local_peer),
             Some(("127.0.0.1", 8080))
+        );
+        // Docker bridge peer forwarding 127.0.0.1:4480->8080/tcp is allowed when no proxy headers are present
+        assert_eq!(
+            extract_local_return_params(
+                &headers(&[("host", "localhost:4480")]),
+                docker_bridge_peer
+            ),
+            Some(("localhost", 4480))
+        );
+        // Cloudflare Tunnel inside Docker is still rejected via proxy headers
+        assert_eq!(
+            extract_local_return_params(
+                &headers(&[
+                    ("host", "localhost:4480"),
+                    ("cf-connecting-ip", "203.0.113.5"),
+                ]),
+                docker_bridge_peer,
+            ),
+            None
+        );
+        assert_eq!(
+            extract_local_return_params(
+                &headers(&[
+                    ("host", "localhost:4480"),
+                    ("x-forwarded-for", "203.0.113.5"),
+                ]),
+                docker_bridge_peer,
+            ),
+            None
         );
         // Remote TCP peer rejected even with spoofed Host header
         assert_eq!(
