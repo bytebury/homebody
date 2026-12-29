@@ -872,10 +872,12 @@
         color: var(--hb-text);
     }
 
-    /* Universal in-flight HTMX spinner */
-    button { --spinner-color: currentColor; }
+    /* Universal in-flight HTMX spinner — never use `currentColor` here because
+       `spinner-hide-label` sets `color: transparent`, which would also hide the spinner. */
+    button { --spinner-color: #f3f3f6; }
     .btn-primary  { --spinner-color: #0a0a0d; }
     .btn-mint     { --spinner-color: #6ee7b7; }
+    .btn-purple   { --spinner-color: #ffffff; }
     .btn-danger   { --spinner-color: #fda4af; }
     .btn-secondary { --spinner-color: #f3f3f6; }
     .btn-ghost    { --spinner-color: #8a8a99; }
