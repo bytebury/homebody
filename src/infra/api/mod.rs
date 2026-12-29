@@ -297,6 +297,11 @@ impl SharedContext {
         &self.state.app_name
     }
 
+    /// Current Homebody release version (e.g. `v0.1.0` or the `APP_VERSION` tag).
+    pub fn app_version(&self) -> String {
+        crate::infra::self_update::current_release_version()
+    }
+
     /// Whether this server is running as the hosted `homebody.cloud` Connect
     /// hub rather than a user's self-hosted home server.
     pub fn is_cloud_hub(&self) -> bool {
@@ -328,9 +333,10 @@ impl SharedContext {
         self.can_manage_local_host() && crate::infra::self_update::cached_status().update_available
     }
 
-    /// Optional short commit SHA of the newest published Homebody build.
+    /// Clean version label of the newest published Homebody build (prefers
+    /// release version number over raw commit hash).
     pub fn homebody_latest_version(&self) -> Option<String> {
-        crate::infra::self_update::cached_status().latest_commit
+        crate::infra::self_update::cached_status().latest_label()
     }
 
     /// Whether this request is a local development session (debug build on

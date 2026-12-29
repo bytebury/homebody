@@ -88,7 +88,26 @@
 
   <div class="footer-bottom">
     <div class="mx-auto flex max-w-5xl flex-col items-center justify-between gap-2 px-6 sm:flex-row">
-      <span>&copy; {{ shared.current_year }} {{ shared.app_name() }}</span>
+      <div class="flex items-center gap-2">
+        <span>&copy; {{ shared.current_year }} {{ shared.app_name() }}</span>
+        <span aria-hidden="true">&middot;</span>
+        <a href="/releases" class="footer-link inline-flex items-center gap-1" data-tooltip="View release notes">
+          <svg width="11" height="11" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <rect x="1" y="1" width="5" height="1" fill="currentColor" />
+            <rect x="1" y="2" width="6" height="1" fill="currentColor" />
+            <rect x="1" y="3" width="2" height="1" fill="currentColor" />
+            <rect x="4" y="3" width="4" height="1" fill="currentColor" />
+            <rect x="1" y="4" width="8" height="1" fill="currentColor" />
+            <rect x="1" y="5" width="9" height="1" fill="currentColor" />
+            <rect x="2" y="6" width="9" height="1" fill="currentColor" />
+            <rect x="3" y="7" width="8" height="1" fill="currentColor" />
+            <rect x="4" y="8" width="6" height="1" fill="currentColor" />
+            <rect x="5" y="9" width="4" height="1" fill="currentColor" />
+            <rect x="6" y="10" width="2" height="1" fill="currentColor" />
+          </svg>
+          <span>{{ shared.app_version() }}</span>
+        </a>
+      </div>
       <span>self-hosted &middot; single binary &middot; zero open ports</span>
     </div>
   </div>

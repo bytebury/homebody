@@ -1052,6 +1052,12 @@
         background-color: var(--hb-accent);
         box-shadow: 0 0 0 2px var(--hb-accent-soft);
     }
+
+    .banner-update {
+        border-bottom: 1px solid var(--hb-accent-border);
+        background-color: var(--hb-accent-soft);
+        color: var(--hb-text);
+    }
     .card-body {
         @apply p-5;
     }
