@@ -8,9 +8,19 @@ use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Marks the process as draining so `/api/version` immediately returns `503`
+/// while in-flight requests finish cleanly during zero-downtime redeploys.
+pub fn mark_shutting_down() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+}
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
@@ -28,11 +38,18 @@ pub fn routes() -> Router<SharedState> {
 }
 
 async fn api_version() -> impl IntoResponse {
+    let ready = !SHUTTING_DOWN.load(Ordering::Acquire);
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     let body = serde_json::json!({
         "version": crate::infra::self_update::current_short_version(),
-        "ready": true
+        "ready": ready
     });
     (
+        status,
         [
             (CONTENT_TYPE, "application/json; charset=utf-8"),
             (CACHE_CONTROL, "no-store"),

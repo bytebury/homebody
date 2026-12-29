@@ -298,7 +298,6 @@ async fn run_server() {
         );
     }
     let address = format!("{bind_host}:{port}");
-    let listener = tokio::net::TcpListener::bind(&address).await.unwrap();
 
     let db = Arc::new(Database::init().await);
     let state = Arc::new(AppState::new(db).await);
@@ -336,6 +335,11 @@ async fn run_server() {
         .layer(CompressionLayer::new().quality(CompressionLevel::Fastest))
         .layer(axum::middleware::from_fn(app_proxy::middleware))
         .into_make_service_with_connect_info::<SocketAddr>();
+
+    // Bind the TCP listener only after Postgres migrations, encryption sweeps,
+    // plugin/template seeding, and proxy hydration have finished so health
+    // probes and upstream proxies never see an open port before axum is ready.
+    let listener = tokio::net::TcpListener::bind(&address).await.unwrap();
 
     tracing::info!(
         bind_host = %bind_host,
@@ -377,7 +381,11 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
 
-    tracing::info!("Shutdown signal received, draining connections.");
+    tracing::info!("Shutdown signal received; marking unready and draining connections.");
+    api::core::mark_shutting_down();
+    // Give upstream edge/load balancers a brief window to stop routing new
+    // traffic to this container before closing the listening socket.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 }
 
 async fn not_found_handler() -> impl IntoResponse {
