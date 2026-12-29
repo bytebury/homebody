@@ -21,16 +21,21 @@ async function openNewAnnouncement(page: Page) {
   await opener.click();
   const dialog = page.getByRole("dialog", { name: "New announcement" });
   await expect(dialog).toBeVisible();
-  // Let the fade-in finish: mid-animation text is translucent, which the
-  // contrast check would rightly flag.
+  // Let finite fade-in animations finish (skipping infinite ambient animations
+  // like LEDs or steam so the wait never hangs).
   await page.evaluate(() =>
-    Promise.all(document.getAnimations().map((animation) => animation.finished)),
+    Promise.all(
+      document
+        .getAnimations()
+        .filter((a) => a.effect && a.effect.getComputedTiming().iterations !== Infinity)
+        .map((animation) => animation.finished),
+    ),
   );
   return opener;
 }
 
 test("public pages pass an accessibility scan", async ({ page }) => {
-  for (const path of ["/", "/sign-in", "/sign-up", "/blogs", "/privacy", "/terms"]) {
+  for (const path of ["/", "/sign-in", "/sign-up", "/releases", "/privacy", "/terms"]) {
     await page.goto(path);
     await expectNoViolations(page);
   }
@@ -57,6 +62,7 @@ test("signed-in pages, an open menu and an open modal pass an accessibility scan
   await page.goto(`/users?q=${encodeURIComponent(admin)}`);
   await page.locator('#list a[href^="/users/"]:visible').first().click();
   await expect(page.locator(".user-email")).toHaveText(admin);
+  await page.waitForLoadState("load");
   await expectNoViolations(page);
   await page.getByLabel("Account menu").click();
   await expectNoViolations(page);

@@ -67,7 +67,8 @@ struct ReleaseTemplate {
 struct NewReleaseModal {
     uploads_enabled: bool,
     default_repo: String,
-    last_release_sha: Option<String>,
+    last_release_label: Option<String>,
+    next_version_hint: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -230,15 +231,18 @@ async fn release_video(
 }
 
 async fn new_release_modal(State(state): State<SharedState>, Admin(_): Admin) -> NewReleaseModal {
-    let last_release_sha = Blog::latest_commit_sha(state.db.as_ref())
+    let prev = Blog::latest_release(state.db.as_ref())
         .await
         .ok()
         .flatten()
-        .map(|s| s.chars().take(7).collect());
+        .map(|b| github_releases::PreviousReleaseRef::from_blog(&b));
+    let last_release_label = prev.as_ref().and_then(|p| p.display_label());
+    let next_version_hint = prev.as_ref().and_then(|p| p.next_version_hint());
     NewReleaseModal {
         uploads_enabled: true,
         default_repo: github_releases::default_releases_repo(),
-        last_release_sha,
+        last_release_label,
+        next_version_hint,
     }
 }
 
@@ -261,20 +265,17 @@ async fn draft_from_github(
     Admin(_): Admin,
     Json(req): Json<DraftGithubRequest>,
 ) -> Result<impl IntoResponse> {
-    let prev_sha = if req.from_ref.trim().is_empty() {
-        Blog::latest_commit_sha(state.db.as_ref())
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
+    let prev = Blog::latest_release(state.db.as_ref())
+        .await
+        .ok()
+        .flatten()
+        .map(|b| github_releases::PreviousReleaseRef::from_blog(&b));
     let drafted = github_releases::draft_release_from_github(
         (!req.repo.trim().is_empty()).then_some(req.repo.trim()),
         (!req.from_ref.trim().is_empty()).then_some(req.from_ref.trim()),
         (!req.to_ref.trim().is_empty()).then_some(req.to_ref.trim()),
         (!req.version.trim().is_empty()).then_some(req.version.trim()),
-        prev_sha.as_deref(),
+        prev.as_ref(),
         req.limit.unwrap_or(30),
     )
     .await?;

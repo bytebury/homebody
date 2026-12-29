@@ -1385,6 +1385,17 @@ async fn dump_volume(container: &str, logs: &mut Vec<String>) -> Result<Vec<u8>>
         .map(|s| s.trim_start_matches('/').to_string())
         .collect();
     if targets.is_empty() {
+        let has_data = Command::new("docker")
+            .args(["exec", container, "test", "-d", "/data"])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_data {
+            return Err(AppError::BadRequest(
+                "No persistent Docker volumes or /data directory found on this container (stateless app). Detach stateless web services from Backups and attach your database service instead.".into(),
+            ));
+        }
         targets.push("data".to_string());
     }
     logs.push(format!(

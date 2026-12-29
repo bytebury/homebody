@@ -41,7 +41,7 @@ command -v npx >/dev/null || { echo "❌ npx not on PATH (install Node)"; exit 1
 # Build the app (debug profile — same as CI)
 echo "🦀 building (debug)..."
 # GIT_HASH is read at compile time (`option_env!`), so it goes on the build.
-GIT_HASH="$(git rev-parse HEAD 2>/dev/null || echo unknown)" cargo build --bin homebody --quiet
+GIT_HASH="$(git rev-parse HEAD 2>/dev/null || echo unknown)" cargo build --bin homebody-server --quiet
 
 # Node deps & browsers (only the first run pays for these)
 if [[ ! -d node_modules ]]; then
@@ -70,7 +70,8 @@ GOOGLE_CLIENT_SECRET="e2e-client-secret" \
 GOOGLE_CALLBACK_URL="http://127.0.0.1:${PORT}/auth/google/callback" \
 ENABLE_TEST_AUTH=true \
 TEST_AUTH_TOKEN="${TEST_AUTH_TOKEN}" \
-./target/debug/homebody >"${APP_LOG}" 2>&1 &
+HOMEBODY_CONNECT_CF_API_TOKEN="${HOMEBODY_CONNECT_CF_API_TOKEN:-e2e-relay-token}" \
+./target/debug/homebody-server >"${APP_LOG}" 2>&1 &
 APP_PID=$!
 
 echo "⏳ waiting for the app..."

@@ -305,6 +305,37 @@ impl Blog {
         }
     }
 
+    /// Returns the most recently published release, used to auto-populate the
+    /// diff baseline and suggest the next release version without requiring
+    /// manual tags or a GitHub lookup first.
+    pub async fn latest_release<'e, E>(exec: E) -> Result<Option<Blog>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let blog = sqlx::query_as!(
+            Blog,
+            r#"
+            SELECT
+                id,
+                user_id,
+                title,
+                content as "content: Markdown",
+                image_url,
+                image_id,
+                contributors_json,
+                commit_sha,
+                created_at,
+                updated_at
+            FROM blogs
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            "#
+        )
+        .fetch_optional(exec)
+        .await?;
+        Ok(blog)
+    }
+
     /// Returns the commit SHA of the most recently published release that
     /// recorded one, so the next release automatically diffs from it.
     pub async fn latest_commit_sha<'e, E>(exec: E) -> Result<Option<String>>

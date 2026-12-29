@@ -69,13 +69,20 @@ test("users rename themselves from the settings page", async ({
   await page.goto("/");
 
   const menu = await openAccountMenu(page);
-  await menu.getByRole("link", { name: "Settings" }).click();
+  await Promise.all([
+    page.waitForURL(/\/settings$/),
+    menu.getByRole("link", { name: "Settings" }).click(),
+  ]);
+  await page.waitForLoadState("load");
   await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
   await expect(page.locator(".plan-name")).toHaveText("Free");
 
   await page.getByLabel("First name").fill("  Grace ");
   await page.getByLabel("Last name").fill("Hopper");
-  await page.getByRole("button", { name: "Save" }).click();
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith("/settings") && r.request().method() === "PATCH"),
+    page.getByRole("button", { name: "Save", exact: true }).click(),
+  ]);
 
   await expect(page.getByLabel("First name")).toHaveValue("Grace");
   await openAccountMenu(page);

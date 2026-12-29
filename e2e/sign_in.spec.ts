@@ -46,7 +46,8 @@ test("signing up with email verifies the address, then signs in with a code", as
   await page.getByLabel("Verification code").fill(code);
   await page.getByRole("button", { name: "Verify Email" }).click();
   await page.waitForURL((url) => url.pathname === "/");
-  await expect(page.getByText("Signed in as Ada Lovelace")).toBeVisible();
+  await page.getByLabel("Account menu").click();
+  await expect(page.locator("details.account-menu .menu-items")).toContainText("Ada Lovelace");
   expect(await hasSession(page)).toBe(true);
 
   // The session cookie lasts as long as the token (a year), so it survives
@@ -70,7 +71,8 @@ test("signing up with email verifies the address, then signs in with a code", as
     .fill(await issueSignInCode(request, email));
   await page.getByRole("button", { name: "Sign In" }).click();
   await page.waitForURL((url) => url.pathname === "/");
-  await expect(page.getByText("Signed in as Ada Lovelace")).toBeVisible();
+  await page.getByLabel("Account menu").click();
+  await expect(page.locator("details.account-menu .menu-items")).toContainText("Ada Lovelace");
 });
 
 test("signing in doesn't reveal whether an address has an account", async ({
@@ -141,7 +143,8 @@ test("addresses on the reviewer sign-in toggle skip the code while it is on", as
   // Straight in, as a new account, with no code step.
   await enterEmail(reviewer);
   await page.waitForURL((url) => url.pathname === "/");
-  await expect(page.getByText("Signed in as App Reviewer")).toBeVisible();
+  await page.getByLabel("Account menu").click();
+  await expect(page.locator("details.account-menu .menu-items")).toContainText("App Reviewer");
   await context.clearCookies();
 
   // Everyone else still needs a code.
@@ -182,12 +185,12 @@ test("sign-in and sign-up pages show the app icon and link to each other", async
 }) => {
   await page.goto("/sign-in");
   const main = page.locator("main");
-  await expect(main.locator('img[src*="/assets/images/app-icon.svg"]')).toBeVisible();
+  await expect(main.locator('a[aria-label*="home"] svg.pixel-art')).toBeVisible();
   await expect(main.getByText("Don't have an account?")).toBeVisible();
   await main.getByRole("link", { name: "Create an account" }).click();
 
   await page.waitForURL((url) => url.pathname === "/sign-up");
-  await expect(main.locator('img[src*="/assets/images/app-icon.svg"]')).toBeVisible();
+  await expect(main.locator('a[aria-label*="home"] svg.pixel-art')).toBeVisible();
   await expect(main.getByText("Already have an account?")).toBeVisible();
   await main.getByRole("link", { name: "Sign in", exact: true }).click();
 

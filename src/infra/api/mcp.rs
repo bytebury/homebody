@@ -1794,20 +1794,17 @@ async fn tool_draft_release_from_github(state: &SharedState, user: &User, args: 
         .and_then(Value::as_u64)
         .unwrap_or(30)
         .clamp(1, 100) as usize;
-    let prev_sha = if from_ref.map(str::trim).unwrap_or("").is_empty() {
-        Blog::latest_commit_sha(state.db.as_ref())
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
+    let prev = Blog::latest_release(state.db.as_ref())
+        .await
+        .ok()
+        .flatten()
+        .map(|b| crate::infra::github_releases::PreviousReleaseRef::from_blog(&b));
     match crate::infra::github_releases::draft_release_from_github(
         repo,
         from_ref,
         to_ref,
         version,
-        prev_sha.as_deref(),
+        prev.as_ref(),
         limit,
     )
     .await
@@ -1817,6 +1814,8 @@ async fn tool_draft_release_from_github(state: &SharedState, user: &User, args: 
             "compare_range": draft.compare_range,
             "head_commit_sha": draft.head_commit_sha,
             "title": draft.title,
+            "version_source": draft.version_source,
+            "previous_release": draft.previous_release,
             "content": draft.content,
             "commit_count": draft.commit_count,
             "contributors": draft.contributors,

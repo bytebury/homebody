@@ -24,7 +24,7 @@
       <input
         type="text"
         data-draft-from
-        placeholder="{% if let Some(sha) = last_release_sha %}Auto (since {{ sha }}){% else %}Since tag / ref (auto){% endif %}"
+        placeholder="{% if let Some(label) = last_release_label %}Auto (since {{ label }}){% else %}Since tag / ref (auto){% endif %}"
         aria-label="Since tag or commit ref"
         class="input py-1.5 font-mono text-xs"
       />
@@ -41,7 +41,7 @@
 
     <label class="block">
       <span class="label">Release Title / Version</span>
-      <input type="text" name="title" placeholder="v0.2.0: What's New" class="input mt-1.5" required maxlength="200" />
+      <input type="text" name="title" placeholder="{% if let Some(hint) = next_version_hint %}{{ hint }} (auto-detected on pull){% else %}v0.1.0 (auto-detected on pull){% endif %}" class="input mt-1.5" required maxlength="200" />
     </label>
 
     <div class="space-y-1.5" data-contributors-wrap hidden>

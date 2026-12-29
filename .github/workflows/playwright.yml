@@ -60,6 +60,8 @@ jobs:
       # Mounts the test-auth shim so specs can read emailed codes back.
       ENABLE_TEST_AUTH: "true"
       TEST_AUTH_TOKEN: ci-e2e-token
+      # Run in cloud-hub mode so sign-in/sign-up, releases, and admin routes are active.
+      HOMEBODY_CONNECT_CF_API_TOKEN: e2e-relay-token
 
     steps:
       - uses: actions/checkout@v4

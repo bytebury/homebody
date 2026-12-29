@@ -73,6 +73,45 @@
     const goingDown = tCy >= fCy;
     const y1 = goingDown ? fy + fh + pad : fy - pad;
     const y2 = goingDown ? ty - pad : ty + th + pad;
+    const minY = Math.min(y1, y2) + 4;
+    const maxY = Math.max(y1, y2) - 4;
+    const minX = Math.min(fCx, tCx);
+    const maxX = Math.max(fCx, tCx);
+
+    const blocking = obstacles.filter((r) => {
+      const ox = r.left - stageRect.left;
+      const oy = r.top - stageRect.top;
+      const verticallyBetween = oy < maxY && oy + r.height > minY;
+      const crossesX = ox < maxX + 12 && ox + r.width > minX - 12;
+      return verticallyBetween && crossesX;
+    });
+
+    if (blocking.length > 0) {
+      // Route cleanly around intermediate cards along the side gutter instead
+      // of cutting through the middle of stacked cards (e.g. mobile 1-col).
+      const useLeft = pairIndex % 2 === 1;
+      if (useLeft) {
+        const leftEdge = Math.min(
+          fx,
+          tx,
+          ...blocking.map((r) => r.left - stageRect.left)
+        );
+        const laneX = leftEdge - 10;
+        const startX = fx - pad;
+        const endX = tx - pad;
+        return `M ${startX} ${fCy} L ${laneX} ${fCy} L ${laneX} ${tCy} L ${endX} ${tCy}`;
+      }
+      const rightEdge = Math.max(
+        fx + fw,
+        tx + tw,
+        ...blocking.map((r) => r.right - stageRect.left)
+      );
+      const laneX = rightEdge + 10;
+      const startX = fx + fw + pad;
+      const endX = tx + tw + pad;
+      return `M ${startX} ${fCy} L ${laneX} ${fCy} L ${laneX} ${tCy} L ${endX} ${tCy}`;
+    }
+
     const midY = (y1 + y2) / 2;
     return `M ${fCx} ${y1} L ${fCx} ${midY} L ${tCx} ${midY} L ${tCx} ${y2}`;
   }

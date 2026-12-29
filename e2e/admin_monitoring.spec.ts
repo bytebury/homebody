@@ -20,7 +20,7 @@ test("admins see the app's health, traffic and recent logs", async ({ page, requ
   const logs = page.locator("#log-rows");
   await expect(logs.locator(".monitoring-log").first()).toBeVisible();
   await page.getByLabel("Search").fill("listening on");
-  await expect(logs).toContainText("listening on http://localhost");
+  await expect(logs).toContainText(/listening on http:\/\/(localhost|127\.0\.0\.1)/);
   await page.getByLabel("Search").fill("");
   const refreshed = page.waitForResponse((r) => r.url().includes("/admin/monitoring/logs"));
   await page.getByLabel("Level").selectOption("error");

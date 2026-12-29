@@ -54,8 +54,8 @@
     --hb-border: #2e2822;
     --hb-border-hi: #473e35;
     --hb-text: #f5ede3;
-    --hb-text-muted: #a6998a;
-    --hb-text-dim: #75695c;
+    --hb-text-muted: #b2a495;
+    --hb-text-dim: #96897b;
     --hb-accent: #e59355;
     --hb-accent-hover: #ee9f62;
     --hb-accent-fg: #1b120b;
@@ -110,8 +110,8 @@
     --hb-border: #dfd6c7;
     --hb-border-hi: #c4b7a3;
     --hb-text: #1c1917;
-    --hb-text-muted: #665d53;
-    --hb-text-dim: #8c8174;
+    --hb-text-muted: #574f46;
+    --hb-text-dim: #6c6257;
     --hb-accent: #c45d3a;
     --hb-accent-hover: #ad4f30;
     --hb-accent-fg: #fffdf9;
@@ -2369,6 +2369,10 @@
 [data-theme="light"] .bg-purple-600,
 [data-theme="light"] .bg-purple-500 {
     color: #fffdf9;
+}
+[data-theme="dark"] .text-zinc-500,
+:root:not([data-theme="light"]) .text-zinc-500 {
+    color: var(--hb-text-dim);
 }
 [data-theme="light"] .text-zinc-300 {
     color: #3d3630;

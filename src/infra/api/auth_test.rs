@@ -120,7 +120,7 @@ async fn test_sign_in(
                     image_url: String::new(),
                     role: role.clone(),
                     verified: true,
-                    auth_provider: AuthProvider::Google,
+                    auth_provider: AuthProvider::Email,
                     locked: false,
                     last_known_ip: ip.clone(),
                 },

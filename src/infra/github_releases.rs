@@ -4,11 +4,60 @@
 //! admin-only MCP `draft_release_from_github` tool so publishing a changelog
 //! with grouped changes and contributor GitHub avatars takes one click.
 
-use crate::domain::blog::{ReleaseContributor, sanitize_contributors};
+use crate::domain::blog::{Blog, ReleaseContributor, sanitize_contributors};
 use crate::prelude::*;
+use base64::Engine as _;
 use std::collections::BTreeMap;
 
 const DEFAULT_RELEASES_REPO: &str = "bytebury/homebody";
+
+/// Metadata from the most recent release already published in Homebody's DB.
+/// Used to automatically determine both the diff baseline and the next version
+/// without requiring manual input or GitHub tags.
+#[derive(Debug, Clone, Default)]
+pub struct PreviousReleaseRef {
+    pub title: Option<String>,
+    pub commit_sha: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+impl PreviousReleaseRef {
+    pub fn from_blog(blog: &Blog) -> Self {
+        let title = blog.title.trim();
+        let sha = blog.commit_sha.trim();
+        Self {
+            title: (!title.is_empty()).then(|| title.to_string()),
+            commit_sha: (!sha.is_empty()).then(|| sha.to_string()),
+            created_at: Some(blog.created_at),
+        }
+    }
+
+    /// Short human-readable label for the UI, e.g. `v0.1.0 · a79ead7` or `v0.1.0`.
+    pub fn display_label(&self) -> Option<String> {
+        let ver = self
+            .title
+            .as_deref()
+            .and_then(extract_tag_candidate)
+            .or_else(|| self.title.as_deref().map(|t| t.chars().take(24).collect()));
+        let short_sha = self
+            .commit_sha
+            .as_deref()
+            .filter(|s| s.len() >= 7)
+            .map(|s| s.chars().take(7).collect::<String>());
+        match (ver, short_sha) {
+            (Some(v), Some(s)) => Some(format!("{v} · {s}")),
+            (Some(v), None) => Some(v),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
+    }
+
+    /// Suggested next version placeholder (patch bump) shown before pulling from GitHub.
+    pub fn next_version_hint(&self) -> Option<String> {
+        let sv = self.title.as_deref().and_then(extract_semver)?;
+        Some(format_semver((sv.0, sv.1, sv.2 + 1)))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftedRelease {
@@ -16,6 +65,12 @@ pub struct DraftedRelease {
     pub compare_range: String,
     pub head_commit_sha: String,
     pub title: String,
+    /// Where `title` came from: `explicit`, `github_release`, `github_tag`,
+    /// `cargo_toml`, `semver_bump`, or `date`.
+    pub version_source: String,
+    /// Short label of the previous Homebody release used as baseline, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_release: Option<String>,
     pub content: String,
     pub commit_count: usize,
     pub contributors: Vec<ReleaseContributor>,
@@ -23,8 +78,22 @@ pub struct DraftedRelease {
 }
 
 #[derive(Debug, Deserialize)]
+struct GhRelease {
+    #[serde(default)]
+    tag_name: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GhTag {
     name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhContentFile {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    encoding: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,19 +211,27 @@ fn github_client() -> Result<reqwest::Client> {
 }
 
 /// Fetches commits and contributors from GitHub and drafts structured Markdown
-/// release notes with grouped changes, GitHub avatar metadata, and the head
-/// commit SHA for automatic diffing on the next release.
+/// release notes with grouped changes, GitHub avatar metadata, detected version,
+/// and the head commit SHA for automatic diffing on the next release.
 ///
 /// Base ref resolution order when `from_ref` is omitted:
-/// 1. `previous_release_sha` (the recorded head commit SHA of the last release)
-/// 2. Latest Git tag on the repository (if present)
-/// 3. Most recent `limit` commits on `to_ref`
+/// 1. `previous_release.commit_sha` (recorded head SHA of the last Homebody release)
+/// 2. `previous_release.title` tag (if it starts with a semver tag like `v0.1.0`)
+/// 3. `previous_release.created_at` timestamp (commits since that release was published)
+/// 4. Latest GitHub Release tag / Git tag on the repository (if present)
+/// 5. Most recent `limit` commits on `to_ref`
+///
+/// Release version resolution order when `version` is omitted:
+/// 1. Latest GitHub Release tag or Git tag (if newer than `previous_release`)
+/// 2. `Cargo.toml` package version on `to_ref` (if newer than `previous_release`)
+/// 3. Smart semver bump from `previous_release` (minor on features, patch on fixes)
+/// 4. GitHub Release/Tag or `Cargo.toml` version as-is, else dated title fallback
 pub async fn draft_release_from_github(
     repo: Option<&str>,
     from_ref: Option<&str>,
     to_ref: Option<&str>,
     version: Option<&str>,
-    previous_release_sha: Option<&str>,
+    previous_release: Option<&PreviousReleaseRef>,
     limit: usize,
 ) -> Result<DraftedRelease> {
     let default_repo = default_releases_repo();
@@ -172,33 +249,53 @@ pub async fn draft_release_from_github(
         .map(validate_git_ref)
         .transpose()?;
 
-    let recorded_prev = previous_release_sha
+    let explicit_version = version.map(str::trim).filter(|s| !s.is_empty());
+
+    // Fetch GitHub's latest release/tag and Cargo.toml version concurrently so
+    // we can both auto-detect the current version and fall back to tags if needed.
+    let (gh_tag_info, cargo_version) =
+        tokio::join!(fetch_latest_github_tag(&client, &repo_slug), async {
+            if explicit_version.is_some() {
+                None
+            } else {
+                fetch_cargo_toml_version(&client, &repo_slug, &to).await
+            }
+        });
+
+    let recorded_prev_sha = previous_release
+        .and_then(|p| p.commit_sha.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(validate_git_ref)
         .transpose()?;
 
+    let prev_title_tag = previous_release
+        .and_then(|p| p.title.as_deref())
+        .and_then(extract_tag_candidate)
+        .and_then(|t| validate_git_ref(&t).ok());
+
     let mut compare_range = format!("latest {max_commits} commits on {to}");
     let mut commits: Vec<GhCommitItem> = Vec::new();
 
-    let (from_candidate, strict_base) = if let Some(explicit) = explicit_from {
-        (Some(explicit), true)
-    } else if let Some(prev_sha) = recorded_prev {
-        (Some(prev_sha), true)
+    // 1. Try commit compare using: explicit `from_ref` -> last release SHA -> last release tag -> GitHub tag.
+    let mut compare_candidates: Vec<(String, bool)> = Vec::new();
+    if let Some(explicit) = explicit_from {
+        compare_candidates.push((explicit, true));
     } else {
-        let tags_url = format!("https://api.github.com/repos/{repo_slug}/tags?per_page=1");
-        let latest_tag = if let Ok(resp) = client.get(&tags_url).send().await
-            && resp.status().is_success()
-            && let Ok(tags) = resp.json::<Vec<GhTag>>().await
+        if let Some(prev_sha) = recorded_prev_sha {
+            compare_candidates.push((prev_sha, true));
+        }
+        if let Some(tag) = prev_title_tag {
+            compare_candidates.push((tag, false));
+        }
+        if previous_release.is_none()
+            && let Some((gh_tag, _)) = &gh_tag_info
         {
-            tags.into_iter().next().map(|t| t.name)
-        } else {
-            None
-        };
-        (latest_tag, false)
-    };
+            compare_candidates.push((gh_tag.clone(), false));
+        }
+    }
 
-    if let Some(base) = from_candidate.as_deref() {
+    for (base, strict_base) in compare_candidates {
         let compare_url = format!("https://api.github.com/repos/{repo_slug}/compare/{base}...{to}");
         let resp = client
             .get(&compare_url)
@@ -211,21 +308,17 @@ pub async fn draft_release_from_github(
             })?;
             if cmp.commits.is_empty() {
                 if strict_base || cmp.status == "identical" {
-                    let short_base: String = base.chars().take(7).collect();
+                    let short_base = short_ref_display(&base);
                     return Err(AppError::BadRequest(format!(
                         "No new commits on `{to}` since `{short_base}`."
                     )));
                 }
             } else {
-                let short_base: String =
-                    if base.len() == 40 && base.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        base.chars().take(7).collect()
-                    } else {
-                        base.to_string()
-                    };
+                let short_base = short_ref_display(&base);
                 compare_range = format!("{short_base}...{to}");
                 // GitHub compare returns oldest-first; reverse so newest highlights come first.
                 commits = cmp.commits.into_iter().rev().take(max_commits).collect();
+                break;
             }
         } else if from_ref.is_some() {
             let status = resp.status();
@@ -235,6 +328,31 @@ pub async fn draft_release_from_github(
         }
     }
 
+    // 2. If the last Homebody release didn't record a SHA and its title wasn't a Git tag,
+    //    filter GitHub commits by its publish timestamp (`?since=...`).
+    if commits.is_empty()
+        && from_ref.map(str::trim).unwrap_or("").is_empty()
+        && let Some(prev) = previous_release
+        && let Some(since_ts) = prev.created_at
+    {
+        let since_iso = since_ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let since_url = format!(
+            "https://api.github.com/repos/{repo_slug}/commits?sha={to}&since={since_iso}&per_page={max_commits}"
+        );
+        if let Ok(resp) = client.get(&since_url).send().await
+            && resp.status().is_success()
+            && let Ok(since_commits) = resp.json::<Vec<GhCommitItem>>().await
+            && !since_commits.is_empty()
+        {
+            let label = prev
+                .display_label()
+                .unwrap_or_else(|| since_ts.format("%Y-%m-%d").to_string());
+            compare_range = format!("since {label}");
+            commits = since_commits;
+        }
+    }
+
+    // 3. Final fallback: pull the latest `max_commits` commits on `to_ref`.
     if commits.is_empty() {
         let list_url = format!(
             "https://api.github.com/repos/{repo_slug}/commits?sha={to}&per_page={max_commits}"
@@ -256,13 +374,206 @@ pub async fn draft_release_from_github(
         compare_range = format!("last {} commits on {to}", commits.len());
     }
 
-    Ok(build_draft(&repo_slug, &compare_range, version, &commits))
+    Ok(build_draft(
+        &repo_slug,
+        &compare_range,
+        explicit_version,
+        previous_release,
+        gh_tag_info.as_ref().map(|(t, s)| (t.as_str(), *s)),
+        cargo_version.as_deref(),
+        &commits,
+    ))
+}
+
+fn short_ref_display(git_ref: &str) -> String {
+    if git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit()) {
+        git_ref.chars().take(7).collect()
+    } else {
+        git_ref.to_string()
+    }
+}
+
+async fn fetch_latest_github_tag(
+    client: &reqwest::Client,
+    repo_slug: &str,
+) -> Option<(String, &'static str)> {
+    let release_url = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
+    if let Ok(resp) = client.get(&release_url).send().await
+        && resp.status().is_success()
+        && let Ok(rel) = resp.json::<GhRelease>().await
+    {
+        let tag = rel.tag_name.trim();
+        if !tag.is_empty() {
+            return Some((tag.to_string(), "github_release"));
+        }
+    }
+
+    let tags_url = format!("https://api.github.com/repos/{repo_slug}/tags?per_page=1");
+    if let Ok(resp) = client.get(&tags_url).send().await
+        && resp.status().is_success()
+        && let Ok(tags) = resp.json::<Vec<GhTag>>().await
+        && let Some(tag) = tags.into_iter().next()
+    {
+        let name = tag.name.trim();
+        if !name.is_empty() {
+            return Some((name.to_string(), "github_tag"));
+        }
+    }
+    None
+}
+
+async fn fetch_cargo_toml_version(
+    client: &reqwest::Client,
+    repo_slug: &str,
+    git_ref: &str,
+) -> Option<String> {
+    let url = format!("https://api.github.com/repos/{repo_slug}/contents/Cargo.toml?ref={git_ref}");
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let file: GhContentFile = resp.json().await.ok()?;
+    if file.encoding != "base64" || file.content.is_empty() {
+        return None;
+    }
+    let compact: String = file
+        .content
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .ok()?;
+    let text = String::from_utf8(raw).ok()?;
+    parse_cargo_toml_version(&text)
+}
+
+fn parse_cargo_toml_version(cargo_toml: &str) -> Option<String> {
+    let parsed: toml::Value = toml::from_str(cargo_toml).ok()?;
+    let ver = parsed
+        .get("package")
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            parsed
+                .get("workspace")
+                .and_then(|w| w.get("package"))
+                .and_then(|p| p.get("version"))
+                .and_then(|v| v.as_str())
+        })?
+        .trim();
+    if ver.is_empty() {
+        return None;
+    }
+    if ver.starts_with('v') || ver.starts_with('V') {
+        Some(ver.to_string())
+    } else {
+        Some(format!("v{ver}"))
+    }
+}
+
+fn extract_tag_candidate(title: &str) -> Option<String> {
+    let first = title
+        .split(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | ','))
+        .find(|s| !s.is_empty())?;
+    let trimmed = first.trim_end_matches(['.', ';', ')']);
+    if extract_semver(trimmed).is_some() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    for token in raw.split(|c: char| c.is_whitespace() || matches!(c, ':' | '|' | ',' | '(' | ')'))
+    {
+        let t = token.trim().trim_start_matches(['v', 'V']);
+        let core = t.split(['-', '+']).next().unwrap_or(t);
+        let mut parts = core.split('.');
+        let (Some(maj), Some(min), Some(pat)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        if let (Ok(a), Ok(b), Ok(c)) = (maj.parse::<u64>(), min.parse::<u64>(), pat.parse::<u64>())
+        {
+            return Some((a, b, c));
+        }
+    }
+    None
+}
+
+fn format_semver((maj, min, pat): (u64, u64, u64)) -> String {
+    format!("v{maj}.{min}.{pat}")
+}
+
+fn is_newer_version(candidate: &str, previous: Option<&str>) -> bool {
+    let Some(prev) = previous else {
+        return true;
+    };
+    match (extract_semver(candidate), extract_semver(prev)) {
+        (Some(c), Some(p)) => c > p,
+        _ => !candidate.trim().eq_ignore_ascii_case(prev.trim()),
+    }
+}
+
+fn resolve_release_version(
+    explicit_version: Option<&str>,
+    previous_release: Option<&PreviousReleaseRef>,
+    github_tag: Option<(&str, &'static str)>,
+    cargo_version: Option<&str>,
+    has_features: bool,
+) -> (String, &'static str) {
+    if let Some(v) = explicit_version.map(str::trim).filter(|s| !s.is_empty()) {
+        return (v.to_string(), "explicit");
+    }
+
+    let prev_title = previous_release.and_then(|p| p.title.as_deref());
+
+    // 1. Prefer GitHub's latest release/tag if it's newer than what Homebody last published.
+    if let Some((tag, source)) = github_tag
+        && is_newer_version(tag, prev_title)
+    {
+        return (tag.to_string(), source);
+    }
+
+    // 2. Next prefer Cargo.toml's package version if it's newer than what Homebody last published.
+    if let Some(cv) = cargo_version
+        && is_newer_version(cv, prev_title)
+    {
+        return (cv.to_string(), "cargo_toml");
+    }
+
+    // 3. If Homebody already published that version, suggest the next semver automatically.
+    if let Some(prev_sv) = prev_title.and_then(extract_semver) {
+        let next = if has_features {
+            (prev_sv.0, prev_sv.1 + 1, 0)
+        } else {
+            (prev_sv.0, prev_sv.1, prev_sv.2 + 1)
+        };
+        return (format_semver(next), "semver_bump");
+    }
+
+    // 4. Otherwise use whatever version GitHub reported, or fall back to a dated title.
+    if let Some((tag, source)) = github_tag {
+        return (tag.to_string(), source);
+    }
+    if let Some(cv) = cargo_version {
+        return (cv.to_string(), "cargo_toml");
+    }
+
+    let today = Utc::now().format("%b %-d, %Y");
+    (format!("Homebody Update ({today})"), "date")
 }
 
 fn build_draft(
     repo: &str,
     compare_range: &str,
-    version: Option<&str>,
+    explicit_version: Option<&str>,
+    previous_release: Option<&PreviousReleaseRef>,
+    github_tag: Option<(&str, &'static str)>,
+    cargo_version: Option<&str>,
     commits: &[GhCommitItem],
 ) -> DraftedRelease {
     let mut features: Vec<String> = Vec::new();
@@ -367,11 +678,13 @@ fn build_draft(
     let contributors_json =
         serde_json::to_string(&contributors).unwrap_or_else(|_| "[]".to_string());
 
-    let today = Utc::now().format("%b %-d, %Y");
-    let title = match version.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => v.to_string(),
-        None => format!("Homebody Update ({today})"),
-    };
+    let (title, version_source) = resolve_release_version(
+        explicit_version,
+        previous_release,
+        github_tag,
+        cargo_version,
+        !features.is_empty(),
+    );
 
     let mut md = String::new();
     let total_shown = features.len() + fixes.len();
@@ -411,6 +724,8 @@ fn build_draft(
         compare_range: compare_range.to_string(),
         head_commit_sha,
         title,
+        version_source: version_source.to_string(),
+        previous_release: previous_release.and_then(|p| p.display_label()),
         content: md.trim_end().to_string(),
         commit_count: total_shown,
         contributors,
@@ -537,9 +852,13 @@ mod tests {
             "bytebury/homebody",
             "v0.1.0...main",
             Some("v0.2.0"),
+            None,
+            None,
+            None,
             &commits,
         );
         assert_eq!(draft.title, "v0.2.0");
+        assert_eq!(draft.version_source, "explicit");
         assert_eq!(draft.head_commit_sha, "abcdef1234567890");
         assert_eq!(draft.commit_count, 2);
         assert!(draft.content.contains("## What's New"));
@@ -555,6 +874,63 @@ mod tests {
         assert_eq!(draft.contributors[0].commits, 2);
         assert_eq!(draft.contributors[1].login, "alice-dev");
         assert_eq!(draft.contributors[1].commits, 1);
+    }
+
+    #[test]
+    fn resolves_version_from_github_cargo_toml_and_semver_bump() {
+        let prev = PreviousReleaseRef {
+            title: Some("v0.1.0: Initial".into()),
+            commit_sha: Some("a79ead7000000000".into()),
+            created_at: None,
+        };
+        assert_eq!(prev.display_label().as_deref(), Some("v0.1.0 · a79ead7"));
+        assert_eq!(prev.next_version_hint().as_deref(), Some("v0.1.1"));
+
+        // Newer GitHub release wins over Cargo.toml and bump.
+        assert_eq!(
+            resolve_release_version(
+                None,
+                Some(&prev),
+                Some(("v0.3.0", "github_release")),
+                Some("v0.2.0"),
+                true
+            ),
+            ("v0.3.0".to_string(), "github_release")
+        );
+
+        // Newer Cargo.toml wins when GitHub has no newer tag.
+        assert_eq!(
+            resolve_release_version(
+                None,
+                Some(&prev),
+                Some(("v0.1.0", "github_tag")),
+                Some("v0.2.0"),
+                false
+            ),
+            ("v0.2.0".to_string(), "cargo_toml")
+        );
+
+        // When GitHub/Cargo.toml match the last release, auto-bump minor on features or patch on fixes.
+        assert_eq!(
+            resolve_release_version(None, Some(&prev), None, Some("v0.1.0"), true),
+            ("v0.2.0".to_string(), "semver_bump")
+        );
+        assert_eq!(
+            resolve_release_version(None, Some(&prev), None, Some("v0.1.0"), false),
+            ("v0.1.1".to_string(), "semver_bump")
+        );
+
+        // First release with no previous DB row picks Cargo.toml directly.
+        assert_eq!(
+            resolve_release_version(None, None, None, Some("v0.1.0"), true),
+            ("v0.1.0".to_string(), "cargo_toml")
+        );
+    }
+
+    #[test]
+    fn parses_cargo_toml_version() {
+        let toml = "[package]\nname = \"homebody-server\"\nversion = \"0.4.2\"\n";
+        assert_eq!(parse_cargo_toml_version(toml).as_deref(), Some("v0.4.2"));
     }
 
     #[test]

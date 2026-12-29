@@ -60,7 +60,8 @@
         const buttons = document.querySelectorAll("[data-pwa-install-btn]");
         if (!buttons.length) return;
 
-        const show = !isStandalone() && (deferredPrompt !== null || isMobile());
+        // Only show the mobile PWA install CTA on mobile devices (never on desktop).
+        const show = !isStandalone() && isMobile();
         const platformIcon = detectPlatformIcon();
 
         buttons.forEach((btn) => {
@@ -87,6 +88,7 @@
     }
 
     window.addEventListener("beforeinstallprompt", (event) => {
+        if (!isMobile()) return;
         event.preventDefault();
         deferredPrompt = event;
         updateInstallButtons();

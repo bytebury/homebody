@@ -107,7 +107,15 @@ async function draftReleaseFromGithub(button) {
         }
         if (statusEl) {
             const count = Array.isArray(data.contributors) ? data.contributors.length : 0;
-            statusEl.textContent = `Drafted ${data.commit_count} change(s) from ${data.compare_range} with ${count} contributor(s).`;
+            const sourceLabels = {
+                github_release: "GitHub release",
+                github_tag: "GitHub tag",
+                cargo_toml: "Cargo.toml",
+                semver_bump: "next version",
+            };
+            const sourceLabel = sourceLabels[data.version_source];
+            const versionNote = sourceLabel && data.title ? ` · version ${data.title} (${sourceLabel})` : "";
+            statusEl.textContent = `Drafted ${data.commit_count} change(s) from ${data.compare_range}${versionNote} with ${count} contributor(s).`;
         }
     } catch {
         if (statusEl) statusEl.textContent = "Failed to contact GitHub API.";
