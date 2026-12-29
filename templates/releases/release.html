@@ -20,7 +20,22 @@
     <div class="card-body">
       <header class="mb-6 border-b border-zinc-800 pb-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <h1 class="text-2xl font-semibold tracking-tight text-zinc-100 sm:text-3xl">{{ release.title }}</h1>
+          <h1 class="flex items-center gap-3 text-2xl font-semibold tracking-tight text-zinc-100 sm:text-3xl">
+            <svg width="22" height="22" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art cozy-accent shrink-0" aria-hidden="true">
+              <rect x="1" y="1" width="5" height="1" fill="currentColor" />
+              <rect x="1" y="2" width="6" height="1" fill="currentColor" />
+              <rect x="1" y="3" width="2" height="1" fill="currentColor" />
+              <rect x="4" y="3" width="4" height="1" fill="currentColor" />
+              <rect x="1" y="4" width="8" height="1" fill="currentColor" />
+              <rect x="1" y="5" width="9" height="1" fill="currentColor" />
+              <rect x="2" y="6" width="9" height="1" fill="currentColor" />
+              <rect x="3" y="7" width="8" height="1" fill="currentColor" />
+              <rect x="4" y="8" width="6" height="1" fill="currentColor" />
+              <rect x="5" y="9" width="4" height="1" fill="currentColor" />
+              <rect x="6" y="10" width="2" height="1" fill="currentColor" />
+            </svg>
+            <span>{{ release.title }}</span>
+          </h1>
           {% if is_admin %}
             <button type="button" hx-get="/releases/{{ release.id }}/edit" hx-target="#modal" class="btn-secondary">Edit Release</button>
             <script src="{{ shared.asset("/assets/scripts/release_editor.js") }}" defer></script>

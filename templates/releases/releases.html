@@ -44,7 +44,22 @@
           {% endif %}
           <div class="card-body">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <h2 class="text-base font-medium text-zinc-100">{{ release.title }}</h2>
+              <h2 class="flex items-center gap-2 text-base font-medium text-zinc-100">
+                <svg width="15" height="15" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art cozy-accent shrink-0" aria-hidden="true">
+                  <rect x="1" y="1" width="5" height="1" fill="currentColor" />
+                  <rect x="1" y="2" width="6" height="1" fill="currentColor" />
+                  <rect x="1" y="3" width="2" height="1" fill="currentColor" />
+                  <rect x="4" y="3" width="4" height="1" fill="currentColor" />
+                  <rect x="1" y="4" width="8" height="1" fill="currentColor" />
+                  <rect x="1" y="5" width="9" height="1" fill="currentColor" />
+                  <rect x="2" y="6" width="9" height="1" fill="currentColor" />
+                  <rect x="3" y="7" width="8" height="1" fill="currentColor" />
+                  <rect x="4" y="8" width="6" height="1" fill="currentColor" />
+                  <rect x="5" y="9" width="4" height="1" fill="currentColor" />
+                  <rect x="6" y="10" width="2" height="1" fill="currentColor" />
+                </svg>
+                <span>{{ release.title }}</span>
+              </h2>
               <span class="badge-neutral">
                 <time datetime="{{ release.created_at.to_rfc3339() }}">{{ release.display_date() }}</time>
               </span>
