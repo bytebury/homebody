@@ -226,8 +226,16 @@ pub fn routes() -> Router<SharedState> {
             post(update_service_replicas),
         )
         .route(
+            "/projects/{id}/services/{service_id}/fleet",
+            post(update_service_fleet_targets),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/load-balancer/config",
             post(update_load_balancer_config_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/load-balancer/geo-router",
+            post(toggle_load_balancer_geo_router_handler),
         )
         .route(
             "/projects/{id}/services/{service_id}/load-balancer/backends",
@@ -2066,6 +2074,13 @@ struct LbBackendView {
     live: crate::infra::load_balancer::BackendLiveStatus,
 }
 
+struct FleetTargetChoice {
+    node: crate::domain::fleet::FleetNode,
+    assigned: bool,
+    status: String,
+    last_error: String,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_inspect_service.html")]
 struct InspectServiceModal {
@@ -2108,6 +2123,10 @@ struct InspectServiceModal {
     lb_algorithms: &'static [crate::domain::load_balancer::LbAlgorithm],
     lb_notice: Option<String>,
     lb_error: Option<String>,
+    fleet_choices: Vec<FleetTargetChoice>,
+    fleet_notice: Option<String>,
+    fleet_error: Option<String>,
+    is_admin: bool,
     deployments: Vec<FormattedDeployment>,
     has_active_deployments: bool,
     active_build_count: usize,
@@ -2644,6 +2663,38 @@ async fn load_inspect_modal_ext(
     } else {
         (None, Vec::new(), Vec::new())
     };
+    let fleet_choices: Vec<FleetTargetChoice> = if service.supports_replicas() {
+        let (all_nodes, assigned_targets) = tokio::join!(
+            crate::domain::fleet::FleetNode::list_all(state.db.as_ref()),
+            crate::domain::fleet::ServiceFleetTarget::list_for_service(
+                state.db.as_ref(),
+                service.id
+            ),
+        );
+        let assigned_map: std::collections::HashMap<
+            PrimaryKey,
+            crate::domain::fleet::ServiceFleetTarget,
+        > = assigned_targets
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.fleet_node_id, t))
+            .collect();
+        all_nodes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|node| {
+                let t = assigned_map.get(&node.id);
+                FleetTargetChoice {
+                    node,
+                    assigned: t.is_some(),
+                    status: t.map(|x| x.status.clone()).unwrap_or_default(),
+                    last_error: t.map(|x| x.last_error.clone()).unwrap_or_default(),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let env_text = service.env_vars_text();
     Ok(InspectServiceModal {
         project,
@@ -2685,6 +2736,10 @@ async fn load_inspect_modal_ext(
         lb_algorithms: crate::domain::load_balancer::LbAlgorithm::ALL,
         lb_notice: None,
         lb_error: None,
+        fleet_choices,
+        fleet_notice: None,
+        fleet_error: None,
+        is_admin: user.is_admin(),
         deployments,
         has_active_deployments,
         active_build_count,
@@ -4089,6 +4144,81 @@ async fn delete_load_balancer_backend_handler(
     let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
     match res {
         Ok(_) => modal.lb_notice = Some("Backend removed.".to_string()),
+        Err(err) => modal.lb_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateFleetTargetsForm {
+    #[serde(default)]
+    fleet_node_ids: Vec<PrimaryKey>,
+}
+
+async fn update_service_fleet_targets(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum_extra::extract::Form(form): axum_extra::extract::Form<UpdateFleetTargetsForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .set_service_fleet_targets(&user, project.id, service_id, &form.fleet_node_ids, None)
+        .await;
+    let mut modal =
+        load_inspect_modal(&state, &user, project, service_id, "settings", None).await?;
+    match res {
+        Ok(0) => modal.fleet_notice = Some("Regional fleet placement saved.".to_string()),
+        Ok(n) => {
+            modal.fleet_notice = Some(format!(
+                "Regional placement saved and rollout queued to {n} fleet server(s)."
+            ))
+        }
+        Err(err) => modal.fleet_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ToggleGeoRouterForm {
+    enable: String,
+}
+
+async fn toggle_load_balancer_geo_router_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<ToggleGeoRouterForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let enable = matches!(form.enable.trim(), "1" | "true" | "on");
+    let res = state
+        .orchestrator
+        .toggle_load_balancer_edge_geo(&user, project.id, service_id, enable)
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(Some(pattern)) => {
+            modal.lb_notice = Some(format!(
+                "$0 Cloudflare Edge Geo-Router deployed on {pattern}."
+            ))
+        }
+        Ok(None) => modal.lb_notice = Some("Cloudflare Edge Geo-Router disabled.".to_string()),
         Err(err) => modal.lb_error = Some(err.to_string()),
     }
     Ok((

@@ -2466,6 +2466,33 @@ impl OrchestratorUseCases {
                 });
             }
 
+            // Fan out encrypted multi-region fleet deploy jobs to any paired
+            // regional servers assigned to this service.
+            if succeeded {
+                let gh_token = if service.source_kind == ServiceSourceKind::Git
+                    && service.git_repo.starts_with("https://github.com/")
+                {
+                    crate::infra::source_picker::cached_github_token()
+                } else {
+                    None
+                };
+                let fleet_queued = crate::infra::fleet::enqueue_service_deploy(
+                    db.as_ref(),
+                    &project,
+                    &env,
+                    &service,
+                    Some(deployment_id),
+                    &spec.env_vars,
+                    gh_token,
+                )
+                .await;
+                if fleet_queued > 0 {
+                    full_logs.push_str(&format!(
+                        "[fleet] queued rolling deploy to {fleet_queued} regional fleet server(s)\n"
+                    ));
+                }
+            }
+
             let _ = Deployment::finish(
                 db.as_ref(),
                 deployment_id,
@@ -2553,6 +2580,14 @@ impl OrchestratorUseCases {
                         &service.runtime_id,
                     )
                     .await;
+                crate::infra::fleet::enqueue_service_stop(
+                    self.db.as_ref(),
+                    &project,
+                    &env,
+                    &service,
+                    None,
+                )
+                .await;
             } else {
                 let _ = self.docker.stop(&service.runtime_id).await;
             }
@@ -3102,6 +3137,14 @@ impl OrchestratorUseCases {
                 service,
             )
             .await;
+            crate::infra::fleet::enqueue_service_stop(
+                self.db.as_ref(),
+                project,
+                &env,
+                service,
+                None,
+            )
+            .await;
             self.teardown_service_runtime(project, &env, service).await;
         }
         Service::delete(self.db.as_ref(), service.id).await?;
@@ -3465,6 +3508,120 @@ impl OrchestratorUseCases {
         )
         .await;
         Ok(())
+    }
+
+    /// Assigns regional Fleet Servers to a stateless application service, stops
+    /// containers on any removed regions, and queues immediate rollouts on
+    /// assigned regions if the service is currently running.
+    pub async fn set_service_fleet_targets(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        service_id: PrimaryKey,
+        node_ids: &[PrimaryKey],
+        replicas_per_region: Option<i32>,
+    ) -> Result<usize> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        if service.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
+        if !service.supports_replicas() {
+            return Err(AppError::BadRequest(
+                "Only stateless application services can deploy across multi-region fleet servers."
+                    .into(),
+            ));
+        }
+
+        let valid_nodes = crate::domain::fleet::FleetNode::list_all(self.db.as_ref()).await?;
+        let valid_set: HashSet<PrimaryKey> = valid_nodes.iter().map(|n| n.id).collect();
+        let mut clean_ids: Vec<PrimaryKey> = node_ids
+            .iter()
+            .copied()
+            .filter(|id| valid_set.contains(id))
+            .collect();
+        clean_ids.sort_unstable();
+        clean_ids.dedup();
+
+        let replicas = replicas_per_region
+            .unwrap_or(service.effective_replicas())
+            .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
+        let removed_ids = crate::domain::fleet::ServiceFleetTarget::replace_for_service(
+            self.db.as_ref(),
+            service.id,
+            &clean_ids,
+            replicas,
+        )
+        .await?;
+
+        let env = Environment::find_by_id(self.db.as_ref(), service.environment_id).await?;
+        if !removed_ids.is_empty() {
+            crate::infra::fleet::enqueue_service_stop(
+                self.db.as_ref(),
+                &project,
+                &env,
+                &service,
+                Some(&removed_ids),
+            )
+            .await;
+        }
+
+        if service.status == ServiceStatus::Running && !clean_ids.is_empty() {
+            let siblings =
+                Service::list_for_environment(self.db.as_ref(), service.environment_id).await?;
+            let resolved = service.resolve_env_vars(&siblings);
+            let gh_token = if service.source_kind == ServiceSourceKind::Git
+                && service.git_repo.starts_with("https://github.com/")
+            {
+                crate::infra::source_picker::cached_github_token()
+            } else {
+                None
+            };
+            let queued = crate::infra::fleet::enqueue_service_deploy(
+                self.db.as_ref(),
+                &project,
+                &env,
+                &service,
+                None,
+                &resolved.resolved,
+                gh_token,
+            )
+            .await;
+            return Ok(queued);
+        }
+        Ok(0)
+    }
+
+    /// Enables or disables the $0 Cloudflare Edge Geo-Router Worker on a Load
+    /// Balancer plugin service (admin-only because it uses the host's
+    /// Cloudflare Workers API credentials).
+    pub async fn toggle_load_balancer_edge_geo(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        lb_service_id: PrimaryKey,
+        enable: bool,
+    ) -> Result<Option<String>> {
+        if !user.is_admin() {
+            return Err(AppError::Forbidden(
+                "Admin privileges are required to deploy Cloudflare Edge Geo-Routing.".into(),
+            ));
+        }
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let lb_svc = Service::find_by_id(self.db.as_ref(), lb_service_id).await?;
+        if lb_svc.project_id != project.id || !lb_svc.is_load_balancer_plugin() {
+            return Err(AppError::NotFound("Load Balancer plugin not found.".into()));
+        }
+        if enable {
+            let pattern =
+                crate::infra::fleet::deploy_edge_geo_router(self.db.as_ref(), &lb_svc).await?;
+            Ok(Some(pattern))
+        } else {
+            crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &lb_svc).await?;
+            Ok(None)
+        }
     }
 
     async fn set_native_plugin_attachment(

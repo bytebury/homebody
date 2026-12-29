@@ -8,6 +8,7 @@ pub mod country;
 pub mod deployment;
 pub mod environment;
 pub mod feature_toggle;
+pub mod fleet;
 pub mod load_balancer;
 pub mod notification_event;
 pub mod one_time_passcode;

@@ -21,6 +21,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 enum CliCommand {
     Serve,
     BuilderWorker,
+    NodeAgent,
     Connect {
         name: Option<String>,
         port: Option<u16>,
@@ -37,6 +38,7 @@ fn parse_cli() -> CliCommand {
     match args.first().map(String::as_str) {
         None | Some("serve") => CliCommand::Serve,
         Some("builder-worker") => CliCommand::BuilderWorker,
+        Some("node-agent") => CliCommand::NodeAgent,
         Some("connect") => {
             let mut name = None;
             let mut port = None;
@@ -80,6 +82,7 @@ USAGE:
 COMMANDS:
     serve           Start the Homebody server (default)
     builder-worker  Run this machine as a paired Homebody Builds worker (needs HOMEBODY_SERVER_URL & HOMEBODY_BUILD_TOKEN)
+    node-agent      Run this machine as a paired regional Homebody Fleet Node (needs HOMEBODY_SERVER_URL & HOMEBODY_NODE_TOKEN)
     connect         Connect this server to Homebody Cloud for 1-click *.homebody.nexus HTTPS
                     --name <NAME>    Friendly server name (defaults to host name)
                     --port <PORT>    Local Homebody port (defaults to PORT or 8080)
@@ -104,6 +107,18 @@ fn main() {
             .build()
             .expect("Failed to start Tokio runtime");
         if let Err(err) = runtime.block_on(homebody_server::infra::build_worker::run_worker_cli()) {
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if matches!(command, CliCommand::NodeAgent) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Failed to start Tokio runtime");
+        if let Err(err) = runtime.block_on(homebody_server::infra::fleet::run_node_agent_cli()) {
             eprintln!("Error: {err}");
             std::process::exit(1);
         }
@@ -145,7 +160,7 @@ fn main() {
 
     match command {
         CliCommand::Serve => runtime.block_on(run_server()),
-        CliCommand::BuilderWorker => unreachable!(),
+        CliCommand::BuilderWorker | CliCommand::NodeAgent => unreachable!(),
         CliCommand::Connect { name, port, relay } => {
             if let Err(err) = runtime.block_on(run_connect(name, port, relay)) {
                 eprintln!("Error: {err}");

@@ -101,6 +101,20 @@
       </section>
     {% endif %}
 
+    {# Multi-Server / Multi-Region Fleet Nodes #}
+    {% if is_admin && !connect_relay_enabled %}
+      <section class="space-y-3">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Multi-Region Fleet</div>
+            <h2 class="mt-0.5 text-base font-semibold text-zinc-100">Deploy once across multiple servers</h2>
+          </div>
+          <span class="font-mono text-[11px] text-zinc-500">zero open ports &middot; regional failover</span>
+        </div>
+        {% include "node/_fleet_card.html" %}
+      </section>
+    {% endif %}
+
     {# Live Security & Readiness Checklist #}
     <section class="grid gap-4 md:grid-cols-2">
       {% for check in p.checks %}

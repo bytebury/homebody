@@ -114,6 +114,8 @@ fn is_exempt_path(path: &str) -> bool {
         || path.starts_with("/api/webhooks/")
         || path.starts_with("/api/builds/worker/")
         || path == "/api/builds/worker.sh"
+        || path.starts_with("/api/fleet/agent/")
+        || path == "/api/fleet/agent.sh"
 }
 
 fn generate_token() -> String {

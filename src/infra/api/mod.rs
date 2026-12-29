@@ -103,6 +103,7 @@ pub mod countries;
 pub mod docs;
 pub mod extract;
 pub mod feature_toggles;
+pub mod fleet;
 pub mod mcp;
 pub mod node;
 pub mod payments;
@@ -144,6 +145,7 @@ pub fn routes(state: SharedState) -> Router<SharedState> {
         .merge(teams::routes())
         .merge(projects::webhook_routes())
         .merge(builds_worker::routes())
+        .merge(fleet::routes())
         .merge(connect::routes())
         .merge(local_host_routes);
 

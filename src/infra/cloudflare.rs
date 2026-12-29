@@ -38,6 +38,10 @@ pub struct CloudflareConfig {
 }
 
 impl CloudflareConfig {
+    pub(crate) fn api_token(&self) -> &str {
+        &self.api_token
+    }
+
     pub fn zone_for_id(&self, zone_id: &str) -> Option<&CloudflareZone> {
         self.zones.iter().find(|z| z.id == zone_id)
     }

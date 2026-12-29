@@ -66,6 +66,9 @@ pub struct LoadBalancerConfig {
     pub health_interval_secs: i32,
     pub unhealthy_threshold: i32,
     pub sticky_sessions: bool,
+    pub edge_geo_enabled: bool,
+    pub edge_worker_name: String,
+    pub edge_route_pattern: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -90,6 +93,7 @@ impl LoadBalancerConfig {
                SET updated_at = load_balancer_configs.updated_at
             RETURNING id, service_id, project_id, environment_id, algorithm, health_path,
                       health_interval_secs, unhealthy_threshold, sticky_sessions,
+                      edge_geo_enabled, edge_worker_name, edge_route_pattern,
                       created_at, updated_at
             "#,
             service_id,
@@ -107,6 +111,7 @@ impl LoadBalancerConfig {
             r#"
             SELECT id, service_id, project_id, environment_id, algorithm, health_path,
                    health_interval_secs, unhealthy_threshold, sticky_sessions,
+                   edge_geo_enabled, edge_worker_name, edge_route_pattern,
                    created_at, updated_at
               FROM load_balancer_configs
              WHERE service_id = $1
@@ -124,6 +129,7 @@ impl LoadBalancerConfig {
             r#"
             SELECT c.id, c.service_id, c.project_id, c.environment_id, c.algorithm, c.health_path,
                    c.health_interval_secs, c.unhealthy_threshold, c.sticky_sessions,
+                   c.edge_geo_enabled, c.edge_worker_name, c.edge_route_pattern,
                    c.created_at, c.updated_at
               FROM load_balancer_configs c
               JOIN services s ON s.id = c.service_id
@@ -143,6 +149,7 @@ impl LoadBalancerConfig {
             r#"
             SELECT id, service_id, project_id, environment_id, algorithm, health_path,
                    health_interval_secs, unhealthy_threshold, sticky_sessions,
+                   edge_geo_enabled, edge_worker_name, edge_route_pattern,
                    created_at, updated_at
               FROM load_balancer_configs
              ORDER BY id ASC
@@ -162,6 +169,7 @@ impl LoadBalancerConfig {
             r#"
             SELECT id, service_id, project_id, environment_id, algorithm, health_path,
                    health_interval_secs, unhealthy_threshold, sticky_sessions,
+                   edge_geo_enabled, edge_worker_name, edge_route_pattern,
                    created_at, updated_at
               FROM load_balancer_configs
              WHERE environment_id = $1
@@ -199,6 +207,7 @@ impl LoadBalancerConfig {
              WHERE service_id = $1
             RETURNING id, service_id, project_id, environment_id, algorithm, health_path,
                       health_interval_secs, unhealthy_threshold, sticky_sessions,
+                      edge_geo_enabled, edge_worker_name, edge_route_pattern,
                       created_at, updated_at
             "#,
             service_id,
@@ -211,6 +220,32 @@ impl LoadBalancerConfig {
         .fetch_one(db)
         .await?;
         Ok(row)
+    }
+
+    pub async fn set_edge_geo_state(
+        db: &PgPool,
+        service_id: PrimaryKey,
+        enabled: bool,
+        worker_name: &str,
+        route_pattern: &str,
+    ) -> Result<()> {
+        sqlx::query!(
+            r#"
+            UPDATE load_balancer_configs
+               SET edge_geo_enabled = $2,
+                   edge_worker_name = $3,
+                   edge_route_pattern = $4,
+                   updated_at = NOW()
+             WHERE service_id = $1
+            "#,
+            service_id,
+            enabled,
+            worker_name,
+            route_pattern,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
     }
 }
 

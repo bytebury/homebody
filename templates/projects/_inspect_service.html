@@ -991,6 +991,39 @@
             </div>
           </form>
         </details>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 border border-zinc-800 bg-[#0a0a0d] p-3">
+          <div class="min-w-0 space-y-0.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs font-medium text-zinc-100">Cloudflare Edge Geo-Routing ($0)</span>
+              {% if cfg.edge_geo_enabled %}
+                <span class="badge-success text-[10px]">active &middot; {{ cfg.edge_route_pattern }}</span>
+              {% else %}
+                <span class="badge-neutral text-[10px]">off</span>
+              {% endif %}
+            </div>
+            <p class="text-[11px] leading-relaxed text-zinc-400">
+              Deploys a lightweight Cloudflare Worker on your custom domain that routes visitors to the nearest regional backend (NA, EU, AP) with automatic failover.
+            </p>
+          </div>
+          {% if is_admin %}
+            <form
+              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/load-balancer/geo-router"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+              hx-disabled-elt="find button"
+              class="shrink-0"
+            >
+              {% if cfg.edge_geo_enabled %}
+                <input type="hidden" name="enable" value="0" />
+                <button type="submit" class="btn-danger px-2.5 py-1 text-[11px]">Disable Edge Geo</button>
+              {% else %}
+                <input type="hidden" name="enable" value="1" />
+                <button type="submit" class="btn-secondary px-2.5 py-1 text-[11px]">Enable Edge Geo ($0)</button>
+              {% endif %}
+            </form>
+          {% endif %}
+        </div>
       {% endif %}
     </div>
   {% endif %}
@@ -1610,6 +1643,80 @@
         {% if service.serverless %}
           <div class="font-mono text-[10px] text-zinc-400">
             Note: Scaling above 1 replica automatically turns off serverless scale-to-zero so all replicas stay warm.
+          </div>
+        {% endif %}
+      </form>
+    {% endif %}
+
+    {% if service.supports_replicas() %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/fleet"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button"
+        class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-zinc-100">Multi-Region Fleet Placement</div>
+            <p class="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+              Deploy this service automatically to paired regional servers alongside this primary host.
+            </p>
+          </div>
+          <a href="/node#homebody_fleet_card" class="font-mono text-[11px] text-emerald-400 hover:underline">
+            Manage Fleet &rarr;
+          </a>
+        </div>
+
+        {% if let Some(msg) = fleet_notice %}
+          <div role="status" class="border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 font-mono text-[11px] text-emerald-300">
+            {{ msg }}
+          </div>
+        {% endif %}
+        {% if let Some(err) = fleet_error %}
+          <div role="alert" class="border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-300">
+            {{ err }}
+          </div>
+        {% endif %}
+
+        {% if fleet_choices.is_empty() %}
+          <div class="border border-dashed border-zinc-800 px-3 py-2.5 font-mono text-[11px] text-zinc-500">
+            No regional servers paired yet. Pair another VPS or home server on <a href="/node#homebody_fleet_card" class="text-emerald-400 hover:underline">/node</a> to unlock multi-region rollouts.
+          </div>
+        {% else %}
+          <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0a0a0d]">
+            {% for choice in &fleet_choices %}
+              <label class="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2">
+                <span class="flex min-w-0 items-center gap-2.5">
+                  <input
+                    type="checkbox"
+                    name="fleet_node_ids"
+                    value="{{ choice.node.id }}"
+                    class="toggle"
+                    {% if choice.assigned %}checked{% endif %}
+                  />
+                  <span class="led {% if choice.node.is_online() %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+                  <span class="truncate text-xs text-zinc-100">{{ choice.node.name }}</span>
+                  <span class="badge-info font-mono text-[10px]">{{ choice.node.region }}</span>
+                </span>
+                <span class="flex items-center gap-2 font-mono text-[10px] text-zinc-400">
+                  {% if !choice.status.is_empty() %}
+                    <span
+                      class="{% if choice.status == "running" %}badge-success{% else if choice.status == "failed" %}badge-danger{% else %}badge-warning{% endif %} text-[10px]"
+                      {% if !choice.last_error.is_empty() %}data-tooltip="{{ choice.last_error }}"{% endif %}
+                    >
+                      {{ choice.status }}
+                    </span>
+                  {% endif %}
+                  <span>{% if choice.node.is_online() %}online{% else %}offline{% endif %}</span>
+                </span>
+              </label>
+            {% endfor %}
+          </div>
+          <div class="flex justify-end">
+            <button type="submit" class="btn-secondary px-3 py-1 text-xs">
+              Save Regional Placement
+            </button>
           </div>
         {% endif %}
       </form>

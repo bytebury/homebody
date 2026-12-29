@@ -886,6 +886,30 @@ fn tool_definitions() -> Value {
             "annotations": { "readOnlyHint": false }
         },
         {
+            "name": "list_fleet_nodes",
+            "description": "List paired regional Fleet Servers (multi-server deploy targets) with region, online status, specs, and public HTTPS URL.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "set_service_fleet_targets",
+            "description": "Assign regional Fleet Server IDs to a stateless application service so every deploy rolls out across those regions automatically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "fleet_node_ids": {
+                        "type": "array",
+                        "items": { "type": "integer" }
+                    },
+                    "replicas_per_region": { "type": "integer", "minimum": 1, "maximum": 8 }
+                },
+                "required": ["service_id", "fleet_node_ids"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
             "name": "get_node_status",
             "description": "[Admin] Host CPU, RAM, disk, Docker, and Backups posture.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
@@ -1029,6 +1053,8 @@ async fn dispatch_tool(
             | "scale_service_replicas"
             | "get_load_balancer"
             | "configure_load_balancer"
+            | "list_fleet_nodes"
+            | "set_service_fleet_targets"
             | "create_project_from_template"
             | "apply_template"
             | "get_node_status"
@@ -1081,6 +1107,10 @@ async fn dispatch_tool(
         "scale_service_replicas" => tool_scale_service_replicas(state, token, user, args).await,
         "get_load_balancer" => tool_get_load_balancer(state, user, args).await,
         "configure_load_balancer" => tool_configure_load_balancer(state, token, user, args).await,
+        "list_fleet_nodes" => tool_list_fleet_nodes(state, user).await,
+        "set_service_fleet_targets" => {
+            tool_set_service_fleet_targets(state, token, user, args).await
+        }
         "get_node_status" => tool_get_node_status(state, user).await,
         "search_docs" => tool_search_docs(args),
         other => tool_err(format!("Unknown tool: {other}")),
@@ -3494,6 +3524,87 @@ async fn tool_configure_load_balancer(
     }
 }
 
+async fn tool_list_fleet_nodes(state: &SharedState, user: &User) -> Value {
+    if !can_access_node(user) {
+        return tool_err("Admin privileges on a self-hosted Homebody server are required.");
+    }
+    let nodes = match crate::domain::fleet::FleetNode::list_all(state.db.as_ref()).await {
+        Ok(list) => list,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let items: Vec<Value> = nodes
+        .into_iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "name": n.name,
+                "region": n.region,
+                "online": n.is_online(),
+                "public_url": n.public_url,
+                "hostname": n.hostname,
+                "arch": n.arch,
+                "cpu_cores": n.cpu_cores,
+                "ram_mib": n.ram_mib,
+                "docker_version": n.docker_version,
+                "last_seen_at": n.last_seen_at.map(|t| t.to_rfc3339()),
+            })
+        })
+        .collect();
+    tool_ok(json!({
+        "count": items.len(),
+        "fleet_nodes": items,
+    }))
+}
+
+async fn tool_set_service_fleet_targets(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let node_ids: Vec<PrimaryKey> = match args.get("fleet_node_ids").and_then(Value::as_array) {
+        Some(arr) => arr
+            .iter()
+            .filter_map(Value::as_i64)
+            .filter_map(|n| PrimaryKey::try_from(n).ok())
+            .collect(),
+        None => return tool_err("`fleet_node_ids` must be an array of fleet node IDs."),
+    };
+    let replicas_per_region = args
+        .get("replicas_per_region")
+        .and_then(Value::as_i64)
+        .map(|n| n as i32);
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    match state
+        .orchestrator
+        .set_service_fleet_targets(
+            user,
+            service.project_id,
+            service.id,
+            &node_ids,
+            replicas_per_region,
+        )
+        .await
+    {
+        Ok(queued) => tool_ok(json!({
+            "service_id": service.id,
+            "assigned_node_ids": node_ids,
+            "rollouts_queued": queued,
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
 async fn tool_get_node_status(state: &SharedState, user: &User) -> Value {
     if !can_access_node(user) {
         return tool_err("Admin privileges on a self-hosted Homebody server are required.");
@@ -3615,13 +3726,15 @@ mod tests {
     fn mcp_tool_catalog_has_expected_tools_and_resources() {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
-        assert_eq!(arr.len(), 43);
+        assert_eq!(arr.len(), 45);
         assert!(arr.iter().any(|t| t["name"] == "list_self_hosts"));
         assert!(arr.iter().any(|t| t["name"] == "get_status_page"));
         assert!(arr.iter().any(|t| t["name"] == "manage_status_incident"));
         assert!(arr.iter().any(|t| t["name"] == "scale_service_replicas"));
         assert!(arr.iter().any(|t| t["name"] == "get_load_balancer"));
         assert!(arr.iter().any(|t| t["name"] == "configure_load_balancer"));
+        assert!(arr.iter().any(|t| t["name"] == "list_fleet_nodes"));
+        assert!(arr.iter().any(|t| t["name"] == "set_service_fleet_targets"));
         assert!(arr.iter().any(|t| t["name"] == "draft_release_from_github"));
         assert!(arr.iter().any(|t| t["name"] == "list_templates"));
         assert!(

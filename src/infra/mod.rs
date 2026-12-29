@@ -18,6 +18,7 @@ pub mod docs;
 pub mod email;
 pub mod encryption;
 pub mod encryption_rotation;
+pub mod fleet;
 pub mod geolocation;
 pub mod github_releases;
 pub mod images;
