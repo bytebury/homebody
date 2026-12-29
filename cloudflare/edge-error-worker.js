@@ -1,17 +1,22 @@
-// Cloudflare Edge Error Worker for *.homebody.nexus/*
+// Cloudflare Edge Error Worker for `*.homebody.nexus/*` and `homebody.cloud/*`
 //
-// Catches Cloudflare-originated tunnel & origin errors BEFORE they reach the
-// browser — including Error 1033 (HTTP 530, Cloudflare Tunnel offline) and
-// 502/521-524 when a home server or cloudflared connector is powered off or
-// restarting — and serves a Homebody-branded page instead of Cloudflare's
-// default white error page.
-//
-// Deployed automatically by homebody.cloud (when HOMEBODY_CONNECT_CF_API_TOKEN
-// includes Account: Workers Scripts: Edit and Zone: Workers Routes: Edit), or
-// deployable manually in Cloudflare Dashboard -> Workers & Pages -> Route
-// `*.homebody.nexus/*`.
+// 1. Retries transient origin blips (502/521/522/523) once on idempotent
+//    GET/HEAD requests after 600ms so brief container cutovers stay invisible.
+// 2. Catches Cloudflare-originated tunnel & origin errors (Error 1033 / HTTP
+//    530, 502, 504, 521-524) and serves a Homebody-branded page instead of
+//    Cloudflare's default white error page.
 
-const EDGE_ERROR_STATUSES = new Set([502, 521, 522, 523, 524, 530]);
+const EDGE_ERROR_STATUSES = new Set([502, 504, 521, 522, 523, 524, 530]);
+const RETRYABLE_STATUSES = new Set([502, 521, 522, 523]);
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isHubHost(host) {
+  const h = String(host || "").toLowerCase();
+  return h === "homebody.cloud" || h === "www.homebody.cloud";
+}
 
 function escapeHtml(value) {
   return String(value || "")
@@ -27,7 +32,15 @@ function prefersHtml(request) {
   return accept.includes("text/html") || accept.includes("application/xhtml+xml");
 }
 
-function errorMeta(status) {
+function errorMeta(status, host) {
+  if (isHubHost(host)) {
+    return {
+      code: String(status),
+      pill: "updating",
+      title: "Homebody is finishing an update",
+      body: "Homebody Cloud is momentarily restarting or rolling out a new release. Refresh in a few seconds and you'll be right back in.",
+    };
+  }
   if (status === 530) {
     return {
       code: "1033",
@@ -46,7 +59,10 @@ function errorMeta(status) {
 
 function renderBrandedHtml(host, status) {
   const safeHost = escapeHtml(host);
-  const meta = errorMeta(status);
+  const meta = errorMeta(status, host);
+  const secondaryAction = isHubHost(host)
+    ? `<a class="btn btn-secondary" href="https://github.com/bytebury/homebody" rel="noopener noreferrer">GitHub Status</a>`
+    : `<a class="btn btn-secondary" href="https://homebody.cloud/connect" rel="noopener noreferrer">Open Homebody</a>`;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -140,7 +156,7 @@ p{margin:0 0 16px;font-size:13.5px;line-height:1.6;color:var(--muted)}
   <div class="host">${safeHost}</div>
   <div class="actions">
     <a class="btn btn-primary" href="">Try Again</a>
-    <a class="btn btn-secondary" href="https://homebody.cloud/connect" rel="noopener noreferrer">Open Homebody</a>
+    ${secondaryAction}
   </div>
   <div class="foot">
     <span>Served by Homebody</span>
@@ -165,7 +181,7 @@ function brandedResponse(request, status) {
       },
     });
   }
-  const meta = errorMeta(status);
+  const meta = errorMeta(status, host);
   return new Response(
     JSON.stringify({
       error: meta.title,
@@ -191,8 +207,21 @@ export default {
     if ((request.headers.get("upgrade") || "").toLowerCase() === "websocket") {
       return fetch(request);
     }
+    const canRetry = request.method === "GET" || request.method === "HEAD";
     try {
-      const response = await fetch(request);
+      let response = await fetch(request);
+      if (
+        canRetry &&
+        RETRYABLE_STATUSES.has(response.status) &&
+        response.headers.get("x-homebody-branded") !== "1"
+      ) {
+        await sleep(600);
+        try {
+          response = await fetch(request);
+        } catch {
+          return brandedResponse(request, 502);
+        }
+      }
       if (response.headers.get("x-homebody-branded") === "1") {
         return response;
       }
@@ -201,6 +230,21 @@ export default {
       }
       return response;
     } catch {
+      if (canRetry) {
+        await sleep(600);
+        try {
+          const retry = await fetch(request);
+          if (
+            retry.headers.get("x-homebody-branded") === "1" ||
+            !EDGE_ERROR_STATUSES.has(retry.status)
+          ) {
+            return retry;
+          }
+          return brandedResponse(request, retry.status);
+        } catch {
+          return brandedResponse(request, 530);
+        }
+      }
       return brandedResponse(request, 530);
     }
   },

@@ -3326,16 +3326,78 @@ pub async fn ensure_edge_error_worker() {
         }
     }
 
-    let route_pattern = format!("*.{}/*", cf.domain);
-    let routes_path = format!("/zones/{}/workers/routes", cf.zone_id);
-    let existing = cf_request(
-        &client,
-        &cf.api_token,
-        reqwest::Method::GET,
-        &routes_path,
-        None,
-    )
-    .await;
+    let nexus_route = format!("*.{}/*", cf.domain);
+    bind_edge_error_worker_route(&client, &cf.api_token, &cf.zone_id, &nexus_route).await;
+
+    // Also bind the branded edge error worker to the cloud hub's own domain
+    // (e.g. `homebody.cloud/*` and `www.homebody.cloud/*`) whenever the
+    // Cloudflare API token has access to that zone, so hub redeploys or blips
+    // never fall back to Cloudflare's default white 502 page.
+    let hub_origin = crate::infra::origin::resolve(None);
+    if let Ok(parsed) = url::Url::parse(&hub_origin)
+        && let Some(hub_host) = parsed.host_str().map(str::to_ascii_lowercase)
+        && hub_host.contains('.')
+        && !hub_host.ends_with(&format!(".{}", cf.domain))
+        && hub_host != cf.domain
+    {
+        let hub_zone_id = resolve_hub_cloudflare_zone_id(&client, &cf.api_token, &hub_host).await;
+        if let Some(zone_id) = hub_zone_id {
+            let root_route = format!("{hub_host}/*");
+            bind_edge_error_worker_route(&client, &cf.api_token, &zone_id, &root_route).await;
+            if hub_host.split('.').count() == 2 {
+                let www_route = format!("www.{hub_host}/*");
+                bind_edge_error_worker_route(&client, &cf.api_token, &zone_id, &www_route).await;
+            }
+        }
+    }
+}
+
+async fn resolve_hub_cloudflare_zone_id(
+    client: &reqwest::Client,
+    api_token: &str,
+    hub_host: &str,
+) -> Option<String> {
+    if let Ok(explicit) = env::var("HOMEBODY_HUB_CF_ZONE_ID") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    // Try exact host first, then apex domain (last 2 labels).
+    let mut candidates = vec![hub_host.to_string()];
+    let labels: Vec<&str> = hub_host.split('.').collect();
+    if labels.len() > 2 {
+        candidates.push(format!(
+            "{}.{}",
+            labels[labels.len() - 2],
+            labels[labels.len() - 1]
+        ));
+    }
+    for name in candidates {
+        let path = format!("/zones?name={name}&status=active");
+        if let Ok(resp) = cf_request(client, api_token, reqwest::Method::GET, &path, None).await
+            && let Some(id) = resp
+                .get("result")
+                .and_then(|r| r.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|z| z.get("id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+async fn bind_edge_error_worker_route(
+    client: &reqwest::Client,
+    api_token: &str,
+    zone_id: &str,
+    route_pattern: &str,
+) {
+    let routes_path = format!("/zones/{zone_id}/workers/routes");
+    let existing = cf_request(client, api_token, reqwest::Method::GET, &routes_path, None).await;
     let already_bound = existing
         .ok()
         .and_then(|v| v.get("result").and_then(|r| r.as_array()).cloned())
@@ -3344,7 +3406,7 @@ pub async fn ensure_edge_error_worker() {
         .any(|r| {
             r.get("pattern")
                 .and_then(|p| p.as_str())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&route_pattern))
+                .is_some_and(|p| p.eq_ignore_ascii_case(route_pattern))
                 && r.get("script")
                     .and_then(|s| s.as_str())
                     .is_some_and(|s| s == EDGE_ERROR_WORKER_NAME)
@@ -3356,8 +3418,8 @@ pub async fn ensure_edge_error_worker() {
             "script": EDGE_ERROR_WORKER_NAME,
         });
         match cf_request(
-            &client,
-            &cf.api_token,
+            client,
+            api_token,
             reqwest::Method::POST,
             &routes_path,
             Some(&payload),
@@ -3368,7 +3430,7 @@ pub async fn ensure_edge_error_worker() {
                 info!(
                     pattern = %route_pattern,
                     worker = EDGE_ERROR_WORKER_NAME,
-                    "bound Homebody branded edge error worker to wildcard zone route"
+                    "bound Homebody branded edge error worker to zone route"
                 );
             }
             Err(err) => {
