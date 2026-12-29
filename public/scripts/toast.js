@@ -48,7 +48,12 @@ document.body.addEventListener("htmx:responseError", function (event) {
     showToast(message);
 });
 
-function showToast(message) {
+function showToast(message, options) {
+    const opts = options || {};
+    const variant = opts.variant || "error";
+    const defaultTitle =
+        variant === "success" ? "Done" : variant === "info" ? "Notice" : "Something went wrong";
+
     const dot = document.createElement("span");
     dot.className = "toast-dot";
     dot.setAttribute("aria-hidden", "true");
@@ -58,7 +63,7 @@ function showToast(message) {
 
     const title = document.createElement("p");
     title.className = "toast-title";
-    title.textContent = "Something went wrong";
+    title.textContent = opts.title || defaultTitle;
 
     const text = document.createElement("p");
     text.className = "toast-message";
@@ -72,6 +77,17 @@ function showToast(message) {
     close.setAttribute("aria-label", "Dismiss");
     close.innerHTML = CLOSE_ICON;
     close.addEventListener("click", hideToast);
+
+    toast.classList.remove("toast-success", "toast-info");
+    if (variant === "success") {
+        toast.classList.add("toast-success");
+        toast.setAttribute("role", "status");
+    } else if (variant === "info") {
+        toast.classList.add("toast-info");
+        toast.setAttribute("role", "status");
+    } else {
+        toast.setAttribute("role", "alert");
+    }
 
     toast.replaceChildren(dot, body, close);
     // Force a reflow so re-triggering an already-visible toast replays the

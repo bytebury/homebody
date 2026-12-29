@@ -69,7 +69,10 @@
         deferredPrompt = null;
         updateInstallButtons();
         if (typeof showToast === "function") {
-            showToast("Homebody installed to your home screen.");
+            showToast("Homebody installed to your home screen.", {
+                title: "App installed",
+                variant: "success",
+            });
         }
     });
 
