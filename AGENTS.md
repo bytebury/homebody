@@ -91,6 +91,7 @@ Data access lives directly on domain models (`User::find_by_id`, `Project::list_
 
 Homebody has a distinct, cohesive visual identity. Every UI change must honor these rules:
 
+- **Reuse Existing Patterns & Components Whenever Possible**: Before inventing new CSS classes, markup patterns, or UI primitives, check `public/styles/tailwind.css`, `templates/_macros/`, and existing pages. Reuse established components (`.page-header`, `.card`, `.btn-primary`/`secondary`/`danger`/`ghost`, `.badge-*`, `.terminal-box`, `.threshold-input-group`, `.filter-chip`, `ui::spinner_button`, `pagination::pager`, `logos::*`, `mascot::*`, `<details class="menu">`, `#modal`, `data-tooltip`, dismissible `role="status"` banners) so the app stays visually consistent and easy to maintain.
 - **Two First-Class Themes**: Dark (**Hearth**) and Light (**Daylight**), controlled via `data-theme="dark" | "light"` and `--hb-*` CSS custom properties in `public/styles/tailwind.css`.
   - Always check both dark and light modes. Do not hardcode dark-only or neon colors (e.g., raw `text-zinc-400`, `bg-[#0a0a0d]`, or bright emerald hover borders) without verifying light-mode contrast and token overrides.
   - Use semantic classes (`.cozy-muted`, `.cozy-accent`, `.footer-tagline`, `.footer-link`, `.card`, `.btn-primary`, `.btn-secondary`, `.btn-danger`, `.btn-ghost`, `.badge-*`, `.terminal-box`) over ad-hoc color utilities.
