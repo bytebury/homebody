@@ -565,6 +565,38 @@
         56%, 100% { opacity: 0.3; fill: var(--hb-accent); }
     }
 
+    /* Animated Status Page & Uptime pixel heartbeat (lub-dub + sweeping ECG) */
+    .heartbeat-heart {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: heartbeat-thump 1.6s steps(1, end) infinite;
+    }
+    .heartbeat-ecg-1 { animation: heartbeat-ecg-1 1.6s steps(1, end) infinite; }
+    .heartbeat-ecg-2 { animation: heartbeat-ecg-2 1.6s steps(1, end) infinite; }
+    .heartbeat-ecg-3 { animation: heartbeat-ecg-3 1.6s steps(1, end) infinite; }
+    @keyframes heartbeat-thump {
+        0%, 11%   { transform: scale(1); }
+        12%, 21%  { transform: scale(1.08); }
+        22%, 29%  { transform: scale(1); }
+        30%, 39%  { transform: scale(1.06); }
+        40%, 100% { transform: scale(1); }
+    }
+    @keyframes heartbeat-ecg-1 {
+        0%, 18%   { opacity: 1; }
+        28%, 84%  { opacity: 0.4; }
+        100%      { opacity: 1; }
+    }
+    @keyframes heartbeat-ecg-2 {
+        0%, 11%   { opacity: 0.35; transform: translateY(0); }
+        12%, 44%  { opacity: 1; transform: translateY(-0.5px); }
+        52%, 100% { opacity: 0.35; transform: translateY(0); }
+    }
+    @keyframes heartbeat-ecg-3 {
+        0%, 32%   { opacity: 0.35; }
+        38%, 68%  { opacity: 1; }
+        76%, 100% { opacity: 0.35; }
+    }
+
     /* Animated Homebody Backups pixel archive box opening and closing */
     .box-lid-closed {
         animation: box-closed-state 2.6s steps(1, end) infinite;
