@@ -34,6 +34,7 @@ async function draftReleaseFromGithub(button) {
     const titleInput = form.elements.title;
     const contentInput = form.elements.content;
     const contribInput = form.querySelector("[data-contributors-input]");
+    const commitShaInput = form.querySelector("[data-commit-sha-input]");
     const contribWrap = form.querySelector("[data-contributors-wrap]");
     const contribPreview = form.querySelector("[data-contributors-preview]");
 
@@ -78,6 +79,9 @@ async function draftReleaseFromGithub(button) {
         }
         if (contribInput && data.contributors_json) {
             contribInput.value = data.contributors_json;
+        }
+        if (commitShaInput && data.head_commit_sha) {
+            commitShaInput.value = data.head_commit_sha;
         }
         if (contribPreview && contribWrap && Array.isArray(data.contributors)) {
             contribPreview.textContent = "";

@@ -14,6 +14,7 @@ const DEFAULT_RELEASES_REPO: &str = "bytebury/homebody";
 pub struct DraftedRelease {
     pub repo: String,
     pub compare_range: String,
+    pub head_commit_sha: String,
     pub title: String,
     pub content: String,
     pub commit_count: usize,
@@ -28,6 +29,8 @@ struct GhTag {
 
 #[derive(Debug, Deserialize)]
 struct GhCompareResponse {
+    #[serde(default)]
+    status: String,
     #[serde(default)]
     commits: Vec<GhCommitItem>,
 }
@@ -139,12 +142,19 @@ fn github_client() -> Result<reqwest::Client> {
 }
 
 /// Fetches commits and contributors from GitHub and drafts structured Markdown
-/// release notes with grouped changes and GitHub avatar metadata.
+/// release notes with grouped changes, GitHub avatar metadata, and the head
+/// commit SHA for automatic diffing on the next release.
+///
+/// Base ref resolution order when `from_ref` is omitted:
+/// 1. `previous_release_sha` (the recorded head commit SHA of the last release)
+/// 2. Latest Git tag on the repository (if present)
+/// 3. Most recent `limit` commits on `to_ref`
 pub async fn draft_release_from_github(
     repo: Option<&str>,
     from_ref: Option<&str>,
     to_ref: Option<&str>,
     version: Option<&str>,
+    previous_release_sha: Option<&str>,
     limit: usize,
 ) -> Result<DraftedRelease> {
     let default_repo = default_releases_repo();
@@ -156,8 +166,13 @@ pub async fn draft_release_from_github(
     let max_commits = limit.clamp(1, 100);
     let client = github_client()?;
 
-    // Determine starting ref: explicit `from_ref` or auto-detect latest tag.
     let explicit_from = from_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_git_ref)
+        .transpose()?;
+
+    let recorded_prev = previous_release_sha
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(validate_git_ref)
@@ -166,19 +181,21 @@ pub async fn draft_release_from_github(
     let mut compare_range = format!("latest {max_commits} commits on {to}");
     let mut commits: Vec<GhCommitItem> = Vec::new();
 
-    let from_candidate = match explicit_from {
-        Some(r) => Some(r),
-        None => {
-            let tags_url = format!("https://api.github.com/repos/{repo_slug}/tags?per_page=1");
-            if let Ok(resp) = client.get(&tags_url).send().await
-                && resp.status().is_success()
-                && let Ok(tags) = resp.json::<Vec<GhTag>>().await
-            {
-                tags.into_iter().next().map(|t| t.name)
-            } else {
-                None
-            }
-        }
+    let (from_candidate, strict_base) = if let Some(explicit) = explicit_from {
+        (Some(explicit), true)
+    } else if let Some(prev_sha) = recorded_prev {
+        (Some(prev_sha), true)
+    } else {
+        let tags_url = format!("https://api.github.com/repos/{repo_slug}/tags?per_page=1");
+        let latest_tag = if let Ok(resp) = client.get(&tags_url).send().await
+            && resp.status().is_success()
+            && let Ok(tags) = resp.json::<Vec<GhTag>>().await
+        {
+            tags.into_iter().next().map(|t| t.name)
+        } else {
+            None
+        };
+        (latest_tag, false)
     };
 
     if let Some(base) = from_candidate.as_deref() {
@@ -192,8 +209,21 @@ pub async fn draft_release_from_github(
             let cmp: GhCompareResponse = resp.json().await.map_err(|e| {
                 AppError::BadRequest(format!("Unexpected GitHub compare response: {e}"))
             })?;
-            if !cmp.commits.is_empty() {
-                compare_range = format!("{base}...{to}");
+            if cmp.commits.is_empty() {
+                if strict_base || cmp.status == "identical" {
+                    let short_base: String = base.chars().take(7).collect();
+                    return Err(AppError::BadRequest(format!(
+                        "No new commits on `{to}` since `{short_base}`."
+                    )));
+                }
+            } else {
+                let short_base: String =
+                    if base.len() == 40 && base.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        base.chars().take(7).collect()
+                    } else {
+                        base.to_string()
+                    };
+                compare_range = format!("{short_base}...{to}");
                 // GitHub compare returns oldest-first; reverse so newest highlights come first.
                 commits = cmp.commits.into_iter().rev().take(max_commits).collect();
             }
@@ -371,9 +401,15 @@ fn build_draft(
         md.push_str("## Changes\n\n- Maintenance and stability improvements.\n");
     }
 
+    let head_commit_sha = commits
+        .first()
+        .map(|c| crate::domain::blog::sanitize_commit_sha(&c.sha))
+        .unwrap_or_default();
+
     DraftedRelease {
         repo: repo.to_string(),
         compare_range: compare_range.to_string(),
+        head_commit_sha,
         title,
         content: md.trim_end().to_string(),
         commit_count: total_shown,
@@ -504,6 +540,7 @@ mod tests {
             &commits,
         );
         assert_eq!(draft.title, "v0.2.0");
+        assert_eq!(draft.head_commit_sha, "abcdef1234567890");
         assert_eq!(draft.commit_count, 2);
         assert!(draft.content.contains("## What's New"));
         assert!(draft.content.contains("## Fixes & Polish"));

@@ -41,8 +41,17 @@
             <script src="{{ shared.asset("/assets/scripts/release_editor.js") }}" defer></script>
           {% endif %}
         </div>
-        <p class="mt-2 flex items-center gap-2 font-mono text-xs text-zinc-500">
+        <p class="mt-2 flex flex-wrap items-center gap-2 font-mono text-xs text-zinc-500">
           <span class="badge-neutral">release</span>
+          {% if let Some(short_sha) = release.short_commit_sha() %}
+            <a
+              href="https://github.com/{{ default_repo }}/commit/{{ release.commit_sha }}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="badge-neutral hover:underline"
+              data-tooltip="Commit {{ short_sha }}"
+            >{{ short_sha }}</a>
+          {% endif %}
           <time datetime="{{ release.created_at.to_rfc3339() }}">{{ release.display_date() }}</time>
           <span>&middot;</span>
           <span>{{ release.reading_time() }} min read</span>

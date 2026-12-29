@@ -123,6 +123,7 @@ mod db_tests {
                 image_url: image_url.into(),
                 remove_image,
                 contributors_json: String::new(),
+                commit_sha: String::new(),
             },
             image,
         }

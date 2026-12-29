@@ -58,6 +58,7 @@ struct ReleasesTemplate {
 struct ReleaseTemplate {
     shared: SharedContext,
     release: Blog,
+    default_repo: String,
     is_admin: bool,
 }
 
@@ -66,6 +67,7 @@ struct ReleaseTemplate {
 struct NewReleaseModal {
     uploads_enabled: bool,
     default_repo: String,
+    last_release_sha: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -83,8 +85,13 @@ impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
         let mut multipart = Multipart::from_request(req, state)
             .await
             .map_err(|_| unreadable())?;
-        let (mut title, mut content, mut image_url, mut contributors_json) =
-            (String::new(), String::new(), String::new(), String::new());
+        let (mut title, mut content, mut image_url, mut contributors_json, mut commit_sha) = (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
         let (mut remove_image, mut image) = (false, None);
         while let Some(field) = multipart.next_field().await.map_err(|_| unreadable())? {
             let name = field.name().unwrap_or_default().to_string();
@@ -95,6 +102,7 @@ impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
                 "content" => content = text(),
                 "image_url" => image_url = text(),
                 "contributors_json" => contributors_json = text(),
+                "commit_sha" => commit_sha = text(),
                 "remove_image" => remove_image = true,
                 "image" if !bytes.is_empty() => image = Some(bytes.to_vec()),
                 _ => {}
@@ -106,6 +114,7 @@ impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
             image_url,
             remove_image,
             contributors_json,
+            commit_sha,
         };
         form.validate()?;
         Ok(Self { form, image })
@@ -172,6 +181,7 @@ async fn view_release(
             .with_canonical_path(canonical_path)
             .with_meta(PageMeta::article(&release)),
         release,
+        default_repo: github_releases::default_releases_repo(),
         is_admin,
     }
     .into_response())
@@ -219,10 +229,16 @@ async fn release_video(
     Ok(crate::redirect!(&url, &headers))
 }
 
-async fn new_release_modal(Admin(_): Admin) -> NewReleaseModal {
+async fn new_release_modal(State(state): State<SharedState>, Admin(_): Admin) -> NewReleaseModal {
+    let last_release_sha = Blog::latest_commit_sha(state.db.as_ref())
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.chars().take(7).collect());
     NewReleaseModal {
         uploads_enabled: true,
         default_repo: github_releases::default_releases_repo(),
+        last_release_sha,
     }
 }
 
@@ -241,14 +257,24 @@ struct DraftGithubRequest {
 }
 
 async fn draft_from_github(
+    State(state): State<SharedState>,
     Admin(_): Admin,
     Json(req): Json<DraftGithubRequest>,
 ) -> Result<impl IntoResponse> {
+    let prev_sha = if req.from_ref.trim().is_empty() {
+        Blog::latest_commit_sha(state.db.as_ref())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let drafted = github_releases::draft_release_from_github(
         (!req.repo.trim().is_empty()).then_some(req.repo.trim()),
         (!req.from_ref.trim().is_empty()).then_some(req.from_ref.trim()),
         (!req.to_ref.trim().is_empty()).then_some(req.to_ref.trim()),
         (!req.version.trim().is_empty()).then_some(req.version.trim()),
+        prev_sha.as_deref(),
         req.limit.unwrap_or(30),
     )
     .await?;

@@ -184,6 +184,16 @@ pub fn sanitize_contributors_json(raw_json: &str) -> String {
     serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string())
 }
 
+/// Validates and normalizes a Git commit SHA (7..=40 lowercase hex chars).
+pub fn sanitize_commit_sha(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        String::new()
+    }
+}
+
 #[derive(Debug, Default, Deserialize, Serialize, Clone, FromRow)]
 pub struct Blog {
     pub id: PrimaryKey,
@@ -196,6 +206,9 @@ pub struct Blog {
     /// JSON array of [`ReleaseContributor`] credits (GitHub logins + avatars).
     #[serde(default)]
     pub contributors_json: String,
+    /// Head Git commit SHA this release was cut at (used to auto-diff the next release).
+    #[serde(default)]
+    pub commit_sha: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -206,6 +219,16 @@ impl Blog {
         let parsed: Vec<ReleaseContributor> =
             serde_json::from_str(&self.contributors_json).unwrap_or_default();
         sanitize_contributors(&parsed)
+    }
+
+    /// 7-character short commit SHA if this release recorded one.
+    pub fn short_commit_sha(&self) -> Option<&str> {
+        let sha = self.commit_sha.trim();
+        if sha.len() >= 7 {
+            Some(&sha[..7])
+        } else {
+            None
+        }
     }
     /// Where the cover image is served from: the app's own route for an
     /// uploaded image, else the linked URL.
@@ -282,6 +305,28 @@ impl Blog {
         }
     }
 
+    /// Returns the commit SHA of the most recently published release that
+    /// recorded one, so the next release automatically diffs from it.
+    pub async fn latest_commit_sha<'e, E>(exec: E) -> Result<Option<String>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let sha = sqlx::query_scalar!(
+            r#"
+            SELECT commit_sha
+            FROM blogs
+            WHERE commit_sha <> ''
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            "#
+        )
+        .fetch_optional(exec)
+        .await?;
+        Ok(sha
+            .map(|s| sanitize_commit_sha(&s))
+            .filter(|s| !s.is_empty()))
+    }
+
     pub async fn create<'e, E>(
         exec: E,
         user_id: PrimaryKey,
@@ -292,11 +337,12 @@ impl Blog {
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let contributors_json = sanitize_contributors_json(&request.contributors_json);
+        let commit_sha = sanitize_commit_sha(&request.commit_sha);
         let blog = sqlx::query_as!(
             Blog,
             r#"
-            INSERT INTO blogs (user_id, title, content, image_url, image_id, contributors_json)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO blogs (user_id, title, content, image_url, image_id, contributors_json, commit_sha)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING
                 id,
                 user_id,
@@ -305,6 +351,7 @@ impl Blog {
                 image_url,
                 image_id,
                 contributors_json,
+                commit_sha,
                 created_at,
                 updated_at
             "#,
@@ -314,6 +361,7 @@ impl Blog {
             cover.url,
             cover.id,
             contributors_json,
+            commit_sha,
         )
         .fetch_one(exec)
         .await?;
@@ -335,6 +383,7 @@ impl Blog {
                 image_url,
                 image_id,
                 contributors_json,
+                commit_sha,
                 created_at,
                 updated_at
             FROM blogs WHERE id = $1
@@ -361,6 +410,7 @@ impl Blog {
                 image_url,
                 image_id,
                 contributors_json,
+                commit_sha,
                 created_at,
                 updated_at
             FROM blogs
@@ -382,11 +432,12 @@ impl Blog {
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let contributors_json = sanitize_contributors_json(&request.contributors_json);
+        let commit_sha = sanitize_commit_sha(&request.commit_sha);
         let blog = sqlx::query_as(
             r#"
             UPDATE blogs
-            SET title = $1, content = $2, image_url = $3, image_id = $4, contributors_json = $5
-            WHERE id = $6
+            SET title = $1, content = $2, image_url = $3, image_id = $4, contributors_json = $5, commit_sha = $6
+            WHERE id = $7
             RETURNING
                 id,
                 user_id,
@@ -395,6 +446,7 @@ impl Blog {
                 image_url,
                 image_id,
                 contributors_json,
+                commit_sha,
                 created_at,
                 updated_at
             "#,
@@ -404,6 +456,7 @@ impl Blog {
         .bind(&cover.url)
         .bind(&cover.id)
         .bind(&contributors_json)
+        .bind(&commit_sha)
         .bind(blog_id)
         .fetch_one(exec)
         .await?;
@@ -460,6 +513,9 @@ pub struct BlogForm {
     /// JSON array of GitHub contributors credited on this release.
     #[serde(default)]
     pub contributors_json: String,
+    /// Head Git commit SHA this release covers.
+    #[serde(default)]
+    pub commit_sha: String,
 }
 
 /// A submitted post: its fields plus the cover image, if one was chosen.
@@ -532,6 +588,7 @@ mod tests {
             image_url: image_url.into(),
             remove_image,
             contributors_json: String::new(),
+            commit_sha: String::new(),
         }
     }
 

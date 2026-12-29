@@ -585,12 +585,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "draft_release_from_github",
-            "description": "[Admin] Pull GitHub commits and contributor avatars since the last tag (or a ref) to draft a release.",
+            "description": "[Admin] Pull GitHub commits and contributor avatars since the last release commit or tag to draft a release.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": { "type": "string", "description": "owner/repo (defaults to bytebury/homebody)." },
-                    "from_ref": { "type": "string", "description": "Starting tag/SHA (optional; auto-detects latest tag)." },
+                    "from_ref": { "type": "string", "description": "Starting tag/SHA (optional; auto-uses last release commit or latest tag)." },
                     "to_ref": { "type": "string", "description": "Target branch/SHA (default main)." },
                     "version": { "type": "string", "description": "Optional release title/version." },
                     "limit": { "type": "integer", "description": "Max commits (default 30)." }
@@ -601,13 +601,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "create_release",
-            "description": "[Admin] Publish a new release note in Markdown with optional GitHub contributor credits.",
+            "description": "[Admin] Publish a new release note in Markdown with optional GitHub contributor credits and commit SHA.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "content": { "type": "string", "description": "Markdown body." },
                     "image_url": { "type": "string" },
+                    "commit_sha": { "type": "string", "description": "Head Git commit SHA covered by this release." },
                     "contributors": {
                         "type": "array",
                         "description": "GitHub usernames or {login, avatar_url, commits} objects."
@@ -620,7 +621,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "update_release",
-            "description": "[Admin] Update an existing release note and its contributors.",
+            "description": "[Admin] Update an existing release note, commit SHA, and contributors.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -628,6 +629,7 @@ fn tool_definitions() -> Value {
                     "title": { "type": "string" },
                     "content": { "type": "string" },
                     "image_url": { "type": "string" },
+                    "commit_sha": { "type": "string" },
                     "contributors": {
                         "type": "array",
                         "description": "Optional replacement list of GitHub contributors."
@@ -776,7 +778,7 @@ async fn dispatch_tool(
         "review_plugin" => tool_review_plugin(state, token, user, args).await,
         "list_releases" => tool_list_releases(state, args).await,
         "get_release" => tool_get_release(state, args).await,
-        "draft_release_from_github" => tool_draft_release_from_github(user, args).await,
+        "draft_release_from_github" => tool_draft_release_from_github(state, user, args).await,
         "create_release" => tool_create_release(state, token, user, args).await,
         "update_release" => tool_update_release(state, token, user, args).await,
         "get_node_status" => tool_get_node_status(state, user).await,
@@ -1779,7 +1781,7 @@ fn parse_contributors_arg(args: &Value) -> Option<String> {
     Some(serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string()))
 }
 
-async fn tool_draft_release_from_github(user: &User, args: &Value) -> Value {
+async fn tool_draft_release_from_github(state: &SharedState, user: &User, args: &Value) -> Value {
     if let Err(e) = require_admin(user) {
         return tool_err(e);
     }
@@ -1792,14 +1794,28 @@ async fn tool_draft_release_from_github(user: &User, args: &Value) -> Value {
         .and_then(Value::as_u64)
         .unwrap_or(30)
         .clamp(1, 100) as usize;
+    let prev_sha = if from_ref.map(str::trim).unwrap_or("").is_empty() {
+        Blog::latest_commit_sha(state.db.as_ref())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     match crate::infra::github_releases::draft_release_from_github(
-        repo, from_ref, to_ref, version, limit,
+        repo,
+        from_ref,
+        to_ref,
+        version,
+        prev_sha.as_deref(),
+        limit,
     )
     .await
     {
         Ok(draft) => tool_ok(json!({
             "repo": draft.repo,
             "compare_range": draft.compare_range,
+            "head_commit_sha": draft.head_commit_sha,
             "title": draft.title,
             "content": draft.content,
             "commit_count": draft.commit_count,
@@ -1829,6 +1845,7 @@ async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
                 "title": b.title,
                 "slug": b.slug(),
                 "url": format!("/releases/{}/{}", b.id, b.slug()),
+                "commit_sha": b.commit_sha,
                 "contributors": contribs.iter().map(|c| c.login.as_str()).collect::<Vec<_>>(),
                 "created_at": b.created_at,
                 "updated_at": b.updated_at,
@@ -1853,6 +1870,7 @@ async fn tool_get_release(state: &SharedState, args: &Value) -> Value {
         "slug": blog.slug(),
         "content": blog.content.raw(),
         "cover_url": blog.cover_url(),
+        "commit_sha": blog.commit_sha,
         "contributors": blog.contributors(),
         "created_at": blog.created_at,
         "updated_at": blog.updated_at,
@@ -1885,6 +1903,12 @@ async fn tool_create_release(
         .unwrap_or("")
         .trim()
         .to_string();
+    let commit_sha = args
+        .get("commit_sha")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let contributors_json = parse_contributors_arg(args).unwrap_or_else(|| "[]".to_string());
 
     let form = BlogForm {
@@ -1893,6 +1917,7 @@ async fn tool_create_release(
         image_url,
         remove_image: false,
         contributors_json,
+        commit_sha,
     };
     if let Err(e) = form.validate() {
         return tool_err(e.to_string());
@@ -1907,6 +1932,7 @@ async fn tool_create_release(
             "id": blog.id,
             "title": blog.title,
             "url": format!("/releases/{}/{}", blog.id, blog.slug()),
+            "commit_sha": blog.commit_sha,
             "contributors": blog.contributors().len(),
             "created_at": blog.created_at,
         })),
@@ -1947,6 +1973,11 @@ async fn tool_update_release(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| existing.image_url.clone());
+    let commit_sha = args
+        .get("commit_sha")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| existing.commit_sha.clone());
     let contributors_json =
         parse_contributors_arg(args).unwrap_or_else(|| existing.contributors_json.clone());
 
@@ -1956,6 +1987,7 @@ async fn tool_update_release(
         image_url,
         remove_image: false,
         contributors_json,
+        commit_sha,
     };
     if let Err(e) = form.validate() {
         return tool_err(e.to_string());
@@ -1970,6 +2002,7 @@ async fn tool_update_release(
             "id": blog.id,
             "title": blog.title,
             "url": format!("/releases/{}/{}", blog.id, blog.slug()),
+            "commit_sha": blog.commit_sha,
             "contributors": blog.contributors().len(),
             "updated_at": blog.updated_at,
         })),

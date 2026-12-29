@@ -37,6 +37,7 @@
 
   <form hx-patch="/releases/{{ release.id }}" hx-encoding="multipart/form-data" hx-swap="none" class="space-y-4">
     <input type="hidden" name="contributors_json" value="{{ release.contributors_json }}" data-contributors-input />
+    <input type="hidden" name="commit_sha" value="{{ release.commit_sha }}" data-commit-sha-input />
 
     <label class="block">
       <span class="label">Release Title / Version</span>
