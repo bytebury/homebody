@@ -444,7 +444,7 @@ fn extract_request_host(headers: &HeaderMap) -> Option<String> {
         || lower == "localhost"
         || lower == "127.0.0.1"
         || lower == "[::1]"
-        || lower == "homebody.cloud"
+        || (lower == "homebody.cloud" && crate::infra::connect::is_relay_enabled())
     {
         return None;
     }
@@ -1398,7 +1398,16 @@ mod tests {
         assert_eq!(extract_request_host(&h), None);
 
         h.insert(header::HOST, "homebody.cloud".parse().unwrap());
-        assert_eq!(extract_request_host(&h), None);
+        // On non-relay self-hosted boxes, `homebody.cloud` may be routed to a
+        // deployed container (self-hosting Homebody on Homebody).
+        assert_eq!(
+            extract_request_host(&h).as_deref(),
+            if crate::infra::connect::is_relay_enabled() {
+                None
+            } else {
+                Some("homebody.cloud")
+            }
+        );
     }
 
     #[test]
