@@ -1,13 +1,15 @@
 // Cloudflare Edge Error Worker for `*.homebody.nexus/*` and `homebody.cloud/*`
 //
-// 1. Retries transient origin blips (502/521/522/523) once on idempotent
-//    GET/HEAD requests after 600ms so brief container cutovers stay invisible.
+// 1. Retries transient origin blips (502/521/522/523) on idempotent GET/HEAD
+//    requests (150ms for stale keep-alive sockets, then 500ms for brief
+//    container cutovers) so blips resolve invisibly and feel snappy.
 // 2. Catches Cloudflare-originated tunnel & origin errors (Error 1033 / HTTP
 //    530, 502, 504, 521-524) and serves a Homebody-branded page instead of
 //    Cloudflare's default white error page.
 
 const EDGE_ERROR_STATUSES = new Set([502, 504, 521, 522, 523, 524, 530]);
 const RETRYABLE_STATUSES = new Set([502, 521, 522, 523]);
+const RETRY_DELAYS_MS = [150, 500];
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -208,44 +210,34 @@ export default {
       return fetch(request);
     }
     const canRetry = request.method === "GET" || request.method === "HEAD";
-    try {
-      let response = await fetch(request);
-      if (
-        canRetry &&
-        RETRYABLE_STATUSES.has(response.status) &&
-        response.headers.get("x-homebody-branded") !== "1"
-      ) {
-        await sleep(600);
-        try {
-          response = await fetch(request);
-        } catch {
-          return brandedResponse(request, 502);
-        }
+    const maxAttempts = canRetry ? 1 + RETRY_DELAYS_MS.length : 1;
+    let lastStatus = 530;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
+        await sleep(RETRY_DELAYS_MS[attempt - 1]);
       }
-      if (response.headers.get("x-homebody-branded") === "1") {
+      try {
+        const response = await fetch(request);
+        if (response.headers.get("x-homebody-branded") === "1") {
+          return response;
+        }
+        if (canRetry && RETRYABLE_STATUSES.has(response.status) && attempt + 1 < maxAttempts) {
+          lastStatus = response.status;
+          continue;
+        }
+        if (EDGE_ERROR_STATUSES.has(response.status)) {
+          return brandedResponse(request, response.status);
+        }
         return response;
-      }
-      if (EDGE_ERROR_STATUSES.has(response.status)) {
-        return brandedResponse(request, response.status);
-      }
-      return response;
-    } catch {
-      if (canRetry) {
-        await sleep(600);
-        try {
-          const retry = await fetch(request);
-          if (
-            retry.headers.get("x-homebody-branded") === "1" ||
-            !EDGE_ERROR_STATUSES.has(retry.status)
-          ) {
-            return retry;
-          }
-          return brandedResponse(request, retry.status);
-        } catch {
-          return brandedResponse(request, 530);
+      } catch {
+        lastStatus = 530;
+        if (!canRetry || attempt + 1 >= maxAttempts) {
+          return brandedResponse(request, lastStatus);
         }
       }
-      return brandedResponse(request, 530);
     }
+
+    return brandedResponse(request, lastStatus);
   },
 };
