@@ -811,6 +811,7 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
     let mut seen_paths = std::collections::HashSet::new();
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut index_bytes: Option<Vec<u8>> = None;
+    let mut repositories_bytes: Option<Vec<u8>> = None;
     let mut next_long_name: Option<String> = None;
     let mut next_long_link: Option<String> = None;
     let mut next_pax_path: Option<String> = None;
@@ -912,12 +913,6 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
             continue;
         }
 
-        // Reject legacy Docker `repositories` fallback file so `docker load`
-        // can only ever consult the verified `manifest.json` / `index.json`.
-        if norm_path == "repositories" {
-            return Err("Build archive contains forbidden legacy 'repositories' file.".to_string());
-        }
-
         let is_dir = typeflag == b'5';
         let is_regular = typeflag == b'0' || typeflag == 0;
         if !is_dir && !seen_paths.insert(norm_path.clone()) {
@@ -956,6 +951,20 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
             )
             .await?;
             index_bytes = Some(bytes);
+        } else if norm_path == "repositories" {
+            // `docker save` always emits a legacy `repositories` file alongside
+            // `manifest.json`/`index.json`; capture and strictly validate its tags.
+            if !is_regular {
+                return Err("Build archive repositories file must be a regular file.".to_string());
+            }
+            let bytes = read_exact_payload(
+                reader,
+                size,
+                MAX_MANIFEST_JSON_BYTES,
+                &mut total_decompressed,
+            )
+            .await?;
+            repositories_bytes = Some(bytes);
         } else {
             let padded = size.div_ceil(512).saturating_mul(512);
             skip_exact_bytes(reader, padded, &mut total_decompressed).await?;
@@ -970,7 +979,23 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
     if let Some(index) = index_bytes {
         validate_oci_index_json_bytes(&index, expected_tag)?;
     }
+    if let Some(repos) = repositories_bytes {
+        validate_repositories_json_bytes(&repos, expected_tag)?;
+    }
     Ok(())
+}
+
+fn canonical_docker_image_ref(image_ref: &str) -> String {
+    match image_ref.split_once('/') {
+        None => format!("docker.io/library/{image_ref}"),
+        Some((first, _)) => {
+            if first.contains('.') || first.contains(':') || first == "localhost" {
+                image_ref.to_string()
+            } else {
+                format!("docker.io/{image_ref}")
+            }
+        }
+    }
 }
 
 fn validate_manifest_json_bytes(
@@ -982,6 +1007,7 @@ fn validate_manifest_json_bytes(
     if manifests.is_empty() {
         return Err("Uploaded image archive manifest.json has no image entries.".to_string());
     }
+    let canonical_tag = canonical_docker_image_ref(expected_tag);
     let mut saw_expected = false;
     for entry in &manifests {
         let Some(tags) = entry.repo_tags.as_ref() else {
@@ -991,7 +1017,7 @@ fn validate_manifest_json_bytes(
             return Err("Uploaded image archive contains an empty RepoTags list.".to_string());
         }
         for tag in tags {
-            if tag != expected_tag {
+            if tag != expected_tag && tag != &canonical_tag {
                 return Err(format!(
                     "Uploaded image archive targets unexpected tag '{tag}' (expected '{expected_tag}')."
                 ));
@@ -1016,7 +1042,7 @@ fn validate_oci_index_json_bytes(
     let Some(manifests) = val.get("manifests").and_then(Value::as_array) else {
         return Err("Uploaded image archive index.json is missing manifests array.".to_string());
     };
-    let docker_lib_tag = format!("docker.io/library/{expected_tag}");
+    let canonical_tag = canonical_docker_image_ref(expected_tag);
     let tag_suffix = expected_tag.rsplit_once(':').map(|(_, t)| t);
 
     for desc in manifests {
@@ -1027,7 +1053,7 @@ fn validate_oci_index_json_bytes(
             let Some(name) = val.as_str() else {
                 return Err("Uploaded image archive has invalid io.containerd.image.name.".into());
             };
-            if name != expected_tag && name != docker_lib_tag {
+            if name != expected_tag && name != canonical_tag {
                 return Err(format!(
                     "Uploaded image archive OCI index targets unexpected image '{name}' (expected '{expected_tag}')."
                 ));
@@ -1040,11 +1066,107 @@ fn validate_oci_index_json_bytes(
                 );
             };
             let matches_tag = ref_name == expected_tag
-                || ref_name == docker_lib_tag
+                || ref_name == canonical_tag
                 || tag_suffix.is_some_and(|t| ref_name == t);
             if !matches_tag {
                 return Err(format!(
                     "Uploaded image archive OCI ref targets unexpected tag '{ref_name}' (expected '{expected_tag}')."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_repositories_json_bytes(
+    bytes: &[u8],
+    expected_tag: &str,
+) -> std::result::Result<(), String> {
+    let Some((expected_repo, expected_ref)) = expected_tag.rsplit_once(':') else {
+        return Err(format!(
+            "Expected image tag '{expected_tag}' is missing a tag separator."
+        ));
+    };
+    let canonical_repo = canonical_docker_image_ref(expected_repo);
+
+    // Deserialize into Vec pairs rather than a Map so duplicate JSON keys can
+    // never overwrite and hide an earlier rogue repository or tag entry.
+    struct RepoTags(Vec<(String, String)>);
+    impl<'de> serde::Deserialize<'de> for RepoTags {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = RepoTags;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object mapping tag names to layer IDs")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some((k, v)) = map.next_entry::<String, String>()? {
+                        out.push((k, v));
+                    }
+                    Ok(RepoTags(out))
+                }
+            }
+            deserializer.deserialize_map(V)
+        }
+    }
+    struct ReposFile(Vec<(String, RepoTags)>);
+    impl<'de> serde::Deserialize<'de> for ReposFile {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = ReposFile;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object mapping repository names to tag maps")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some((k, v)) = map.next_entry::<String, RepoTags>()? {
+                        out.push((k, v));
+                    }
+                    Ok(ReposFile(out))
+                }
+            }
+            deserializer.deserialize_map(V)
+        }
+    }
+
+    let ReposFile(repos) = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid repositories file in uploaded image archive: {e}"))?;
+    if repos.is_empty() {
+        return Err("Uploaded image archive repositories file has no entries.".to_string());
+    }
+    for (repo, RepoTags(tags)) in repos {
+        if repo != expected_repo && repo != canonical_repo {
+            return Err(format!(
+                "Uploaded image archive repositories file targets unexpected repository '{repo}' (expected '{expected_repo}')."
+            ));
+        }
+        if tags.is_empty() {
+            return Err(format!(
+                "Uploaded image archive repositories entry for '{repo}' has no tags."
+            ));
+        }
+        for (tag, layer_id) in tags {
+            if tag != expected_ref {
+                return Err(format!(
+                    "Uploaded image archive repositories file targets unexpected tag '{repo}:{tag}' (expected '{expected_tag}')."
+                ));
+            }
+            if layer_id.trim().is_empty() {
+                return Err(format!(
+                    "Uploaded image archive repositories entry for '{repo}:{tag}' has an empty layer ID."
                 ));
             }
         }
@@ -1058,7 +1180,7 @@ async fn verify_archive_manifest_tags(
 ) -> std::result::Result<(), String> {
     // Stream through `gzip -dc` and inspect EVERY tar entry header in-process
     // with strict path normalization so `./manifest.json`, `.//index.json`,
-    // duplicate entries, or legacy `repositories` files can never bypass checks.
+    // duplicate entries, or crafted `repositories` files can never bypass checks.
     let mut child = Command::new("gzip")
         .args(["-dc", "--"])
         .arg(archive_path)
@@ -1251,12 +1373,19 @@ pub async fn complete_job(
                     }
                 }
             }
+            let canonical_tag = canonical_docker_image_ref(&job.image_tag);
             let unexpected: Vec<String> = loaded_tags
                 .iter()
-                .filter(|t| t.as_str() != job.image_tag.as_str())
+                .filter(|t| {
+                    t.as_str() != job.image_tag.as_str() && t.as_str() != canonical_tag.as_str()
+                })
                 .cloned()
                 .collect();
-            if !unexpected.is_empty() || !loaded_tags.iter().any(|t| t == &job.image_tag) {
+            if !unexpected.is_empty()
+                || !loaded_tags
+                    .iter()
+                    .any(|t| t == &job.image_tag || t == &canonical_tag)
+            {
                 if !unexpected.is_empty() {
                     warn!(
                         job_id,
@@ -2566,6 +2695,38 @@ mod tests {
         let rogue_oci = r#"{"manifests":[{"annotations":{"io.containerd.image.name":"docker.io/library/postgres:18-alpine"}}]}"#;
         assert!(validate_oci_index_json_bytes(rogue_oci.as_bytes(), expected).is_err());
 
+        // Real `hb-remote/...` tags emitted by Docker 25+/containerd image store
+        let namespaced = "hb-remote/homebody-production-homebody:hb-123456";
+        let namespaced_oci = format!(
+            r#"{{"manifests":[{{"annotations":{{"io.containerd.image.name":"docker.io/{namespaced}","org.opencontainers.image.ref.name":"hb-123456"}}}}]}}"#
+        );
+        assert!(validate_oci_index_json_bytes(namespaced_oci.as_bytes(), namespaced).is_ok());
+
+        let ok_repos = r#"{"hb-remote/homebody-production-homebody":{"hb-123456":"a3b78e0dc3e2195587e6fcc811320b0de5d71e946f8227c5da531d22d7af1c91"}}"#;
+        assert!(validate_repositories_json_bytes(ok_repos.as_bytes(), namespaced).is_ok());
+
+        let rogue_repo = r#"{"postgres":{"18-alpine":"deadbeef"}}"#;
+        assert!(validate_repositories_json_bytes(rogue_repo.as_bytes(), namespaced).is_err());
+
+        let rogue_tag = r#"{"hb-remote/homebody-production-homebody":{"latest":"deadbeef"}}"#;
+        assert!(validate_repositories_json_bytes(rogue_tag.as_bytes(), namespaced).is_err());
+
+        let dup_key_smuggle = r#"{"hb-remote/homebody-production-homebody":{"latest":"bad"},"hb-remote/homebody-production-homebody":{"hb-123456":"good"}}"#;
+        assert!(validate_repositories_json_bytes(dup_key_smuggle.as_bytes(), namespaced).is_err());
+
+        assert_eq!(
+            canonical_docker_image_ref("homebody-svc-42:build-99"),
+            "docker.io/library/homebody-svc-42:build-99"
+        );
+        assert_eq!(
+            canonical_docker_image_ref(namespaced),
+            format!("docker.io/{namespaced}")
+        );
+        assert_eq!(
+            canonical_docker_image_ref("ghcr.io/bytebury/homebody:v1"),
+            "ghcr.io/bytebury/homebody:v1"
+        );
+
         assert_eq!(
             normalize_tar_path("./manifest.json").unwrap(),
             "manifest.json"
@@ -2666,5 +2827,58 @@ mod tests {
         gnu_longlink.resize(gnu_longlink.len() + 1024, 0);
         let mut cursor = std::io::Cursor::new(gnu_longlink);
         assert!(audit_tar_stream(&mut cursor, expected).await.is_err());
+
+        // 5. Realistic `docker save` archive with `index.json`, `manifest.json`, and `repositories`
+        let hb_tag = "hb-remote/homebody-production-homebody:hb-999";
+        let hb_manifest = format!(r#"[{{"RepoTags":["{hb_tag}"]}}]"#);
+        let hb_index = format!(
+            r#"{{"manifests":[{{"annotations":{{"io.containerd.image.name":"docker.io/{hb_tag}","org.opencontainers.image.ref.name":"hb-999"}}}}]}}"#
+        );
+        let hb_repos = r#"{"hb-remote/homebody-production-homebody":{"hb-999":"deadbeef"}}"#;
+        let mut docker_save_tar = Vec::new();
+        append_tar_entry(
+            &mut docker_save_tar,
+            "index.json",
+            b'0',
+            hb_index.as_bytes(),
+            "",
+        );
+        append_tar_entry(
+            &mut docker_save_tar,
+            "manifest.json",
+            b'0',
+            hb_manifest.as_bytes(),
+            "",
+        );
+        append_tar_entry(
+            &mut docker_save_tar,
+            "repositories",
+            b'0',
+            hb_repos.as_bytes(),
+            "",
+        );
+        docker_save_tar.resize(docker_save_tar.len() + 1024, 0);
+        let mut cursor = std::io::Cursor::new(docker_save_tar);
+        assert!(audit_tar_stream(&mut cursor, hb_tag).await.is_ok());
+
+        // 6. Archive with a rogue `repositories` entry must still be rejected
+        let mut rogue_repos_tar = Vec::new();
+        append_tar_entry(
+            &mut rogue_repos_tar,
+            "manifest.json",
+            b'0',
+            hb_manifest.as_bytes(),
+            "",
+        );
+        append_tar_entry(
+            &mut rogue_repos_tar,
+            "repositories",
+            b'0',
+            br#"{"postgres":{"18-alpine":"deadbeef"}}"#,
+            "",
+        );
+        rogue_repos_tar.resize(rogue_repos_tar.len() + 1024, 0);
+        let mut cursor = std::io::Cursor::new(rogue_repos_tar);
+        assert!(audit_tar_stream(&mut cursor, hb_tag).await.is_err());
     }
 }
