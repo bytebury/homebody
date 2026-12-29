@@ -184,6 +184,7 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
             }
         ])
     };
+    let active_theme_color = crate::infra::theme::current().theme_color();
     let manifest = serde_json::json!({
         "name": web_app.name,
         "short_name": web_app.short_name,
@@ -192,8 +193,8 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
         "scope": "/",
         "display": web_app.display,
         "orientation": "portrait-primary",
-        "background_color": web_app.background_color,
-        "theme_color": web_app.theme_color,
+        "background_color": active_theme_color,
+        "theme_color": active_theme_color,
         "icons": [
             {
                 "src": icon_192,
@@ -231,7 +232,8 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
     (
         [
             (CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=3600"),
+            (CACHE_CONTROL, "private, no-cache"),
+            (axum::http::header::VARY, "Cookie"),
         ],
         manifest.to_string(),
     )

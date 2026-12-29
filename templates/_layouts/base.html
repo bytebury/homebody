@@ -29,7 +29,7 @@
     <meta name="application-name" content="{{ shared.web_app.name }}" />
     <meta name="apple-mobile-web-app-title" content="{{ shared.web_app.short_name }}" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="{% if shared.is_light_theme() %}default{% else %}black-translucent{% endif %}" />
     <link rel="manifest" href="/site.webmanifest" />
     <link rel="icon" href="{{ shared.asset("/assets/images/app-icon.svg") }}" type="image/svg+xml" />
     <link rel="icon" type="image/png" sizes="192x192" href="{{ shared.asset("/assets/images/app-icon-192.png") }}" />
@@ -44,7 +44,7 @@
       <script src="{{ shared.asset("/assets/scripts/service_worker.js") }}" defer></script>
     {% endif %}
   </head>
-  <body class="flex min-h-screen flex-col pb-16 antialiased md:pb-0">
+  <body class="flex min-h-screen flex-col antialiased">
     <a href="#main" class="skip-link">Skip to content</a>
     {#- Rendered with the page, so it doesn't push the content down after it paints. -#}
     {% include "_partials/announcement_banner.html" %}
