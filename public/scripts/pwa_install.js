@@ -43,13 +43,40 @@
         );
     }
 
+    function isAndroid() {
+        if (navigator.userAgentData && typeof navigator.userAgentData.platform === "string") {
+            if (/android/i.test(navigator.userAgentData.platform)) return true;
+        }
+        return /Android/i.test(navigator.userAgent || "");
+    }
+
+    function detectPlatformIcon() {
+        if (isIOS()) return "apple";
+        if (isAndroid()) return "android";
+        return "generic";
+    }
+
     function updateInstallButtons() {
         const buttons = document.querySelectorAll("[data-pwa-install-btn]");
         if (!buttons.length) return;
 
         const show = !isStandalone() && (deferredPrompt !== null || isMobile());
+        const platformIcon = detectPlatformIcon();
+
         buttons.forEach((btn) => {
             btn.hidden = !show;
+            btn.querySelectorAll("[data-pwa-icon]").forEach((icon) => {
+                icon.toggleAttribute(
+                    "hidden",
+                    icon.getAttribute("data-pwa-icon") !== platformIcon
+                );
+            });
+        });
+
+        // Promote Install app as the single primary orange CTA on mobile.
+        document.querySelectorAll("[data-hero-primary-cta]").forEach((cta) => {
+            cta.classList.toggle("btn-primary", !show);
+            cta.classList.toggle("btn-secondary", show);
         });
 
         if (!show) {

@@ -1549,6 +1549,7 @@
     }
 
     [data-pwa-install-btn][hidden],
+    [data-pwa-icon][hidden],
     [data-pwa-install-guide][hidden],
     [data-pwa-guide-ios][hidden],
     [data-pwa-guide-generic][hidden] {
