@@ -1205,7 +1205,7 @@ impl ComputeDriver for DockerDriver {
         let out = tokio::time::timeout(
             Duration::from_secs(2),
             Self::command(provider)
-                .args(["logs", "--tail", "50", "--", id])
+                .args(["logs", "--timestamps", "--tail", "50", "--", id])
                 .output(),
         )
         .await

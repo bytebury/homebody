@@ -41,7 +41,11 @@
       <div class="log-viewer max-h-56" role="log">
         {% for line in preview_lines %}
           <div class="{{ line.row_class() }}">
-            <span class="log-num">{{ line.num }}</span>
+            {% if let Some(ts) = line.timestamp_utc %}
+              <time class="log-num log-ts" data-utc="{{ ts }}" data-format="log-time">{{ line.timestamp_fallback }}</time>
+            {% else %}
+              <span class="log-num">{{ line.num }}</span>
+            {% endif %}
             <span class="log-text">{{ line.text }}</span>
           </div>
         {% endfor %}

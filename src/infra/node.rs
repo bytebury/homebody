@@ -1808,7 +1808,7 @@ pub struct NodeSectionDetails {
 
 async fn docker_container_logs(name: &str, tail: &str) -> Option<String> {
     let fut = Command::new("docker")
-        .args(["logs", "--tail", tail, name])
+        .args(["logs", "--timestamps", "--tail", tail, name])
         .output();
     let out = tokio::time::timeout(Duration::from_secs(3), fut)
         .await

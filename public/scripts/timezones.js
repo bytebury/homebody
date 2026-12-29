@@ -7,6 +7,18 @@ const dateFormat = new Intl.DateTimeFormat(navigator.language, {
     dateStyle: 'long'
 });
 
+const logTimeFormat = new Intl.DateTimeFormat(navigator.language, {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+});
+
+const logFullFormat = new Intl.DateTimeFormat(navigator.language, {
+    dateStyle: 'medium',
+    timeStyle: 'medium'
+});
+
 document.body.addEventListener("htmx:afterSwap", renderTimes);
 
 function renderTimes() {
@@ -17,8 +29,13 @@ function renderTimes() {
         const date = new Date(iso);
 
         if (!isNaN(date)) {
-            const fmt = el.dataset.format === 'date' ? dateFormat : timeFormat;
-            el.textContent = fmt.format(date);
+            if (el.dataset.format === 'log-time') {
+                el.textContent = logTimeFormat.format(date);
+                el.setAttribute('title', logFullFormat.format(date));
+            } else {
+                const fmt = el.dataset.format === 'date' ? dateFormat : timeFormat;
+                el.textContent = fmt.format(date);
+            }
         }
     });
 }

@@ -1117,6 +1117,9 @@
         border-bottom: 1px solid rgba(34, 34, 43, 0.45);
         border-left: 2px solid transparent;
     }
+    .log-row-ts {
+        grid-template-columns: 4.9rem minmax(0, 1fr);
+    }
     .log-row:last-child {
         border-bottom: none;
     }
@@ -1143,6 +1146,11 @@
         border-right: 1px solid rgba(34, 34, 43, 0.75);
         user-select: none;
         font-variant-numeric: tabular-nums;
+    }
+    .log-ts {
+        white-space: nowrap;
+        font-size: 10px;
+        color: #717184;
     }
     .log-text {
         padding: 3px 10px;
