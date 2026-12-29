@@ -13,9 +13,12 @@ impl BlogImage {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
-        sqlx::query!("INSERT INTO blog_images (image_id) VALUES ($1)", image_id)
-            .execute(exec)
-            .await?;
+        sqlx::query!(
+            "INSERT INTO release_note_images (image_id) VALUES ($1)",
+            image_id
+        )
+        .execute(exec)
+        .await?;
         Ok(())
     }
 
@@ -26,8 +29,8 @@ impl BlogImage {
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         sqlx::query!(
-            "UPDATE blog_images SET blog_id = $1
-             WHERE image_id = ANY($2) AND (blog_id IS NULL OR blog_id = $1)",
+            "UPDATE release_note_images SET release_note_id = $1
+             WHERE image_id = ANY($2) AND (release_note_id IS NULL OR release_note_id = $1)",
             blog_id,
             image_ids,
         )
@@ -47,7 +50,7 @@ impl BlogImage {
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let ids = sqlx::query_scalar!(
-            "DELETE FROM blog_images WHERE blog_id = $1 AND NOT (image_id = ANY($2))
+            "DELETE FROM release_note_images WHERE release_note_id = $1 AND NOT (image_id = ANY($2))
              RETURNING image_id",
             blog_id,
             image_ids,
@@ -62,7 +65,7 @@ impl BlogImage {
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let ids = sqlx::query_scalar!(
-            "SELECT image_id FROM blog_images WHERE blog_id = $1 ORDER BY id",
+            "SELECT image_id FROM release_note_images WHERE release_note_id = $1 ORDER BY id",
             blog_id
         )
         .fetch_all(exec)
@@ -76,7 +79,7 @@ impl BlogImage {
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let ids = sqlx::query_scalar!(
-            "DELETE FROM blog_images WHERE blog_id IS NULL AND created_at < $1
+            "DELETE FROM release_note_images WHERE release_note_id IS NULL AND created_at < $1
              RETURNING image_id",
             cutoff
         )

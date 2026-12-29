@@ -1,6 +1,7 @@
 use crate::domain::value_objects::plugin_manifest::{HookEvent, HookRuntime, PluginManifest};
 use crate::prelude::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use url::{Host, Url};
 
@@ -84,6 +85,7 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_ietf_protocol = a == 192 && b == 0;
     let is_benchmark = a == 198 && (b == 18 || b == 19);
     !ip.is_private()
         && !ip.is_loopback()
@@ -94,6 +96,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_unspecified()
         && a != 0
         && !is_cgnat
+        && !is_ietf_protocol
         && !is_benchmark
 }
 
@@ -101,40 +104,134 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
-    let is_ula = (seg0 & 0xfe00) == 0xfc00;
-    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_ula && !is_link_local
+    let seg = ip.segments();
+    // IPv4-compatible (::/96)
+    if seg[0..6] == [0; 6] {
+        return false;
+    }
+    // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+    let is_nat64 =
+        seg[0] == 0x0064 && seg[1] == 0xff9b && (seg[2..6] == [0; 4] || seg[2] == 0x0001);
+    // 6to4 (2002::/16), Teredo (2001:0000::/32), Documentation (2001:db8::/32),
+    // Benchmarking (2001:2::/48), Discard (100::/64)
+    let is_6to4 = seg[0] == 0x2002;
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+    let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+    let is_benchmark = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
+    let is_discard = seg[0] == 0x0100 && seg[1..4] == [0; 3];
+    let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_nat64
+        && !is_6to4
+        && !is_teredo
+        && !is_doc
+        && !is_benchmark
+        && !is_discard
+        && !is_ula
+        && !is_link_local
+        && !is_site_local
 }
 
-async fn resolve_pinned_public_addr(url: &Url) -> Result<(String, SocketAddr)> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| AppError::BadRequest("Webhook URL missing host.".to_string()))?
-        .to_string();
-    let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host.as_str(), port)),
-    )
-    .await
-    .map_err(|_| AppError::BadRequest("Webhook DNS lookup timed out.".to_string()))?
-    .map_err(|e| AppError::BadRequest(format!("Webhook DNS lookup failed: {e}")))?
-    .collect();
+/// Custom DNS resolver for SSRF-guarded outbound HTTP calls: validates every
+/// resolved IP against `is_public_ip` inside Hyper's connector, preventing DNS
+/// rebinding while allowing a single shared `reqwest::Client` and TLS root store.
+struct PublicOnlyDnsResolver;
 
-    if addrs.is_empty() {
-        return Err(AppError::BadRequest(
-            "Webhook host resolved to no addresses.".to_string(),
-        ));
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "DNS lookup timed out",
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+            .collect();
+
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "Host resolved to no addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if !is_public_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Blocked request to private/loopback/link-local IP address",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
     }
-    for addr in &addrs {
-        if !is_public_ip(addr.ip()) {
-            return Err(AppError::Forbidden(
-                "Blocked webhook request to private/internal IP address.".to_string(),
-            ));
+}
+
+static PUBLIC_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent("Homebody/1.0")
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(2)
+        .dns_resolver(Arc::new(PublicOnlyDnsResolver))
+        .build()
+        .expect("Public SSRF-safe HTTP client init")
+});
+
+static TRUSTED_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent("Homebody/1.0")
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(4)
+        .build()
+        .expect("Shared outbound HTTP client init")
+});
+
+/// Shared SSRF-safe HTTP client (no redirects, DNS pinned to public IPs only).
+/// Reuse this for webhooks, external status probes, alerts, and logo fetches
+/// to avoid per-request TLS root store allocations.
+pub fn public_http_client() -> &'static reqwest::Client {
+    &PUBLIC_HTTP_CLIENT
+}
+
+/// Shared outbound HTTP client for trusted endpoints (`homebody.cloud` registry
+/// sync, S3 backups, GitHub release feeds). Disables redirects by default.
+pub fn trusted_http_client() -> &'static reqwest::Client {
+    &TRUSTED_HTTP_CLIENT
+}
+
+/// Streams a `reqwest::Response` body in chunks, aborting immediately if the
+/// response exceeds `max_bytes` (even on chunked responses without `Content-Length`).
+pub async fn read_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(format!("Response exceeds {} byte limit.", max_bytes));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Response exceeds {} byte limit.", max_bytes));
         }
+        buf.extend_from_slice(&chunk);
     }
-    Ok((host, addrs[0]))
+    Ok(buf)
 }
 
 #[derive(Clone, Default)]
@@ -176,30 +273,7 @@ impl HookDispatcher {
                             continue;
                         }
                     };
-                    let (host, pinned_addr) = match resolve_pinned_public_addr(&parsed).await {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            log.push_str(&format!(
-                                "[plugin:hook:webhook] event={} blocked={err}\n",
-                                hook.event
-                            ));
-                            continue;
-                        }
-                    };
-                    let Ok(client) = reqwest::Client::builder()
-                        .user_agent("homebody-orchestrator/0.1")
-                        .redirect(reqwest::redirect::Policy::none())
-                        .resolve(&host, pinned_addr)
-                        .build()
-                    else {
-                        log.push_str(&format!(
-                            "[plugin:hook:webhook] event={} error=failed to build HTTP client\n",
-                            hook.event
-                        ));
-                        continue;
-                    };
-
-                    let resp = client
+                    let resp = public_http_client()
                         .post(parsed)
                         .timeout(Duration::from_secs(hook.timeout_secs.clamp(1, 60)))
                         .header("X-Homebody-Event", payload.event.to_string())
@@ -250,9 +324,23 @@ mod tests {
         assert!(validate_webhook_url("https://user:pass@hooks.example.com/hook").is_err());
 
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1))));
         assert!(!is_public_ip(IpAddr::V6(
             "::ffff:127.0.0.1".parse().unwrap()
         )));
+        // IPv6 transition & special ranges (NAT64, 6to4, Teredo, doc, IPv4-compatible)
+        assert!(!is_public_ip(IpAddr::V6(
+            "64:ff9b::127.0.0.1".parse().unwrap()
+        )));
+        assert!(!is_public_ip(IpAddr::V6(
+            "2002:7f00:0001::".parse().unwrap()
+        )));
+        assert!(!is_public_ip(IpAddr::V6("2001:0::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("2001:db8::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("::127.0.0.1".parse().unwrap())));
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(is_public_ip(IpAddr::V6(
+            "2606:4700:4700::1111".parse().unwrap()
+        )));
     }
 }

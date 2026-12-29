@@ -195,29 +195,37 @@
     </g>
     <rect class="telemetry-led" x="12" y="4" width="1" height="1" fill="#fbbf24" />
   {% else if slug == "status-page" %}
-    {# Status Page & Uptime pixel heartbeat emblem #}
-    <rect x="3" y="2" width="3" height="1" fill="#f43f5e" />
-    <rect x="10" y="2" width="3" height="1" fill="#f43f5e" />
-    <rect x="2" y="3" width="5" height="1" fill="#f43f5e" />
-    <rect x="9" y="3" width="5" height="1" fill="#f43f5e" />
-    <rect x="3" y="3" width="2" height="1" fill="#fda4af" />
-    <rect x="1" y="4" width="14" height="3" fill="#e11d48" />
-    <rect x="2" y="7" width="12" height="2" fill="#e11d48" />
-    <rect x="3" y="9" width="10" height="1" fill="#be123c" />
-    <rect x="4" y="10" width="8" height="1" fill="#be123c" />
-    <rect x="5" y="11" width="6" height="1" fill="#9f1239" />
-    <rect x="6" y="12" width="4" height="1" fill="#9f1239" />
-    <rect x="7" y="13" width="2" height="1" fill="#881337" />
-    {# Crisp ECG heartbeat pulse #}
-    <rect x="1" y="7" width="3" height="1" fill="#f8fafc" />
-    <rect x="4" y="8" width="1" height="1" fill="#f8fafc" />
-    <rect x="5" y="5" width="1" height="3" fill="#6ee7b7" />
-    <rect x="6" y="4" width="1" height="2" fill="#34d399" />
-    <rect x="7" y="6" width="1" height="4" fill="#f8fafc" />
-    <rect x="8" y="9" width="1" height="1" fill="#6ee7b7" />
-    <rect x="9" y="7" width="1" height="2" fill="#34d399" />
-    <rect x="10" y="6" width="1" height="1" fill="#6ee7b7" />
-    <rect x="11" y="7" width="4" height="1" fill="#f8fafc" />
+    {# Status Page & Uptime animated pixel heartbeat & ECG pulse #}
+    <g class="heartbeat-heart">
+      <rect x="3" y="2" width="3" height="1" fill="#f43f5e" />
+      <rect x="10" y="2" width="3" height="1" fill="#f43f5e" />
+      <rect x="2" y="3" width="5" height="1" fill="#f43f5e" />
+      <rect x="9" y="3" width="5" height="1" fill="#f43f5e" />
+      <rect x="3" y="3" width="2" height="1" fill="#fda4af" />
+      <rect x="1" y="4" width="14" height="3" fill="#e11d48" />
+      <rect x="2" y="7" width="12" height="2" fill="#e11d48" />
+      <rect x="3" y="9" width="10" height="1" fill="#be123c" />
+      <rect x="4" y="10" width="8" height="1" fill="#be123c" />
+      <rect x="5" y="11" width="6" height="1" fill="#9f1239" />
+      <rect x="6" y="12" width="4" height="1" fill="#9f1239" />
+      <rect x="7" y="13" width="2" height="1" fill="#881337" />
+    </g>
+    {# Sweeping ECG heartbeat pulse #}
+    <g class="heartbeat-ecg-1">
+      <rect x="1" y="7" width="3" height="1" fill="#f8fafc" />
+      <rect x="4" y="8" width="1" height="1" fill="#f8fafc" />
+    </g>
+    <g class="heartbeat-ecg-2">
+      <rect x="5" y="5" width="1" height="3" fill="#6ee7b7" />
+      <rect x="6" y="4" width="1" height="2" fill="#34d399" />
+      <rect x="7" y="6" width="1" height="4" fill="#f8fafc" />
+      <rect x="8" y="9" width="1" height="1" fill="#6ee7b7" />
+    </g>
+    <g class="heartbeat-ecg-3">
+      <rect x="9" y="7" width="1" height="2" fill="#34d399" />
+      <rect x="10" y="6" width="1" height="1" fill="#6ee7b7" />
+      <rect x="11" y="7" width="4" height="1" fill="#f8fafc" />
+    </g>
   {% else if slug == "cron-runner" %}
     {# Cron Scheduler pixel clock #}
     <rect x="6" y="1" width="4" height="1" fill="#fbbf24" />
@@ -372,28 +380,36 @@
   class="pixel-art shrink-0 {{ class }}"
   aria-hidden="true"
 >
-  {# Status Page & Uptime pixel heartbeat emblem #}
-  <rect x="3" y="2" width="3" height="1" fill="#f43f5e" />
-  <rect x="10" y="2" width="3" height="1" fill="#f43f5e" />
-  <rect x="2" y="3" width="5" height="1" fill="#f43f5e" />
-  <rect x="9" y="3" width="5" height="1" fill="#f43f5e" />
-  <rect x="3" y="3" width="2" height="1" fill="#fda4af" />
-  <rect x="1" y="4" width="14" height="3" fill="#e11d48" />
-  <rect x="2" y="7" width="12" height="2" fill="#e11d48" />
-  <rect x="3" y="9" width="10" height="1" fill="#be123c" />
-  <rect x="4" y="10" width="8" height="1" fill="#be123c" />
-  <rect x="5" y="11" width="6" height="1" fill="#9f1239" />
-  <rect x="6" y="12" width="4" height="1" fill="#9f1239" />
-  <rect x="7" y="13" width="2" height="1" fill="#881337" />
-  <rect x="1" y="7" width="3" height="1" fill="#f8fafc" />
-  <rect x="4" y="8" width="1" height="1" fill="#f8fafc" />
-  <rect x="5" y="5" width="1" height="3" fill="#6ee7b7" />
-  <rect x="6" y="4" width="1" height="2" fill="#34d399" />
-  <rect x="7" y="6" width="1" height="4" fill="#f8fafc" />
-  <rect x="8" y="9" width="1" height="1" fill="#6ee7b7" />
-  <rect x="9" y="7" width="1" height="2" fill="#34d399" />
-  <rect x="10" y="6" width="1" height="1" fill="#6ee7b7" />
-  <rect x="11" y="7" width="4" height="1" fill="#f8fafc" />
+  {# Status Page & Uptime animated pixel heartbeat & ECG pulse #}
+  <g class="heartbeat-heart">
+    <rect x="3" y="2" width="3" height="1" fill="#f43f5e" />
+    <rect x="10" y="2" width="3" height="1" fill="#f43f5e" />
+    <rect x="2" y="3" width="5" height="1" fill="#f43f5e" />
+    <rect x="9" y="3" width="5" height="1" fill="#f43f5e" />
+    <rect x="3" y="3" width="2" height="1" fill="#fda4af" />
+    <rect x="1" y="4" width="14" height="3" fill="#e11d48" />
+    <rect x="2" y="7" width="12" height="2" fill="#e11d48" />
+    <rect x="3" y="9" width="10" height="1" fill="#be123c" />
+    <rect x="4" y="10" width="8" height="1" fill="#be123c" />
+    <rect x="5" y="11" width="6" height="1" fill="#9f1239" />
+    <rect x="6" y="12" width="4" height="1" fill="#9f1239" />
+    <rect x="7" y="13" width="2" height="1" fill="#881337" />
+  </g>
+  <g class="heartbeat-ecg-1">
+    <rect x="1" y="7" width="3" height="1" fill="#f8fafc" />
+    <rect x="4" y="8" width="1" height="1" fill="#f8fafc" />
+  </g>
+  <g class="heartbeat-ecg-2">
+    <rect x="5" y="5" width="1" height="3" fill="#6ee7b7" />
+    <rect x="6" y="4" width="1" height="2" fill="#34d399" />
+    <rect x="7" y="6" width="1" height="4" fill="#f8fafc" />
+    <rect x="8" y="9" width="1" height="1" fill="#6ee7b7" />
+  </g>
+  <g class="heartbeat-ecg-3">
+    <rect x="9" y="7" width="1" height="2" fill="#34d399" />
+    <rect x="10" y="6" width="1" height="1" fill="#6ee7b7" />
+    <rect x="11" y="7" width="4" height="1" fill="#f8fafc" />
+  </g>
 </svg>
 {% endmacro %}
 

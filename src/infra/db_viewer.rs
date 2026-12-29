@@ -20,11 +20,10 @@ pub const MAX_IMPORT_BYTES: usize = 100 * 1024 * 1024; // 100 MiB
 pub const PAGE_SIZE: usize = 50;
 const MAX_DISPLAY_ROWS: usize = 200;
 
-#[derive(Debug, Clone)]
-pub struct DatabaseDump {
+pub struct StreamingDatabaseDump {
     pub filename: String,
     pub content_type: &'static str,
-    pub bytes: Vec<u8>,
+    pub body: axum::body::Body,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +122,11 @@ impl TableInfo {
             format!("{}.{}", self.schema, self.name)
         }
     }
+
+    pub fn encoded_qualified_id(&self) -> String {
+        let id = self.qualified_id();
+        url::form_urlencoded::byte_serialize(id.as_bytes()).collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +153,14 @@ pub struct DatabaseView {
     pub sql_query: String,
     pub result: Option<QueryResult>,
     pub error: Option<String>,
+}
+
+impl DatabaseView {
+    pub fn encoded_selected_table(&self) -> Option<String> {
+        self.selected_table
+            .as_deref()
+            .map(|tbl| url::form_urlencoded::byte_serialize(tbl.as_bytes()).collect())
+    }
 }
 
 /// Loads the database overview (table list, and optionally a browsed table's rows).
@@ -203,7 +215,7 @@ pub async fn inspect_database(
         {
             match kind {
                 DatabaseKind::Postgres => {
-                    let offset = page * PAGE_SIZE;
+                    let offset = page.min(100_000).saturating_mul(PAGE_SIZE);
                     let quoted = quote_pg_table(&info.schema, &info.name);
                     let display_sql = format!("SELECT * FROM {quoted} LIMIT {PAGE_SIZE}");
                     let exec_sql = format!(
@@ -211,7 +223,7 @@ pub async fn inspect_database(
                         PAGE_SIZE + 1
                     );
                     sql_query = display_sql;
-                    let mut qr = run_postgres_sql(&container, service, &exec_sql).await;
+                    let mut qr = run_postgres_sql(&container, service, &exec_sql, true).await;
                     if qr.rows.len() > PAGE_SIZE {
                         qr.rows.truncate(PAGE_SIZE);
                         qr.row_count = qr.rows.len();
@@ -220,7 +232,7 @@ pub async fn inspect_database(
                     result = Some(qr);
                 }
                 DatabaseKind::Sqlite => {
-                    let offset = page * PAGE_SIZE;
+                    let offset = page.min(100_000).saturating_mul(PAGE_SIZE);
                     let quoted = quote_ident(&info.name);
                     let display_sql = format!("SELECT * FROM {quoted} LIMIT {PAGE_SIZE}");
                     let exec_sql = format!(
@@ -228,7 +240,7 @@ pub async fn inspect_database(
                         PAGE_SIZE + 1
                     );
                     sql_query = display_sql;
-                    let mut qr = run_sqlite_sql(&container, service, &exec_sql).await;
+                    let mut qr = run_sqlite_sql(&container, service, &exec_sql, true).await;
                     if qr.rows.len() > PAGE_SIZE {
                         qr.rows.truncate(PAGE_SIZE);
                         qr.row_count = qr.rows.len();
@@ -277,6 +289,207 @@ pub async fn inspect_database(
     }
 }
 
+/// Strict read-only query validator for read-only PATs and read-only team
+/// members. Blocks psql `\` meta-commands, SQLite `.` dot-commands, mutating
+/// PRAGMAs, side-effecting PG system functions, multi-statement SQL, and
+/// multi-line Redis command smuggling.
+pub fn is_safe_read_only_query(kind: DatabaseKind, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    match kind {
+        DatabaseKind::Redis => {
+            if trimmed.contains('\n') || trimmed.contains('\r') {
+                return false;
+            }
+            let Ok(tokens) = tokenize_redis_command(trimmed) else {
+                return false;
+            };
+            let Some(cmd) = tokens.first() else {
+                return false;
+            };
+            matches!(
+                cmd.to_ascii_uppercase().as_str(),
+                "GET"
+                    | "MGET"
+                    | "HGET"
+                    | "HGETALL"
+                    | "HKEYS"
+                    | "HLEN"
+                    | "LRANGE"
+                    | "LLEN"
+                    | "SMEMBERS"
+                    | "SCARD"
+                    | "ZRANGE"
+                    | "ZCARD"
+                    | "KEYS"
+                    | "SCAN"
+                    | "TYPE"
+                    | "TTL"
+                    | "PTTL"
+                    | "DBSIZE"
+                    | "INFO"
+                    | "EXISTS"
+                    | "PING"
+            )
+        }
+        DatabaseKind::Postgres => {
+            // Never allow psql backslash meta-commands (\!, \g |, \copy, etc.).
+            if trimmed.contains('\\') {
+                return false;
+            }
+            let without_trailing_semi = trimmed.trim_end_matches(';').trim();
+            if without_trailing_semi.contains(';') {
+                return false;
+            }
+            let upper = without_trailing_semi.to_ascii_uppercase();
+            let first = upper.split_whitespace().next().unwrap_or("");
+            if !matches!(first, "SELECT" | "SHOW" | "EXPLAIN" | "WITH" | "VALUES") {
+                return false;
+            }
+            let forbidden = [
+                "INSERT",
+                "UPDATE",
+                "DELETE",
+                "DROP",
+                "ALTER",
+                "TRUNCATE",
+                "CREATE",
+                "GRANT",
+                "REVOKE",
+                "COPY",
+                "MERGE",
+                "VACUUM",
+                "REINDEX",
+                "CALL",
+                "DO",
+                "SET",
+                "RESET",
+                "LOCK",
+                "DISCARD",
+                "LISTEN",
+                "NOTIFY",
+                "PG_READ_FILE",
+                "PG_READ_BINARY_FILE",
+                "PG_LS_DIR",
+                "PG_STAT_FILE",
+                "PG_TERMINATE_BACKEND",
+                "PG_CANCEL_BACKEND",
+                "PG_RELOAD_CONF",
+                "PG_ROTATE_LOGFILE",
+                "LO_IMPORT",
+                "LO_EXPORT",
+                "LO_UNLINK",
+                "LO_PUT",
+                "LO_GET",
+                "SET_CONFIG",
+                "QUERY_TO_XML",
+                "DBLINK",
+                "DBLINK_EXEC",
+            ];
+            for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if forbidden.contains(&token) {
+                    return false;
+                }
+            }
+            true
+        }
+        DatabaseKind::Sqlite => {
+            // Reject any SQLite CLI dot-command on any line (.shell, .system, .output, etc.).
+            if trimmed.lines().any(|l| l.trim_start().starts_with('.')) {
+                return false;
+            }
+            let without_trailing_semi = trimmed.trim_end_matches(';').trim();
+            if without_trailing_semi.contains(';') {
+                return false;
+            }
+            let upper = without_trailing_semi.to_ascii_uppercase();
+            let first = upper.split_whitespace().next().unwrap_or("");
+            if first == "PRAGMA" {
+                // Only allow read-only PRAGMA inspections (no `=` assignment).
+                if upper.contains('=') {
+                    return false;
+                }
+            } else if !matches!(first, "SELECT" | "EXPLAIN" | "WITH" | "VALUES") {
+                return false;
+            }
+            let forbidden = [
+                "INSERT",
+                "UPDATE",
+                "DELETE",
+                "DROP",
+                "ALTER",
+                "CREATE",
+                "REPLACE",
+                "ATTACH",
+                "DETACH",
+                "VACUUM",
+                "REINDEX",
+                "LOAD_EXTENSION",
+                "READFILE",
+                "WRITEFILE",
+                "EDIT",
+                "FSDIR",
+                "LSDIR",
+                "FTS3_TOKENIZER",
+            ];
+            for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if forbidden.contains(&token) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn tokenize_redis_command(line: &str) -> std::result::Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut saw_token = false;
+
+    for ch in line.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            saw_token = true;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escape = true,
+            '\'' if !in_double => {
+                in_single = !in_single;
+                saw_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                saw_token = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if saw_token {
+                    args.push(std::mem::take(&mut cur));
+                    saw_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                saw_token = true;
+            }
+        }
+    }
+    if in_single || in_double || escape {
+        return Err("Unterminated quote or escape in Redis command.".to_string());
+    }
+    if saw_token {
+        args.push(cur);
+    }
+    Ok(args)
+}
+
 /// Executes an ad-hoc SQL query (or Redis command) entered by an authorized user
 /// and refreshes the table list (so `CREATE TABLE` / `DROP TABLE` shows up immediately).
 pub async fn run_query(
@@ -284,6 +497,32 @@ pub async fn run_query(
     env: &Environment,
     service: &Service,
     raw_query: &str,
+) -> DatabaseView {
+    run_query_with_options(project, env, service, raw_query, false, true).await
+}
+
+/// Executes a query with optional engine-level read-only enforcement
+/// (`PGOPTIONS="-c default_transaction_read_only=on"` + `-c`, `sqlite3 -readonly`,
+/// and single-command tokenized `redis-cli` argv). Skips refreshing the table
+/// catalog when `refresh_tables` is `false` (e.g. MCP callers that don't display
+/// the sidebar table list).
+pub async fn run_query_with_mode(
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    raw_query: &str,
+    read_only: bool,
+) -> DatabaseView {
+    run_query_with_options(project, env, service, raw_query, read_only, false).await
+}
+
+async fn run_query_with_options(
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    raw_query: &str,
+    read_only: bool,
+    refresh_tables: bool,
 ) -> DatabaseView {
     let kind = DatabaseKind::detect(service).unwrap_or(DatabaseKind::Postgres);
     let db_name = display_db_name(kind, service);
@@ -311,17 +550,28 @@ pub async fn run_query(
 
     let result = if trimmed.is_empty() {
         None
+    } else if read_only && !is_safe_read_only_query(kind, trimmed) {
+        Some(QueryResult::from_error(
+            "Query blocked by read-only database guard.".to_string(),
+            Instant::now(),
+        ))
     } else {
         Some(match kind {
-            DatabaseKind::Postgres => run_postgres_sql(&container, service, trimmed).await,
-            DatabaseKind::Sqlite => run_sqlite_sql(&container, service, trimmed).await,
-            DatabaseKind::Redis => run_redis_command(&container, trimmed).await,
+            DatabaseKind::Postgres => {
+                run_postgres_sql(&container, service, trimmed, read_only).await
+            }
+            DatabaseKind::Sqlite => run_sqlite_sql(&container, service, trimmed, read_only).await,
+            DatabaseKind::Redis => run_redis_command(&container, trimmed, read_only).await,
         })
     };
 
-    let (tables, list_err) = match list_tables(kind, &container, service).await {
-        Ok(t) => (t, None),
-        Err(e) => (Vec::new(), Some(e.to_string())),
+    let (tables, list_err) = if refresh_tables {
+        match list_tables(kind, &container, service).await {
+            Ok(t) => (t, None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        }
+    } else {
+        (Vec::new(), None)
     };
 
     DatabaseView {
@@ -412,7 +662,7 @@ async fn resolve_running_container(
     }
 
     Err(AppError::BadRequest(format!(
-        "{} is not currently running — deploy or start it to browse tables and run queries.",
+        "{} is not currently running: deploy or start it to browse tables and run queries.",
         service.name
     )))
 }
@@ -438,7 +688,7 @@ SELECT t.table_schema,
           t.table_schema,
           t.table_name;
 "#;
-            let qr = run_postgres_sql(container, service, sql).await;
+            let qr = run_postgres_sql(container, service, sql, true).await;
             if let Some(err) = qr.error {
                 return Err(AppError::Internal(err));
             }
@@ -458,7 +708,7 @@ SELECT t.table_schema,
         }
         DatabaseKind::Sqlite => {
             let sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;";
-            let qr = run_sqlite_sql(container, service, sql).await;
+            let qr = run_sqlite_sql(container, service, sql, true).await;
             if let Some(err) = qr.error {
                 return Err(AppError::Internal(err));
             }
@@ -482,7 +732,12 @@ SELECT t.table_schema,
     }
 }
 
-async fn run_postgres_sql(container: &str, service: &Service, sql: &str) -> QueryResult {
+async fn run_postgres_sql(
+    container: &str,
+    service: &Service,
+    sql: &str,
+    read_only: bool,
+) -> QueryResult {
     let pg_user = service
         .env_vars
         .get("POSTGRES_USER")
@@ -497,8 +752,43 @@ async fn run_postgres_sql(container: &str, service: &Service, sql: &str) -> Quer
         .unwrap_or(pg_user);
 
     let start = Instant::now();
-    let spawn_res = Command::new("docker")
-        .args([
+    let mut cmd = Command::new("docker");
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = if read_only {
+        // Enforce read-only transactions at the PostgreSQL session level and pass
+        // SQL via `-c` (no stdin meta-command processor).
+        cmd.args([
+            "exec",
+            container,
+            "sh",
+            "-c",
+            r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" PGOPTIONS="-c default_transaction_read_only=on" exec psql -h 127.0.0.1 -U "$1" -d "$2" -X -v ON_ERROR_STOP=1 --csv -P null=NULL -c "$3""#,
+            "--",
+            pg_user,
+            pg_db,
+            sql,
+        ]);
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return QueryResult::from_error(format!("Failed to start psql: {e}"), start),
+        };
+        match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return QueryResult::from_error(format!("psql execution failed: {e}"), start);
+            }
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Query timed out after 15 seconds (try adding a LIMIT).".to_string(),
+                    start,
+                );
+            }
+        }
+    } else {
+        cmd.args([
             "exec",
             "-i",
             container,
@@ -509,31 +799,37 @@ async fn run_postgres_sql(container: &str, service: &Service, sql: &str) -> Quer
             pg_user,
             pg_db,
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    let mut child = match spawn_res {
-        Ok(c) => c,
-        Err(e) => {
-            return QueryResult::from_error(format!("Failed to start psql: {e}"), start);
-        }
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(sql.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-    }
-
-    let output = match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return QueryResult::from_error(format!("psql execution failed: {e}"), start),
-        Err(_) => {
-            return QueryResult::from_error(
-                "Query timed out after 15 seconds (try adding a LIMIT).".to_string(),
-                start,
-            );
+        .stdin(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return QueryResult::from_error(format!("Failed to start psql: {e}"), start),
+        };
+        let mut stdin = child.stdin.take();
+        let (wait_res, _) = match tokio::time::timeout(QUERY_TIMEOUT, async {
+            let write_fut = async {
+                if let Some(mut s) = stdin.take() {
+                    let _ = s.write_all(sql.as_bytes()).await;
+                    let _ = s.write_all(b"\n").await;
+                    let _ = s.shutdown().await;
+                }
+            };
+            tokio::join!(child.wait_with_output(), write_fut)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Query timed out after 15 seconds (try adding a LIMIT).".to_string(),
+                    start,
+                );
+            }
+        };
+        match wait_res {
+            Ok(out) => out,
+            Err(e) => {
+                return QueryResult::from_error(format!("psql execution failed: {e}"), start);
+            }
         }
     };
 
@@ -559,7 +855,12 @@ async fn run_postgres_sql(container: &str, service: &Service, sql: &str) -> Quer
     parse_psql_csv_output(&stdout, duration_ms)
 }
 
-async fn run_sqlite_sql(container: &str, service: &Service, sql: &str) -> QueryResult {
+async fn run_sqlite_sql(
+    container: &str,
+    service: &Service,
+    sql: &str,
+    read_only: bool,
+) -> QueryResult {
     let db_path = service
         .env_vars
         .get("SQLITE_DB_PATH")
@@ -569,7 +870,41 @@ async fn run_sqlite_sql(container: &str, service: &Service, sql: &str) -> QueryR
         .unwrap_or("/data/app.db");
 
     let start = Instant::now();
-    let script = r#"
+    let mut cmd = Command::new("docker");
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = if read_only {
+        let script = r#"
+set -e
+DB="$1"
+SQL="$2"
+if ! command -v sqlite3 >/dev/null 2>&1; then
+  echo "sqlite3 CLI is not installed in this container image." >&2
+  exit 1
+fi
+exec sqlite3 --safe -readonly -header -csv -nullvalue NULL "$DB" "$SQL"
+"#;
+        cmd.args(["exec", container, "sh", "-c", script, "--", db_path, sql]);
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return QueryResult::from_error(format!("Failed to start sqlite3: {e}"), start);
+            }
+        };
+        match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return QueryResult::from_error(format!("sqlite3 failed: {e}"), start),
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Query timed out after 15 seconds.".to_string(),
+                    start,
+                );
+            }
+        }
+    } else {
+        let script = r#"
 set -e
 DB="$1"
 if ! command -v sqlite3 >/dev/null 2>&1; then
@@ -578,28 +913,38 @@ if ! command -v sqlite3 >/dev/null 2>&1; then
 fi
 exec sqlite3 -header -csv -nullvalue NULL "$DB"
 "#;
-
-    let mut child = match Command::new("docker")
-        .args(["exec", "-i", container, "sh", "-c", script, "--", db_path])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return QueryResult::from_error(format!("Failed to start sqlite3: {e}"), start),
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(sql.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-    }
-
-    let output = match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return QueryResult::from_error(format!("sqlite3 failed: {e}"), start),
-        Err(_) => {
-            return QueryResult::from_error("Query timed out after 15 seconds.".to_string(), start);
+        cmd.args(["exec", "-i", container, "sh", "-c", script, "--", db_path])
+            .stdin(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return QueryResult::from_error(format!("Failed to start sqlite3: {e}"), start);
+            }
+        };
+        let mut stdin = child.stdin.take();
+        let (wait_res, _) = match tokio::time::timeout(QUERY_TIMEOUT, async {
+            let write_fut = async {
+                if let Some(mut s) = stdin.take() {
+                    let _ = s.write_all(sql.as_bytes()).await;
+                    let _ = s.write_all(b"\n").await;
+                    let _ = s.shutdown().await;
+                }
+            };
+            tokio::join!(child.wait_with_output(), write_fut)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Query timed out after 15 seconds.".to_string(),
+                    start,
+                );
+            }
+        };
+        match wait_res {
+            Ok(out) => out,
+            Err(e) => return QueryResult::from_error(format!("sqlite3 failed: {e}"), start),
         }
     };
 
@@ -633,15 +978,17 @@ REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning --raw SCAN 0 COU
   printf '%s\t%s\n' "$k" "$t"
 done
 "#;
-    let out = tokio::time::timeout(
-        QUERY_TIMEOUT,
-        Command::new("docker")
-            .args(["exec", container, "sh", "-c", script])
-            .output(),
-    )
-    .await
-    .map_err(|_| AppError::Internal("Timed out listing Redis keys.".into()))?
-    .map_err(|e| AppError::Internal(format!("Failed to list Redis keys: {e}")))?;
+    let child = Command::new("docker")
+        .args(["exec", container, "sh", "-c", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed to list Redis keys: {e}")))?;
+    let out = tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| AppError::Internal("Timed out listing Redis keys.".into()))?
+        .map_err(|e| AppError::Internal(format!("Failed to list Redis keys: {e}")))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -679,13 +1026,49 @@ async fn inspect_redis_key(container: &str, key: &str, key_type: &str) -> QueryR
         "zset" => format!("ZRANGE {} 0 49 WITHSCORES", quote_redis_arg(key)),
         _ => format!("GET {}", quote_redis_arg(key)),
     };
-    run_redis_command(container, &cmd).await
+    run_redis_command(container, &cmd, true).await
 }
 
-async fn run_redis_command(container: &str, command_line: &str) -> QueryResult {
+async fn run_redis_command(container: &str, command_line: &str, read_only: bool) -> QueryResult {
     let start = Instant::now();
-    let mut child = match Command::new("docker")
-        .args([
+    let mut cmd = Command::new("docker");
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = if read_only {
+        let args = match tokenize_redis_command(command_line) {
+            Ok(a) if !a.is_empty() => a,
+            Ok(_) => return QueryResult::from_error("Empty Redis command.".to_string(), start),
+            Err(e) => return QueryResult::from_error(e, start),
+        };
+        cmd.args([
+            "exec",
+            container,
+            "sh",
+            "-c",
+            r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" exec redis-cli --no-auth-warning "$@""#,
+            "--",
+        ]);
+        cmd.args(&args);
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return QueryResult::from_error(format!("Failed to start redis-cli: {e}"), start);
+            }
+        };
+        match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return QueryResult::from_error(format!("redis-cli failed: {e}"), start),
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Redis command timed out after 15 seconds.".to_string(),
+                    start,
+                );
+            }
+        }
+    } else {
+        cmd.args([
             "exec",
             "-i",
             container,
@@ -693,28 +1076,37 @@ async fn run_redis_command(container: &str, command_line: &str) -> QueryResult {
             "-c",
             r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" exec redis-cli --no-auth-warning"#,
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return QueryResult::from_error(format!("Failed to start redis-cli: {e}"), start),
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(command_line.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-    }
-
-    let output = match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return QueryResult::from_error(format!("redis-cli failed: {e}"), start),
-        Err(_) => {
-            return QueryResult::from_error(
-                "Redis command timed out after 15 seconds.".to_string(),
-                start,
-            );
+        .stdin(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return QueryResult::from_error(format!("Failed to start redis-cli: {e}"), start);
+            }
+        };
+        let mut stdin = child.stdin.take();
+        let (wait_res, _) = match tokio::time::timeout(QUERY_TIMEOUT, async {
+            let write_fut = async {
+                if let Some(mut s) = stdin.take() {
+                    let _ = s.write_all(command_line.as_bytes()).await;
+                    let _ = s.write_all(b"\n").await;
+                    let _ = s.shutdown().await;
+                }
+            };
+            tokio::join!(child.wait_with_output(), write_fut)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Redis command timed out after 15 seconds.".to_string(),
+                    start,
+                );
+            }
+        };
+        match wait_res {
+            Ok(out) => out,
+            Err(e) => return QueryResult::from_error(format!("redis-cli failed: {e}"), start),
         }
     };
 
@@ -749,7 +1141,11 @@ async fn run_redis_command(container: &str, command_line: &str) -> QueryResult {
         row_count,
         duration_ms,
         message: if row_count == 0 {
-            Some("OK (empty response)".to_string())
+            Some(if read_only {
+                "(empty)".to_string()
+            } else {
+                "OK (empty response)".to_string()
+            })
         } else {
             None
         },
@@ -926,14 +1322,15 @@ fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
     records
 }
 
-/// Exports a portable SQL dump (plain `.sql` or compressed `.sql.gz`) from a
-/// running PostgreSQL or SQLite container via `docker exec`.
-pub async fn dump_database(
+/// Streams a portable SQL dump (`.sql` or `.sql.gz`) without buffering the dump
+/// into RAM: writes `docker exec` stdout directly to an unlinked temp file,
+/// verifies exit status before responding, and streams the file handle in chunks.
+pub async fn stream_database_dump(
     project: &Project,
     env: &Environment,
     service: &Service,
     gzip: bool,
-) -> Result<DatabaseDump> {
+) -> Result<StreamingDatabaseDump> {
     let kind = DatabaseKind::detect(service).ok_or_else(|| {
         AppError::BadRequest("This service is not a supported database.".to_string())
     })?;
@@ -953,7 +1350,34 @@ pub async fn dump_database(
         "application/sql; charset=utf-8"
     };
 
-    let output = match kind {
+    let tmp_path = std::env::temp_dir().join(format!("hb-dump-{}.tmp", uuid::Uuid::new_v4()));
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let std_file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| AppError::Internal(format!("Failed creating temporary dump file: {e}")))?;
+    // Unlink immediately on Unix so the OS reclaims disk blocks as soon as the
+    // streaming response handle drops, even if the server crashes mid-download.
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut stdout_handle =
+        Some(std_file.try_clone().map_err(|e| {
+            AppError::Internal(format!("Failed duplicating temp file handle: {e}"))
+        })?);
+
+    let mut cmd = Command::new("docker");
+    cmd.stderr(Stdio::piped()).kill_on_drop(true);
+    if gzip {
+        cmd.stdout(Stdio::piped());
+    } else if let Some(handle) = stdout_handle.take() {
+        cmd.stdout(Stdio::from(handle));
+    }
+
+    match kind {
         DatabaseKind::Postgres => {
             let pg_user = service
                 .env_vars
@@ -967,22 +1391,9 @@ pub async fn dump_database(
                 .map(String::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(pg_user);
-            let script = if gzip {
-                r#"set -eu
-PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" pg_dump -h 127.0.0.1 -U "$1" -d "$2" --no-owner --no-privileges --clean --if-exists | gzip -c"#
-            } else {
-                r#"set -eu
-PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec pg_dump -h 127.0.0.1 -U "$1" -d "$2" --no-owner --no-privileges --clean --if-exists"#
-            };
-            tokio::time::timeout(
-                DUMP_IMPORT_TIMEOUT,
-                Command::new("docker")
-                    .args(["exec", &container, "sh", "-c", script, "--", pg_user, pg_db])
-                    .output(),
-            )
-            .await
-            .map_err(|_| AppError::Internal("Database dump timed out after 2 minutes.".into()))?
-            .map_err(|e| AppError::Internal(format!("Failed to run pg_dump: {e}")))?
+            let script = r#"set -eu
+PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec pg_dump -h 127.0.0.1 -U "$1" -d "$2" --no-owner --no-privileges --clean --if-exists"#;
+            cmd.args(["exec", &container, "sh", "-c", script, "--", pg_user, pg_db]);
         }
         DatabaseKind::Sqlite => {
             let db_path = service
@@ -992,39 +1403,119 @@ PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec pg_dump -h 127.0.0.1 -U 
                 .map(String::as_str)
                 .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
                 .unwrap_or("/data/app.db");
-            let script = if gzip {
-                r#"set -eu
-sqlite3 "$1" .dump | gzip -c"#
-            } else {
-                r#"set -eu
-exec sqlite3 "$1" .dump"#
-            };
-            tokio::time::timeout(
-                DUMP_IMPORT_TIMEOUT,
-                Command::new("docker")
-                    .args(["exec", &container, "sh", "-c", script, "--", db_path])
-                    .output(),
-            )
-            .await
-            .map_err(|_| AppError::Internal("SQLite dump timed out after 2 minutes.".into()))?
-            .map_err(|e| AppError::Internal(format!("Failed to run sqlite3 .dump: {e}")))?
+            let script = r#"set -eu
+exec sqlite3 "$1" .dump"#;
+            cmd.args(["exec", &container, "sh", "-c", script, "--", db_path]);
         }
         DatabaseKind::Redis => unreachable!(),
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(AppError::Internal(if stderr.is_empty() {
-            "Database dump failed with non-zero exit status.".to_string()
-        } else {
-            format!("Database dump failed: {stderr}")
-        }));
     }
 
-    Ok(DatabaseDump {
+    if gzip {
+        // Compress on the host in a separate `gzip -c` child so we check BOTH
+        // `pg_dump`/`sqlite3` AND `gzip` exit statuses (POSIX `/bin/sh` lacks
+        // `pipefail` and would otherwise return 0 on an empty failed dump).
+        let mut dump_child = cmd
+            .spawn()
+            .map_err(|e| AppError::Internal(format!("Failed to start database dump: {e}")))?;
+        let mut dump_stdout = dump_child
+            .stdout
+            .take()
+            .ok_or_else(|| AppError::Internal("Database dump stdout unavailable.".into()))?;
+        let gzip_out_file = stdout_handle
+            .take()
+            .ok_or_else(|| AppError::Internal("Dump output handle unavailable.".into()))?;
+        let mut gzip_child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(gzip_out_file))
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| AppError::Internal(format!("Failed to start gzip compressor: {e}")))?;
+        let mut gzip_stdin = gzip_child
+            .stdin
+            .take()
+            .ok_or_else(|| AppError::Internal("gzip stdin unavailable.".into()))?;
+
+        let (copy_res, dump_res, gzip_res) = tokio::time::timeout(DUMP_IMPORT_TIMEOUT, async {
+            // Run the pipe copy concurrently with both `wait_with_output()` calls
+            // so >64 KiB of stderr warnings from `pg_dump`/`sqlite3` can never deadlock.
+            let copy_fut = async {
+                let res = tokio::io::copy(&mut dump_stdout, &mut gzip_stdin).await;
+                drop(dump_stdout);
+                drop(gzip_stdin);
+                res
+            };
+            tokio::join!(
+                copy_fut,
+                dump_child.wait_with_output(),
+                gzip_child.wait_with_output()
+            )
+        })
+        .await
+        .map_err(|_| AppError::Internal("Database dump timed out after 2 minutes.".into()))?;
+
+        let dump_out = dump_res
+            .map_err(|e| AppError::Internal(format!("Failed to run database dump: {e}")))?;
+        let gzip_out =
+            gzip_res.map_err(|e| AppError::Internal(format!("Failed to compress dump: {e}")))?;
+
+        if copy_res.is_err() && !gzip_out.status.success() {
+            let stderr = String::from_utf8_lossy(&gzip_out.stderr).trim().to_string();
+            return Err(AppError::Internal(if stderr.is_empty() {
+                "Failed compressing database dump with gzip.".to_string()
+            } else {
+                format!("gzip failed: {stderr}")
+            }));
+        }
+        if !dump_out.status.success() {
+            let stderr = String::from_utf8_lossy(&dump_out.stderr).trim().to_string();
+            return Err(AppError::Internal(if stderr.is_empty() {
+                "Database dump failed with non-zero exit status.".to_string()
+            } else {
+                format!("Database dump failed: {stderr}")
+            }));
+        }
+        copy_res.map_err(|e| AppError::Internal(format!("Failed piping dump to gzip: {e}")))?;
+        if !gzip_out.status.success() {
+            let stderr = String::from_utf8_lossy(&gzip_out.stderr).trim().to_string();
+            return Err(AppError::Internal(if stderr.is_empty() {
+                "Failed compressing database dump with gzip.".to_string()
+            } else {
+                format!("gzip failed: {stderr}")
+            }));
+        }
+    } else {
+        // Use `spawn()` + `wait_with_output()` (NOT `cmd.output()`, which overwrites
+        // `stdout` back to `Stdio::piped()`) so dump bytes stream directly into the
+        // unlinked temp file instead of buffering in RAM.
+        let child = cmd
+            .spawn()
+            .map_err(|e| AppError::Internal(format!("Failed to start database dump: {e}")))?;
+        let output = tokio::time::timeout(DUMP_IMPORT_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| AppError::Internal("Database dump timed out after 2 minutes.".into()))?
+            .map_err(|e| AppError::Internal(format!("Failed to run database dump: {e}")))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(AppError::Internal(if stderr.is_empty() {
+                "Database dump failed with non-zero exit status.".to_string()
+            } else {
+                format!("Database dump failed: {stderr}")
+            }));
+        }
+    }
+
+    let mut async_file = tokio::fs::File::from_std(std_file);
+    tokio::io::AsyncSeekExt::seek(&mut async_file, std::io::SeekFrom::Start(0))
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed seeking dump file: {e}")))?;
+
+    Ok(StreamingDatabaseDump {
         filename,
         content_type,
-        bytes: output.stdout,
+        body: axum::body::Body::new(reqwest::Body::from(async_file)),
     })
 }
 
@@ -1110,6 +1601,22 @@ pub async fn import_database(
     let payload_kind = ImportPayloadKind::detect(payload);
     let start = Instant::now();
 
+    // Decompress `.sql.gz` on the host first with an explicit decompression cap
+    // and exit-status verification so corrupt/truncated archives never succeed
+    // silently behind a POSIX `sh` pipeline (`gzip -dc | psql`).
+    let decompressed_sql: Option<Vec<u8>> = if payload_kind == ImportPayloadKind::GzipSql {
+        match gunzip_bounded(payload, MAX_IMPORT_BYTES * 4).await {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                view.result = Some(QueryResult::from_error(err, start));
+                return view;
+            }
+        }
+    } else {
+        None
+    };
+    let effective_payload: &[u8] = decompressed_sql.as_deref().unwrap_or(payload);
+
     let exec_result: std::result::Result<std::process::Output, String> = match kind {
         DatabaseKind::Postgres => {
             if payload_kind == ImportPayloadKind::SqliteBinary {
@@ -1141,10 +1648,7 @@ pub async fn import_database(
                             "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" exec pg_restore -h 127.0.0.1 -U \"$1\" -d \"$2\" --no-owner --no-privileges --clean --if-exists"
                         }
                     }
-                    ImportPayloadKind::GzipSql => {
-                        "gzip -dc | PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" psql -h 127.0.0.1 -U \"$1\" -d \"$2\" -X -v ON_ERROR_STOP=1"
-                    }
-                    ImportPayloadKind::PlainSql => {
+                    ImportPayloadKind::GzipSql | ImportPayloadKind::PlainSql => {
                         "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" exec psql -h 127.0.0.1 -U \"$1\" -d \"$2\" -X -v ON_ERROR_STOP=1"
                     }
                     ImportPayloadKind::SqliteBinary => unreachable!(),
@@ -1154,7 +1658,7 @@ pub async fn import_database(
                     &[
                         "exec", "-i", &container, "sh", "-c", &script, "--", pg_user, pg_db,
                     ],
-                    payload,
+                    effective_payload,
                 )
                 .await
             }
@@ -1172,22 +1676,18 @@ pub async fn import_database(
                     .unwrap_or("/data/app.db");
                 let script = if payload_kind == ImportPayloadKind::SqliteBinary {
                     // Atomic replacement for SQLite binary backup files (.db)
-                    "set -eu\nDB=\"$1\"\nTMP=\"${DB}.hb-import\"\ncat > \"$TMP\"\nrm -f \"${DB}-wal\" \"${DB}-shm\"\nmv \"$TMP\" \"$DB\"".to_string()
+                    "set -eu\nDB=\"$1\"\nTMP=\"${DB}.hb-import\"\ntrap 'rm -f \"$TMP\"' EXIT\ncat > \"$TMP\"\nrm -f \"${DB}-wal\" \"${DB}-shm\" \"${DB}-journal\"\nmv -f \"$TMP\" \"$DB\"".to_string()
                 } else {
                     let reset_cmd = if reset_schema {
-                        "rm -f \"$1\" \"$1-wal\" \"$1-shm\"\n"
+                        "rm -f \"$1\" \"$1-wal\" \"$1-shm\" \"$1-journal\"\n"
                     } else {
                         ""
                     };
-                    let import_cmd = match payload_kind {
-                        ImportPayloadKind::GzipSql => "gzip -dc | sqlite3 \"$1\"",
-                        _ => "exec sqlite3 \"$1\"",
-                    };
-                    format!("set -eu\n{reset_cmd}{import_cmd}")
+                    format!("set -eu\n{reset_cmd}exec sqlite3 \"$1\"")
                 };
                 run_docker_stdin_bytes(
                     &["exec", "-i", &container, "sh", "-c", &script, "--", db_path],
-                    payload,
+                    effective_payload,
                 )
                 .await
             }
@@ -1200,8 +1700,27 @@ pub async fn import_database(
         view.tables = tables;
     }
 
-    match exec_result {
-        Ok(out) if out.status.success() => {
+    let import_ok = match &exec_result {
+        Ok(out) if payload_kind == ImportPayloadKind::PostgresCustom => {
+            crate::infra::backups::classify_pg_restore_result(out)
+        }
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Err(if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                "Import exited with non-zero status.".to_string()
+            })
+        }
+        Err(err) => Err(err.clone()),
+    };
+
+    match import_ok {
+        Ok(()) => {
             let label = if source_label.trim().is_empty() {
                 "dump.sql"
             } else {
@@ -1227,16 +1746,7 @@ pub async fn import_database(
                 truncated: false,
             });
         }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() {
-                stderr
-            } else if !stdout.is_empty() {
-                stdout
-            } else {
-                "Import exited with non-zero status.".to_string()
-            };
+        Err(detail) => {
             view.result = Some(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -1247,20 +1757,80 @@ pub async fn import_database(
                 truncated: false,
             });
         }
-        Err(err) => {
-            view.result = Some(QueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                row_count: 0,
-                duration_ms,
-                message: None,
-                error: Some(err),
-                truncated: false,
-            });
-        }
     }
 
     view
+}
+
+async fn gunzip_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to start gzip decompressor: {e}"))?;
+
+    let stdin = child.stdin.take();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "gzip stdout unavailable".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "gzip stderr unavailable".to_string())?;
+
+    tokio::time::timeout(DUMP_IMPORT_TIMEOUT, async {
+        let write_fut = async {
+            if let Some(mut s) = stdin {
+                let _ = s.write_all(compressed).await;
+                let _ = s.shutdown().await;
+            }
+        };
+        let read_out = async {
+            let mut buf = Vec::new();
+            let mut limited = stdout.take((max_bytes + 1) as u64);
+            limited.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            let mut limited = stderr.take(16 * 1024);
+            let _ = limited.read_to_end(&mut buf).await;
+            buf
+        };
+        let (_, out_res, err_bytes) = tokio::join!(write_fut, read_out, read_err);
+        let out_bytes = out_res.map_err(|e| format!("Failed decompressing gzip archive: {e}"))?;
+        if out_bytes.len() > max_bytes {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!(
+                "Decompressed .sql.gz archive exceeds {} safety limit.",
+                format_bytes_short(max_bytes)
+            ));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed waiting for gzip: {e}"))?;
+        if !status.success() {
+            let err_msg = String::from_utf8_lossy(&err_bytes).trim().to_string();
+            return Err(if err_msg.is_empty() {
+                "Invalid or corrupted .sql.gz archive.".to_string()
+            } else {
+                format!("Invalid or corrupted .sql.gz archive: {err_msg}")
+            });
+        }
+        Ok(out_bytes)
+    })
+    .await
+    .map_err(|_| "Decompressing .sql.gz archive timed out.".to_string())?
 }
 
 async fn run_docker_stdin_bytes(
@@ -1272,6 +1842,7 @@ async fn run_docker_stdin_bytes(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Failed to start docker exec: {e}"))?;
 
@@ -1346,5 +1917,29 @@ mod tests {
             quote_pg_table("analytics", "weird\"name"),
             "\"analytics\".\"weird\"\"name\""
         );
+    }
+
+    #[test]
+    fn read_only_query_guard_blocks_sqlite_fileio_and_pg_io_functions() {
+        assert!(is_safe_read_only_query(
+            DatabaseKind::Sqlite,
+            "SELECT id, name FROM users LIMIT 10"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Sqlite,
+            "SELECT readfile('/etc/passwd')"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Sqlite,
+            "SELECT writefile('/tmp/pwn', 'x')"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Sqlite,
+            "SELECT fts3_tokenizer('simple')"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT pg_read_file('/etc/passwd')"
+        ));
     }
 }

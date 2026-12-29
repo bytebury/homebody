@@ -1,0 +1,52 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/mascot.html" as mascot %}
+
+{% block content %}
+<div class="mx-auto max-w-md space-y-5">
+  <div class="card">
+    <div class="card-body space-y-5 px-6 py-8">
+      <div class="flex flex-col items-center text-center">
+        {% call mascot::server_buddy("h-10 w-10") %}{% endcall %}
+        <p class="mt-3 font-mono text-[11px] uppercase tracking-wider text-zinc-500">Homebody Connect SSO</p>
+        <h1 class="page-title mt-1">Sign in to {{ node_name }}</h1>
+      </div>
+
+      <div class="terminal-box space-y-1.5 p-4 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-zinc-500">server:</span>
+          <span class="text-zinc-100">{{ node_name }}</span>
+        </div>
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-zinc-500">target:</span>
+          <span class="truncate text-emerald-400">{{ target_display }}</span>
+        </div>
+      </div>
+
+      <p class="text-xs leading-relaxed text-zinc-400">
+        Confirm below to mint a single-use 60-second admin sign-in token for this home server.
+      </p>
+
+      <form
+        hx-post="/connect/nodes/{{ node_id }}/open"
+        hx-swap="none"
+        hx-disabled-elt="find button"
+        class="space-y-3"
+      >
+        {% if !local_host.is_empty() && !local_port.is_empty() %}
+          <input type="hidden" name="local_host" value="{{ local_host }}" />
+          <input type="hidden" name="local_port" value="{{ local_port }}" />
+        {% endif %}
+        <button type="submit" class="btn-mint w-full justify-center py-2.5">
+          Continue to {{ node_name }} &rarr;
+        </button>
+      </form>
+
+      <div class="text-center">
+        <a href="/connect" class="font-mono text-xs text-zinc-400 hover:text-zinc-200 hover:underline">
+          Back to My Home Servers
+        </a>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

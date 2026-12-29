@@ -213,6 +213,7 @@ pub async fn save_dashboard_url(db: &PgPool, url: &str) -> Result<()> {
     )
     .execute(db)
     .await?;
+    crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
     Ok(())
 }
 
@@ -221,6 +222,7 @@ pub async fn disconnect_config(db: &PgPool) -> Result<()> {
         .execute(db)
         .await?;
     node::stop_custom_cloudflared().await;
+    crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
     Ok(())
 }
 
@@ -420,6 +422,8 @@ pub async fn connect_with_api_token(db: &PgPool, raw_token: &str) -> Result<Clou
     )
     .execute(db)
     .await?;
+
+    crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
 
     let existing_dashboard =
         sqlx::query_scalar!("SELECT dashboard_url FROM cloudflare_config WHERE id = 1")
@@ -661,12 +665,18 @@ pub async fn sync_hostname_target(
     Ok(true)
 }
 
+static TUNNEL_INGRESS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 async fn upsert_tunnel_ingress(
     client: &Client,
     config: &CloudflareConfig,
     hostname: &str,
     target_service: Option<&str>,
 ) -> Result<()> {
+    // Serialize GET -> modify -> PUT so concurrent deploys or domain publishes
+    // cannot overwrite each other's ingress rules.
+    let _guard = TUNNEL_INGRESS_LOCK.lock().await;
     let cfg_path = format!(
         "/accounts/{}/cfd_tunnel/{}/configurations",
         config.account_id, config.tunnel_id

@@ -35,10 +35,6 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/settings", get(settings_page).patch(update_name))
         .route("/settings/avatar", post(choose_pixel_avatar))
-        .route(
-            "/settings/password",
-            post(set_local_password).delete(remove_local_password),
-        )
         .route("/settings/pair-phone", get(pair_phone_modal))
         .route("/settings/sessions", delete(sign_out_everywhere))
         .route(
@@ -147,25 +143,34 @@ async fn settings_page(
     headers: HeaderMap,
     Query(query): Query<SettingsQuery>,
 ) -> Result<impl IntoResponse> {
-    let push_subscriptions = PushSubscription::list_for_user(state.db.as_ref(), user.id).await?;
-    let (notification_groups, active_notification_count) =
-        notification_event::list_preferences_grouped(state.db.as_ref(), user.id).await?;
-    let notification_channels =
-        notification_event::list_channel_views_for_user(state.db.as_ref(), user.id)
-            .await
-            .unwrap_or_default();
+    let db = state.db.as_ref();
+    let (push_res, prefs_res, notification_channels, recent_alerts, api_tokens, shared_base) = tokio::join!(
+        PushSubscription::list_for_user(db, user.id),
+        notification_event::list_preferences_grouped(db, user.id),
+        async {
+            notification_event::list_channel_views_for_user(db, user.id)
+                .await
+                .unwrap_or_default()
+        },
+        async {
+            notification_event::list_recent_for_user(db, user.id, 25)
+                .await
+                .unwrap_or_default()
+        },
+        async {
+            ApiToken::list_active_for_user(db, user.id)
+                .await
+                .unwrap_or_default()
+        },
+        SharedContext::new(&state),
+    );
+    let push_subscriptions = push_res?;
+    let (notification_groups, active_notification_count) = prefs_res?;
     let enabled_channel_count = notification_channels.iter().filter(|c| c.enabled).count();
-    let recent_alerts = notification_event::list_recent_for_user(state.db.as_ref(), user.id, 25)
-        .await
-        .unwrap_or_default();
     let unread_alert_count = recent_alerts.iter().filter(|a| a.is_unread()).count();
-    let api_tokens = ApiToken::list_active_for_user(state.db.as_ref(), user.id)
-        .await
-        .unwrap_or_default();
     let site_url = origin::resolve(Some(&headers));
     let mcp_url = format!("{}/mcp", site_url.trim_end_matches('/'));
-    let shared = SharedContext::new(&state)
-        .await
+    let shared = shared_base
         .with_user(Some(user.clone()))
         .with_canonical_path("/settings")
         .with_meta(PageMeta::private("Settings"));
@@ -222,40 +227,6 @@ async fn settings_page(
     })
 }
 
-#[derive(Deserialize)]
-struct LocalPasswordForm {
-    password: String,
-    #[serde(default)]
-    confirm_password: String,
-}
-
-async fn set_local_password(
-    State(state): State<SharedState>,
-    CurrentUser(user): CurrentUser,
-    headers: HeaderMap,
-    Form(form): Form<LocalPasswordForm>,
-) -> Result<impl IntoResponse> {
-    if connect::is_relay_enabled() {
-        return Err(AppError::Forbidden(
-            "Local passwords are only used on self-hosted Homebody servers.".into(),
-        ));
-    }
-    if !form.confirm_password.is_empty() && form.password != form.confirm_password {
-        return Err(AppError::BadRequest("Passwords do not match.".into()));
-    }
-    local_auth::set_user_password(state.db.as_ref(), user.id, &form.password).await?;
-    Ok(refresh!(&headers))
-}
-
-async fn remove_local_password(
-    State(state): State<SharedState>,
-    CurrentUser(user): CurrentUser,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse> {
-    local_auth::clear_user_password(state.db.as_ref(), user.id).await?;
-    Ok(refresh!(&headers))
-}
-
 #[derive(Template, WebTemplate)]
 #[template(path = "settings/_pair_phone_modal.html")]
 struct PairPhoneModal {
@@ -303,7 +274,10 @@ async fn choose_pixel_avatar(
     }
     let url = avatar::preset_url(&form.slug)
         .ok_or_else(|| AppError::BadRequest("Unknown pixel avatar.".into()))?;
-    User::set_image_url(state.db.as_ref(), user.id, &url).await?;
+    let previous_url = User::set_image_url(state.db.as_ref(), user.id, &url).await?;
+    if let Some(old) = avatar::uploaded_id(&previous_url) {
+        state.images.delete_or_log(old).await;
+    }
     Ok(refresh!(&headers))
 }
 

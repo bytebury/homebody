@@ -1,0 +1,22 @@
+<div class="space-y-5">
+  <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
+    <h2 class="text-base font-semibold text-zinc-100">Edit Template: {{ template.name }}</h2>
+    <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
+  </div>
+
+  <p class="text-xs leading-relaxed text-zinc-400">
+    Update the manifest below (keep <code class="text-zinc-200">slug = "{{ template.slug }}"</code> unchanged).
+  </p>
+
+  <form hx-post="/templates/{{ template.slug }}/edit" hx-swap="none" class="space-y-4">
+    <label class="block">
+      <span class="label">homebody-template.toml</span>
+      <textarea name="manifest_toml" rows="16" class="input mt-1.5 font-mono-dev text-xs" required>{{ template.manifest_toml }}</textarea>
+    </label>
+
+    <div class="flex justify-end gap-2 pt-2">
+      <button type="button" data-close-modal class="btn-ghost">Cancel</button>
+      <button type="submit" class="btn-primary">Save Changes</button>
+    </div>
+  </form>
+</div>

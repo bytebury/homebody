@@ -10,6 +10,38 @@
       <input name="name" type="text" maxlength="40" placeholder="Staging" class="input mt-1.5" required />
     </label>
 
+    <label class="block">
+      <span class="label">Base Environment</span>
+      <select name="base_environment_id" class="input mt-1.5 font-mono text-xs">
+        <option value="">Empty environment (start from scratch)</option>
+        {% for env in &environments %}
+          <option value="{{ env.id }}" {% if env.is_production %}selected{% endif %}>
+            Clone from {{ env.name }}{% if env.is_production && env.name != "Production" %} (Production){% endif %}
+          </option>
+        {% endfor %}
+      </select>
+      <p class="mt-1.5 text-[11px] leading-relaxed text-zinc-400">
+        Cloning copies services, plugins, environment variables, and monitor attachments into an isolated Docker network without touching the source environment's public domains.
+      </p>
+    </label>
+
+    <div class="divide-y divide-zinc-800/80 rounded-md border border-zinc-800 bg-[#0d0d11]">
+      <label class="flex cursor-pointer items-center justify-between gap-4 p-3">
+        <div class="min-w-0">
+          <div class="text-xs font-medium text-zinc-100">Blank sensitive env vars on clone</div>
+          <p class="text-[11px] text-zinc-400">Clears literal API keys, tokens, and live secrets while preserving sibling references.</p>
+        </div>
+        <input type="checkbox" name="blank_secrets" value="true" class="toggle" />
+      </label>
+      <label class="flex cursor-pointer items-center justify-between gap-4 p-3">
+        <div class="min-w-0">
+          <div class="text-xs font-medium text-zinc-100">Auto-deploy cloned services</div>
+          <p class="text-[11px] text-zinc-400">Starts databases and backing plugins first, then app services.</p>
+        </div>
+        <input type="checkbox" name="auto_deploy" value="true" class="toggle" />
+      </label>
+    </div>
+
     <div class="flex justify-end gap-2 pt-2">
       <button type="button" data-close-modal class="btn-ghost">Cancel</button>
       <button type="submit" class="btn-primary">Create Environment</button>

@@ -64,6 +64,15 @@
             sign-in IP is retained while your account exists.
           </li>
           <li>
+            <strong>Security Audit &amp; Unauthorized Access Alerts:</strong> If a
+            signed-in account attempts to open or manage a linked home server it is not
+            authorized to access, we block the request and notify the server owner inside
+            their encrypted in-app alert history with the requesting account's name,
+            email address, IP address, and approximate location for security auditing and
+            abuse prevention. External push and webhook notifications for these events
+            omit personal details.
+          </li>
+          <li>
             <strong>Teams &amp; Shared Nodes:</strong> Team names, slugs, logos, member
             email addresses and roles, and which self-hosted nodes are shared with a team.
           </li>
@@ -100,11 +109,11 @@
         <ul>
           <li>
             <strong>Application-Level AES-256-GCM Encryption:</strong> Sensitive personal
-            data and secrets stored in PostgreSQL — including user names, emails, sign-in
+            data and secrets stored in PostgreSQL (including user names, emails, sign-in
             IP addresses, team member emails, Web Push endpoints and keys, notification
             alert titles/bodies and webhook URLs/secrets, service environment variables,
             GitHub/Cloudflare/Connect tokens, webhook secrets, backup
-            configurations, and binary backup snapshots — are encrypted with AES-256-GCM
+            configurations, and binary backup snapshots) are encrypted with AES-256-GCM
             using a fresh random 96-bit nonce per write.
           </li>
           <li>

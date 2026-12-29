@@ -191,6 +191,45 @@ impl PluginManifest {
                     "Plugin [runtime] internal_port must be between 1 and 65535.".to_string(),
                 ));
             }
+            for (k, v) in &rt.default_env {
+                if !crate::infra::docker::is_valid_env_key(k) {
+                    return Err(AppError::BadRequest(format!(
+                        "Invalid [runtime.default_env] key '{k}'."
+                    )));
+                }
+                if v.contains('\0') {
+                    return Err(AppError::BadRequest(format!(
+                        "Invalid NUL byte in [runtime.default_env] value for '{k}'."
+                    )));
+                }
+            }
+            for mount in &rt.volumes {
+                let m = mount.trim();
+                if !m.starts_with('/')
+                    || m.trim_matches('/').is_empty()
+                    || m.contains("..")
+                    || m.contains(':')
+                    || m.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(AppError::BadRequest(format!(
+                        "Invalid [runtime] volume mount path '{mount}'."
+                    )));
+                }
+            }
+        }
+        for exp in &self.exports {
+            if !crate::infra::docker::is_valid_env_key(&exp.key) {
+                return Err(AppError::BadRequest(format!(
+                    "Invalid [[exports]] key '{}'.",
+                    exp.key
+                )));
+            }
+            if exp.template.contains('\0') {
+                return Err(AppError::BadRequest(format!(
+                    "Invalid NUL byte in [[exports]] template for '{}'.",
+                    exp.key
+                )));
+            }
         }
         for hook in &self.hooks {
             if hook.target.trim().is_empty() {

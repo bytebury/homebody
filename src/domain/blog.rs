@@ -113,6 +113,64 @@ impl ReleaseContributor {
     }
 }
 
+/// Lightweight release summary omitting full Markdown body for compact MCP lists.
+#[derive(Debug, Clone)]
+pub struct BlogSummary {
+    pub id: PrimaryKey,
+    pub title: String,
+    pub image_url: String,
+    pub contributors_json: String,
+    pub commit_sha: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Minimal projection for `/sitemap.xml` so sitemap generation never fetches
+/// full Markdown bodies from Postgres.
+#[derive(Debug, Clone)]
+pub struct SitemapRelease {
+    pub id: PrimaryKey,
+    pub title: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl SitemapRelease {
+    pub fn slug(&self) -> String {
+        slugify_title(&self.title)
+    }
+}
+
+pub fn slugify_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut last_dash = true;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.extend(ch.to_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "post".to_string()
+    } else {
+        trimmed
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .trim_end_matches('-')
+            .to_string()
+    }
+}
+
+impl BlogSummary {
+    pub fn contributors(&self) -> Vec<ReleaseContributor> {
+        serde_json::from_str(&self.contributors_json).unwrap_or_default()
+    }
+}
+
 fn is_valid_github_login(login: &str) -> bool {
     !login.is_empty()
         && login.len() <= 39
@@ -277,32 +335,11 @@ impl Blog {
     }
 
     /// URL-safe slug derived from the title — e.g. "Three Jobs Every…"
-    /// becomes "three-jobs-every". Used for `/blogs/{id}/{slug}` SEO URLs.
+    /// becomes "three-jobs-every". Used for `/releases/{id}/{slug}` SEO URLs.
     /// Always returns at least `"post"` so the route never collapses to
-    /// `/blogs/{id}/`.
+    /// `/releases/{id}/`.
     pub fn slug(&self) -> String {
-        let mut out = String::with_capacity(self.title.len());
-        let mut last_dash = true;
-        for ch in self.title.chars() {
-            if ch.is_ascii_alphanumeric() {
-                out.extend(ch.to_lowercase());
-                last_dash = false;
-            } else if !last_dash {
-                out.push('-');
-                last_dash = true;
-            }
-        }
-        let trimmed = out.trim_matches('-');
-        if trimmed.is_empty() {
-            "post".to_string()
-        } else {
-            trimmed
-                .chars()
-                .take(80)
-                .collect::<String>()
-                .trim_end_matches('-')
-                .to_string()
-        }
+        slugify_title(&self.title)
     }
 
     /// Returns the most recently published release, used to auto-populate the
@@ -326,7 +363,7 @@ impl Blog {
                 commit_sha,
                 created_at,
                 updated_at
-            FROM blogs
+            FROM release_notes
             ORDER BY created_at DESC, id DESC
             LIMIT 1
             "#
@@ -345,7 +382,7 @@ impl Blog {
         let sha = sqlx::query_scalar!(
             r#"
             SELECT commit_sha
-            FROM blogs
+            FROM release_notes
             WHERE commit_sha <> ''
             ORDER BY created_at DESC, id DESC
             LIMIT 1
@@ -372,7 +409,7 @@ impl Blog {
         let blog = sqlx::query_as!(
             Blog,
             r#"
-            INSERT INTO blogs (user_id, title, content, image_url, image_id, contributors_json, commit_sha)
+            INSERT INTO release_notes (user_id, title, content, image_url, image_id, contributors_json, commit_sha)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING
                 id,
@@ -417,7 +454,7 @@ impl Blog {
                 commit_sha,
                 created_at,
                 updated_at
-            FROM blogs WHERE id = $1
+            FROM release_notes WHERE id = $1
             "#,
             id,
         )
@@ -426,7 +463,24 @@ impl Blog {
         Ok(blog)
     }
 
-    pub async fn find_all_for_sitemap<'e, E>(exec: E) -> Result<Vec<Blog>>
+    pub async fn find_all_for_sitemap<'e, E>(exec: E) -> Result<Vec<SitemapRelease>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            SitemapRelease,
+            r#"
+            SELECT id, title, updated_at
+            FROM release_notes
+            ORDER BY updated_at DESC, id DESC
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_recent<'e, E>(exec: E, limit: i64) -> Result<Vec<Blog>>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
@@ -444,13 +498,41 @@ impl Blog {
                 commit_sha,
                 created_at,
                 updated_at
-            FROM blogs
-            ORDER BY updated_at DESC, id DESC
-            "#
+            FROM release_notes
+            ORDER BY created_at DESC, id DESC
+            LIMIT $1
+            "#,
+            limit.clamp(1, 100)
         )
         .fetch_all(exec)
         .await?;
         Ok(blogs)
+    }
+
+    pub async fn list_recent_summaries<'e, E>(exec: E, limit: i64) -> Result<Vec<BlogSummary>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            BlogSummary,
+            r#"
+            SELECT
+                id,
+                title,
+                image_url,
+                contributors_json,
+                commit_sha,
+                created_at,
+                updated_at
+            FROM release_notes
+            ORDER BY created_at DESC, id DESC
+            LIMIT $1
+            "#,
+            limit.clamp(1, 100)
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
     }
 
     pub async fn update<'e, E>(
@@ -466,7 +548,7 @@ impl Blog {
         let commit_sha = sanitize_commit_sha(&request.commit_sha);
         let blog = sqlx::query_as(
             r#"
-            UPDATE blogs
+            UPDATE release_notes
             SET title = $1, content = $2, image_url = $3, image_id = $4, contributors_json = $5, commit_sha = $6
             WHERE id = $7
             RETURNING
@@ -498,7 +580,7 @@ impl Blog {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
-        sqlx::query("DELETE FROM blogs WHERE id = $1")
+        sqlx::query("DELETE FROM release_notes WHERE id = $1")
             .bind(id)
             .execute(exec)
             .await?;
@@ -514,9 +596,9 @@ impl Blog {
     {
         let ids = sqlx::query_scalar!(
             r#"
-            SELECT image_id AS "image_id!" FROM blogs WHERE user_id = $1 AND image_id IS NOT NULL
+            SELECT image_id AS "image_id!" FROM release_notes WHERE user_id = $1 AND image_id IS NOT NULL
             UNION ALL
-            SELECT i.image_id FROM blog_images i JOIN blogs b ON b.id = i.blog_id WHERE b.user_id = $1
+            SELECT i.image_id FROM release_note_images i JOIN release_notes r ON r.id = i.release_note_id WHERE r.user_id = $1
             "#,
             user_id,
         )
@@ -528,7 +610,7 @@ impl Blog {
 
 impl Paginate for Blog {
     fn table_name() -> &'static str {
-        "blogs"
+        "release_notes"
     }
 }
 

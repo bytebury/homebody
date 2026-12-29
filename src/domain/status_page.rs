@@ -12,6 +12,8 @@ use crate::prelude::*;
 use chrono::{Duration, NaiveDate};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 pub const HISTORY_DAYS: i64 = 30;
 pub const MIN_CHECK_INTERVAL_SECS: i32 = 30;
@@ -231,7 +233,46 @@ pub fn normalize_incident_impact(raw: &str) -> Result<&'static str> {
     }
 }
 
+const STATUS_VIEW_CACHE_TTL: StdDuration = StdDuration::from_secs(15);
+
+type StatusViewCacheMap =
+    std::collections::HashMap<PrimaryKey, (Instant, Arc<StatusPagePublicView>)>;
+
+static STATUS_VIEW_CACHE: LazyLock<Mutex<StatusViewCacheMap>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
 impl StatusPage {
+    pub fn invalidate_cache(service_id: PrimaryKey) {
+        let mut guard = STATUS_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&service_id);
+    }
+
+    /// Returns a 15-second cached `Arc<StatusPagePublicView>` to serve high-QPS
+    /// `/status/{slug}/badge.svg`, `/json`, and HTML hits without hitting Postgres
+    /// 4 times per request.
+    pub async fn cached_public_view(db: &PgPool, page: Self) -> Result<Arc<StatusPagePublicView>> {
+        let sid = page.service_id;
+        {
+            let guard = STATUS_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, cached)) = guard.get(&sid)
+                && ts.elapsed() < STATUS_VIEW_CACHE_TTL
+                && cached.page.updated_at == page.updated_at
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        let view = Arc::new(Self::build_public_view(db, page).await?);
+        let mut guard = STATUS_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 256 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < STATUS_VIEW_CACHE_TTL);
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+        }
+        guard.insert(sid, (Instant::now(), Arc::clone(&view)));
+        Ok(view)
+    }
+
     pub async fn find_by_service_id(db: &PgPool, service_id: PrimaryKey) -> Result<Option<Self>> {
         let row = sqlx::query_as!(
             StatusPage,
@@ -338,6 +379,82 @@ impl StatusPage {
         Ok(page)
     }
 
+    /// Clones a source environment's `StatusPage` metadata into `target_service`,
+    /// preserving `is_public`, `subtitle`, and `check_interval_secs` while giving
+    /// the cloned environment its own non-colliding slug and title.
+    pub async fn clone_from_source(
+        db: &PgPool,
+        src: &StatusPage,
+        target_service: &Service,
+        project: &Project,
+        target_env: &crate::domain::environment::Environment,
+    ) -> Result<Self> {
+        let base_slug = format!("{}-{}", project.slug.as_str(), target_env.slug.as_str());
+        let title = format!("{} ({}) Status", project.name, target_env.name);
+        let trimmed_title: String = title.chars().take(120).collect();
+
+        for suffix in 0..=20 {
+            let candidate = if suffix == 0 {
+                base_slug.clone()
+            } else {
+                format!("{base_slug}-{suffix}")
+            };
+            let Ok(clean_slug) = validate_public_slug(&candidate) else {
+                continue;
+            };
+            let inserted = sqlx::query_as!(
+                StatusPage,
+                r#"
+                INSERT INTO status_pages (service_id, public_slug, title, subtitle, is_public, check_interval_secs)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (public_slug) DO NOTHING
+                RETURNING service_id, public_slug, title, subtitle, is_public,
+                          check_interval_secs, created_at, updated_at
+                "#,
+                target_service.id,
+                clean_slug,
+                trimmed_title,
+                src.subtitle,
+                src.is_public,
+                src.check_interval_secs,
+            )
+            .fetch_optional(db)
+            .await?;
+
+            if let Some(page) = inserted {
+                Self::invalidate_cache(page.service_id);
+                return Ok(page);
+            }
+        }
+
+        let fallback_slug = format!("status-{}", target_service.id);
+        let page = sqlx::query_as!(
+            StatusPage,
+            r#"
+            INSERT INTO status_pages (service_id, public_slug, title, subtitle, is_public, check_interval_secs)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (service_id) DO UPDATE
+               SET title = EXCLUDED.title,
+                   subtitle = EXCLUDED.subtitle,
+                   is_public = EXCLUDED.is_public,
+                   check_interval_secs = EXCLUDED.check_interval_secs,
+                   updated_at = NOW()
+            RETURNING service_id, public_slug, title, subtitle, is_public,
+                      check_interval_secs, created_at, updated_at
+            "#,
+            target_service.id,
+            fallback_slug,
+            trimmed_title,
+            src.subtitle,
+            src.is_public,
+            src.check_interval_secs,
+        )
+        .fetch_one(db)
+        .await?;
+        Self::invalidate_cache(page.service_id);
+        Ok(page)
+    }
+
     pub async fn update_settings(
         db: &PgPool,
         service_id: PrimaryKey,
@@ -349,13 +466,13 @@ impl StatusPage {
     ) -> Result<Self> {
         let slug = validate_public_slug(public_slug)?;
         let title = title.trim();
-        if title.is_empty() || title.len() > 120 {
+        if title.is_empty() || title.chars().count() > 120 {
             return Err(AppError::BadRequest(
                 "Status page title must be between 1 and 120 characters.".into(),
             ));
         }
         let subtitle = subtitle.trim();
-        if subtitle.len() > 240 {
+        if subtitle.chars().count() > 240 {
             return Err(AppError::BadRequest(
                 "Status page subtitle must be 240 characters or fewer.".into(),
             ));
@@ -400,6 +517,7 @@ impl StatusPage {
         })?
         .ok_or_else(|| AppError::NotFound("Status page not found.".into()))?;
 
+        Self::invalidate_cache(service_id);
         Ok(row)
     }
 
@@ -515,6 +633,11 @@ impl StatusPage {
             .any(|v| v.monitor.current_state == "degraded")
             || active_incidents.iter().any(|i| i.impact == "minor");
 
+        let all_unknown = !monitor_views.is_empty()
+            && monitor_views
+                .iter()
+                .all(|v| v.monitor.current_state == "unknown");
+
         let (overall_state, overall_label, overall_led_class, overall_banner_class) =
             if monitoring_paused {
                 (
@@ -543,6 +666,13 @@ impl StatusPage {
                     "Degraded Performance",
                     "led-building",
                     "status-banner-degraded",
+                )
+            } else if all_unknown && active_incidents.is_empty() {
+                (
+                    "pending",
+                    "Pending Initial Checks",
+                    "led-stopped",
+                    "status-banner-neutral",
                 )
             } else {
                 (
@@ -723,6 +853,62 @@ impl StatusMonitor {
             .await?;
         }
 
+        StatusPage::invalidate_cache(status_service_id);
+        Ok(())
+    }
+
+    /// Clones every monitor (including extra health paths, custom labels, and
+    /// external HTTPS URL monitors) from `src_status_service_id` to
+    /// `dst_status_service_id`, remapping `target_service_id` via `id_map`.
+    pub async fn clone_for_page(
+        db: &PgPool,
+        src_status_service_id: PrimaryKey,
+        dst_status_service_id: PrimaryKey,
+        id_map: &std::collections::HashMap<PrimaryKey, PrimaryKey>,
+        dst_services: &[Service],
+    ) -> Result<()> {
+        let src_monitors = Self::list_for_page(db, src_status_service_id).await?;
+        for m in src_monitors {
+            if let Some(old_target) = m.target_service_id {
+                let Some(&new_target) = id_map.get(&old_target) else {
+                    continue;
+                };
+                if !dst_services
+                    .iter()
+                    .any(|s| s.id == new_target && s.is_status_page_eligible())
+                {
+                    continue;
+                }
+                sqlx::query!(
+                    r#"
+                    INSERT INTO status_page_monitors (status_service_id, target_service_id, label, probe_path, expected_status)
+                    VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT DO NOTHING
+                    "#,
+                    dst_status_service_id,
+                    new_target,
+                    m.label,
+                    m.probe_path,
+                    m.expected_status,
+                )
+                .execute(db)
+                .await?;
+            } else if !m.probe_url.trim().is_empty() {
+                sqlx::query!(
+                    r#"
+                    INSERT INTO status_page_monitors (status_service_id, label, probe_url, expected_status)
+                    VALUES ($1, $2, $3, $4)
+                    "#,
+                    dst_status_service_id,
+                    m.label,
+                    m.probe_url,
+                    m.expected_status,
+                )
+                .execute(db)
+                .await?;
+            }
+        }
+        StatusPage::invalidate_cache(dst_status_service_id);
         Ok(())
     }
 
@@ -749,7 +935,7 @@ impl StatusMonitor {
                 format!("{} ({path})", target_service.name)
             }
         } else {
-            if label.len() > 80 {
+            if label.chars().count() > 80 {
                 return Err(AppError::BadRequest(
                     "Monitor label must be 80 characters or fewer.".into(),
                 ));
@@ -802,6 +988,7 @@ impl StatusMonitor {
                 AppError::from(err)
             }
         })?;
+        StatusPage::invalidate_cache(status_service_id);
         Ok(row)
     }
 
@@ -848,6 +1035,7 @@ impl StatusMonitor {
         )
         .execute(db)
         .await?;
+        StatusPage::invalidate_cache(status_service_id);
         Ok(())
     }
 
@@ -858,7 +1046,7 @@ impl StatusMonitor {
         raw_url: &str,
     ) -> Result<Self> {
         let label = label.trim();
-        if label.is_empty() || label.len() > 80 {
+        if label.is_empty() || label.chars().count() > 80 {
             return Err(AppError::BadRequest(
                 "Monitor label must be between 1 and 80 characters.".into(),
             ));
@@ -900,6 +1088,7 @@ impl StatusMonitor {
         )
         .fetch_one(db)
         .await?;
+        StatusPage::invalidate_cache(status_service_id);
         Ok(row)
     }
 
@@ -914,7 +1103,9 @@ impl StatusMonitor {
             r#"
             UPDATE status_page_monitors
                SET probe_path = $3
-             WHERE id = $1 AND status_service_id = $2
+             WHERE id = $1
+               AND status_service_id = $2
+               AND target_service_id IS NOT NULL
             "#,
             monitor_id,
             status_service_id,
@@ -938,6 +1129,7 @@ impl StatusMonitor {
         if res.rows_affected() == 0 {
             return Err(AppError::NotFound("Monitor not found.".into()));
         }
+        StatusPage::invalidate_cache(status_service_id);
         Ok(())
     }
 
@@ -961,6 +1153,7 @@ impl StatusMonitor {
         if res.rows_affected() == 0 {
             return Err(AppError::NotFound("Custom monitor not found.".into()));
         }
+        StatusPage::invalidate_cache(status_service_id);
         Ok(())
     }
 
@@ -1063,6 +1256,7 @@ impl StatusMonitor {
             .await?;
         }
 
+        StatusPage::invalidate_cache(monitor.status_service_id);
         Ok(ProbeTransition {
             previous_state: monitor.current_state.clone(),
             new_state: effective_state.to_string(),
@@ -1140,13 +1334,13 @@ impl StatusIncident {
         impact: &str,
     ) -> Result<Self> {
         let title = title.trim();
-        if title.is_empty() || title.len() > 160 {
+        if title.is_empty() || title.chars().count() > 160 {
             return Err(AppError::BadRequest(
                 "Incident title must be between 1 and 160 characters.".into(),
             ));
         }
         let body = body.trim();
-        if body.len() > 4000 {
+        if body.chars().count() > 4000 {
             return Err(AppError::BadRequest(
                 "Incident details must be 4000 characters or fewer.".into(),
             ));
@@ -1173,6 +1367,7 @@ impl StatusIncident {
         )
         .fetch_one(db)
         .await?;
+        StatusPage::invalidate_cache(status_service_id);
         Ok(row)
     }
 
@@ -1186,7 +1381,7 @@ impl StatusIncident {
         let status = normalize_incident_status(status)?;
         let is_resolved = status == "resolved";
         if let Some(b) = body
-            && b.trim().len() > 4000
+            && b.trim().chars().count() > 4000
         {
             return Err(AppError::BadRequest(
                 "Incident details must be 4000 characters or fewer.".into(),
@@ -1215,6 +1410,7 @@ impl StatusIncident {
         .fetch_optional(db)
         .await?
         .ok_or_else(|| AppError::NotFound("Incident not found.".into()))?;
+        StatusPage::invalidate_cache(status_service_id);
         Ok(row)
     }
 
@@ -1233,6 +1429,7 @@ impl StatusIncident {
         if res.rows_affected() == 0 {
             return Err(AppError::NotFound("Incident not found.".into()));
         }
+        StatusPage::invalidate_cache(status_service_id);
         Ok(())
     }
 }

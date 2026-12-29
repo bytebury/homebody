@@ -151,6 +151,27 @@
           />
         </label>
 
+        {% if !environments.is_empty() %}
+          <label class="block space-y-1.5 p-3.5">
+            <div class="text-xs font-medium text-zinc-100">PR Preview Base Environment</div>
+            <p class="text-[11px] leading-relaxed text-zinc-400">
+              Choose which environment new PR previews clone services, plugins, and variables from.
+            </p>
+            <select name="pr_base_environment_id" class="input font-mono text-xs">
+              <option value="" {% if project.pr_base_environment_id.is_none() %}selected{% endif %}>
+                Production (default)
+              </option>
+              {% for env in &environments %}
+                {% if !env.is_production %}
+                  <option value="{{ env.id }}" {% if project.has_pr_base_env(env.id) %}selected{% endif %}>
+                    {{ env.name }}
+                  </option>
+                {% endif %}
+              {% endfor %}
+            </select>
+          </label>
+        {% endif %}
+
         <label class="flex cursor-pointer items-center justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
           <div class="min-w-0 space-y-0.5">
             <div class="text-xs font-medium text-zinc-100">CDN &amp; Edge Caching</div>

@@ -45,10 +45,11 @@ impl SaveBlogUseCase {
         for id in &unused {
             self.images.delete_or_log(id).await;
         }
-        if existing.is_none()
-            && let Ok((blog, _)) = &saved
-        {
-            webhooks::blog_published(blog);
+        if let Ok((blog, _)) = &saved {
+            crate::infra::api::releases::invalidate_releases_feed_cache();
+            if existing.is_none() {
+                webhooks::blog_published(blog);
+            }
         }
         saved.map(|(blog, _)| blog)
     }
@@ -67,11 +68,12 @@ impl SaveBlogUseCase {
         let mut tx = self.db.begin().await?;
         let (blog, replaced_cover) = match existing {
             Some(blog) => {
-                let current_image_id: Option<String> =
-                    sqlx::query_scalar("SELECT image_id FROM blogs WHERE id = $1 FOR UPDATE")
-                        .bind(blog.id)
-                        .fetch_one(&mut *tx)
-                        .await?;
+                let current_image_id: Option<String> = sqlx::query_scalar(
+                    "SELECT image_id FROM release_notes WHERE id = $1 FOR UPDATE",
+                )
+                .bind(blog.id)
+                .fetch_one(&mut *tx)
+                .await?;
                 let cover = Cover::resolve(
                     current_image_id.as_deref(),
                     uploaded_id.map(str::to_string),

@@ -52,14 +52,16 @@ async fn homepage(
     MaybeCurrentUser(user): MaybeCurrentUser,
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
-    let plugins: Vec<Plugin> = Plugin::list_enabled(state.db.as_ref())
-        .await?
+    let (plugins_res, shared) = tokio::join!(
+        Plugin::list_enabled(state.db.as_ref()),
+        SharedContext::new(&state),
+    );
+    let plugins: Vec<Plugin> = plugins_res?
         .into_iter()
         .filter(|p| !p.is_deprecated())
         .collect();
     Ok(HomepageTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(user)
             .with_canonical_path("/")
             .with_meta(PageMeta::new().description(

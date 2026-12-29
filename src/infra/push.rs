@@ -14,7 +14,6 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hkdf::Hkdf;
-use p256::ecdh::EphemeralSecret;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -36,17 +35,6 @@ struct VapidKeys {
 }
 
 static VAPID: OnceLock<VapidKeys> = OnceLock::new();
-static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
-fn http_client() -> &'static reqwest::Client {
-    HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent("homebody-webpush/0.1")
-            .build()
-            .expect("failed to build Web Push HTTP client")
-    })
-}
 
 fn vapid_subject() -> String {
     env::var("VAPID_SUBJECT")
@@ -235,6 +223,29 @@ pub struct PushDeliveryReport {
     pub failed: usize,
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+fn clamp_push_message(message: &PushMessage) -> PushMessage {
+    // Keep serialized JSON well under RFC 8188 single-record `rs = 4096`
+    // (leaving headroom for JSON escaping + 0x02 delimiter + 16-byte GCM tag).
+    PushMessage {
+        title: truncate_utf8_bytes(&message.title, 256),
+        body: truncate_utf8_bytes(&message.body, 1500),
+        url: truncate_utf8_bytes(&message.url, 512),
+        tag: truncate_utf8_bytes(&message.tag, 128),
+        urgency: message.urgency,
+    }
+}
+
 /// Sends a Web Push notification to every subscribed device for `user_id` and
 /// automatically prunes subscriptions that return `404` or `410`.
 pub async fn send_to_user(
@@ -251,7 +262,8 @@ pub async fn send_to_user(
         return Ok(report);
     }
 
-    let payload_json = serde_json::to_vec(message)
+    let clamped = clamp_push_message(message);
+    let payload_json = serde_json::to_vec(&clamped)
         .map_err(|e| AppError::Internal(format!("Failed to serialize push payload: {e}")))?;
     let keys = vapid_keys();
 
@@ -290,11 +302,14 @@ async fn send_single(
     plaintext: &[u8],
     urgency: &str,
 ) -> Result<SendOutcome> {
+    crate::infra::plugins::hooks::validate_webhook_url(&sub.endpoint)?;
     let auth_header = build_vapid_authorization(keys, &sub.endpoint)?;
     let encrypted_body = encrypt_aes128gcm(plaintext, &sub.p256dh, &sub.auth)?;
 
-    let response = http_client()
+    let response = crate::infra::plugins::hooks::public_http_client()
         .post(&sub.endpoint)
+        .timeout(Duration::from_secs(10))
+        .header("User-Agent", "homebody-webpush/0.1")
         .header("Authorization", auth_header)
         .header("Content-Encoding", "aes128gcm")
         .header("Content-Type", "application/octet-stream")
@@ -303,7 +318,9 @@ async fn send_single(
         .body(encrypted_body)
         .send()
         .await
-        .map_err(|e| AppError::Internal(format!("Push relay request error: {e}")))?;
+        .map_err(|e| {
+            AppError::Internal(format!("Push relay request error: {}", e.without_url()))
+        })?;
 
     let status = response.status();
     if status.is_success() {
@@ -443,10 +460,6 @@ fn encrypt_aes128gcm_with_inputs(
 
     Ok(body)
 }
-
-// Suppress unused import warning on EphemeralSecret if only SecretKey is used
-#[allow(dead_code)]
-fn _touch_ecdh(_: Option<EphemeralSecret>) {}
 
 #[cfg(test)]
 mod tests {

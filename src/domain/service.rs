@@ -40,6 +40,27 @@ pub struct Service {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Lightweight per-project service projection for MCP `get_project` without
+/// decrypting `env_vars_encrypted`.
+#[derive(Debug, Clone)]
+pub struct ServiceMcpSummary {
+    pub id: PrimaryKey,
+    pub environment_id: PrimaryKey,
+    pub name: String,
+    pub slug: Slug,
+    pub status: ServiceStatus,
+    pub image: String,
+    pub internal_port: i32,
+    pub public_domain: String,
+    pub serverless: bool,
+}
+
+impl ServiceMcpSummary {
+    pub fn internal_hostname(&self) -> String {
+        format!("{}.homebody.internal", self.slug.as_str())
+    }
+}
+
 struct ServiceRow {
     id: PrimaryKey,
     project_id: PrimaryKey,
@@ -303,7 +324,7 @@ impl Service {
         self.attached_service_ids()
     }
 
-    fn attached_service_ids(&self) -> Vec<PrimaryKey> {
+    pub fn attached_service_ids(&self) -> Vec<PrimaryKey> {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&self.plugin_config_json) else {
             return Vec::new();
         };
@@ -336,7 +357,7 @@ impl Service {
         Self::encode_attached_service_ids(ids)
     }
 
-    fn encode_attached_service_ids(ids: &[PrimaryKey]) -> String {
+    pub fn encode_attached_service_ids(ids: &[PrimaryKey]) -> String {
         let mut clean: Vec<PrimaryKey> = ids.to_vec();
         clean.sort_unstable();
         clean.dedup();
@@ -532,6 +553,73 @@ impl Service {
         .fetch_all(exec)
         .await?;
         rows.into_iter().map(ServiceRow::decrypt).collect()
+    }
+
+    /// Lightweight per-project service projection for MCP `get_project` that
+    /// avoids N+1 environment queries and skips `env_vars_encrypted` decryption.
+    pub async fn list_mcp_summaries_for_project<'e, E>(
+        exec: E,
+        project_id: PrimaryKey,
+    ) -> Result<Vec<ServiceMcpSummary>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            ServiceMcpSummary,
+            r#"
+            SELECT id, environment_id, name, slug as "slug: Slug",
+                   status as "status: ServiceStatus",
+                   image, internal_port, public_domain, serverless
+              FROM services
+             WHERE project_id = $1
+               AND scheduled_delete_at IS NULL
+             ORDER BY created_at ASC, id ASC
+            "#,
+            project_id
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Lists `(exportable_names, skipped_local_names)` for the "Save as Template"
+    /// preview modal without decrypting `env_vars_encrypted`.
+    pub async fn exportable_preview_for_environment<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<(Vec<String>, Vec<String>)>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT name, plugin_id,
+                   source_kind as "source_kind: ServiceSourceKind",
+                   image, git_repo, runtime_id
+              FROM services
+             WHERE environment_id = $1
+               AND scheduled_delete_at IS NULL
+             ORDER BY created_at ASC, id ASC
+            "#,
+            environment_id
+        )
+        .fetch_all(exec)
+        .await?;
+        let mut exportable = Vec::new();
+        let mut skipped = Vec::new();
+        for r in rows {
+            let is_native = r.runtime_id.starts_with("builtin:");
+            let can_export = r.plugin_id.is_some()
+                || is_native
+                || (r.source_kind == ServiceSourceKind::Git && r.git_repo.starts_with("https://"))
+                || (r.source_kind != ServiceSourceKind::Git && !r.image.trim().is_empty());
+            if can_export {
+                exportable.push(r.name);
+            } else {
+                skipped.push(r.name);
+            }
+        }
+        Ok((exportable, skipped))
     }
 
     /// Lists every service in `environment_id`, including ones currently in the
@@ -1369,6 +1457,35 @@ impl Service {
         Ok(rows)
     }
 
+    /// Batch-loads `service_domains` for a slice of service IDs in a single
+    /// Postgres query (eliminating N+1 queries in watchdogs & telemetry sync).
+    pub async fn list_domains_for_services(
+        db: &sqlx::PgPool,
+        service_ids: &[PrimaryKey],
+    ) -> Result<std::collections::HashMap<PrimaryKey, Vec<ServiceDomain>>> {
+        let mut by_service: std::collections::HashMap<PrimaryKey, Vec<ServiceDomain>> =
+            std::collections::HashMap::new();
+        if service_ids.is_empty() {
+            return Ok(by_service);
+        }
+        let rows = sqlx::query_as!(
+            ServiceDomain,
+            r#"
+            SELECT id, service_id, hostname, url, provider, zone_id, created_at
+              FROM service_domains
+             WHERE service_id = ANY($1)
+             ORDER BY CASE WHEN provider = 'connect' THEN 1 ELSE 0 END ASC, id ASC
+            "#,
+            service_ids
+        )
+        .fetch_all(db)
+        .await?;
+        for row in rows {
+            by_service.entry(row.service_id).or_default().push(row);
+        }
+        Ok(by_service)
+    }
+
     /// Returns the `service_id` currently owning `hostname`, if any.
     pub async fn find_domain_owner(
         db: &sqlx::PgPool,
@@ -1525,41 +1642,97 @@ impl Service {
         Ok(())
     }
 
-    /// Clears `public_domain` on any service pointing at a disconnected zone
-    /// (e.g. `https://*.homebody.nexus`) so stale links aren't left behind.
-    pub async fn clear_domains_for_zone<'e, E>(exec: E, zone_domain: &str) -> Result<u64>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
+    /// Clears `public_domain` AND matching `service_domains` rows pointing at a
+    /// disconnected zone (e.g. `https://*.homebody.nexus`) so stale links aren't
+    /// left behind or re-hydrated into `app_proxy` on restart.
+    pub async fn clear_domains_for_zone(db: &sqlx::PgPool, zone_domain: &str) -> Result<u64> {
         let clean = zone_domain.trim().trim_matches('.').to_ascii_lowercase();
         if clean.is_empty() {
             return Ok(0);
         }
-        let pattern = format!("https://%.{clean}");
-        let res = sqlx::query!(
-            "UPDATE services SET public_domain = '' WHERE LOWER(public_domain) LIKE $1",
-            pattern
+        let url_pattern = format!("https://%.{clean}");
+        let host_pattern = format!("%.{}", clean);
+        let _ = sqlx::query!(
+            "DELETE FROM service_domains WHERE LOWER(hostname) LIKE $1 OR LOWER(url) LIKE $2",
+            host_pattern,
+            url_pattern,
         )
-        .execute(exec)
+        .execute(db)
+        .await?;
+
+        let res = sqlx::query!(
+            r#"
+            UPDATE services s
+               SET public_domain = COALESCE(
+                   (SELECT sd.url FROM service_domains sd
+                     WHERE sd.service_id = s.id
+                     ORDER BY sd.id ASC
+                     LIMIT 1),
+                   ''
+               ),
+                   updated_at = NOW()
+             WHERE LOWER(s.public_domain) LIKE $1
+            "#,
+            url_pattern,
+        )
+        .execute(db)
         .await?;
         Ok(res.rows_affected())
     }
 
     /// Resets any services left stuck in `building`/`deploying` after a server restart.
-    pub async fn recover_interrupted_deploys<'e, E>(exec: E) -> Result<u64>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let res = sqlx::query!(
+    pub async fn recover_interrupted_deploys(db: &sqlx::PgPool) -> Result<u64> {
+        let stuck = sqlx::query!(
             r#"
-            UPDATE services
-               SET status = 'failed'
-             WHERE status IN ('building', 'deploying')
+            SELECT s.id,
+                   s.runtime_id,
+                   p.slug AS project_slug,
+                   e.slug AS env_slug,
+                   s.slug AS service_slug
+              FROM services s
+              JOIN projects p ON p.id = s.project_id
+              JOIN environments e ON e.id = s.environment_id
+             WHERE s.status IN ('building', 'deploying')
             "#
         )
-        .execute(exec)
+        .fetch_all(db)
         .await?;
-        Ok(res.rows_affected())
+
+        if stuck.is_empty() {
+            return Ok(0);
+        }
+
+        let running_refs = crate::infra::docker::list_running_container_refs().await;
+        let mut updated = 0u64;
+        for svc in &stuck {
+            let still_running = running_refs.as_ref().is_some_and(|refs| {
+                let base = format!(
+                    "hb-{}-{}-{}",
+                    svc.project_slug, svc.env_slug, svc.service_slug
+                );
+                let rt = svc.runtime_id.trim();
+                (!rt.is_empty() && refs.contains(rt))
+                    || refs.contains(&base)
+                    || refs.contains(&format!("{base}-blue"))
+                    || refs.contains(&format!("{base}-green"))
+            });
+            let next_status = if still_running { "running" } else { "failed" };
+            let res = sqlx::query!(
+                r#"
+                UPDATE services
+                   SET status = $1,
+                       updated_at = NOW()
+                 WHERE id = $2
+                   AND status IN ('building', 'deploying')
+                "#,
+                next_status,
+                svc.id,
+            )
+            .execute(db)
+            .await?;
+            updated += res.rows_affected();
+        }
+        Ok(updated)
     }
 
     /// Formats a symbolic cross-service variable reference (`${{slug.KEY}}`).

@@ -1046,9 +1046,15 @@
                   {{ dom.provider_badge() }}
                 </span>
               </div>
-              <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove" hx-target="#modal" hx-swap="innerHTML">
+              <form
+                hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove"
+                hx-target="#modal"
+                hx-swap="innerHTML"
+                hx-confirm="Remove {{ dom.url }} from tunnel &amp; DNS?"
+                hx-disabled-elt="find button"
+              >
                 <input type="hidden" name="hostname" value="{{ dom.hostname }}" />
-                <button type="submit" class="btn-danger py-1 px-2.5 text-[11px]" hx-confirm="Remove {{ dom.url }} from tunnel &amp; DNS?">
+                <button type="submit" class="btn-danger py-1 px-2.5 text-[11px]">
                   Remove
                 </button>
               </form>
@@ -1068,8 +1074,14 @@
         {% if let Some(cf) = cloudflare %}
           <div class="flex items-center gap-2">
             <span class="badge-success">Cloudflare &middot; {{ cf.zones.len() }} domain(s)</span>
-            <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/disconnect" hx-target="#modal" hx-swap="innerHTML">
-              <button type="submit" class="btn-link text-[10px] text-zinc-500 hover:text-rose-300" hx-confirm="Disconnect your Cloudflare account?">
+            <form
+              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/disconnect"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+              hx-confirm="Disconnect your Cloudflare account?"
+              hx-disabled-elt="find button"
+            >
+              <button type="submit" class="btn-link text-[10px] text-zinc-500 hover:text-rose-300">
                 Disconnect
               </button>
             </form>
@@ -1082,7 +1094,7 @@
       {% if let Some(cf) = cloudflare %}
         <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/custom-domain" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
           <p class="text-xs leading-relaxed text-zinc-400">
-            Creates the proxied DNS record and Cloudflare Tunnel route automatically &mdash; leave subdomain blank (or <code class="text-zinc-200">@</code>) for your root apex domain (e.g. <code class="text-emerald-300">https://{{ cf.default_zone_name }}</code>).
+            Creates the proxied DNS record and Cloudflare Tunnel route automatically. Leave subdomain blank (or <code class="text-zinc-200">@</code>) for your root apex domain (e.g. <code class="text-emerald-300">https://{{ cf.default_zone_name }}</code>).
           </p>
           <div class="grid gap-2 sm:grid-cols-12">
             <label class="block sm:col-span-5">
@@ -1116,7 +1128,7 @@
       {% else %}
         <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/connect" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
           <p class="text-xs leading-relaxed text-zinc-400">
-            Attach your own domain (like <code class="text-zinc-200">yourdomain.com</code> or <code class="text-zinc-200">api.yourdomain.com</code>) in 1 click using Cloudflare&rsquo;s free plan &mdash; Homebody configures DNS, SSL, and a dedicated tunnel automatically without touching <code class="text-zinc-200">*.{{ connect_domain }}</code>.
+            Attach your own domain (like <code class="text-zinc-200">yourdomain.com</code> or <code class="text-zinc-200">api.yourdomain.com</code>) in 1 click using Cloudflare&rsquo;s free plan: Homebody configures DNS, SSL, and a dedicated tunnel automatically without touching <code class="text-zinc-200">*.{{ connect_domain }}</code>.
           </p>
           <div class="flex flex-wrap items-center gap-2">
             <a
@@ -1161,7 +1173,7 @@
       {% if connect_client.is_some() %}
         <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
           <p class="text-xs text-zinc-400">
-            Instant HTTPS URL on <code class="text-emerald-300">*.{{ connect_domain }}</code> &mdash; zero Cloudflare account or DNS setup required.
+            Instant HTTPS URL on <code class="text-emerald-300">*.{{ connect_domain }}</code> (zero Cloudflare account or DNS setup required).
           </p>
           <label class="block">
             <span class="label">Subdomain</span>

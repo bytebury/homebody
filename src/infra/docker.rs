@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub struct DeploySpec {
+    pub service_id: PrimaryKey,
     pub project_slug: String,
     pub environment_slug: String,
     pub service_slug: String,
@@ -16,6 +17,7 @@ pub struct DeploySpec {
     pub cdn_caching: bool,
     pub replicas: i32,
     pub env_vars: BTreeMap<String, String>,
+    pub volumes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +222,13 @@ impl DockerDriver {
         format!("homebody-{}-{}", spec.project_slug, spec.environment_slug)
     }
 
+    fn volume_name(spec: &DeploySpec, idx: usize) -> String {
+        // Key persistent volumes on immutable `service_id` so renaming a
+        // database/plugin never detaches its stored data, and deleting +
+        // recreating a service with the same slug never inherits stale PGDATA.
+        format!("hb-vol-s{}-{idx}", spec.service_id)
+    }
+
     fn latest_image_tag(spec: &DeploySpec) -> String {
         format!(
             "hb-build/{}-{}-{}:latest",
@@ -311,7 +320,7 @@ impl DockerDriver {
             );
 
             let mut git_cmd = Command::new("git");
-            git_cmd.env("GIT_TERMINAL_PROMPT", "0");
+            git_cmd.env("GIT_TERMINAL_PROMPT", "0").kill_on_drop(true);
 
             if repo.starts_with("https://github.com/")
                 && !repo.contains('@')
@@ -320,13 +329,17 @@ impl DockerDriver {
                 use base64::Engine;
                 let basic = base64::engine::general_purpose::STANDARD
                     .encode(format!("x-access-token:{token}"));
-                git_cmd.arg("-c").arg(format!(
-                    "http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"
-                ));
+                git_cmd
+                    .env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+                    .env(
+                        "GIT_CONFIG_VALUE_0",
+                        format!("AUTHORIZATION: basic {basic}"),
+                    );
                 emit(logs, log_tx, "[git] using authenticated GitHub credentials");
             }
 
-            let clone_fut = git_cmd
+            let clone_child = git_cmd
                 .args([
                     "clone",
                     "--depth",
@@ -338,21 +351,35 @@ impl DockerDriver {
                     repo,
                 ])
                 .arg(build_dir.path())
-                .output();
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
 
-            let clone_out = match tokio::time::timeout(GIT_CLONE_TIMEOUT, clone_fut).await {
-                Ok(Ok(out)) => out,
-                Ok(Err(err)) => {
+            let clone_out = match clone_child {
+                Ok(child) => {
+                    match tokio::time::timeout(GIT_CLONE_TIMEOUT, child.wait_with_output()).await {
+                        Ok(Ok(out)) => out,
+                        Ok(Err(err)) => {
+                            emit(
+                                logs,
+                                log_tx,
+                                &format!("[git] failed to invoke git CLI: {err}"),
+                            );
+                            return Err("Git CLI unavailable on host".to_string());
+                        }
+                        Err(_) => {
+                            emit(logs, log_tx, "[git] clone timed out after 90s");
+                            return Err("Git clone timed out".to_string());
+                        }
+                    }
+                }
+                Err(err) => {
                     emit(
                         logs,
                         log_tx,
                         &format!("[git] failed to invoke git CLI: {err}"),
                     );
                     return Err("Git CLI unavailable on host".to_string());
-                }
-                Err(_) => {
-                    emit(logs, log_tx, "[git] clone timed out after 90s");
-                    return Err("Git clone timed out".to_string());
                 }
             };
 
@@ -502,19 +529,24 @@ impl DockerDriver {
         }
         drop(line_tx);
 
-        let mut build_lines = Vec::new();
+        let max_kept_lines = MAX_BUILD_LOG_LINES * 4;
+        let mut build_ring = std::collections::VecDeque::with_capacity(max_kept_lines.min(2048));
         let status_res = tokio::time::timeout(DOCKER_BUILD_TIMEOUT, async {
             while let Some(line) = line_rx.recv().await {
                 if !line.trim().is_empty() {
                     if let Some(tx) = log_tx {
                         let _ = tx.send(format!("{line}\n"));
                     }
-                    build_lines.push(line);
+                    if build_ring.len() == max_kept_lines {
+                        build_ring.pop_front();
+                    }
+                    build_ring.push_back(line);
                 }
             }
             child.wait().await
         })
         .await;
+        let build_lines: Vec<String> = build_ring.into_iter().collect();
 
         let tail = tail_lines(&build_lines.join("\n"), MAX_BUILD_LOG_LINES);
         if !tail.is_empty() {
@@ -706,20 +738,37 @@ impl DockerDriver {
                     let _ = docker_login_ghcr(&token).await;
                 }
                 emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
-                let pull = tokio::time::timeout(
-                    Duration::from_secs(180),
-                    Self::command().args(["pull", "--", img]).output(),
-                )
-                .await;
-                if let Ok(Ok(out)) = pull
-                    && !out.status.success()
+                let pull_child = Self::command()
+                    .args(["pull", "--", img])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn();
+                let pull = match pull_child {
+                    Ok(child) => {
+                        tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+                            .await
+                    }
+                    Err(e) => Ok(Err(e)),
+                };
+                let pull_error = match pull {
+                    Ok(Ok(out)) if out.status.success() => None,
+                    Ok(Ok(out)) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        Some(
+                            stderr
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("failed to pull image")
+                                .to_string(),
+                        )
+                    }
+                    Ok(Err(e)) => Some(format!("failed to invoke docker pull: {e}")),
+                    Err(_) => Some("timed out pulling image after 180s".to_string()),
+                };
+                if let Some(first) = pull_error
                     && !Self::image_exists_locally(img).await
                 {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let first = stderr
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("failed to pull image");
                     emit(
                         &mut logs,
                         &log_tx,
@@ -855,6 +904,10 @@ impl DockerDriver {
             .args(["rm", "-f", &container])
             .output()
             .await;
+        // For non-blue/green services (`expose_loopback == false`, e.g. plugins
+        // and databases), `container == base_container == active_existing`, so
+        // the `docker rm -f` above has already removed the previous container.
+        let preserve_existing = blue_green && active_existing.is_some();
 
         // Security-first container defaults:
         // - NEVER publish on 0.0.0.0 (zero public internet or LAN exposure)
@@ -884,6 +937,32 @@ impl DockerDriver {
             "--label",
             &format!("homebody.service={}", spec.service_slug),
         ]);
+
+        // Mount persistent named Docker volumes for stateful plugins/databases
+        // so redeploys, env updates, and auto-upgrades never lose stored data.
+        for (idx, mount) in spec.volumes.iter().enumerate() {
+            let mount = mount.trim();
+            if !mount.starts_with('/')
+                || mount.trim_matches('/').is_empty()
+                || mount.contains("..")
+                || mount.contains(':')
+                || mount.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!("[docker] skipping invalid volume mount path '{mount}'"),
+                );
+                continue;
+            }
+            let vol_name = Self::volume_name(spec, idx);
+            emit(
+                &mut logs,
+                &log_tx,
+                &format!("[docker] mounting persistent volume '{vol_name}' -> '{mount}'"),
+            );
+            run.arg("-v").arg(format!("{vol_name}:{mount}"));
+        }
 
         let effective_port = if spec.expose_loopback && !spec.env_vars.contains_key("PORT") {
             match Self::detect_exposed_port(&image_to_run, spec.internal_port).await {
@@ -920,13 +999,149 @@ impl DockerDriver {
             }
         }
 
-        for (k, v) in &spec.env_vars {
-            run.arg("-e").arg(format!("{k}={v}"));
+        // Write single-line service env vars to a mode-0600 temp `--env-file`
+        // (cleaned up immediately on drop) so secrets never appear in
+        // `/proc/<pid>/cmdline` AND user-controlled keys like `DOCKER_HOST`,
+        // `LD_PRELOAD`, or `PATH` can never pollute the host `docker` CLI env.
+        struct TempEnvFile(PathBuf);
+        impl Drop for TempEnvFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        fn is_host_sensitive_env_key(key: &str) -> bool {
+            let u = key.to_ascii_uppercase();
+            u.starts_with("DOCKER_")
+                || u.starts_with("BUILDX_")
+                || u.starts_with("LD_")
+                || u.starts_with("XDG_")
+                || u.starts_with("SSL_")
+                || u.starts_with("OPENSSL_")
+                || u.starts_with("SSH_")
+                || u.starts_with("CURL_")
+                || u.starts_with("GIT_")
+                || u.starts_with("MALLOC_")
+                || u.starts_with("PYTHON")
+                || u.starts_with("PERL")
+                || u.starts_with("RUBY")
+                || u.starts_with("GO")
+                || matches!(
+                    u.as_str(),
+                    "PATH"
+                        | "HOME"
+                        | "TMPDIR"
+                        | "USER"
+                        | "SHELL"
+                        | "ENV"
+                        | "BASH_ENV"
+                        | "IFS"
+                        | "CDPATH"
+                        | "NODE_OPTIONS"
+                        | "GCONV_PATH"
+                        | "GLIBC_TUNABLES"
+                        | "HOSTALIASES"
+                        | "LOCPATH"
+                        | "NLSPATH"
+                        | "RES_OPTIONS"
+                        | "TZDIR"
+                        | "HTTP_PROXY"
+                        | "HTTPS_PROXY"
+                        | "NO_PROXY"
+                        | "ALL_PROXY"
+                )
+        }
+
+        let mut env_file_guard: Option<TempEnvFile> = None;
+        if !spec.env_vars.is_empty() {
+            let env_dir =
+                std::env::temp_dir().join(format!("homebody-docker-env-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&env_dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let env_path = env_dir.join(format!("env-{}.list", uuid::Uuid::new_v4()));
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let mut file = open_opts
+                .open(&env_path)
+                .map_err(|e| AppError::Internal(format!("Failed creating temp env-file: {e}")))?;
+            let guard = TempEnvFile(env_path.clone());
+            let mut wrote_any = false;
+            for (k, v) in &spec.env_vars {
+                if !is_valid_env_key(k) {
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary: format!("Invalid environment variable name '{k}'."),
+                        logs,
+                        access_url: None,
+                        retiring_runtime_id: None,
+                        preserve_existing_on_failure: preserve_existing,
+                    });
+                }
+                if v.contains('\0') {
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary: format!("Environment variable '{k}' cannot contain NUL bytes."),
+                        logs,
+                        access_url: None,
+                        retiring_runtime_id: None,
+                        preserve_existing_on_failure: preserve_existing,
+                    });
+                }
+                if !v.contains(['\n', '\r']) {
+                    use std::io::Write;
+                    writeln!(file, "{k}={v}").map_err(|e| {
+                        AppError::Internal(format!("Failed writing temp env-file: {e}"))
+                    })?;
+                    wrote_any = true;
+                } else if !is_host_sensitive_env_key(k) {
+                    // Multiline values cannot use Docker's line-delimited `--env-file`;
+                    // pass via inherited env only when the key cannot affect host `docker`.
+                    run.arg("-e").arg(k).env(k, v);
+                } else {
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary: format!("Environment variable '{k}' cannot contain newlines."),
+                        logs,
+                        access_url: None,
+                        retiring_runtime_id: None,
+                        preserve_existing_on_failure: preserve_existing,
+                    });
+                }
+            }
+            drop(file);
+            if wrote_any {
+                run.arg("--env-file").arg(&env_path);
+                env_file_guard = Some(guard);
+            }
         }
 
         run.arg("--").arg(&image_to_run);
         if !spec.start_command.trim().is_empty() {
-            for part in spec.start_command.split_whitespace() {
+            // Self-heal legacy built-in Redis installs that stored the literal
+            // `{{REDIS_PASSWORD}}` placeholder in `start_command` by invoking
+            // `docker-entrypoint.sh redis-server` (preserving non-root `redis`
+            // privilege drop) and expanding `$REDIS_PASSWORD` from container env.
+            let cmd_args = if spec.start_command.contains("{{REDIS_PASSWORD}}") {
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    r#"if [ -n "${REDIS_PASSWORD:-}" ]; then exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD"; else exec docker-entrypoint.sh redis-server --appendonly yes; fi"#.to_string(),
+                ]
+            } else {
+                split_command_args(&spec.start_command)
+            };
+            for part in cmd_args {
                 run.arg(part);
             }
         }
@@ -940,7 +1155,24 @@ impl DockerDriver {
             ),
         );
 
-        match run.output().await {
+        let run_child = run
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+        let run_res = match run_child {
+            Ok(child) => tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "docker run timed out after 120s",
+                    ))
+                }),
+            Err(e) => Err(e),
+        };
+        drop(env_file_guard);
+        match run_res {
             Ok(out) if out.status.success() => {
                 let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let short_id = id.chars().take(12).collect::<String>();
@@ -1008,7 +1240,7 @@ impl DockerDriver {
                         return Ok(DeployOutcome {
                             succeeded: false,
                             runtime_ref: String::new(),
-                            summary: if active_existing.is_some() {
+                            summary: if preserve_existing {
                                 format!(
                                     "Health check failed ({reason}) — kept previous container live"
                                 )
@@ -1018,7 +1250,7 @@ impl DockerDriver {
                             logs,
                             access_url: None,
                             retiring_runtime_id: None,
-                            preserve_existing_on_failure: active_existing.is_some(),
+                            preserve_existing_on_failure: preserve_existing,
                         });
                     }
                     emit(
@@ -1064,7 +1296,7 @@ impl DockerDriver {
                     logs,
                     access_url: None,
                     retiring_runtime_id: None,
-                    preserve_existing_on_failure: active_existing.is_some(),
+                    preserve_existing_on_failure: preserve_existing,
                 })
             }
             Err(err) => {
@@ -1080,7 +1312,7 @@ impl DockerDriver {
                     logs,
                     access_url: None,
                     retiring_runtime_id: None,
-                    preserve_existing_on_failure: active_existing.is_some(),
+                    preserve_existing_on_failure: preserve_existing,
                 })
             }
         }
@@ -1236,8 +1468,9 @@ impl DockerDriver {
         if id.is_empty() || validate_runtime_id(id).is_err() {
             return Ok(());
         }
-        // Allow in-flight HTTP requests on the previous slot to finish cleanly.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Allow in-flight HTTP requests on the previous slot to finish cleanly
+        // after app_proxy swaps routes before sending SIGTERM.
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let _ = tokio::time::timeout(
             Duration::from_secs(15),
             Self::command()
@@ -1267,34 +1500,17 @@ impl DockerDriver {
     }
 }
 
-fn self_container_id() -> Option<String> {
-    if !crate::infra::node::is_container_mode() {
-        return None;
-    }
-    let raw = std::fs::read_to_string("/etc/hostname").ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
 /// When Homebody itself runs inside Docker, attaches the Homebody container to
 /// an environment's bridge network so `app_proxy` can forward directly to
 /// `http://hb-<project>-<env>-<service>:<port>` across Docker DNS.
 pub async fn attach_self_to_network(network: &str) {
-    let Some(self_id) = self_container_id() else {
+    let Some(self_id) = crate::infra::node::self_container_id() else {
         return;
     };
     match tokio::time::timeout(
         Duration::from_secs(4),
         Command::new("docker")
-            .args(["network", "connect", "--", network, &self_id])
+            .args(["network", "connect", "--", network, self_id])
             .output(),
     )
     .await
@@ -1323,13 +1539,13 @@ pub async fn attach_self_to_network(network: &str) {
 /// Detaches the Homebody container from an environment bridge network before
 /// deleting that network during environment/project teardown.
 pub async fn detach_self_from_network(network: &str) {
-    let Some(self_id) = self_container_id() else {
+    let Some(self_id) = crate::infra::node::self_container_id() else {
         return;
     };
     let _ = tokio::time::timeout(
         Duration::from_secs(4),
         Command::new("docker")
-            .args(["network", "disconnect", "-f", "--", network, &self_id])
+            .args(["network", "disconnect", "-f", "--", network, self_id])
             .output(),
     )
     .await;
@@ -1423,6 +1639,105 @@ pub async fn resolve_container_proxy_target(
     Some(format!("http://{container}:{port}"))
 }
 
+/// Fetches live `http://127.0.0.1:<HostPort>` mappings for all running
+/// containers in a single `docker ps` subprocess call, keyed by container ID,
+/// 12-char short ID, and container name.
+pub async fn batch_inspect_live_loopback_urls() -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        DockerDriver::command()
+            .args(["ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Ports}}"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(raw_id) = parts.next() else { continue };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let Some(raw_ports) = parts.next() else {
+            continue;
+        };
+        let Some(port) = extract_loopback_port_from_ps_ports(raw_ports) else {
+            continue;
+        };
+        let url = format!("http://127.0.0.1:{port}");
+        let id = raw_id.trim();
+        let short_id: String = id.chars().take(12).collect();
+        let name = raw_name.trim().trim_start_matches('/');
+        if !id.is_empty() {
+            map.insert(id.to_string(), url.clone());
+        }
+        if !short_id.is_empty() && short_id != id {
+            map.insert(short_id, url.clone());
+        }
+        if !name.is_empty() {
+            map.insert(name.to_string(), url);
+        }
+    }
+    map
+}
+
+fn extract_loopback_port_from_ps_ports(ports: &str) -> Option<u16> {
+    // Matches Docker `ps` port strings such as `127.0.0.1:32769->8080/tcp`.
+    for entry in ports.split(',') {
+        let trimmed = entry.trim();
+        let Some((host_part, target_part)) = trimmed.split_once("->") else {
+            continue;
+        };
+        if !target_part.to_ascii_lowercase().contains("/tcp") {
+            continue;
+        }
+        if let Some(port_str) = host_part.trim().strip_prefix("127.0.0.1:")
+            && let Ok(port) = port_str.parse::<u16>()
+            && port > 0
+        {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// Returns the set of currently running container names and short IDs in a
+/// single `docker ps` call, or `None` if Docker is unreachable.
+pub async fn list_running_container_refs() -> Option<std::collections::HashSet<String>> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(4),
+        DockerDriver::command()
+            .args(["ps", "--format", "{{.ID}}\t{{.Names}}"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut refs = std::collections::HashSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.splitn(2, '\t');
+        if let Some(id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            refs.insert(id.to_string());
+            if id.len() >= 12 {
+                refs.insert(id[..12].to_string());
+            }
+        }
+        if let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            refs.insert(name.to_string());
+        }
+    }
+    Some(refs)
+}
+
 /// Inspects a running Homebody container's live loopback mapping
 /// (`http://127.0.0.1:<HostPort>`) across blue/green slots so the watchdog can
 /// detect ephemeral host port changes after a container restart or host reboot.
@@ -1494,7 +1809,8 @@ async fn docker_login_ghcr(token: &str) -> bool {
     cmd.args(["login", "ghcr.io", "-u", "homebody", "--password-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
@@ -1510,30 +1826,11 @@ async fn docker_login_ghcr(token: &str) -> bool {
         .is_some_and(|s| s.success())
 }
 
-/// Returns `(available_mib, used_percent)` for the root filesystem `/`.
+/// Returns `(available_mib, used_percent)` for the root filesystem `/` using
+/// the shared 15s cached check in `node.rs`.
 pub async fn disk_usage_root() -> Option<(u64, u8)> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new("df").args(["-Pk", "/"]).output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_df_root_output(&String::from_utf8_lossy(&out.stdout))
-}
-
-fn parse_df_root_output(raw: &str) -> Option<(u64, u8)> {
-    let line = raw.lines().nth(1)?;
-    let cols: Vec<&str> = line.split_whitespace().collect();
-    if cols.len() < 5 {
-        return None;
-    }
-    let avail_kb: u64 = cols[3].parse().ok()?;
-    let pct: u8 = cols[4].trim_end_matches('%').parse().ok()?;
-    Some((avail_kb / 1024, pct))
+    let (_, _, _, avail_bytes, pct) = crate::infra::node::cached_root_disk().await?;
+    Some((avail_bytes / (1024 * 1024), pct))
 }
 
 /// Automatic background disk hygiene for small VPSes & Raspberry Pis.
@@ -1619,14 +1916,8 @@ pub async fn auto_reclaim_disk_if_needed(only_if_tight: bool) -> bool {
 }
 
 fn host_total_memory_mb() -> Option<u64> {
-    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
-        }
-    }
-    None
+    let bytes = crate::infra::node::host_total_ram_bytes();
+    (bytes > 0).then_some(bytes / (1024 * 1024))
 }
 
 fn summarize_build_failure(lines: &[String]) -> String {
@@ -1697,20 +1988,9 @@ pub fn validate_runtime_id(id: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), String> {
-    if repo.is_empty() || repo.starts_with('-') || repo.chars().any(char::is_whitespace) {
-        return Err("Invalid Git repository URL or path.".to_string());
-    }
-    let is_remote =
-        repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@");
-    let is_local_dir = repo.starts_with('/') && !repo.contains("..") && Path::new(repo).is_dir();
-    if !is_remote && !is_local_dir {
-        return Err(
-            "Source must be an https://, http://, or git@ URL—or an existing local folder path (e.g. /home/user/my-app)."
-                .to_string(),
-        );
-    }
+pub fn validate_git_branch(branch: &str) -> std::result::Result<(), String> {
     if branch.is_empty()
+        || branch.len() > 128
         || branch.starts_with('-')
         || branch.contains("..")
         || !branch
@@ -1720,6 +2000,61 @@ fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), Stri
         return Err("Invalid Git branch name.".to_string());
     }
     Ok(())
+}
+
+pub fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), String> {
+    if repo.is_empty() || repo.starts_with('-') || repo.chars().any(char::is_whitespace) {
+        return Err("Invalid Git repository URL or path.".to_string());
+    }
+    if repo.starts_with("https://") || repo.starts_with("http://") {
+        let parsed =
+            url::Url::parse(repo).map_err(|_| "Invalid Git repository URL.".to_string())?;
+        if let Some(host) = parsed.host() {
+            match host {
+                url::Host::Ipv4(ip) => {
+                    if !crate::infra::plugins::hooks::is_public_ip(std::net::IpAddr::V4(ip)) {
+                        return Err(
+                            "Git repository URL cannot target a private, loopback, or metadata IP address."
+                                .to_string(),
+                        );
+                    }
+                }
+                url::Host::Ipv6(ip) => {
+                    if !crate::infra::plugins::hooks::is_public_ip(std::net::IpAddr::V6(ip)) {
+                        return Err(
+                            "Git repository URL cannot target a private, loopback, or metadata IP address."
+                                .to_string(),
+                        );
+                    }
+                }
+                url::Host::Domain(domain) => {
+                    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                    if lower.is_empty()
+                        || lower == "localhost"
+                        || lower.ends_with(".localhost")
+                        || lower.ends_with(".local")
+                        || lower.ends_with(".internal")
+                        || lower.ends_with(".arpa")
+                    {
+                        return Err(
+                            "Git repository URL cannot target local or internal hostnames."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let is_remote =
+        repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@");
+    let is_local_dir = repo.starts_with('/') && !repo.contains("..") && Path::new(repo).is_dir();
+    if !is_remote && !is_local_dir {
+        return Err(
+            "Source must be an https://, http://, or git@ URL, or an existing local folder path (e.g. /home/user/my-app)."
+                .to_string(),
+        );
+    }
+    validate_git_branch(branch)
 }
 
 async fn resolve_github_token(
@@ -1751,8 +2086,105 @@ async fn resolve_github_token(
     None
 }
 
+/// Validates an environment variable key (`[A-Za-z_][A-Za-z0-9_]*`, <= 128 chars).
+pub fn is_valid_env_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// Joins argv tokens into a single-line command string with POSIX single-quoting
+/// only when an argument contains whitespace, quotes, or shell metacharacters.
+pub fn join_command_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=')
+                })
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Quote-aware POSIX tokenizer for `services.start_command` (supports `'...'`,
+/// `"..."`, and backslash escapes so `sh -c "..."` commands pass intact).
+pub fn split_command_args(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\' | '$' | '`' | '\n')
+                {
+                    current.push(chars.next().unwrap_or(c));
+                } else {
+                    current.push(c);
+                }
+            } else {
+                current.push(c);
+            }
+        } else {
+            match c {
+                '\'' => {
+                    in_single = true;
+                    has_token = true;
+                }
+                '"' => {
+                    in_double = true;
+                    has_token = true;
+                }
+                '\\' => {
+                    has_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if has_token {
+                        args.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                }
+                _ => {
+                    has_token = true;
+                    current.push(c);
+                }
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
 /// Removes embedded `user:token@` credentials from Git URLs before logging.
-fn scrub_git_url(url: &str) -> String {
+pub(crate) fn scrub_git_url(url: &str) -> String {
     if let Ok(mut parsed) = url::Url::parse(url)
         && (!parsed.username().is_empty() || parsed.password().is_some())
     {
@@ -1760,16 +2192,32 @@ fn scrub_git_url(url: &str) -> String {
         let _ = parsed.set_password(None);
         return parsed.to_string();
     }
+    // Fallback redaction for malformed/partially-quoted `http(s)://creds@host` strings.
+    if let Some(scheme_end) = url.find("://") {
+        let after = &url[scheme_end + 3..];
+        let auth_end = after.find('/').unwrap_or(after.len());
+        if let Some(at_pos) = after[..auth_end].rfind('@') {
+            return format!("{}://{}", &url[..scheme_end], &after[at_pos + 1..]);
+        }
+    }
     url.to_string()
 }
 
-fn scrub_git_output(raw: &str) -> String {
+/// Scrubs credentials from any `http://` or `https://` URLs embedded inside
+/// command output (including single-quoted git stderr like `'https://tok@...'`).
+pub(crate) fn scrub_git_output(raw: &str) -> String {
     raw.lines()
         .map(|line| {
             line.split_whitespace()
                 .map(|tok| {
-                    if tok.starts_with("https://") || tok.starts_with("http://") {
-                        scrub_git_url(tok.trim_matches('\''))
+                    let scheme_pos = tok.find("https://").or_else(|| tok.find("http://"));
+                    if let Some(start) = scheme_pos {
+                        let prefix = &tok[..start];
+                        let rest = &tok[start..];
+                        let trimmed = rest
+                            .trim_end_matches(&['\'', '"', ')', ']', '>', ',', ';', ':', '.'][..]);
+                        let suffix = &rest[trimmed.len()..];
+                        format!("{prefix}{}{suffix}", scrub_git_url(trimmed))
                     } else {
                         tok.to_string()
                     }
@@ -2039,13 +2487,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_df_root_disk_usage() {
-        let sample = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/vda1          9070000 4260000   4400000      50% /\n";
-        assert_eq!(parse_df_root_output(sample), Some((4296, 50)));
-        assert_eq!(parse_df_root_output("invalid"), None);
-    }
-
-    #[test]
     fn summarizes_common_docker_build_failures() {
         let oom = vec![
             "#12 45.2 Compiling serde v1.0".to_string(),
@@ -2217,5 +2658,31 @@ mod tests {
         )
         .unwrap();
         assert!(nocache_decoded.contains("CDN-Cache-Control \"no-store\""));
+    }
+
+    #[test]
+    fn roundtrips_quoted_commands_and_scrubs_quoted_git_credentials() {
+        let redis_cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            r#"if [ -n "${REDIS_PASSWORD:-}" ]; then exec redis-server --appendonly yes --requirepass "$REDIS_PASSWORD"; else exec redis-server --appendonly yes; fi"#.to_string(),
+        ];
+        let joined = join_command_args(&redis_cmd);
+        assert_eq!(split_command_args(&joined), redis_cmd);
+
+        assert!(is_valid_env_key("DATABASE_URL"));
+        assert!(!is_valid_env_key("BAD\nKEY"));
+        assert!(!is_valid_env_key("1INVALID"));
+
+        let stderr = "fatal: repository 'https://x-access-token:ghp_supersecret@github.com/org/repo.git/' not found";
+        let scrubbed = scrub_git_output(stderr);
+        assert!(!scrubbed.contains("ghp_supersecret"));
+        assert!(scrubbed.contains("https://github.com/org/repo.git/"));
+
+        let stderr_colon =
+            "fatal: could not read from https://user:secret_tok@github.com/org/repo.git:";
+        let scrubbed_colon = scrub_git_output(stderr_colon);
+        assert!(!scrubbed_colon.contains("secret_tok"));
+        assert!(scrubbed_colon.contains("https://github.com/org/repo.git"));
     }
 }

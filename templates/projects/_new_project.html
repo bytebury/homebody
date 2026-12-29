@@ -6,9 +6,40 @@
   </div>
 
   <form hx-post="/projects" hx-encoding="multipart/form-data" hx-swap="none" class="space-y-4">
+    {% if !templates.is_empty() %}
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="label">Start from Template (optional)</span>
+          <a href="/templates" class="font-mono text-[11px] text-emerald-400 hover:underline">Browse Gallery &rarr;</a>
+        </div>
+        <select name="template_slug" class="input font-mono text-xs">
+          <option value="">Blank project (start empty)</option>
+          {% for tpl in &templates %}
+            <option value="{{ tpl.slug }}">
+              {{ tpl.name }} ({{ tpl.service_count() }} svc{% if tpl.is_official() %}, official{% else %}, community{% endif %})
+            </option>
+          {% endfor %}
+        </select>
+        <p class="text-[11px] leading-relaxed text-zinc-400">
+          Pick a template to pre-wire Postgres, caches, backups, status monitors, or custom plugins into Production.
+        </p>
+      </div>
+    {% endif %}
+
     <div class="space-y-2">
       <span class="label">Project Logo</span>
       <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Project logo">
+        <label class="radio-tile">
+          <input
+            type="radio"
+            name="logo"
+            value="auto"
+            class="sr-only"
+            checked
+          />
+          {% call logos_macro::project_logo("rocket", "h-5 w-5") %}{% endcall %}
+          <span class="radio-tile-label font-mono text-[10px]">Auto</span>
+        </label>
         {% for choice in logos %}
           <label class="radio-tile">
             <input
@@ -16,7 +47,6 @@
               name="logo"
               value="{{ choice.slug }}"
               class="sr-only"
-              {% if choice.slug == "rocket" %}checked{% endif %}
             />
             {% call logos_macro::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
             <span class="radio-tile-label font-mono text-[10px]">{{ choice.label }}</span>
@@ -30,7 +60,7 @@
           name="logo_file"
           accept="image/png,image/jpeg,image/webp,image/gif"
           aria-label="Upload custom project logo"
-          class="max-w-[13rem] cursor-pointer font-mono text-[11px] text-zinc-300 file:mr-2 file:cursor-pointer file:border file:border-zinc-700 file:bg-[#111116] file:px-2 file:py-0.5 file:font-mono file:text-[10px] file:text-zinc-200 hover:file:border-zinc-500"
+          class="hb-file-input max-w-[13rem] cursor-pointer font-mono text-[11px] text-zinc-300"
         />
       </div>
     </div>

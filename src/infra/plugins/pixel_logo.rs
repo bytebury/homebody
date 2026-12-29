@@ -95,31 +95,30 @@ pub async fn resolve_pixel_logo(
 
 async fn fetch_logo_bytes_safely(url: &str) -> Result<Vec<u8>, String> {
     hooks::validate_webhook_url(url).map_err(|e| e.to_string())?;
-    let client = reqwest::Client::builder()
+    let resp = hooks::public_http_client()
+        .get(url)
         .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .send()
+        .await
         .map_err(|e| e.to_string())?;
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    if let Some(len) = resp.content_length()
-        && len as usize > MAX_LOGO_FETCH_BYTES
-    {
-        return Err("Logo image exceeds 2 MiB limit.".to_string());
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_LOGO_FETCH_BYTES {
-        return Err("Logo image exceeds 2 MiB limit.".to_string());
-    }
-    Ok(bytes.to_vec())
+    hooks::read_response_capped(resp, MAX_LOGO_FETCH_BYTES).await
 }
 
 /// Downscales any PNG/JPEG/WebP/GIF logo to a crisp 16x16 pixel grid and
 /// emits a compact, XSS-safe `<svg>` with horizontal run-length `<rect>` blocks.
 pub fn pixelate_raster_bytes(bytes: &[u8]) -> Option<String> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let small = img
         .resize_exact(TARGET_GRID, TARGET_GRID, FilterType::Triangle)
         .to_rgba8();

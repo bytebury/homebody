@@ -736,13 +736,26 @@ async fn cf_upsert_cname(
         None,
     )
     .await?;
-    let existing_id = existing
+    let existing_rec = existing
         .get("result")
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.first());
+    let existing_id = existing_rec
         .and_then(|r| r.get("id"))
         .and_then(|v| v.as_str())
         .map(String::from);
+
+    if let Some(rec) = existing_rec {
+        let rec_type = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let rec_content = rec.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        if !rec_type.eq_ignore_ascii_case("CNAME")
+            || !rec_content.eq_ignore_ascii_case(&cname_target)
+        {
+            return Err(AppError::BadRequest(format!(
+                "Hostname `{hostname}` is already claimed by another tunnel or DNS record."
+            )));
+        }
+    }
 
     let payload = json!({
         "type": "CNAME",
@@ -846,31 +859,32 @@ async fn is_hostname_taken(
     exclude_node_id: Option<PrimaryKey>,
 ) -> Result<bool> {
     let lower = hostname.to_ascii_lowercase();
-    let rows = sqlx::query!(
+    let taken = sqlx::query_scalar!(
         r#"
-        SELECT id, dashboard_hostname, routes_json
-        FROM connect_nodes
-        "#
+        SELECT EXISTS(
+            SELECT 1
+              FROM connect_nodes
+             WHERE ($2::INT4 IS NULL OR id <> $2)
+               AND (
+                   LOWER(dashboard_hostname) = $1
+                   OR (
+                       routes_json LIKE '[%'
+                       AND EXISTS (
+                           SELECT 1
+                             FROM jsonb_array_elements(routes_json::jsonb) AS r
+                            WHERE LOWER(COALESCE(r->>'hostname', '')) = $1
+                       )
+                   )
+               )
+        )
+        "#,
+        lower,
+        exclude_node_id,
     )
-    .fetch_all(db)
-    .await?;
-
-    for row in rows {
-        if exclude_node_id == Some(row.id) {
-            continue;
-        }
-        if row.dashboard_hostname.eq_ignore_ascii_case(&lower) {
-            return Ok(true);
-        }
-        let routes: Vec<NodeRoute> = serde_json::from_str(&row.routes_json).unwrap_or_default();
-        if routes
-            .iter()
-            .any(|r| r.hostname.eq_ignore_ascii_case(&lower))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    .fetch_one(db)
+    .await?
+    .unwrap_or(false);
+    Ok(taken)
 }
 
 async fn suggest_available_slug(db: &PgPool, node_name: &str, domain: &str) -> Result<String> {
@@ -1102,7 +1116,7 @@ pub async fn relay_approve_challenge(
     let token_hash = sha256_hex(&node_token);
     let token_encrypted = encryption::encrypt(&node_token)?;
 
-    let row = sqlx::query_as!(
+    let row = match sqlx::query_as!(
         ConnectNodeRow,
         r#"
         INSERT INTO connect_nodes (
@@ -1124,7 +1138,23 @@ pub async fn relay_approve_challenge(
         challenge.local_port,
     )
     .fetch_one(db)
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = cf_delete_cname(&client, cf, &dashboard_hostname, &tunnel_id).await;
+            let del_path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}", cf.account_id);
+            let _ = cf_request(
+                &client,
+                &cf.api_token,
+                reqwest::Method::DELETE,
+                &del_path,
+                None,
+            )
+            .await;
+            return Err(err.into());
+        }
+    };
 
     let updated = sqlx::query!(
         r#"
@@ -1272,7 +1302,7 @@ pub async fn relay_register_anonymous_node(
     let node_token = random_token("hbn_");
     let token_hash = sha256_hex(&node_token);
 
-    let row = sqlx::query_as!(
+    let row = match sqlx::query_as!(
         ConnectNodeRow,
         r#"
         INSERT INTO connect_nodes (
@@ -1293,7 +1323,23 @@ pub async fn relay_register_anonymous_node(
         port,
     )
     .fetch_one(db)
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = cf_delete_cname(&client, cf, &dashboard_hostname, &tunnel_id).await;
+            let del_path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}", cf.account_id);
+            let _ = cf_request(
+                &client,
+                &cf.api_token,
+                reqwest::Method::DELETE,
+                &del_path,
+                None,
+            )
+            .await;
+            return Err(err.into());
+        }
+    };
 
     info!(
         node_id = row.id,
@@ -1311,9 +1357,23 @@ pub async fn relay_register_anonymous_node(
     })
 }
 
+static RELAY_NODE_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PrimaryKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn relay_node_lock(node_id: PrimaryKey) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut map = RELAY_NODE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    }
+    map.entry(node_id)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Live-renames a connected node's `*.homebody.nexus` dashboard subdomain
 /// without restarting `cloudflared` (creates new CNAME, pushes remote tunnel
-/// ingress keeping all app routes, deletes old CNAME).
+/// ingress keeping all app routes, updates Postgres, then deletes old CNAME).
 pub async fn relay_rename_node(
     db: &PgPool,
     node: &ConnectNodeRow,
@@ -1323,11 +1383,22 @@ pub async fn relay_rename_node(
     let new_slug = validate_single_level_label(desired_subdomain)?;
     let new_hostname = format!("{new_slug}.{}", cf.domain);
 
-    if new_hostname.eq_ignore_ascii_case(&node.dashboard_hostname) {
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
+
+    let fresh = sqlx::query!(
+        "SELECT slug, dashboard_hostname, routes_json, local_port, tunnel_id FROM connect_nodes WHERE id = $1",
+        node.id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))?;
+
+    if new_hostname.eq_ignore_ascii_case(&fresh.dashboard_hostname) {
         return Ok(RelayRenameResponse {
-            node_slug: node.slug.clone(),
+            node_slug: fresh.slug,
             domain: cf.domain.clone(),
-            dashboard_url: format!("https://{}", node.dashboard_hostname),
+            dashboard_url: format!("https://{}", fresh.dashboard_hostname),
         });
     }
 
@@ -1337,26 +1408,26 @@ pub async fn relay_rename_node(
         )));
     }
 
-    let routes = node.routes();
+    let routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
     let client = http_client()?;
-    cf_upsert_cname(&client, cf, &new_hostname, &node.tunnel_id).await?;
+    cf_upsert_cname(&client, cf, &new_hostname, &fresh.tunnel_id).await?;
     if let Err(err) = cf_push_node_ingress(
         &client,
         cf,
-        &node.tunnel_id,
+        &fresh.tunnel_id,
         &new_hostname,
-        node.local_port,
+        fresh.local_port,
         &routes,
     )
     .await
     {
-        let _ = cf_delete_cname(&client, cf, &new_hostname, &node.tunnel_id).await;
+        let _ = cf_delete_cname(&client, cf, &new_hostname, &fresh.tunnel_id).await;
         return Err(err);
     }
 
-    let _ = cf_delete_cname(&client, cf, &node.dashboard_hostname, &node.tunnel_id).await;
-
-    sqlx::query!(
+    // Commit Postgres BEFORE deleting the old CNAME so a DB error cannot leave
+    // the live node without its existing DNS record.
+    if let Err(err) = sqlx::query!(
         r#"
         UPDATE connect_nodes
         SET slug = $1,
@@ -1370,11 +1441,26 @@ pub async fn relay_rename_node(
         node.id,
     )
     .execute(db)
-    .await?;
+    .await
+    {
+        let _ = cf_push_node_ingress(
+            &client,
+            cf,
+            &fresh.tunnel_id,
+            &fresh.dashboard_hostname,
+            fresh.local_port,
+            &routes,
+        )
+        .await;
+        let _ = cf_delete_cname(&client, cf, &new_hostname, &fresh.tunnel_id).await;
+        return Err(err.into());
+    }
+
+    let _ = cf_delete_cname(&client, cf, &fresh.dashboard_hostname, &fresh.tunnel_id).await;
 
     info!(
         node_id = node.id,
-        old = %node.dashboard_hostname,
+        old = %fresh.dashboard_hostname,
         new = %new_hostname,
         "renamed Homebody Connect node subdomain"
     );
@@ -1620,19 +1706,26 @@ pub async fn relay_rename_node_details(
 
 pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<ConnectNodeSummary>> {
     let email_hash = encryption::email_hash(&user.email);
-    let rows = sqlx::query_as!(
-        ConnectNodeRow,
+    let rows = sqlx::query!(
         r#"
-        SELECT DISTINCT
+        SELECT
             n.id, n.user_id, n.team_id, n.slug, n.name, n.tunnel_id, n.tunnel_name,
-            n.dashboard_hostname, n.routes_json, n.local_port, n.last_seen_at, n.created_at
+            n.dashboard_hostname, n.routes_json, n.local_port, n.last_seen_at, n.created_at,
+            t.name AS "team_name?",
+            CASE WHEN t.cloud_team_id IS NULL THEN t.owner_user_id ELSE NULL END AS "team_owner_user_id?",
+            BOOL_OR(
+                (m.user_id = $1 OR m.email_hash = $2)
+                AND LOWER(m.role) IN ('owner', 'admin')
+            ) AS "is_team_manager"
         FROM connect_nodes n
         LEFT JOIN teams t ON t.id = n.team_id
-        LEFT JOIN team_members m ON m.team_id = n.team_id
+        LEFT JOIN team_members m
+               ON m.team_id = n.team_id
+              AND (m.user_id = $1 OR m.email_hash = $2)
         WHERE n.user_id = $1
-           OR t.owner_user_id = $1
-           OR m.user_id = $1
-           OR m.email_hash = $2
+           OR (t.cloud_team_id IS NULL AND t.owner_user_id = $1)
+           OR m.id IS NOT NULL
+        GROUP BY n.id, t.name, t.cloud_team_id, t.owner_user_id
         ORDER BY n.created_at DESC
         "#,
         user.id,
@@ -1642,20 +1735,27 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
     .await?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let team = match row.team_id {
-            Some(tid) => Team::find_by_id(db, tid).await.ok(),
-            None => None,
+    for r in rows {
+        let is_owner = r.user_id == Some(user.id);
+        let can_manage = is_owner
+            || user.is_admin()
+            || r.team_owner_user_id == Some(user.id)
+            || r.is_team_manager.unwrap_or(false);
+        let node = ConnectNodeRow {
+            id: r.id,
+            user_id: r.user_id,
+            team_id: r.team_id,
+            slug: r.slug,
+            name: r.name,
+            tunnel_id: r.tunnel_id,
+            tunnel_name: r.tunnel_name,
+            dashboard_hostname: r.dashboard_hostname,
+            routes_json: r.routes_json,
+            local_port: r.local_port,
+            last_seen_at: r.last_seen_at,
+            created_at: r.created_at,
         };
-        let is_owner = row.user_id == Some(user.id);
-        let can_manage = if is_owner || user.is_admin() {
-            true
-        } else if let Some(ref t) = team {
-            Team::can_manage(db, t, user).await.unwrap_or(false)
-        } else {
-            false
-        };
-        out.push(row.summary_for(is_owner, can_manage, team.map(|t| t.name)));
+        out.push(node.summary_for(is_owner, can_manage, r.team_name));
     }
     Ok(out)
 }
@@ -1791,15 +1891,24 @@ pub async fn relay_complete_node_claim(
     code: &str,
 ) -> Result<ConnectNodeSummary> {
     let norm = normalize_user_code(code);
+    let mut tx = db.begin().await?;
+
+    // Serialize concurrent claims by the same user so the linked-node quota
+    // cannot be bypassed by parallel requests.
+    let _ = sqlx::query_scalar!("SELECT id FROM users WHERE id = $1 FOR UPDATE", user.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
     let claim = sqlx::query!(
         r#"
         SELECT id, node_id
         FROM connect_node_claims
         WHERE claim_code = $1 AND consumed = FALSE AND expires_at > NOW()
+        FOR UPDATE
         "#,
         norm
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| {
         AppError::BadRequest(
@@ -1808,13 +1917,20 @@ pub async fn relay_complete_node_claim(
         )
     })?;
 
-    let node = relay_find_node_by_id(db, claim.node_id).await?;
-    if node.user_id != Some(user.id) {
+    let node_owner: Option<PrimaryKey> = sqlx::query_scalar!(
+        "SELECT user_id FROM connect_nodes WHERE id = $1 FOR UPDATE",
+        claim.node_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connect node not found.".into()))?;
+
+    if node_owner != Some(user.id) {
         let existing_count = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM connect_nodes WHERE user_id = $1",
             user.id
         )
-        .fetch_one(db)
+        .fetch_one(&mut *tx)
         .await?
         .unwrap_or(0);
         let quota = max_nodes_for_user(user);
@@ -1829,7 +1945,7 @@ pub async fn relay_complete_node_claim(
         "UPDATE connect_node_claims SET consumed = TRUE WHERE id = $1 AND consumed = FALSE",
         claim.id
     )
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     if consumed.rows_affected() == 0 {
         return Err(AppError::BadRequest(
@@ -1851,10 +1967,12 @@ pub async fn relay_complete_node_claim(
             dashboard_hostname, routes_json, local_port, last_seen_at, created_at
         "#,
         user.id,
-        node.id,
+        claim.node_id,
     )
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     info!(
         user_id = user.id,
@@ -1951,6 +2069,11 @@ pub async fn relay_create_sso_handoff(
     .await?;
 
     if let Some(target) = local_return {
+        if i32::from(target.port) != node.local_port {
+            return Err(AppError::BadRequest(
+                "Local return port does not match this home server's registered port.".into(),
+            ));
+        }
         return Ok(format!(
             "http://{}:{}/auth/cloud-sso?token={}",
             target.host, target.port, raw_token
@@ -2044,7 +2167,18 @@ pub async fn relay_upsert_node_route(
     let label = validate_single_level_label(subdomain)?;
     let hostname = format!("{label}.{}", cf.domain);
 
-    if hostname.eq_ignore_ascii_case(&node.dashboard_hostname) {
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
+
+    let fresh = sqlx::query!(
+        "SELECT dashboard_hostname, routes_json, local_port, tunnel_id FROM connect_nodes WHERE id = $1",
+        node.id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))?;
+
+    if hostname.eq_ignore_ascii_case(&fresh.dashboard_hostname) {
         return Err(AppError::BadRequest(format!(
             "`{hostname}` is already reserved for your Homebody dashboard."
         )));
@@ -2055,7 +2189,7 @@ pub async fn relay_upsert_node_route(
         )));
     }
 
-    let mut routes = node.routes();
+    let mut routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
     let existing = routes
         .iter_mut()
         .find(|r| r.hostname.eq_ignore_ascii_case(&hostname));
@@ -2077,13 +2211,13 @@ pub async fn relay_upsert_node_route(
     cf_push_node_ingress(
         &client,
         cf,
-        &node.tunnel_id,
-        &node.dashboard_hostname,
-        node.local_port,
+        &fresh.tunnel_id,
+        &fresh.dashboard_hostname,
+        fresh.local_port,
         &routes,
     )
     .await?;
-    cf_upsert_cname(&client, cf, &hostname, &node.tunnel_id).await?;
+    cf_upsert_cname(&client, cf, &hostname, &fresh.tunnel_id).await?;
 
     let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
     sqlx::query!(
@@ -2109,7 +2243,20 @@ pub async fn relay_sync_node_route(
     if !cloudflare::is_valid_loopback_target(local_target) {
         return Ok(false);
     }
-    let mut routes = node.routes();
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
+
+    let Some(fresh) = sqlx::query!(
+        "SELECT dashboard_hostname, routes_json, local_port, tunnel_id FROM connect_nodes WHERE id = $1",
+        node.id
+    )
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(false);
+    };
+
+    let mut routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
     let Some(route) = routes
         .iter_mut()
         .find(|r| r.hostname.eq_ignore_ascii_case(hostname))
@@ -2123,9 +2270,9 @@ pub async fn relay_sync_node_route(
     cf_push_node_ingress(
         &client,
         cf,
-        &node.tunnel_id,
-        &node.dashboard_hostname,
-        node.local_port,
+        &fresh.tunnel_id,
+        &fresh.dashboard_hostname,
+        fresh.local_port,
         &routes,
     )
     .await?;
@@ -2146,7 +2293,20 @@ pub async fn relay_remove_node_route(
     node: &ConnectNodeRow,
     hostname: &str,
 ) -> Result<()> {
-    let mut routes = node.routes();
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
+
+    let Some(fresh) = sqlx::query!(
+        "SELECT dashboard_hostname, routes_json, local_port, tunnel_id FROM connect_nodes WHERE id = $1",
+        node.id
+    )
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(());
+    };
+
+    let mut routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
     let before = routes.len();
     routes.retain(|r| !r.hostname.eq_ignore_ascii_case(hostname));
     if routes.len() == before {
@@ -2158,13 +2318,13 @@ pub async fn relay_remove_node_route(
     cf_push_node_ingress(
         &client,
         cf,
-        &node.tunnel_id,
-        &node.dashboard_hostname,
-        node.local_port,
+        &fresh.tunnel_id,
+        &fresh.dashboard_hostname,
+        fresh.local_port,
         &routes,
     )
     .await?;
-    let _ = cf_delete_cname(&client, cf, hostname, &node.tunnel_id).await;
+    let _ = cf_delete_cname(&client, cf, hostname, &fresh.tunnel_id).await;
 
     let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
     sqlx::query!(
@@ -2178,6 +2338,8 @@ pub async fn relay_remove_node_route(
 }
 
 pub async fn relay_teardown_node(db: &PgPool, node: &ConnectNodeRow) -> Result<()> {
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
     if let Ok(cf) = relay_cloudflare().await
         && let Ok(client) = http_client()
     {
@@ -2454,6 +2616,7 @@ pub async fn instant_client_connect(
     .await?;
 
     let _ = cancel_pending(db).await;
+    crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
 
     let tunnel_warning = match node::execute_action(
         NodeAction::StartCloudflareTunnel,
@@ -2647,6 +2810,7 @@ pub async fn poll_client_connect(db: &PgPool) -> Result<ClientPollOutcome> {
             .await?;
 
             cancel_pending(db).await?;
+            crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
 
             let tunnel_warning = match node::execute_action(
                 NodeAction::StartCloudflareTunnel,
@@ -3063,6 +3227,7 @@ pub async fn disconnect_client(db: &PgPool) -> Result<()> {
         let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
         crate::infra::app_proxy::clear_zone(&config.domain);
     }
+    crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
     Ok(())
 }
 

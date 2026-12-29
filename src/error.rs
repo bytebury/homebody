@@ -1,6 +1,5 @@
 use askama_web::__askama_web_impl::axum_core_0_5::{IntoResponse, Response};
 use axum::http::StatusCode;
-use oauth2::reqwest;
 use std::fmt::Display;
 use std::net::AddrParseError;
 

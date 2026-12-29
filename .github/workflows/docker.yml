@@ -17,7 +17,7 @@ on:
         type: string
 
 concurrency:
-  group: docker-${{ inputs.tag || github.ref }}
+  group: docker-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
@@ -29,6 +29,8 @@ jobs:
     name: Build (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
+    outputs:
+      git_sha: ${{ steps.version.outputs.git_sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -131,13 +133,13 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern=latest
-            type=sha,prefix=sha-
             type=semver,pattern={{version}}
 
       - name: Create and push multi-arch manifest list
         env:
           DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
           INPUT_TAG: ${{ inputs.tag }}
+          BUILD_SHA: ${{ needs.build.outputs.git_sha }}
         run: |
           set -euo pipefail
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
@@ -151,6 +153,10 @@ jobs:
           while IFS= read -r tag; do
             [ -n "$tag" ] && TAG_LIST+=("$tag")
           done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+
+          if [ -n "${BUILD_SHA}" ]; then
+            TAG_LIST+=("${IMAGE}:sha-${BUILD_SHA:0:7}")
+          fi
 
           if [ -n "${INPUT_TAG}" ]; then
             SEMVER="${INPUT_TAG#[vV]}"

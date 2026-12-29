@@ -1,0 +1,192 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/logos.html" as logos %}
+
+{% block content %}
+<div class="space-y-6" data-plugin-filter-root>
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Project Templates</h1>
+      <p class="page-subtitle">
+        Reusable <code class="text-xs text-zinc-200">homebody-template.toml</code> stacks with Postgres, monitors, backups, and custom plugin setups.
+      </p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      {% if shared.can_manage_local_host() %}
+        <button
+          type="button"
+          hx-post="/templates/sync"
+          hx-swap="none"
+          hx-disabled-elt="this"
+          class="btn-secondary"
+        >
+          Sync Community Registry
+        </button>
+      {% endif %}
+      {% if can_submit %}
+        <button type="button" hx-get="/templates/new" hx-target="#modal" class="btn-primary">
+          + Submit Template
+        </button>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if let Some(msg) = notice %}
+    <div role="status" class="border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-200">
+      {{ msg }}
+    </div>
+  {% endif %}
+
+  {% if !pending_templates.is_empty() %}
+    <section class="card border-amber-500/40">
+      <div class="card-header">
+        <div class="flex items-center gap-2">
+          <h2 class="card-title">Admin Approval Bucket</h2>
+          <span class="badge-warning">{{ pending_templates.len() }} pending</span>
+        </div>
+        <span class="font-mono text-[11px] text-zinc-500">Review community templates before publishing</span>
+      </div>
+      <div class="divide-y divide-zinc-800/80">
+        {% for item in &pending_templates %}
+          <div class="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5">
+            <div class="flex min-w-0 items-center gap-3">
+              <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                {% call logos::project_logo(item.template.logo.as_str(), "h-6 w-6") %}{% endcall %}
+              </div>
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <a href="/templates/{{ item.template.slug }}" class="truncate text-sm font-medium text-zinc-100 hover:underline">
+                    {{ item.template.name }}
+                  </a>
+                  <span class="badge-neutral">v{{ item.template.version }}</span>
+                  <span class="badge-neutral">{{ item.template.service_count() }} svc</span>
+                  {% if !item.warnings.is_empty() %}
+                    <span class="badge-warning">{{ item.warnings.len() }} check(s)</span>
+                  {% else %}
+                    <span class="badge-success">plugins verified</span>
+                  {% endif %}
+                </div>
+                <p class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+                  by {{ item.template.author }} &middot; {{ item.template.category_label() }}
+                </p>
+              </div>
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
+              <a href="/templates/{{ item.template.slug }}" class="btn-secondary">Inspect</a>
+              <form method="post" action="/templates/{{ item.template.slug }}/approve" hx-post="/templates/{{ item.template.slug }}/approve" hx-swap="none">
+                <button type="submit" class="btn-primary">Approve</button>
+              </form>
+              <form method="post" action="/templates/{{ item.template.slug }}/reject" hx-post="/templates/{{ item.template.slug }}/reject" hx-swap="none" hx-confirm="Reject {{ item.template.name }}?">
+                <input type="hidden" name="reason" value="Rejected during admin review." />
+                <button type="submit" class="btn-danger">Reject</button>
+              </form>
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+
+  <div class="space-y-3">
+    <form method="get" action="/templates" class="relative w-full">
+      {% if !active_category.is_empty() %}
+        <input type="hidden" name="category" value="{{ active_category }}" />
+      {% endif %}
+      <svg
+        width="13"
+        height="13"
+        viewBox="0 0 12 12"
+        shape-rendering="crispEdges"
+        class="pixel-art pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500"
+        aria-hidden="true"
+      >
+        <path fill="currentColor" d="M3 1h4v1h1v1h1v4H8v1h1v1h1v1h1v1H9v-1H8V9H7V8H3V7H2V6H1V3h1V2h1V1zm1 2v3h3V3H4z" />
+      </svg>
+      <input
+        type="search"
+        name="q"
+        value="{{ search_query }}"
+        placeholder="Search templates by name, stack, or plugin..."
+        aria-label="Search templates"
+        autocomplete="off"
+        data-plugin-filter-input
+        data-search-shortcut
+        class="input w-full py-2 pl-9 pr-10 font-mono text-xs"
+      />
+      <kbd
+        class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 rounded-sm border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] leading-none text-zinc-400"
+        aria-hidden="true"
+      >/</kbd>
+    </form>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <a href="/templates" class="{% if active_category.is_empty() %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}">
+        All
+      </a>
+      {% for cat in categories %}
+        <a
+          href="/templates?category={{ cat.0 }}"
+          class="{% if active_category == cat.0 %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+        >
+          {{ cat.1 }}
+        </a>
+      {% endfor %}
+    </div>
+  </div>
+
+  {% if templates.is_empty() %}
+    <div class="card card-body py-12 text-center">
+      <p class="text-sm font-medium text-zinc-200">No templates in this category yet.</p>
+      <p class="mt-2 text-xs text-zinc-500">Export one of your own projects or submit a community blueprint.</p>
+    </div>
+  {% else %}
+    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      {% for tpl in &templates %}
+        {% let svc_names = tpl.service_badges() %}
+        <a
+          href="/templates/{{ tpl.slug }}"
+          class="card card-hover flex flex-col justify-between p-5"
+          data-plugin-search="{{ tpl.name }} {{ tpl.slug }} {{ tpl.category }} {{ tpl.author }} {{ tpl.description }} {{ svc_names.join(" ") }}"
+        >
+          <div class="space-y-3">
+            <div class="flex items-start justify-between gap-3">
+              <div class="flex min-w-0 items-center gap-3">
+                <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                  {% call logos::project_logo(tpl.logo.as_str(), "h-6 w-6") %}{% endcall %}
+                </div>
+                <div class="min-w-0">
+                  <h2 class="truncate text-sm font-medium text-zinc-100">{{ tpl.name }}</h2>
+                  <div class="mt-0.5 font-mono text-[11px] text-zinc-500">by {{ tpl.author }} &middot; v{{ tpl.version }}</div>
+                </div>
+              </div>
+              <div class="flex shrink-0 items-center gap-1">
+                {% if tpl.is_official() %}
+                  <span class="badge-success shrink-0">official</span>
+                {% else %}
+                  <span class="badge-neutral shrink-0">community</span>
+                {% endif %}
+              </div>
+            </div>
+
+            <p class="text-xs leading-relaxed text-zinc-400">{{ tpl.description }}</p>
+
+            <div class="flex flex-wrap gap-1.5">
+              {% for svc_name in &svc_names %}
+                <span class="terminal-box px-2 py-0.5 text-[10px] text-zinc-300">{{ svc_name }}</span>
+              {% endfor %}
+            </div>
+          </div>
+
+          <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3 font-mono text-[11px] text-zinc-500">
+            <span class="badge-neutral">{{ tpl.category_label() }}</span>
+            <span>{{ svc_names.len() }} svc &middot; {{ tpl.use_count }} uses</span>
+          </div>
+        </a>
+      {% endfor %}
+    </div>
+    <div class="card card-body py-12 text-center font-mono text-xs text-zinc-500" data-plugin-filter-empty hidden>
+      No templates match your search.
+    </div>
+  {% endif %}
+</div>
+<script src="{{ shared.asset("/assets/scripts/plugin_search.js") }}" defer></script>
+{% endblock %}

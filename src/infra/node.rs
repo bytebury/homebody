@@ -68,6 +68,37 @@ pub fn is_container_mode() -> bool {
     env::var_os("HOMEBODY_CONTAINER").is_some() || Path::new("/.dockerenv").exists()
 }
 
+/// Returns this container's validated hostname/ID when running inside Docker,
+/// cached once per process.
+pub fn self_container_id() -> Option<&'static str> {
+    static SELF_CONTAINER_ID: LazyLock<Option<String>> = LazyLock::new(|| {
+        if !is_container_mode() {
+            return None;
+        }
+        let raw = std::fs::read_to_string("/etc/hostname").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        Some(trimmed.to_string())
+    });
+    SELF_CONTAINER_ID.as_deref()
+}
+
+/// Returns total host RAM in bytes from `/proc/meminfo`, cached once per process.
+pub fn host_total_ram_bytes() -> u64 {
+    static HOST_TOTAL_RAM_BYTES: LazyLock<u64> = LazyLock::new(|| {
+        let (mem_total_kb, _, _, _) = read_meminfo();
+        mem_total_kb.saturating_mul(1024)
+    });
+    *HOST_TOTAL_RAM_BYTES
+}
+
 /// True when the bind address listens on all network interfaces (`0.0.0.0` / `::`).
 pub fn is_wildcard_bind(host: &str) -> bool {
     matches!(host.trim(), "0.0.0.0" | "::" | "[::]" | "*")
@@ -436,6 +467,7 @@ const NODE_POSTURE_TTL: Duration = Duration::from_secs(15);
 pub async fn invalidate_node_cache() {
     *NODE_POSTURE_CACHE.lock().await = None;
     *HOST_TELEMETRY_CACHE.lock().await = None;
+    *STATIC_DOCKER_HOST_INFO.lock().await = None;
 }
 
 /// Runs fast, non-blocking read-only checks against the local host (coalesced
@@ -746,7 +778,7 @@ async fn inspect_cloudflared() -> CloudflaredStatus {
 }
 
 async fn run_cmd(program: &str, args: &[&str]) -> Option<(bool, String)> {
-    let fut = Command::new(program).args(args).output();
+    let fut = Command::new(program).args(args).kill_on_drop(true).output();
     match tokio::time::timeout(CMD_TIMEOUT, fut).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1145,6 +1177,8 @@ async fn execute_action_inner(action: NodeAction, input: ActionInput<'_>) -> Act
         }
     }
 
+    let mut temp_cleanup_file: Option<std::path::PathBuf> = None;
+
     let (program, args): (&str, Vec<String>) = match action {
         NodeAction::RunFullSetup => {
             let unit = render_systemd_unit(&port, &configured_bind_host());
@@ -1241,11 +1275,31 @@ fi
         NodeAction::StartCloudflareTunnel => {
             let token = input.tunnel_token.unwrap_or_default().trim().to_string();
             let protocol = cloudflared_protocol().to_string();
+            // Write token to a mode-0600 temp env-file removed immediately after
+            // `docker run` so `TUNNEL_TOKEN` is never recorded in sudo audit logs
+            // or `/proc/<pid>/cmdline`.
+            let env_file = std::env::temp_dir().join(format!("hb-cf-{}.env", uuid::Uuid::new_v4()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut f) = opts.open(&env_file) {
+                use std::io::Write;
+                let _ = writeln!(f, "TUNNEL_TOKEN={token}");
+            }
+            let env_path = env_file.to_string_lossy().to_string();
+            temp_cleanup_file = Some(env_file);
             (
                 "bash",
                 vec![
                     "-c".to_string(),
                     r#"set -euo pipefail
+ENV_FILE="$1"
+PROTOCOL="$2"
+trap 'rm -f "$ENV_FILE"' EXIT
 docker rm -f homebody-cloudflared >/dev/null 2>&1 || true
 docker run -d \
   --name homebody-cloudflared \
@@ -1253,12 +1307,12 @@ docker run -d \
   --oom-score-adj -500 \
   --security-opt no-new-privileges:true \
   --network host \
-  -e "TUNNEL_TOKEN=$1" \
-  cloudflare/cloudflared:latest tunnel --no-autoupdate --protocol "$2" --metrics 127.0.0.1:20241 --grace-period 30s run
+  --env-file "$ENV_FILE" \
+  cloudflare/cloudflared:latest tunnel --no-autoupdate --protocol "$PROTOCOL" --metrics 127.0.0.1:20241 --grace-period 30s run
 "#
                     .to_string(),
                     "--".to_string(),
-                    token,
+                    env_path,
                     protocol,
                 ],
             )
@@ -1373,6 +1427,9 @@ systemctl enable docker.service homebody.service
     };
 
     let outcome = run_elevated(program, &args, sudo_password, action.timeout()).await;
+    if let Some(path) = temp_cleanup_file {
+        let _ = std::fs::remove_file(path);
+    }
     if action == NodeAction::ConnectTailscale
         && let ActionOutcome::Succeeded(ref raw_out) = outcome
     {
@@ -1508,43 +1565,73 @@ pub async fn cloudflared_container_status() -> Option<String> {
 /// without `--protocol` or `--metrics 127.0.0.1:20241` so the watchdog can
 /// upgrade it once seamlessly.
 pub async fn cloudflared_needs_config_upgrade() -> bool {
+    cloudflared_container_needs_upgrade("homebody-cloudflared", "127.0.0.1:20241").await
+}
+
+/// Returns true if an existing `homebody-cloudflared-custom` container was
+/// launched without `--protocol` or `--metrics 127.0.0.1:20242`.
+pub async fn custom_cloudflared_needs_config_upgrade() -> bool {
+    cloudflared_container_needs_upgrade("homebody-cloudflared-custom", "127.0.0.1:20242").await
+}
+
+async fn cloudflared_container_needs_upgrade(container: &str, metrics_addr: &str) -> bool {
     let Some((true, args)) = run_cmd(
         "docker",
-        &[
-            "inspect",
-            "--format",
-            "{{json .Args}}",
-            "homebody-cloudflared",
-        ],
+        &["inspect", "--format", "{{json .Args}}", container],
     )
     .await
     else {
         return false;
     };
-    !args.contains("\"--protocol\"") || !args.contains("\"127.0.0.1:20241\"")
+    !args.contains("\"--protocol\"") || !args.contains(&format!("\"{metrics_addr}\""))
 }
+
+static LOCAL_METRICS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("failed to build local metrics HTTP client")
+});
 
 /// Queries `cloudflared`'s loopback `/ready` endpoint (`127.0.0.1:20241/ready`)
 /// on bare-metal hosts to verify active Cloudflare edge HA connections.
 /// Returns `None` inside Docker containers (where host loopback isn't directly
 /// reachable from the container namespace).
 pub async fn cloudflared_ready_connections() -> Option<u32> {
+    cloudflared_ready_connections_at(20241).await
+}
+
+/// Queries `homebody-cloudflared-custom`'s loopback `/ready` endpoint
+/// (`127.0.0.1:20242/ready`) on bare-metal hosts to detect zombie custom tunnels.
+pub async fn custom_cloudflared_ready_connections() -> Option<u32> {
+    cloudflared_ready_connections_at(20242).await
+}
+
+async fn cloudflared_ready_connections_at(port: u16) -> Option<u32> {
     if is_container_mode() {
         return None;
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-    let resp = client
-        .get("http://127.0.0.1:20241/ready")
-        .send()
-        .await
-        .ok()?;
+    let url = format!("http://127.0.0.1:{port}/ready");
+    let resp = LOCAL_METRICS_CLIENT.get(&url).send().await.ok()?;
     let body: serde_json::Value = resp.json().await.ok()?;
     body.get("readyConnections")
         .and_then(|v| v.as_u64())
         .map(|n| n as u32)
+}
+
+/// Fast (2s) outbound TCP check to Cloudflare's anycast edge (1.1.1.1 / 1.0.0.1
+/// port 443, no DNS required) so the tunnel watchdog can distinguish an ISP/WAN
+/// outage from a wedged `cloudflared` process.
+pub async fn wan_tcp_reachable() -> bool {
+    for addr in ["1.1.1.1:443", "1.0.0.1:443"] {
+        if tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+            .await
+            .is_ok_and(|res| res.is_ok())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn try_docker_start_cloudflared(token: &str) -> Option<ActionOutcome> {
@@ -1553,38 +1640,40 @@ async fn try_docker_start_cloudflared(token: &str) -> Option<ActionOutcome> {
         .output()
         .await;
     let protocol = cloudflared_protocol();
-    let output = tokio::time::timeout(
-        Duration::from_secs(120),
-        Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--name",
-                "homebody-cloudflared",
-                "--restart",
-                "unless-stopped",
-                "--oom-score-adj",
-                "-500",
-                "--security-opt",
-                "no-new-privileges:true",
-                "--network",
-                "host",
-                "-e",
-                &format!("TUNNEL_TOKEN={token}"),
-                "cloudflare/cloudflared:latest",
-                "tunnel",
-                "--no-autoupdate",
-                "--protocol",
-                protocol,
-                "--metrics",
-                "127.0.0.1:20241",
-                "--grace-period",
-                "30s",
-                "run",
-            ])
-            .output(),
-    )
-    .await;
+    let child = Command::new("docker")
+        .env("TUNNEL_TOKEN", token)
+        .args([
+            "run",
+            "-d",
+            "--name",
+            "homebody-cloudflared",
+            "--restart",
+            "unless-stopped",
+            "--oom-score-adj",
+            "-500",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--network",
+            "host",
+            "-e",
+            "TUNNEL_TOKEN",
+            "cloudflare/cloudflared:latest",
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            protocol,
+            "--metrics",
+            "127.0.0.1:20241",
+            "--grace-period",
+            "30s",
+            "run",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await;
 
     match output {
         Ok(Ok(out)) if out.status.success() => Some(ActionOutcome::Succeeded(
@@ -1623,38 +1712,45 @@ pub async fn start_custom_cloudflared(token: &str) -> ActionOutcome {
         .output()
         .await;
     let protocol = cloudflared_protocol();
-    let output = tokio::time::timeout(
-        Duration::from_secs(120),
-        Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--name",
-                "homebody-cloudflared-custom",
-                "--restart",
-                "unless-stopped",
-                "--oom-score-adj",
-                "-500",
-                "--security-opt",
-                "no-new-privileges:true",
-                "--network",
-                "host",
-                "-e",
-                &format!("TUNNEL_TOKEN={trimmed}"),
-                "cloudflare/cloudflared:latest",
-                "tunnel",
-                "--no-autoupdate",
-                "--protocol",
-                protocol,
-                "--metrics",
-                "127.0.0.1:20242",
-                "--grace-period",
-                "30s",
-                "run",
-            ])
-            .output(),
-    )
-    .await;
+    let child = match Command::new("docker")
+        .env("TUNNEL_TOKEN", trimmed)
+        .args([
+            "run",
+            "-d",
+            "--name",
+            "homebody-cloudflared-custom",
+            "--restart",
+            "unless-stopped",
+            "--oom-score-adj",
+            "-500",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--network",
+            "host",
+            "-e",
+            "TUNNEL_TOKEN",
+            "cloudflare/cloudflared:latest",
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            protocol,
+            "--metrics",
+            "127.0.0.1:20242",
+            "--grace-period",
+            "30s",
+            "run",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ActionOutcome::Failed(format!("Failed to invoke docker: {e}"));
+        }
+    };
+    let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await;
 
     match output {
         Ok(Ok(out)) if out.status.success() => ActionOutcome::Succeeded(
@@ -1683,8 +1779,12 @@ pub async fn stop_custom_cloudflared() {
     .await;
 }
 
+pub async fn custom_cloudflared_status() -> Option<String> {
+    docker_container_status("homebody-cloudflared-custom").await
+}
+
 pub async fn custom_cloudflared_running() -> bool {
-    docker_container_status("homebody-cloudflared-custom")
+    custom_cloudflared_status()
         .await
         .is_some_and(|s| s == "running")
 }
@@ -1715,6 +1815,7 @@ async fn run_elevated(
     cmd.args(args);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -2680,8 +2781,8 @@ static HOST_TELEMETRY_CACHE: LazyLock<
 const HOST_TELEMETRY_TTL: Duration = Duration::from_secs(5);
 
 type StaticDockerHostTuple = (String, String, String, String, u32, u64);
-static STATIC_DOCKER_HOST_INFO: LazyLock<tokio::sync::OnceCell<Option<StaticDockerHostTuple>>> =
-    LazyLock::new(tokio::sync::OnceCell::new);
+static STATIC_DOCKER_HOST_INFO: LazyLock<tokio::sync::Mutex<Option<StaticDockerHostTuple>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
 type RootDiskTuple = (u64, u64, u64, u8);
 type RootDiskCacheEntry = (std::time::Instant, Option<RootDiskTuple>);
 static ROOT_DISK_CACHE: LazyLock<tokio::sync::Mutex<Option<RootDiskCacheEntry>>> =
@@ -2807,48 +2908,52 @@ fn pct_u8(used: u64, total: u64) -> u8 {
 }
 
 async fn inspect_docker_host_info() -> Option<(String, String, String, String, u32, u64)> {
-    STATIC_DOCKER_HOST_INFO
-        .get_or_init(|| async {
-            let (ok, out) = run_cmd(
-                "docker",
-                &[
-                    "info",
-                    "--format",
-                    "{{.Name}}|{{.OperatingSystem}}|{{.KernelVersion}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}",
-                ],
-            )
-            .await?;
-            if !ok || out.is_empty() {
-                return None;
-            }
-            let parts: Vec<&str> = out.split('|').collect();
-            if parts.len() < 6 {
-                return None;
-            }
-            let hostname = parts[0].trim().to_string();
-            let os_name = parts[1].trim().to_string();
-            let kernel = parts[2].trim().to_string();
-            let arch = parts[3].trim().to_string();
-            let ncpu = parts[4].trim().parse::<u32>().unwrap_or(0);
-            let mem_total = parts[5].trim().parse::<u64>().unwrap_or(0);
-            if os_name.is_empty() {
-                return None;
-            }
-            Some((
-                if hostname.is_empty() {
-                    read_local_hostname()
-                } else {
-                    hostname
-                },
-                os_name,
-                kernel,
-                arch,
-                ncpu,
-                mem_total,
-            ))
-        })
-        .await
-        .clone()
+    {
+        let cached = STATIC_DOCKER_HOST_INFO.lock().await;
+        if let Some(ref info) = *cached {
+            return Some(info.clone());
+        }
+    }
+
+    let (ok, out) = run_cmd(
+        "docker",
+        &[
+            "info",
+            "--format",
+            "{{.Name}}|{{.OperatingSystem}}|{{.KernelVersion}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}",
+        ],
+    )
+    .await?;
+    if !ok || out.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = out.split('|').collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let hostname = parts[0].trim().to_string();
+    let os_name = parts[1].trim().to_string();
+    let kernel = parts[2].trim().to_string();
+    let arch = parts[3].trim().to_string();
+    let ncpu = parts[4].trim().parse::<u32>().unwrap_or(0);
+    let mem_total = parts[5].trim().parse::<u64>().unwrap_or(0);
+    if os_name.is_empty() {
+        return None;
+    }
+    let info = (
+        if hostname.is_empty() {
+            read_local_hostname()
+        } else {
+            hostname
+        },
+        os_name,
+        kernel,
+        arch,
+        ncpu,
+        mem_total,
+    );
+    *STATIC_DOCKER_HOST_INFO.lock().await = Some(info.clone());
+    Some(info)
 }
 
 fn read_local_hostname() -> String {
@@ -2860,27 +2965,36 @@ fn read_local_hostname() -> String {
 }
 
 fn read_os_release_pretty() -> Option<String> {
-    let raw = std::fs::read_to_string("/etc/os-release").ok()?;
-    for line in raw.lines() {
-        if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
-            return Some(val.trim().trim_matches('"').to_string());
+    static OS_RELEASE_PRETTY: LazyLock<Option<String>> = LazyLock::new(|| {
+        let raw = std::fs::read_to_string("/etc/os-release").ok()?;
+        for line in raw.lines() {
+            if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                return Some(val.trim().trim_matches('"').to_string());
+            }
         }
-    }
-    None
+        None
+    });
+    OS_RELEASE_PRETTY.clone()
 }
 
 fn read_kernel_release() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    static KERNEL_RELEASE: LazyLock<Option<String>> = LazyLock::new(|| {
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    KERNEL_RELEASE.clone()
 }
 
 fn read_cpu_info() -> (String, u32) {
-    let Ok(raw) = std::fs::read_to_string("/proc/cpuinfo") else {
-        return ("Unknown CPU".to_string(), 0);
-    };
-    parse_proc_cpuinfo(&raw)
+    static CPU_INFO: LazyLock<(String, u32)> = LazyLock::new(|| {
+        let Ok(raw) = std::fs::read_to_string("/proc/cpuinfo") else {
+            return ("Unknown CPU".to_string(), 0);
+        };
+        parse_proc_cpuinfo(&raw)
+    });
+    CPU_INFO.clone()
 }
 
 fn parse_proc_cpuinfo(raw: &str) -> (String, u32) {
@@ -3058,7 +3172,11 @@ async fn inspect_root_disk_uncached() -> Option<(u64, u64, u64, u8)> {
     if !ok {
         return None;
     }
-    let line = out.lines().nth(1)?;
+    parse_df_root_output(&out)
+}
+
+fn parse_df_root_output(raw: &str) -> Option<(u64, u64, u64, u8)> {
+    let line = raw.lines().nth(1)?;
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() < 5 {
         return None;
@@ -3334,5 +3452,12 @@ mod tests {
         assert_eq!(format_uptime_secs(93_780), "1d 2h 3m");
         assert_eq!(format_uptime_secs(3_720), "1h 2m");
         assert_eq!(format_uptime_secs(420), "7m");
+
+        let df_sample = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 10485760 5242880 4399104 50% /\n";
+        assert_eq!(
+            parse_df_root_output(df_sample),
+            Some((10_737_418_240, 5_368_709_120, 4_504_682_496, 50))
+        );
+        assert_eq!(parse_df_root_output("invalid"), None);
     }
 }

@@ -91,24 +91,27 @@ async fn list_plugins(
         .as_ref()
         .is_some_and(|u| crate::infra::api::ensure_cloud_hub_admin(u).is_ok());
 
-    let mut plugins: Vec<Plugin> = Plugin::list_all(state.db.as_ref())
-        .await?
+    let (all_plugins_res, shared) = tokio::join!(
+        Plugin::list_all(state.db.as_ref()),
+        SharedContext::new(&state),
+    );
+    let mut plugins = Vec::new();
+    let mut pending_raw = Vec::new();
+    for plugin in all_plugins_res? {
+        if plugin.is_approved() {
+            plugins.push(plugin);
+        } else if is_hub_admin && plugin.is_pending() {
+            pending_raw.push(plugin);
+        }
+    }
+    pending_raw.sort_by_key(|p| (p.created_at, p.id));
+    let pending_plugins: Vec<PendingPluginView> = pending_raw
         .into_iter()
-        .filter(|p| p.is_approved())
+        .map(|plugin| {
+            let audit = plugin.audit_report();
+            PendingPluginView { plugin, audit }
+        })
         .collect();
-
-    let pending_plugins: Vec<PendingPluginView> = if is_hub_admin {
-        Plugin::list_pending(state.db.as_ref())
-            .await?
-            .into_iter()
-            .map(|plugin| {
-                let audit = plugin.audit_report();
-                PendingPluginView { plugin, audit }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     let active_category = query
         .category
@@ -150,20 +153,28 @@ async fn list_plugins(
                 "Synced official registry: {updated} plugin update(s) fetched, {upgraded} service(s) auto-upgraded."
             )
         })
-    } else if let Some(slug) = query.approved.filter(|s| !s.trim().is_empty()) {
+    } else if let Some(slug) = query
+        .approved
+        .as_deref()
+        .and_then(|s| crate::domain::value_objects::slug::Slug::parse(s).ok())
+    {
         Some(format!("Approved and published plugin `{slug}`."))
-    } else if let Some(slug) = query.rejected.filter(|s| !s.trim().is_empty()) {
+    } else if let Some(slug) = query
+        .rejected
+        .as_deref()
+        .and_then(|s| crate::domain::value_objects::slug::Slug::parse(s).ok())
+    {
         Some(format!("Rejected plugin `{slug}`."))
     } else {
         query
             .submitted
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            .and_then(|s| crate::domain::value_objects::slug::Slug::parse(s).ok())
             .map(|slug| format!("Submitted plugin `{slug}` to the admin approval queue."))
     };
 
     Ok(PluginsIndexTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(user)
             .with_canonical_path("/plugins")
             .with_meta(PageMeta::new().title("Plugin Hub").description(
@@ -419,20 +430,25 @@ async fn show_plugin(
     let audit = plugin.audit_report();
     let highlighted_manifest_html =
         crate::infra::markdown::highlight_toml_html(&plugin.manifest_toml);
-    let projects = match &user {
-        Some(u) if crate::infra::api::ensure_local_host_admin(u).is_ok() => {
-            Project::list_visible(state.db.as_ref(), u).await?
-        }
-        _ => Vec::new(),
-    };
+    let (projects_res, shared) = tokio::join!(
+        async {
+            match &user {
+                Some(u) if crate::infra::api::ensure_local_host_admin(u).is_ok() => {
+                    Project::list_visible(state.db.as_ref(), u).await
+                }
+                _ => Ok(Vec::new()),
+            }
+        },
+        SharedContext::new(&state),
+    );
+    let projects = projects_res?;
 
     let title = format!("{} Plugin", plugin.name);
     let description = plugin.description.clone();
     let path = format!("/plugins/{}", plugin.slug);
 
     Ok(PluginShowTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(user)
             .with_canonical_path(path)
             .with_meta(PageMeta::new().title(title).description(description)),

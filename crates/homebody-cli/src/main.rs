@@ -64,6 +64,52 @@ enum Commands {
         /// Numeric service ID
         service_id: i32,
     },
+    /// Stop a running service container
+    Stop {
+        /// Numeric service ID
+        service_id: i32,
+    },
+    /// Schedule 7-day deletion or immediately purge a service
+    Delete {
+        /// Numeric service ID
+        service_id: i32,
+        /// Purge immediately instead of scheduling 7-day deletion
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Restore a service scheduled for deletion
+    Restore {
+        /// Numeric service ID
+        service_id: i32,
+    },
+    /// Manage project environments (create/clone, deploy all, delete)
+    Envs {
+        #[command(subcommand)]
+        action: EnvCommands,
+    },
+    /// Browse, deploy, apply, or submit reusable Project Templates
+    Templates {
+        #[command(subcommand)]
+        action: TemplateCommands,
+    },
+    /// Inspect a Status Page plugin or post/resolve incidents
+    StatusPage {
+        #[command(subcommand)]
+        action: StatusPageCommands,
+    },
+    /// Install an approved plugin into a project environment
+    PluginInstall {
+        /// Numeric project ID
+        project_id: i32,
+        /// Plugin slug (e.g. postgres-18, redis, status-page)
+        plugin_slug: String,
+        /// Target environment ID (defaults to Production)
+        #[arg(long)]
+        env: Option<i32>,
+        /// Optional display name override
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Fetch timestamped runtime container logs or latest build logs
     Logs {
         /// Numeric service ID
@@ -119,6 +165,105 @@ enum Commands {
     },
     /// Run a local stdio MCP server forwarding JSON-RPC requests to your Homebody server
     Mcp,
+}
+
+#[derive(Subcommand)]
+enum EnvCommands {
+    /// Create a new environment, optionally cloning from a base environment
+    Create {
+        /// Numeric project ID
+        project_id: i32,
+        /// New environment name (e.g. Staging)
+        name: String,
+        /// Optional base environment ID to clone services and plugins from
+        #[arg(long = "from")]
+        base_env_id: Option<i32>,
+        /// Blank sensitive env vars while cloning
+        #[arg(long)]
+        blank_secrets: bool,
+    },
+    /// Deploy all stopped/pending services in an environment (DBs/plugins first)
+    Deploy {
+        /// Numeric project ID
+        project_id: i32,
+        /// Numeric environment ID
+        environment_id: i32,
+    },
+    /// Tear down and permanently delete a non-production environment
+    Delete {
+        /// Numeric project ID
+        project_id: i32,
+        /// Numeric environment ID
+        environment_id: i32,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplateCommands {
+    /// List official and community project templates
+    List {
+        /// Optional search keyword
+        query: Option<String>,
+        /// Optional category filter (fullstack, api, storage, observability, networking, custom)
+        #[arg(long)]
+        category: Option<String>,
+    },
+    /// Create a new project pre-wired from an approved template
+    Use {
+        /// Template slug (e.g. cozy-postgres-stack)
+        slug: String,
+        /// New project name
+        name: String,
+        /// Optional project description
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Apply an approved template onto an existing project environment
+    Apply {
+        /// Template slug
+        slug: String,
+        /// Target project ID
+        project_id: i32,
+        /// Target environment ID
+        environment_id: i32,
+    },
+    /// Submit a homebody-template.toml file from disk
+    Submit {
+        /// Path to homebody-template.toml
+        file: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum StatusPageCommands {
+    /// Inspect monitors, uptime, latency, and active incidents for a Status Page service
+    Show {
+        /// Numeric Status Page service ID
+        service_id: i32,
+    },
+    /// Create, update, resolve, or delete a Status Page incident
+    Incident {
+        /// Numeric Status Page service ID
+        service_id: i32,
+        /// Action: create, update, resolve, or delete
+        #[arg(long, default_value = "create")]
+        action: String,
+        /// Incident ID (required for update, resolve, delete)
+        #[arg(long)]
+        incident_id: Option<i32>,
+        /// Incident title (required for create)
+        #[arg(long)]
+        title: Option<String>,
+        /// Incident details / update note
+        #[arg(long)]
+        body: Option<String>,
+        /// Status: investigating, identified, monitoring, resolved
+        #[arg(long)]
+        status: Option<String>,
+        /// Impact: none, minor, major, critical
+        #[arg(long)]
+        impact: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -384,30 +529,50 @@ async fn dispatch_command(
                 val_str(&data["id"]),
                 str_field(&data, "status")
             );
+            let source_detail = {
+                let img = str_field(&data, "image");
+                if !img.is_empty() {
+                    img.to_string()
+                } else {
+                    let repo = str_field(&data, "git_repo");
+                    let branch = str_field(&data, "git_branch");
+                    if !repo.is_empty() && !branch.is_empty() {
+                        format!("{repo}@{branch}")
+                    } else {
+                        repo.to_string()
+                    }
+                }
+            };
             println!(
                 "Source:     {} ({})",
                 str_field(&data, "source_kind"),
-                str_field(&data, "image")
+                source_detail
             );
             println!(
                 "Internal:   {}:{}",
                 str_field(&data, "internal_host"),
                 val_str(&data["internal_port"])
             );
-            if !str_field(&data, "public_domain").is_empty() {
-                println!("Domain:     https://{}", str_field(&data, "public_domain"));
+            let domain = str_field(&data, "public_domain");
+            if !domain.is_empty() {
+                if domain.starts_with("http://") || domain.starts_with("https://") {
+                    println!("Domain:     {domain}");
+                } else {
+                    println!("Domain:     https://{domain}");
+                }
             }
-            if let Some(keys) = data["env_var_keys"].as_array() {
-                let list: Vec<&str> = keys.iter().filter_map(Value::as_str).collect();
-                println!(
-                    "Env keys:   {}",
-                    if list.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        list.join(", ")
-                    }
-                );
-            }
+            let env_keys: Vec<&str> = data["env_var_keys"]
+                .as_array()
+                .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            println!(
+                "Env keys:   {}",
+                if env_keys.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    env_keys.join(", ")
+                }
+            );
             if let Some(deps) = data["recent_deployments"].as_array()
                 && !deps.is_empty()
             {
@@ -442,6 +607,339 @@ async fn dispatch_command(
                     val_str(&data["deployment_id"]),
                     str_field(&data, "status"),
                     str_field(&data, "summary")
+                );
+            }
+            Ok(())
+        }
+        Commands::Stop { service_id } => {
+            let data = client
+                .call_tool("stop_service", json!({ "service_id": service_id }))
+                .await?;
+            if json_out {
+                print_json(&data);
+            } else {
+                println!("Stopped service #{service_id}.");
+            }
+            Ok(())
+        }
+        Commands::Delete { service_id, purge } => {
+            let data = client
+                .call_tool(
+                    "delete_service",
+                    json!({ "service_id": service_id, "purge": purge }),
+                )
+                .await?;
+            if json_out {
+                print_json(&data);
+            } else if purge {
+                println!("Purged service #{service_id}.");
+            } else {
+                println!("Scheduled service #{service_id} for 7-day deletion.");
+            }
+            Ok(())
+        }
+        Commands::Restore { service_id } => {
+            let data = client
+                .call_tool("restore_service", json!({ "service_id": service_id }))
+                .await?;
+            if json_out {
+                print_json(&data);
+            } else {
+                println!("Restored service #{service_id} from scheduled deletion.");
+            }
+            Ok(())
+        }
+        Commands::Envs { action } => match action {
+            EnvCommands::Create {
+                project_id,
+                name,
+                base_env_id,
+                blank_secrets,
+            } => {
+                let mut payload = json!({
+                    "project_id": project_id,
+                    "name": name,
+                    "blank_secrets": blank_secrets,
+                });
+                if let Some(bid) = base_env_id {
+                    payload["base_environment_id"] = json!(bid);
+                }
+                let data = client.call_tool("create_environment", payload).await?;
+                if json_out {
+                    print_json(&data);
+                } else {
+                    println!(
+                        "Created environment '{}' (#{}, slug: {}) in project #{project_id}.",
+                        str_field(&data, "name"),
+                        val_str(&data["id"]),
+                        str_field(&data, "slug")
+                    );
+                }
+                Ok(())
+            }
+            EnvCommands::Deploy {
+                project_id,
+                environment_id,
+            } => {
+                let data = client
+                    .call_tool(
+                        "deploy_environment",
+                        json!({ "project_id": project_id, "environment_id": environment_id }),
+                    )
+                    .await?;
+                if json_out {
+                    print_json(&data);
+                } else {
+                    println!(
+                        "Deployed {} service(s) in environment #{environment_id}.",
+                        val_str(&data["services_deployed"])
+                    );
+                }
+                Ok(())
+            }
+            EnvCommands::Delete {
+                project_id,
+                environment_id,
+            } => {
+                let data = client
+                    .call_tool(
+                        "delete_environment",
+                        json!({ "project_id": project_id, "environment_id": environment_id }),
+                    )
+                    .await?;
+                if json_out {
+                    print_json(&data);
+                } else {
+                    println!("Deleted environment #{environment_id} from project #{project_id}.");
+                }
+                Ok(())
+            }
+        },
+        Commands::Templates { action } => match action {
+            TemplateCommands::List { query, category } => {
+                let mut payload = json!({});
+                if let Some(q) = query {
+                    payload["query"] = json!(q);
+                }
+                if let Some(cat) = category {
+                    payload["category"] = json!(cat);
+                }
+                let data = client.call_tool("list_templates", payload).await?;
+                if json_out {
+                    print_json(&data);
+                    return Ok(());
+                }
+                let rows: Vec<Vec<String>> = data["templates"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|t| {
+                                let svcs = t["services"]
+                                    .as_array()
+                                    .map(|a| a.len().to_string())
+                                    .unwrap_or_else(|| "0".to_string());
+                                vec![
+                                    str_field(t, "slug").to_string(),
+                                    str_field(t, "name").to_string(),
+                                    str_field(t, "category").to_string(),
+                                    str_field(t, "source_kind").to_string(),
+                                    svcs,
+                                ]
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if rows.is_empty() {
+                    println!("No matching project templates found.");
+                } else {
+                    print!(
+                        "{}",
+                        format_table(&["SLUG", "NAME", "CATEGORY", "TIER", "SERVICES"], &rows)
+                    );
+                }
+                Ok(())
+            }
+            TemplateCommands::Use {
+                slug,
+                name,
+                description,
+            } => {
+                let mut payload = json!({ "template_slug": slug, "name": name });
+                if let Some(desc) = description {
+                    payload["description"] = json!(desc);
+                }
+                let data = client
+                    .call_tool("create_project_from_template", payload)
+                    .await?;
+                if json_out {
+                    print_json(&data);
+                } else {
+                    println!(
+                        "Created project '{}' (#{}, {} services provisioned).",
+                        str_field(&data, "name"),
+                        val_str(&data["id"]),
+                        val_str(&data["services_created"])
+                    );
+                }
+                Ok(())
+            }
+            TemplateCommands::Apply {
+                slug,
+                project_id,
+                environment_id,
+            } => {
+                let data = client
+                    .call_tool(
+                        "apply_template",
+                        json!({
+                            "template_slug": slug,
+                            "project_id": project_id,
+                            "environment_id": environment_id,
+                        }),
+                    )
+                    .await?;
+                if json_out {
+                    print_json(&data);
+                } else {
+                    println!(
+                        "Applied template '{slug}' ({} services added to environment #{environment_id}).",
+                        val_str(&data["services_added"])
+                    );
+                }
+                Ok(())
+            }
+            TemplateCommands::Submit { file } => {
+                let toml = std::fs::read_to_string(&file)
+                    .map_err(|e| format!("Failed reading {file}: {e}"))?;
+                let data = client
+                    .call_tool("submit_template", json!({ "manifest_toml": toml }))
+                    .await?;
+                if json_out {
+                    print_json(&data);
+                } else {
+                    println!(
+                        "Submitted template '{}' ({}) [{}].",
+                        str_field(&data, "name"),
+                        str_field(&data, "slug"),
+                        str_field(&data, "approval_status")
+                    );
+                }
+                Ok(())
+            }
+        },
+        Commands::StatusPage { action } => match action {
+            StatusPageCommands::Show { service_id } => {
+                let data = client
+                    .call_tool("get_status_page", json!({ "service_id": service_id }))
+                    .await?;
+                if json_out {
+                    print_json(&data);
+                    return Ok(());
+                }
+                println!(
+                    "{} [{}] ({})",
+                    str_field(&data, "title"),
+                    str_field(&data, "overall_state"),
+                    str_field(&data, "overall_uptime_30d")
+                );
+                let public_path = str_field(&data, "public_path");
+                let public_url = if public_path.is_empty() {
+                    str_field(&data, "public_url")
+                } else {
+                    public_path
+                };
+                if !public_url.is_empty() {
+                    println!("URL: {public_url}");
+                }
+                if let Some(monitors) = data["monitors"].as_array() {
+                    let rows: Vec<Vec<String>> = monitors
+                        .iter()
+                        .map(|m| {
+                            vec![
+                                str_field(m, "label").to_string(),
+                                str_field(m, "state").to_string(),
+                                str_field(m, "uptime_30d").to_string(),
+                                val_str(&m["avg_latency_ms"]),
+                            ]
+                        })
+                        .collect();
+                    if !rows.is_empty() {
+                        print!(
+                            "\n{}",
+                            format_table(
+                                &["MONITOR", "STATE", "30D UPTIME", "LATENCY (MS)"],
+                                &rows
+                            )
+                        );
+                    }
+                }
+                Ok(())
+            }
+            StatusPageCommands::Incident {
+                service_id,
+                action,
+                incident_id,
+                title,
+                body,
+                status,
+                impact,
+            } => {
+                let mut payload = json!({
+                    "service_id": service_id,
+                    "action": action,
+                });
+                if let Some(id) = incident_id {
+                    payload["incident_id"] = json!(id);
+                }
+                if let Some(t) = title {
+                    payload["title"] = json!(t);
+                }
+                if let Some(b) = body {
+                    payload["body"] = json!(b);
+                }
+                if let Some(s) = status {
+                    payload["status"] = json!(s);
+                }
+                if let Some(i) = impact {
+                    payload["impact"] = json!(i);
+                }
+                let data = client.call_tool("manage_status_incident", payload).await?;
+                if json_out {
+                    print_json(&data);
+                } else {
+                    println!("Status page incident action '{action}' completed.");
+                }
+                Ok(())
+            }
+        },
+        Commands::PluginInstall {
+            project_id,
+            plugin_slug,
+            env,
+            name,
+        } => {
+            let mut payload = json!({
+                "project_id": project_id,
+                "plugin_slug": plugin_slug,
+            });
+            if let Some(eid) = env {
+                payload["environment_id"] = json!(eid);
+            }
+            if let Some(n) = name {
+                payload["name"] = json!(n);
+            }
+            let data = client.call_tool("install_plugin", payload).await?;
+            if json_out {
+                print_json(&data);
+            } else {
+                let svc_id = if !data["service_id"].is_null() {
+                    val_str(&data["service_id"])
+                } else {
+                    val_str(&data["id"])
+                };
+                println!(
+                    "Installed plugin '{plugin_slug}' as '{}' (#{svc_id}) in project #{project_id}.",
+                    str_field(&data, "name"),
                 );
             }
             Ok(())
@@ -481,18 +979,25 @@ async fn dispatch_command(
                     .call_tool("get_service", json!({ "service_id": service_id }))
                     .await?;
                 if json_out {
+                    let keys_val = if data["env_var_keys"].is_array() {
+                        data["env_var_keys"].clone()
+                    } else {
+                        json!([])
+                    };
                     print_json(&json!({
                         "service_id": service_id,
-                        "env_var_keys": data["env_var_keys"],
+                        "env_var_keys": keys_val,
                     }));
-                } else if let Some(keys) = data["env_var_keys"].as_array() {
+                } else {
+                    let keys: Vec<&str> = data["env_var_keys"]
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
                     if keys.is_empty() {
                         println!("No environment variables configured.");
                     } else {
                         for k in keys {
-                            if let Some(s) = k.as_str() {
-                                println!("{s}");
-                            }
+                            println!("{k}");
                         }
                     }
                 }
@@ -582,27 +1087,18 @@ async fn dispatch_command(
                 gz,
                 output,
             } => {
-                let dump = client.dump_database(service_id, gz).await?;
-                match output.as_deref() {
-                    Some("-") => {
-                        let mut stdout = io::stdout().lock();
-                        stdout
-                            .write_all(&dump.bytes)
-                            .map_err(|e| format!("Failed writing dump to stdout: {e}"))?;
-                    }
-                    other => {
-                        let target = other.unwrap_or(&dump.filename);
-                        std::fs::write(target, &dump.bytes)
-                            .map_err(|e| format!("Failed writing {target}: {e}"))?;
-                        if json_out {
-                            print_json(&json!({
-                                "file": target,
-                                "bytes": dump.bytes.len(),
-                                "gzip": gz,
-                            }));
-                        } else {
-                            println!("Saved {} ({} bytes)", target, dump.bytes.len());
-                        }
+                let dump = client
+                    .dump_database_to(service_id, gz, output.as_deref())
+                    .await?;
+                if output.as_deref() != Some("-") {
+                    if json_out {
+                        print_json(&json!({
+                            "file": dump.target,
+                            "bytes": dump.bytes,
+                            "gzip": gz,
+                        }));
+                    } else {
+                        println!("Saved {} ({} bytes)", dump.target, dump.bytes);
                     }
                 }
                 Ok(())
@@ -624,12 +1120,20 @@ async fn dispatch_command(
                 .map(|arr| {
                     arr.iter()
                         .map(|b| {
+                            let size = {
+                                let s = str_field(b, "size");
+                                if s.is_empty() {
+                                    str_field(b, "size_label")
+                                } else {
+                                    s
+                                }
+                            };
                             vec![
                                 val_str(&b["id"]),
                                 str_field(b, "service_name").to_string(),
                                 str_field(b, "status").to_string(),
                                 str_field(b, "engine").to_string(),
-                                str_field(b, "size_label").to_string(),
+                                size.to_string(),
                                 str_field(b, "trigger").to_string(),
                                 str_field(b, "created_at").to_string(),
                             ]
@@ -659,11 +1163,19 @@ async fn dispatch_command(
             if json_out {
                 print_json(&data);
             } else {
+                let size = {
+                    let s = str_field(&data, "size");
+                    if s.is_empty() {
+                        str_field(&data, "size_label")
+                    } else {
+                        s
+                    }
+                };
                 println!(
                     "Captured backup #{} ({}, {}): {}",
                     val_str(&data["id"]),
                     str_field(&data, "engine"),
-                    str_field(&data, "size_label"),
+                    size,
                     str_field(&data, "summary")
                 );
             }
@@ -723,7 +1235,9 @@ async fn dispatch_command(
                 print_json(&data);
             } else if let Some(md) = data.as_str() {
                 println!("{md}");
-            } else if let Some(results) = data["results"].as_array() {
+            } else if let Some(results) = data["results"].as_array()
+                && !results.is_empty()
+            {
                 for r in results {
                     println!(
                         "{} ({}) [{}]",
@@ -733,6 +1247,8 @@ async fn dispatch_command(
                     );
                     println!("  {}\n", str_field(r, "excerpt"));
                 }
+            } else {
+                println!("No matching documentation pages found.");
             }
             Ok(())
         }
@@ -880,5 +1396,51 @@ mod tests {
 
         let mcp = Cli::try_parse_from(["homebody", "mcp"]).unwrap();
         assert!(matches!(mcp.command, Commands::Mcp));
+
+        let env_create = Cli::try_parse_from([
+            "homebody",
+            "envs",
+            "create",
+            "5",
+            "Staging",
+            "--from",
+            "1",
+            "--blank-secrets",
+        ])
+        .unwrap();
+        assert!(matches!(
+            env_create.command,
+            Commands::Envs {
+                action: EnvCommands::Create {
+                    project_id: 5,
+                    base_env_id: Some(1),
+                    blank_secrets: true,
+                    ..
+                }
+            }
+        ));
+
+        let tpl_use = Cli::try_parse_from([
+            "homebody",
+            "templates",
+            "use",
+            "cozy-postgres-stack",
+            "my-app",
+        ])
+        .unwrap();
+        assert!(matches!(
+            tpl_use.command,
+            Commands::Templates {
+                action: TemplateCommands::Use { .. }
+            }
+        ));
+
+        let sp = Cli::try_parse_from(["homebody", "status-page", "show", "9"]).unwrap();
+        assert!(matches!(
+            sp.command,
+            Commands::StatusPage {
+                action: StatusPageCommands::Show { service_id: 9 }
+            }
+        ));
     }
 }

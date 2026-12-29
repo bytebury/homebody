@@ -12,11 +12,24 @@ use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::HeaderMap;
-use axum::http::header::CACHE_CONTROL;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{delete, get, patch, post, put};
+use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant};
+
+static RELEASES_FEED_CACHE: LazyLock<RwLock<Option<(Instant, String, Bytes)>>> =
+    LazyLock::new(|| RwLock::new(None));
+const RELEASES_FEED_TTL: Duration = Duration::from_secs(60);
+
+pub fn invalidate_releases_feed_cache() {
+    *RELEASES_FEED_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
@@ -134,20 +147,40 @@ async fn releases_feed(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let base_origin = origin::resolve(Some(&headers));
-    let mut rows = Blog::find_all_for_sitemap(state.db.as_ref()).await?;
-    rows.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-    rows.truncate(50);
+    if let Some((at, ref cached_origin, ref body)) = *RELEASES_FEED_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        && at.elapsed() < RELEASES_FEED_TTL
+        && cached_origin == &base_origin
+    {
+        return Ok((
+            [
+                (CONTENT_TYPE, "application/json; charset=utf-8"),
+                (CACHE_CONTROL, "public, max-age=60"),
+            ],
+            body.clone(),
+        ));
+    }
+
+    let rows = Blog::list_recent(state.db.as_ref(), 50).await?;
     let releases: Vec<SyncedReleaseEntry> = rows
         .iter()
         .map(|b| SyncedReleaseEntry::from_blog(b, &base_origin))
         .collect();
+    let payload = Bytes::from(
+        serde_json::to_vec(&ReleasesFeedBody { releases })
+            .map_err(|e| AppError::Internal(format!("Failed to serialize releases feed: {e}")))?,
+    );
+    *RELEASES_FEED_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), base_origin, payload.clone()));
+
     Ok((
-        [(CACHE_CONTROL, "public, max-age=60")],
-        Json(ReleasesFeedBody { releases }),
+        [
+            (CONTENT_TYPE, "application/json; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=60"),
+        ],
+        payload,
     ))
 }
 
@@ -156,32 +189,28 @@ async fn releases(
     MaybeCurrentUser(user): MaybeCurrentUser,
     Query(params): Query<PagingInfo>,
 ) -> Result<ReleasesTemplate> {
-    let releases = if !crate::infra::connect::is_relay_enabled() {
-        let synced = releases_sync::synced_releases().await;
-        if !synced.is_empty() {
-            releases_sync::paginate_slice(&synced, &params)
-        } else {
+    let (releases, shared) = tokio::join!(
+        async {
+            if !crate::infra::connect::is_relay_enabled() {
+                let synced = releases_sync::synced_releases().await;
+                if !synced.is_empty() {
+                    return Ok(releases_sync::paginate_slice(&synced, &params));
+                }
+            }
             Blog::paginate_where(
                 &state.db,
                 "ORDER BY created_at DESC, id DESC",
                 vec![],
                 &params,
             )
-            .await?
-        }
-    } else {
-        Blog::paginate_where(
-            &state.db,
-            "ORDER BY created_at DESC, id DESC",
-            vec![],
-            &params,
-        )
-        .await?
-    };
+            .await
+        },
+        SharedContext::new(&state),
+    );
+    let releases = releases?;
 
     Ok(ReleasesTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(user)
             .with_canonical_path("/releases")
             .with_meta(
@@ -219,7 +248,11 @@ async fn view_release(
     Path((id, slug)): Path<(PrimaryKey, String)>,
     MaybeCurrentUser(user): MaybeCurrentUser,
 ) -> Result<axum::response::Response> {
-    let release = find_release_for_view(&state, id).await?;
+    let (release, shared) = tokio::join!(
+        find_release_for_view(&state, id),
+        SharedContext::new(&state),
+    );
+    let release = release?;
     let canonical_slug = release.slug();
     if slug != canonical_slug {
         return Ok(
@@ -231,8 +264,7 @@ async fn view_release(
     let is_admin = crate::infra::connect::is_relay_enabled()
         && user.as_ref().map(|u| u.is_admin()).unwrap_or(false);
     Ok(ReleaseTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(user)
             .with_canonical_path(canonical_path)
             .with_meta(PageMeta::article(&release)),

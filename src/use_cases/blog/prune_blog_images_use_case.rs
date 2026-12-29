@@ -55,7 +55,7 @@ mod db_tests {
             .await
             .unwrap();
         sqlx::query(
-            "UPDATE blog_images SET created_at = NOW() - INTERVAL '25 hours' WHERE image_id = $1",
+            "UPDATE release_note_images SET created_at = NOW() - INTERVAL '25 hours' WHERE image_id = $1",
         )
         .bind(&stale)
         .execute(&db)

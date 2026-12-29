@@ -71,12 +71,15 @@ async fn list_teams(
         shared_team_name = connect::sync_client_teams_cached(state.db.clone(), &user).await;
     }
 
-    let teams = Team::list_summaries_for_user(state.db.as_ref(), &user).await?;
+    let (teams_res, shared) = tokio::join!(
+        Team::list_summaries_for_user(state.db.as_ref(), &user),
+        SharedContext::new(&state),
+    );
+    let teams = teams_res?;
     let can_create_teams = user.can_create_teams();
 
     Ok(TeamsIndexTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(Some(user))
             .with_canonical_path("/teams")
             .with_meta(PageMeta::private("Teams")),
@@ -286,25 +289,40 @@ async fn show_team(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let team = Team::find_by_id(db, id).await?;
-    if !Team::is_member(db, team.id, &user).await? && !user.is_admin() {
+    let (members_res, projects_res, shared) = tokio::join!(
+        Team::list_members(db, team.id),
+        Project::list_for_team(db, team.id),
+        SharedContext::new(&state),
+    );
+    let members = members_res?;
+    let is_local_owner = team.cloud_team_id.is_none() && team.owner_user_id == user.id;
+    let member_role = if is_local_owner {
+        Some("owner")
+    } else {
+        members
+            .iter()
+            .find(|m| {
+                m.user_id == Some(user.id) || m.email.trim().eq_ignore_ascii_case(user.email.trim())
+            })
+            .map(|m| m.role.as_str())
+    };
+    if member_role.is_none() && !user.is_admin() {
         return Err(AppError::Forbidden(
             "You do not belong to this team.".to_string(),
         ));
     }
 
-    let members = Team::list_members(db, team.id).await?;
-    let projects = Project::list_for_team(db, team.id).await?;
-    let can_manage = Team::can_manage(db, &team, &user).await?;
-    let is_owner = team.owner_user_id == user.id;
+    let projects = projects_res?;
+    let is_owner = member_role == Some("owner");
+    let can_manage = matches!(member_role, Some("owner" | "admin"));
     let current_user_id = user.id;
     let current_user_email = user.email.clone();
 
     Ok(TeamShowTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(Some(user))
             .with_canonical_path(format!("/teams/{}", team.id))
-            .with_meta(PageMeta::private(format!("{} — Team", team.name))),
+            .with_meta(PageMeta::private(format!("{} Team", team.name))),
         team,
         members,
         projects,
@@ -342,7 +360,7 @@ async fn delete_team(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let team = Team::find_by_id(db, id).await?;
-    if team.owner_user_id != user.id {
+    if !Team::is_owner(db, &team, &user).await? {
         return Err(AppError::Forbidden(
             "Only the team owner can delete this team.".to_string(),
         ));

@@ -282,6 +282,30 @@ pub async fn trigger_self_update() -> Result<UpdateStatus> {
         ));
     }
 
+    // Atomically claim the in-flight upgrade slot so concurrent clicks/requests
+    // cannot spawn a second `homebody-updater` and kill the first mid-recreate.
+    {
+        let mut guard = UPDATE_STATUS.write().unwrap_or_else(|e| e.into_inner());
+        if guard.upgrading {
+            return Err(AppError::Conflict(
+                "A Homebody self-update is already in progress.".into(),
+            ));
+        }
+        guard.upgrading = true;
+        guard.error = None;
+    }
+
+    struct UpgradingGuard(bool);
+    impl Drop for UpgradingGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let mut guard = UPDATE_STATUS.write().unwrap_or_else(|e| e.into_inner());
+                guard.upgrading = false;
+            }
+        }
+    }
+    let mut reset_guard = UpgradingGuard(true);
+
     let meta = inspect_compose_runtime().await.ok_or_else(|| {
         AppError::BadRequest(
             "Could not detect Docker Compose metadata for this Homebody container. Run `curl -fsSL https://homebody.cloud/install.sh | sh` on your host to upgrade."
@@ -444,6 +468,7 @@ docker rmi "$ROLLBACK_TAG" >/dev/null 2>&1 || true
         )));
     }
 
+    reset_guard.0 = false;
     let mut guard = UPDATE_STATUS.write().unwrap_or_else(|e| e.into_inner());
     guard.upgrading = true;
     guard.error = None;
@@ -488,25 +513,8 @@ fn is_safe_abs_path(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b' '))
 }
 
-fn self_container_id() -> Option<String> {
-    if !node::is_container_mode() {
-        return None;
-    }
-    let raw = std::fs::read_to_string("/etc/hostname").ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
 async fn inspect_compose_runtime() -> Option<ComposeRuntimeMeta> {
-    let self_id = self_container_id()?;
+    let self_id = node::self_container_id()?;
     let out = tokio::time::timeout(
         Duration::from_secs(4),
         Command::new("docker")
@@ -514,7 +522,7 @@ async fn inspect_compose_runtime() -> Option<ComposeRuntimeMeta> {
                 "inspect",
                 "--format",
                 "{{.Image}}|{{.Config.Image}}|{{json .Config.Labels}}",
-                &self_id,
+                self_id,
             ])
             .output(),
     )

@@ -1,4 +1,4 @@
-<div id="service-database-panel" class="space-y-3" data-plugin-filter-root>
+<div id="service-database-panel" class="space-y-3" data-plugin-filter-root data-plugin-filter-unit="">
   {# Top Toolbar (Railway-style: Tables + Search + Connect + Refresh + New Table) #}
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex min-w-0 flex-wrap items-center gap-2.5">
@@ -56,7 +56,7 @@
       {% endif %}
       <button
         type="button"
-        hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database{% if let Some(tbl) = db.selected_table %}?table={{ tbl }}&page={{ db.page }}{% endif %}"
+        hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database{% if let Some(tbl) = db.encoded_selected_table() %}?table={{ tbl }}&page={{ db.page }}{% endif %}"
         hx-target="#service-database-panel"
         hx-swap="outerHTML"
         hx-disabled-elt="this"
@@ -122,7 +122,7 @@
                 type="file"
                 name="dump_file"
                 accept=".sql,.gz,.dump,.db,.sqlite,.sqlite3,application/sql,application/gzip,text/plain"
-                class="input py-1.5 font-mono text-xs file:mr-2.5 file:cursor-pointer file:rounded-sm file:border file:border-zinc-700 file:bg-zinc-900 file:px-2.5 file:py-0.5 file:font-mono file:text-[11px]"
+                class="hb-file-input"
               />
             </div>
 
@@ -159,11 +159,15 @@
             rows="4"
             class="input font-mono text-xs"
             required
-          >CREATE TABLE items (
+          >{% if db.kind.as_str() == "sqlite" %}CREATE TABLE items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);{% else %}CREATE TABLE items (
   id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);</textarea>
+);{% endif %}</textarea>
           <div class="flex justify-end">
             <button type="submit" class="btn-mint px-3 py-1 text-xs">Create Table</button>
           </div>
@@ -222,7 +226,7 @@
             {% endif %}
           </div>
 
-          {% if let Some(tbl) = db.selected_table %}
+          {% if let Some(tbl) = db.encoded_selected_table() %}
             {% if db.has_prev || db.has_next %}
               <div class="flex items-center gap-1.5">
                 {% if db.has_prev %}
@@ -254,7 +258,7 @@
         </div>
 
         {% if let Some(msg) = qr.message %}
-          <div class="border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 font-mono text-xs text-emerald-300">
+          <div class="border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 font-mono text-xs text-emerald-300" role="status">
             {{ msg }}
           </div>
         {% endif %}
@@ -308,16 +312,15 @@
         {% for tbl in db.tables %}
           <button
             type="button"
-            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database?table={{ tbl.qualified_id() }}"
+            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database?table={{ tbl.encoded_qualified_id() }}"
             hx-target="#service-database-panel"
             hx-swap="outerHTML"
             data-plugin-search="{{ tbl.qualified_id() }} {{ tbl.schema }} {{ tbl.kind_badge }}"
             class="group flex min-w-0 items-center justify-between gap-2 border border-zinc-800 bg-[#0d0d11] px-3 py-2.5 text-left transition-colors hover:border-emerald-400/60 hover:bg-zinc-900/60"
           >
             <div class="flex min-w-0 items-center gap-2">
-              <svg class="h-3.5 w-3.5 shrink-0 text-zinc-500 group-hover:text-emerald-400" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                <rect x="2" y="2.5" width="12" height="11" rx="1" />
-                <path d="M2 6h12M6.5 6v7.5" />
+              <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0 text-zinc-500 group-hover:text-emerald-400" aria-hidden="true">
+                <path fill="currentColor" d="M1 2h10v8H1V2zm1 1v1h8V3H2zm0 2v4h3V5H2zm4 0v4h4V5H6z" />
               </svg>
               <span class="truncate font-mono text-xs text-zinc-200 group-hover:text-zinc-50">{{ tbl.qualified_id() }}</span>
             </div>

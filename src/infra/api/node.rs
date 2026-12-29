@@ -161,6 +161,7 @@ async fn node_page(
     let is_admin = user.as_ref().is_some_and(|u| u.is_admin());
     let connect_domain = connect::relay_domain();
     let (
+        shared,
         posture,
         host_telemetry,
         builds_status,
@@ -173,6 +174,7 @@ async fn node_page(
         Some(_) => {
             connect::maybe_sync_client_link_status_bg(state.db.clone());
             let (
+                shared,
                 posture,
                 telemetry,
                 builds_status,
@@ -181,6 +183,7 @@ async fn node_page(
                 connect_cfg,
                 connect_pend,
             ) = tokio::join!(
+                SharedContext::new(&state),
                 node::inspect_node(),
                 node::inspect_host_telemetry(),
                 builds::inspect_status(state.db.as_ref(), None),
@@ -190,6 +193,7 @@ async fn node_page(
                 connect::load_pending(state.db.as_ref()),
             );
             (
+                shared,
                 Some(posture),
                 Some(telemetry),
                 Some(builds_status),
@@ -201,6 +205,7 @@ async fn node_page(
             )
         }
         None => (
+            SharedContext::new(&state).await,
             None,
             None,
             None,
@@ -216,8 +221,7 @@ async fn node_page(
     let cloudflared_running = posture.as_ref().is_some_and(|p| p.cloudflared.running);
 
     Ok(NodeIndexTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(user)
             .with_canonical_path("/node")
             .with_meta(meta),
@@ -576,18 +580,19 @@ async fn build_connect_card(
     is_admin: bool,
     error: Option<String>,
 ) -> ConnectCardTemplate {
-    let posture = node::inspect_node().await;
+    let (cf_status, connect_client, connect_pending) = tokio::join!(
+        node::cloudflared_container_status(),
+        connect::load_client(state.db.as_ref()),
+        connect::load_pending(state.db.as_ref()),
+    );
     ConnectCardTemplate {
-        connect_client: connect::load_client(state.db.as_ref()).await.ok().flatten(),
-        connect_pending: connect::load_pending(state.db.as_ref())
-            .await
-            .ok()
-            .flatten(),
+        connect_client: connect_client.ok().flatten(),
+        connect_pending: connect_pending.ok().flatten(),
         connect_domain: connect::relay_domain(),
         connect_relay_enabled: connect::is_relay_enabled(),
         connect_relay_url: connect::relay_url(),
         connect_error: error,
-        cloudflared_running: posture.cloudflared.running,
+        cloudflared_running: cf_status.as_deref() == Some("running"),
         is_admin,
     }
 }
@@ -633,7 +638,8 @@ async fn poll_node_connect(
                 .await
                 .into_response())
         }
-        Ok(ClientPollOutcome::Pending(_)) | Ok(ClientPollOutcome::None) => {
+        Ok(ClientPollOutcome::Pending(_)) => Ok(axum::http::StatusCode::NO_CONTENT.into_response()),
+        Ok(ClientPollOutcome::None) => {
             Ok(build_connect_card(&state, true, None).await.into_response())
         }
         Ok(ClientPollOutcome::Expired) => Ok(build_connect_card(
@@ -891,6 +897,13 @@ async fn publish_dashboard_domain(
         .map(|z| z.name.clone())
         .unwrap_or_default();
     let hostname = cloudflare::build_hostname(&form.subdomain, &zone_name)?;
+    if let Some(owner_svc_id) =
+        crate::domain::service::Service::find_domain_owner(state.db.as_ref(), &hostname).await?
+    {
+        return Err(AppError::BadRequest(format!(
+            "`{hostname}` is already published by service #{owner_svc_id}. Remove it from that service or pick another subdomain."
+        )));
+    }
     let local_target = format!("http://127.0.0.1:{}", node::configured_port());
     let https_url =
         cloudflare::publish_hostname(&cf, form.zone_id.trim(), &hostname, &local_target).await?;

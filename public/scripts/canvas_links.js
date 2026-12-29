@@ -245,7 +245,7 @@
   document.addEventListener("htmx:beforeRequest", (event) => {
     const path = event.detail && event.detail.requestConfig && event.detail.requestConfig.path;
     if (!path) return;
-    const match = path.match(/\/services\/(\d+)\/deploy$/);
+    const match = path.match(/\/services\/(\d+)\/deploy(?:\?|$)/);
     if (!match) return;
     const serviceId = match[1];
     document.querySelectorAll(`[data-service-id="${serviceId}"]`).forEach((scope) => {

@@ -31,9 +31,36 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 const MAX_RETRY_BUFFER_BYTES: usize = 1024 * 1024;
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const LOOP_GUARD_HEADER: &str = "x-homebody-proxy";
 const WAKE_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Per-process random secret stamped on internal reverse-proxy hops so external
+/// callers can never spoof `X-Homebody-Proxy` to bypass app routing and reach
+/// Homebody's control plane on a published app domain.
+static LOOP_GUARD_TOKEN: LazyLock<String> = LazyLock::new(|| {
+    use base64::Engine;
+    use rand::RngExt;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+});
+
+fn has_valid_loop_guard(headers: &HeaderMap) -> bool {
+    let Some(val) = headers.get(LOOP_GUARD_HEADER).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let expected = LOOP_GUARD_TOKEN.as_bytes();
+    let provided = val.as_bytes();
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in provided.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
 
 #[derive(Debug, Clone)]
 pub struct ProxyTarget {
@@ -97,6 +124,55 @@ pub fn is_service_sleeping(service_id: PrimaryKey) -> bool {
         .contains(&service_id)
 }
 
+/// Evicts all in-memory proxy state for a deleted or purged service so
+/// ephemeral PR previews cannot leak memory over time.
+pub fn evict_service(service_id: PrimaryKey) {
+    ROUTES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, target| target.service_id != service_id);
+    SERVICE_NETWORKS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_id);
+    LAST_ACTIVITY
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_id);
+    SLEEPING_SERVICES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_id);
+    WAKE_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_id);
+}
+
+/// Evicts cached project-level proxy settings, routes, and all per-service
+/// proxy state belonging to `project_id` when a project is deleted.
+pub fn evict_project(project_id: PrimaryKey) {
+    PROJECT_CDN_CACHING
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&project_id);
+    let mut service_ids = Vec::new();
+    {
+        let mut routes = ROUTES.write().unwrap_or_else(|e| e.into_inner());
+        routes.retain(|_, target| {
+            if target.project_id == project_id {
+                service_ids.push(target.service_id);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for sid in service_ids {
+        evict_service(sid);
+    }
+}
+
 /// True if `host` routes to a local Homebody serverless service that is
 /// currently scaled to zero (sleeping). Used by the uptime monitor so probing
 /// a local serverless URL never wakes the container.
@@ -131,7 +207,9 @@ static PROXY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
-        .timeout(UPSTREAM_TIMEOUT)
+        // Per-read idle timeout instead of a total wall-clock timeout so active
+        // SSE streams, AI responses, and large downloads aren't cut off at 60s.
+        .read_timeout(UPSTREAM_READ_TIMEOUT)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         // Shorter than nginx's 65s default keepalive_timeout so we don't pull
         // half-closed sockets out of the pool and return spurious 502s.
@@ -388,17 +466,19 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
         return;
     };
     let proxy_target = proxy_target_url();
+    let service_ids: Vec<PrimaryKey> = services.iter().map(|s| s.id).collect();
+    let domains_by_service = Service::list_domains_for_services(db, &service_ids)
+        .await
+        .unwrap_or_default();
 
     for svc in services {
         if !cloudflare::is_valid_loopback_target(&svc.local_url) {
             continue;
         }
-        let mut urls: Vec<String> = Service::list_domains(db, svc.id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| d.url)
-            .collect();
+        let mut urls: Vec<String> = domains_by_service
+            .get(&svc.id)
+            .map(|list| list.iter().map(|d| d.url.clone()).collect())
+            .unwrap_or_default();
         if svc.public_domain.starts_with("https://") && !urls.contains(&svc.public_domain) {
             urls.push(svc.public_domain.clone());
         }
@@ -425,21 +505,8 @@ fn lookup_target(host: &str) -> Option<ProxyTarget> {
     map.get(host).cloned()
 }
 
-fn extract_request_host(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| {
-            headers
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-        })?;
-    let host = raw
-        .split(',')
-        .next()
-        .unwrap_or(raw)
-        .trim()
-        .trim_end_matches('.');
+fn normalize_host_candidate(raw: &str) -> Option<String> {
+    let host = raw.trim().trim_end_matches('.');
     // Strip optional :port (safe for hostnames; IPv6 brackets ignored since registered
     // routes are always DNS hostnames).
     let host_no_port = if host.starts_with('[') {
@@ -459,6 +526,72 @@ fn extract_request_host(headers: &HeaderMap) -> Option<String> {
     Some(lower)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ExtractedHost {
+    Matched(String),
+    None,
+    Ambiguous,
+}
+
+fn strip_host_port(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &trimmed[..=end + 1];
+        }
+        return trimmed;
+    }
+    trimmed.split(':').next().unwrap_or(trimmed)
+}
+
+/// Extracts the target hostname from HTTP/1.1 `Host`, HTTP/2 `:authority`
+/// (`request.uri().host()`), or rightmost `X-Forwarded-Host`. Returns
+/// `Ambiguous` if duplicate `Host` headers are sent or if `Host` and
+/// `:authority` are both present and disagree.
+fn extract_request_host(request: &Request) -> ExtractedHost {
+    let headers = request.headers();
+    let mut host_iter = headers.get_all(header::HOST).iter();
+    let first_host = host_iter.next();
+    if host_iter.next().is_some() {
+        return ExtractedHost::Ambiguous;
+    }
+    let header_host = first_host
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let authority_host = request
+        .uri()
+        .host()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let primary = match (header_host, authority_host) {
+        (Some(h), Some(a)) => {
+            let hn = strip_host_port(h).trim_end_matches('.');
+            let an = strip_host_port(a).trim_end_matches('.');
+            if !hn.eq_ignore_ascii_case(an) {
+                return ExtractedHost::Ambiguous;
+            }
+            Some(h)
+        }
+        (Some(h), None) => Some(h),
+        (None, Some(a)) => Some(a),
+        (None, None) => headers
+            .get_all("x-forwarded-host")
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next_back())
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    };
+
+    match primary.and_then(normalize_host_candidate) {
+        Some(h) => ExtractedHost::Matched(h),
+        None => ExtractedHost::None,
+    }
+}
+
 fn is_hop_by_hop(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -474,19 +607,53 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
-/// Outermost Axum middleware: transparently proxies requests whose `Host`
-/// matches a published Homebody service and records real user latency & traffic.
-pub async fn middleware(request: Request, next: Next) -> Response {
-    if request.headers().contains_key(LOOP_GUARD_HEADER) {
-        return next.run(request).await;
+fn connection_nominated_headers(headers: &HeaderMap) -> Vec<String> {
+    let mut nominated = Vec::new();
+    for val in headers.get_all(header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() && !nominated.contains(&t) {
+                    nominated.push(t);
+                }
+            }
+        }
     }
+    nominated
+}
 
-    let Some(host) = extract_request_host(request.headers()) else {
-        return next.run(request).await;
+fn is_nominated_hop_by_hop(name: &HeaderName, nominated: &[String]) -> bool {
+    is_hop_by_hop(name)
+        || nominated
+            .iter()
+            .any(|n| name.as_str().eq_ignore_ascii_case(n))
+}
+
+/// Outermost Axum middleware: transparently proxies requests whose `Host` or
+/// HTTP/2 `:authority` matches a published Homebody service and records real
+/// user latency & traffic.
+pub async fn middleware(request: Request, next: Next) -> Response {
+    let host = match extract_request_host(&request) {
+        ExtractedHost::Matched(h) => h,
+        ExtractedHost::None => return next.run(request).await,
+        ExtractedHost::Ambiguous => {
+            return (StatusCode::BAD_REQUEST, "Mismatched Host and :authority.").into_response();
+        }
     };
     let Some(target) = lookup_target(&host) else {
         return next.run(request).await;
     };
+
+    // Never fall through to Homebody's control plane on a matched proxy host:
+    // untrusted upstream containers see `X-Homebody-Proxy`, so a real loop
+    // must fail closed with 508 Loop Detected instead of exposing the dashboard.
+    if has_valid_loop_guard(request.headers()) {
+        return (
+            StatusCode::LOOP_DETECTED,
+            "Proxy loop detected for this service domain.",
+        )
+            .into_response();
+    }
 
     forward_request(request, host, target).await
 }
@@ -521,10 +688,19 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
             }
         }
     } else {
-        LAST_ACTIVITY
-            .write()
+        // Avoid acquiring the global write lock on every single HTTP request:
+        // check under a shared read lock first and only stamp once every 5s.
+        let needs_stamp = LAST_ACTIVITY
+            .read()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(target.service_id, Instant::now());
+            .get(&target.service_id)
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if needs_stamp {
+            LAST_ACTIVITY
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(target.service_id, Instant::now());
+        }
     }
 
     let path_and_query = parts
@@ -545,22 +721,95 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok());
     let is_chunked = parts.headers.contains_key(header::TRANSFER_ENCODING);
-    let can_buffer_for_retry =
-        !is_chunked && content_len.is_none_or(|len| len <= MAX_RETRY_BUFFER_BYTES);
+    let body_bearing_method = matches!(
+        req_method,
+        reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
+    );
+    // HTTP/2 requests often omit both `Content-Length` and `Transfer-Encoding`;
+    // stream body-bearing methods without a known small Content-Length so >1 MiB
+    // uploads do not hit `413 Payload Too Large` on the retry buffer.
+    let can_buffer_for_retry = !is_chunked
+        && match content_len {
+            Some(len) => len <= MAX_RETRY_BUFFER_BYTES,
+            None => !body_bearing_method,
+        };
+
+    let peer_ip = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let peer_is_trusted_proxy =
+        peer_ip.is_some_and(crate::infra::api::extract::real_ip::is_trusted_proxy_peer);
+    let client_ip = peer_ip
+        .map(|ip| crate::infra::api::extract::real_ip::resolve_client_ip(ip, &parts.headers));
+    let forwarded_proto = if peer_is_trusted_proxy {
+        parts
+            .headers
+            .get_all("x-forwarded-proto")
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next_back())
+            .map(str::trim)
+            .filter(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"))
+            .unwrap_or("https")
+            .to_ascii_lowercase()
+    } else {
+        "https".to_string()
+    };
+    let forwarded_for = client_ip.map(|ip| {
+        let ip_str = ip.to_string();
+        if peer_is_trusted_proxy {
+            let existing: Vec<&str> = parts
+                .headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !existing.is_empty() {
+                let joined = existing.join(", ");
+                let last_hop_ip = joined
+                    .rsplit(',')
+                    .next()
+                    .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok());
+                if last_hop_ip == Some(ip) {
+                    return joined;
+                }
+                return format!("{joined}, {ip_str}");
+            }
+        }
+        ip_str
+    });
+    let req_nominated_hop = connection_nominated_headers(&parts.headers);
 
     let build_base_request = |force_close: bool| {
         let mut req_builder = PROXY_CLIENT.request(req_method.clone(), &upstream_uri);
         for (name, value) in &parts.headers {
-            if is_hop_by_hop(name) || (can_buffer_for_retry && name == header::CONTENT_LENGTH) {
+            if is_nominated_hop_by_hop(name, &req_nominated_hop)
+                || name == header::HOST
+                || name.as_str().eq_ignore_ascii_case(LOOP_GUARD_HEADER)
+                || name.as_str().eq_ignore_ascii_case("x-forwarded-host")
+                || name.as_str().eq_ignore_ascii_case("x-forwarded-proto")
+                || name.as_str().eq_ignore_ascii_case("x-forwarded-for")
+                || name.as_str().eq_ignore_ascii_case("x-real-ip")
+                || (can_buffer_for_retry && name == header::CONTENT_LENGTH)
+            {
                 continue;
             }
             req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
         req_builder = req_builder
-            .header(LOOP_GUARD_HEADER, "1")
-            .header("x-forwarded-host", &host);
-        if !parts.headers.contains_key("x-forwarded-proto") {
-            req_builder = req_builder.header("x-forwarded-proto", "https");
+            .header(header::HOST, &host)
+            .header(LOOP_GUARD_HEADER, LOOP_GUARD_TOKEN.as_str())
+            .header("x-forwarded-host", &host)
+            .header("x-forwarded-proto", &forwarded_proto);
+        if let Some(ip) = client_ip {
+            req_builder = req_builder.header("x-real-ip", ip.to_string());
+        }
+        if let Some(ref xff) = forwarded_for {
+            req_builder = req_builder.header("x-forwarded-for", xff.as_str());
         }
         if force_close {
             req_builder = req_builder.header(header::CONNECTION, "close");
@@ -684,9 +933,10 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
 
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
     let cdn_caching = is_project_cdn_caching_enabled(target.project_id);
+    let resp_nominated_hop = connection_nominated_headers(upstream_resp.headers());
     let mut builder = Response::builder().status(status);
     for (name, value) in upstream_resp.headers() {
-        if is_hop_by_hop(name) {
+        if is_nominated_hop_by_hop(name, &resp_nominated_hop) {
             continue;
         }
         if !cdn_caching
@@ -1099,6 +1349,7 @@ pub async fn sleep_idle_serverless_services(db: &PgPool) {
             Duration::from_secs(18),
             Command::new("docker")
                 .args(["stop", "-t", "10", r.runtime_id.trim()])
+                .kill_on_drop(true)
                 .output(),
         )
         .await;
@@ -1106,25 +1357,81 @@ pub async fn sleep_idle_serverless_services(db: &PgPool) {
         if let Ok(Ok(out)) = stop_res
             && out.status.success()
         {
-            mark_service_sleeping(r.id);
-            let _ = sqlx::query!(
-                "UPDATE services SET status = 'sleeping', updated_at = NOW() WHERE id = $1",
-                r.id
+            // Only mark sleeping if the service is still Running on the exact
+            // same container (prevents overwriting a concurrent deploy).
+            if let Ok(res) = sqlx::query!(
+                "UPDATE services SET status = 'sleeping', updated_at = NOW() WHERE id = $1 AND status = 'running' AND runtime_id = $2",
+                r.id,
+                r.runtime_id,
             )
             .execute(db)
-            .await;
-            info!(
-                service_id = r.id,
-                idle_timeout_minutes = timeout_mins,
-                "put idle serverless service to sleep"
-            );
+            .await
+                && res.rows_affected() == 1
+            {
+                mark_service_sleeping(r.id);
+                info!(
+                    service_id = r.id,
+                    idle_timeout_minutes = timeout_mins,
+                    "put idle serverless service to sleep"
+                );
+            }
         }
     }
 }
 
+#[derive(Default)]
+struct TunnelHealthState {
+    consecutive_unready: u8,
+    checked_upgrade: bool,
+    consecutive_restarts: u32,
+    next_restart_at: Option<Instant>,
+    wan_outage_logged: bool,
+}
+
+impl TunnelHealthState {
+    fn reset(&mut self) {
+        self.consecutive_unready = 0;
+        self.consecutive_restarts = 0;
+        self.next_restart_at = None;
+        self.wan_outage_logged = false;
+    }
+
+    fn mark_healthy(&mut self) {
+        self.consecutive_unready = 0;
+        self.consecutive_restarts = 0;
+        self.next_restart_at = None;
+        self.wan_outage_logged = false;
+    }
+
+    fn can_restart_now(&self) -> bool {
+        self.next_restart_at
+            .is_none_or(|deadline| Instant::now() >= deadline)
+    }
+
+    fn record_restart_attempt(&mut self) {
+        self.consecutive_unready = 0;
+        self.consecutive_restarts = self.consecutive_restarts.saturating_add(1);
+        let delay = tunnel_restart_backoff(self.consecutive_restarts);
+        self.next_restart_at = Some(Instant::now() + delay);
+    }
+}
+
+/// Exponential backoff (60s -> 120s -> 240s -> 300s cap) between consecutive
+/// watchdog tunnel restarts so an extended Cloudflare or local error never
+/// thrashes Docker every 30 seconds.
+fn tunnel_restart_backoff(consecutive_restarts: u32) -> Duration {
+    if consecutive_restarts == 0 {
+        return Duration::ZERO;
+    }
+    let shift = consecutive_restarts.saturating_sub(1).min(3);
+    let secs = (60u64 << shift).min(300);
+    Duration::from_secs(secs)
+}
+
 /// Background self-healing watchdog for self-hosted servers:
-/// 1. Keeps `homebody-cloudflared` alive (auto-restarting after crashes, OOMs,
-///    zero-edge-connection stalls, or legacy QUIC/open-metrics upgrades).
+/// 1. Keeps `homebody-cloudflared` and `homebody-cloudflared-custom` alive
+///    (auto-restarting after crashes, OOMs, zero-edge-connection stalls with
+///    WAN reachability checks and exponential backoff, or legacy upgrades).
 /// 2. Reconciles published services' live Docker ephemeral loopback ports and
 ///    bridge network attachments so container restarts or host reboots never
 ///    leave Cloudflare Tunnel pointing at a stale port.
@@ -1139,15 +1446,15 @@ pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut consecutive_unready: u8 = 0;
+        let mut connect_health = TunnelHealthState::default();
+        let mut custom_health = TunnelHealthState::default();
         let mut tick_count: u64 = 0;
-        let mut checked_upgrade = false;
 
         loop {
             interval.tick().await;
             tick_count = tick_count.wrapping_add(1);
 
-            check_and_heal_tunnel(&db, &mut consecutive_unready, &mut checked_upgrade).await;
+            check_and_heal_tunnels(&db, &mut connect_health, &mut custom_health).await;
             sleep_idle_serverless_services(&db).await;
 
             // Reconcile published container ports on startup and every 60s.
@@ -1170,83 +1477,152 @@ pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
     });
 }
 
-async fn check_and_heal_tunnel(
-    db: &PgPool,
-    consecutive_unready: &mut u8,
-    checked_upgrade: &mut bool,
-) {
-    let connect_cfg = crate::infra::connect::load_client(db).await.ok().flatten();
-    let byo_cf_cfg = cloudflare::load_config(db).await.ok().flatten();
-
-    // Keep the dedicated custom-domains tunnel (`homebody-cloudflared-custom`)
-    // alive whenever BYO Cloudflare is connected — independent of Homebody Connect.
-    if byo_cf_cfg.is_some() && !node::custom_cloudflared_running().await {
-        warn!("watchdog restarting stopped homebody-cloudflared-custom");
-        if let Err(err) = cloudflare::restart_configured_tunnel(db).await {
-            warn!(error = %err, "watchdog failed to restart custom Cloudflare tunnel");
+async fn evaluate_tunnel_restart_reason(
+    label: &str,
+    status: Option<String>,
+    ready_connections: Option<u32>,
+    needs_upgrade_check: bool,
+    health: &mut TunnelHealthState,
+) -> Option<&'static str> {
+    let is_running = status.as_deref() == Some("running");
+    if !is_running {
+        if !health.can_restart_now() {
+            return None;
         }
+        return Some(match status.as_deref() {
+            Some(s) => {
+                warn!(
+                    tunnel = label,
+                    status = s,
+                    "tunnel container is not running"
+                );
+                "container stopped"
+            }
+            None => "container missing",
+        });
     }
 
+    if needs_upgrade_check {
+        return Some("upgrading cloudflared to http2 + loopback metrics");
+    }
+
+    if let Some(ready) = ready_connections {
+        if ready == 0 {
+            health.consecutive_unready = health.consecutive_unready.saturating_add(1);
+            if health.consecutive_unready >= 2 && health.can_restart_now() {
+                // Before restarting a running cloudflared process, verify the
+                // host actually has outbound WAN access so an ISP outage
+                // doesn't trigger endless Docker container restarts.
+                if !node::wan_tcp_reachable().await {
+                    if !health.wan_outage_logged {
+                        health.wan_outage_logged = true;
+                        warn!(
+                            tunnel = label,
+                            "WAN unreachable while tunnel has 0 ready connections; waiting for internet before restarting"
+                        );
+                    }
+                    return None;
+                }
+                health.wan_outage_logged = false;
+                return Some("0 ready Cloudflare edge connections for 60s");
+            }
+        } else {
+            health.mark_healthy();
+        }
+    } else if health.consecutive_restarts > 0 && health.can_restart_now() {
+        // Container mode cannot query host loopback metrics; once the container
+        // stays running past the backoff window, clear failure count.
+        health.mark_healthy();
+    }
+
+    None
+}
+
+async fn check_and_heal_tunnels(
+    db: &PgPool,
+    connect_health: &mut TunnelHealthState,
+    custom_health: &mut TunnelHealthState,
+) {
+    let (connect_cfg, byo_cf_cfg) = tokio::join!(
+        crate::infra::connect::load_client(db),
+        cloudflare::load_config(db),
+    );
+    let connect_cfg = connect_cfg.ok().flatten();
+    let byo_cf_cfg = byo_cf_cfg.ok().flatten();
+
+    // 1. Dedicated BYO Cloudflare custom-domains tunnel (`homebody-cloudflared-custom`)
+    if byo_cf_cfg.is_some() {
+        let status = node::custom_cloudflared_status().await;
+        let is_running = status.as_deref() == Some("running");
+        let needs_upgrade = if is_running && !custom_health.checked_upgrade {
+            custom_health.checked_upgrade = true;
+            node::custom_cloudflared_needs_config_upgrade().await
+        } else {
+            false
+        };
+        let ready = if is_running && !needs_upgrade {
+            node::custom_cloudflared_ready_connections().await
+        } else {
+            None
+        };
+        if let Some(reason) = evaluate_tunnel_restart_reason(
+            "homebody-cloudflared-custom",
+            status,
+            ready,
+            needs_upgrade,
+            custom_health,
+        )
+        .await
+        {
+            warn!(reason, "watchdog restarting homebody-cloudflared-custom");
+            custom_health.record_restart_attempt();
+            if let Err(err) = cloudflare::restart_configured_tunnel(db).await {
+                warn!(error = %err, "watchdog failed to restart custom Cloudflare tunnel");
+            } else {
+                custom_health.checked_upgrade = true;
+                info!(reason, "watchdog recovered custom Cloudflare tunnel");
+            }
+        }
+    } else {
+        custom_health.reset();
+    }
+
+    // 2. Homebody Connect tunnel (`homebody-cloudflared`)
     if connect_cfg.is_none() {
-        *consecutive_unready = 0;
+        connect_health.reset();
         return;
     }
 
     let status = node::cloudflared_container_status().await;
     let is_running = status.as_deref() == Some("running");
-    let mut needs_restart = false;
-    let mut reason = "";
+    let needs_upgrade = if is_running && !connect_health.checked_upgrade {
+        connect_health.checked_upgrade = true;
+        node::cloudflared_needs_config_upgrade().await
+    } else {
+        false
+    };
+    let ready = if is_running && !needs_upgrade {
+        node::cloudflared_ready_connections().await
+    } else {
+        None
+    };
 
-    if !is_running {
-        needs_restart = true;
-        reason = match status.as_deref() {
-            Some(s) => {
-                warn!(status = s, "homebody-cloudflared is not running");
-                "container stopped"
-            }
-            None => "container missing",
-        };
-    } else if !*checked_upgrade {
-        *checked_upgrade = true;
-        if node::cloudflared_needs_config_upgrade().await {
-            needs_restart = true;
-            reason = "upgrading cloudflared to http2 + loopback metrics";
-        }
-    } else if let Some(ready) = node::cloudflared_ready_connections().await {
-        if ready == 0 {
-            *consecutive_unready = consecutive_unready.saturating_add(1);
-            if *consecutive_unready >= 2 {
-                needs_restart = true;
-                reason = "0 ready Cloudflare edge connections for 60s";
-            }
-        } else {
-            *consecutive_unready = 0;
-        }
-    }
-
-    if !needs_restart {
-        return;
-    }
-
-    warn!(reason, "watchdog restarting homebody-cloudflared");
-    *consecutive_unready = 0;
-    if connect_cfg.is_some() {
+    if let Some(reason) = evaluate_tunnel_restart_reason(
+        "homebody-cloudflared",
+        status,
+        ready,
+        needs_upgrade,
+        connect_health,
+    )
+    .await
+    {
+        warn!(reason, "watchdog restarting homebody-cloudflared");
+        connect_health.record_restart_attempt();
         if let Err(err) = crate::infra::connect::restart_client_tunnel(db).await {
             warn!(error = %err, "watchdog failed to restart Homebody Connect tunnel");
         } else {
-            *checked_upgrade = true;
+            connect_health.checked_upgrade = true;
             info!(reason, "watchdog recovered Homebody Connect tunnel");
-        }
-    } else if byo_cf_cfg.is_some() {
-        match cloudflare::restart_configured_tunnel(db).await {
-            Ok(true) => {
-                *checked_upgrade = true;
-                info!(reason, "watchdog recovered Cloudflare tunnel");
-            }
-            Ok(false) => {}
-            Err(err) => {
-                warn!(error = %err, "watchdog failed to restart Cloudflare tunnel");
-            }
         }
     }
 }
@@ -1267,7 +1643,14 @@ async fn reconcile_published_service_ports(db: &PgPool) {
           JOIN projects p ON p.id = s.project_id
           JOIN environments e ON e.id = s.environment_id
          WHERE s.status = 'running'
-           AND s.public_domain LIKE 'https://%'
+           AND (
+               s.public_domain LIKE 'https://%'
+               OR EXISTS (
+                   SELECT 1 FROM service_domains sd
+                    WHERE sd.service_id = s.id
+                      AND sd.url LIKE 'https://%'
+               )
+           )
         "#
     )
     .fetch_all(db)
@@ -1281,29 +1664,50 @@ async fn reconcile_published_service_ports(db: &PgPool) {
         return;
     }
 
-    let telemetry_attached: std::collections::HashSet<PrimaryKey> =
-        Service::list_published_for_telemetry_proxy(db)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(service_id, _, _, _, _)| service_id)
-            .collect();
+    let service_ids: Vec<PrimaryKey> = rows.iter().map(|r| r.id).collect();
+    let (telemetry_list, domains_by_service, live_ports_by_ref) = tokio::join!(
+        Service::list_published_for_telemetry_proxy(db),
+        Service::list_domains_for_services(db, &service_ids),
+        crate::infra::docker::batch_inspect_live_loopback_urls(),
+    );
+    let telemetry_attached: std::collections::HashSet<PrimaryKey> = telemetry_list
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(service_id, _, _, _, _)| service_id)
+        .collect();
+    let domains_by_service = domains_by_service.unwrap_or_default();
 
     for row in rows {
-        let runtime_id = (!row.runtime_id.trim().is_empty()).then_some(row.runtime_id.as_str());
-        let Some(live_url) = crate::infra::docker::inspect_live_loopback_url(
-            &row.project_slug,
-            &row.env_slug,
-            &row.service_slug,
-            runtime_id,
-        )
-        .await
-        else {
+        let rid = row.runtime_id.trim();
+        let short_rid: String = rid.chars().take(12).collect();
+        let base_name = format!(
+            "hb-{}-{}-{}",
+            row.project_slug, row.env_slug, row.service_slug
+        );
+        let live_url = (!rid.is_empty())
+            .then(|| {
+                live_ports_by_ref
+                    .get(rid)
+                    .or_else(|| live_ports_by_ref.get(&short_rid))
+            })
+            .flatten()
+            .or_else(|| live_ports_by_ref.get(&format!("{base_name}-blue")))
+            .or_else(|| live_ports_by_ref.get(&format!("{base_name}-green")))
+            .or_else(|| live_ports_by_ref.get(&base_name))
+            .cloned();
+        let Some(live_url) = live_url else {
             continue;
         };
 
         let is_telemetry = telemetry_attached.contains(&row.id);
         let port_changed = live_url != row.local_url;
+        let mut urls: Vec<String> = domains_by_service
+            .get(&row.id)
+            .map(|list| list.iter().map(|d| d.url.clone()).collect())
+            .unwrap_or_default();
+        if row.public_domain.starts_with("https://") && !urls.contains(&row.public_domain) {
+            urls.push(row.public_domain.clone());
+        }
 
         if port_changed {
             info!(
@@ -1321,15 +1725,6 @@ async fn reconcile_published_service_ports(db: &PgPool) {
             .await;
 
             let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
-            let mut urls: Vec<String> = Service::list_domains(db, row.id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|d| d.url)
-                .collect();
-            if row.public_domain.starts_with("https://") && !urls.contains(&row.public_domain) {
-                urls.push(row.public_domain.clone());
-            }
             for u in urls {
                 register_route(
                     &u,
@@ -1341,15 +1736,6 @@ async fn reconcile_published_service_ports(db: &PgPool) {
                 );
             }
         } else {
-            let mut urls: Vec<String> = Service::list_domains(db, row.id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|d| d.url)
-                .collect();
-            if row.public_domain.starts_with("https://") && !urls.contains(&row.public_domain) {
-                urls.push(row.public_domain.clone());
-            }
             let needs_any = urls.iter().any(|u| {
                 cloudflare::hostname_from_url(u).is_some_and(|h| lookup_target(&h).is_none())
             });
@@ -1376,34 +1762,42 @@ mod tests {
 
     #[test]
     fn extracts_host_and_skips_reserved_hosts() {
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, "bytebury.homebody.nexus".parse().unwrap());
+        let req_with_host = |host: &str| {
+            axum::http::Request::builder()
+                .uri("/")
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap()
+        };
+
         assert_eq!(
-            extract_request_host(&h).as_deref(),
-            Some("bytebury.homebody.nexus")
+            extract_request_host(&req_with_host("bytebury.homebody.nexus")),
+            ExtractedHost::Matched("bytebury.homebody.nexus".to_string())
         );
 
-        h.insert(header::HOST, "bytebury.homebody.nexus:443".parse().unwrap());
         assert_eq!(
-            extract_request_host(&h).as_deref(),
-            Some("bytebury.homebody.nexus")
+            extract_request_host(&req_with_host("bytebury.homebody.nexus:443")),
+            ExtractedHost::Matched("bytebury.homebody.nexus".to_string())
         );
 
-        h.insert(header::HOST, "localhost:9090".parse().unwrap());
-        assert_eq!(extract_request_host(&h), None);
+        assert_eq!(
+            extract_request_host(&req_with_host("localhost:9090")),
+            ExtractedHost::None
+        );
 
-        h.insert(header::HOST, "127.0.0.1:9090".parse().unwrap());
-        assert_eq!(extract_request_host(&h), None);
+        assert_eq!(
+            extract_request_host(&req_with_host("127.0.0.1:9090")),
+            ExtractedHost::None
+        );
 
-        h.insert(header::HOST, "homebody.cloud".parse().unwrap());
         // On non-relay self-hosted boxes, `homebody.cloud` may be routed to a
         // deployed container (self-hosting Homebody on Homebody).
         assert_eq!(
-            extract_request_host(&h).as_deref(),
+            extract_request_host(&req_with_host("homebody.cloud")),
             if crate::infra::connect::is_relay_enabled() {
-                None
+                ExtractedHost::None
             } else {
-                Some("homebody.cloud")
+                ExtractedHost::Matched("homebody.cloud".to_string())
             }
         );
     }
@@ -1479,5 +1873,78 @@ mod tests {
         assert!(html.contains("Waking up this serverless app"));
         assert!(html.contains("sleepy&lt;script&gt;.homebody.nexus"));
         assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn extracts_request_host_from_h2_authority_and_rejects_mismatched_host() {
+        let req_h2 = axum::http::Request::builder()
+            .uri("https://app.homebody.nexus/hello")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_host(&req_h2),
+            ExtractedHost::Matched("app.homebody.nexus".to_string())
+        );
+
+        let req_mismatch = axum::http::Request::builder()
+            .uri("https://evil.homebody.nexus/admin")
+            .header(header::HOST, "web.homebody.nexus")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_host(&req_mismatch),
+            ExtractedHost::Ambiguous
+        );
+
+        let req_xfh = axum::http::Request::builder()
+            .uri("/path")
+            .header("x-forwarded-host", "spoofed.example, real.homebody.nexus")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_host(&req_xfh),
+            ExtractedHost::Matched("real.homebody.nexus".to_string())
+        );
+
+        let req_dup_host = axum::http::Request::builder()
+            .uri("/path")
+            .header(header::HOST, "a.homebody.nexus")
+            .header(header::HOST, "b.homebody.nexus")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_host(&req_dup_host),
+            ExtractedHost::Ambiguous
+        );
+
+        let mut conn_headers = HeaderMap::new();
+        conn_headers.insert(
+            header::CONNECTION,
+            "keep-alive, x-custom-hop".parse().unwrap(),
+        );
+        let nominated = connection_nominated_headers(&conn_headers);
+        assert!(is_nominated_hop_by_hop(
+            &HeaderName::from_static("x-custom-hop"),
+            &nominated
+        ));
+    }
+
+    #[test]
+    fn tunnel_restart_backoff_scales_and_caps_cleanly() {
+        assert_eq!(tunnel_restart_backoff(0), Duration::ZERO);
+        assert_eq!(tunnel_restart_backoff(1), Duration::from_secs(60));
+        assert_eq!(tunnel_restart_backoff(2), Duration::from_secs(120));
+        assert_eq!(tunnel_restart_backoff(3), Duration::from_secs(240));
+        assert_eq!(tunnel_restart_backoff(4), Duration::from_secs(300));
+        assert_eq!(tunnel_restart_backoff(20), Duration::from_secs(300));
+
+        let mut health = TunnelHealthState::default();
+        assert!(health.can_restart_now());
+        health.record_restart_attempt();
+        assert_eq!(health.consecutive_restarts, 1);
+        assert!(!health.can_restart_now());
+        health.mark_healthy();
+        assert_eq!(health.consecutive_restarts, 0);
+        assert!(health.can_restart_now());
     }
 }

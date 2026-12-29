@@ -29,18 +29,18 @@
           </div>
           <p class="font-mono text-xs text-emerald-300">{{ node.dashboard_url }}</p>
           <p class="text-xs text-zinc-300">
-            You can now open this home server in one click from <code class="text-zinc-100">homebody.cloud</code> on your phone or any browser &mdash; already signed in as admin.
+            You can now open this home server in one click from <code class="text-zinc-100">homebody.cloud</code> on your phone or any browser, already signed in as admin.
           </p>
         </div>
 
         <div class="flex flex-wrap items-center gap-2.5">
-          <a
-            href="/connect/nodes/{{ node.id }}/open"
-            target="_blank"
-            rel="noopener noreferrer"
-            data-pwa-same-tab
+          <button
+            type="button"
+            hx-post="/connect/nodes/{{ node.id }}/open"
+            hx-swap="none"
+            hx-disabled-elt="this"
             class="btn-mint"
-          >Open Dashboard &nearr;</a>
+          >Open Dashboard &nearr;</button>
           <a href="/connect" class="btn-secondary">View My Home Servers</a>
         </div>
       </div>

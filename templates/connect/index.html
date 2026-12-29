@@ -8,7 +8,7 @@
       <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Homebody &middot; Self-Host</div>
       <h1 class="page-title">Run Homebody In-House</h1>
       <p class="page-subtitle">
-        Host projects privately on your own hardware for $0, then sign in with <code class="text-zinc-200">homebody.cloud</code> to link your box and get instant <code class="text-zinc-200">*.{{ domain }}</code> HTTPS &mdash; zero open router ports, zero local mailer config.
+        Host projects privately on your own hardware for $0, then sign in with <code class="text-zinc-200">homebody.cloud</code> to link your box and get instant <code class="text-zinc-200">*.{{ domain }}</code> HTTPS (zero open router ports, zero local mailer config).
       </p>
     </div>
     {% if shared.can_manage_local_host() %}
@@ -60,7 +60,7 @@
               <span class="text-emerald-400">2.</span> Open <code class="text-zinc-200">http://127.0.0.1:4480</code> and click <span class="text-emerald-300">Sign in with homebody.cloud</span>.
             </li>
             <li class="border border-zinc-800/80 bg-[#0d0d11] px-3 py-2">
-              <span class="text-emerald-400">3.</span> Approve the link &mdash; your server appears here with live <code class="text-zinc-200">*.{{ domain }}</code> HTTPS.
+              <span class="text-emerald-400">3.</span> Approve the link: your server appears here with live <code class="text-zinc-200">*.{{ domain }}</code> HTTPS.
             </li>
           </ol>
         </article>
@@ -89,15 +89,15 @@
                 </div>
 
                 <div class="flex shrink-0 flex-wrap items-center gap-2">
-                  <a
-                    href="/connect/nodes/{{ node.id }}/open"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    data-pwa-same-tab
+                  <button
+                    type="button"
+                    hx-post="/connect/nodes/{{ node.id }}/open"
+                    hx-swap="none"
+                    hx-disabled-elt="this"
                     class="btn-mint px-3 py-1.5 text-xs"
                   >
                     Open Dashboard &nearr;
-                  </a>
+                  </button>
                   {% if node.is_owner %}
                     <button
                       type="button"
@@ -331,7 +331,7 @@ cargo run --release</code></pre>
             <div class="font-mono text-[11px] uppercase tracking-wider text-emerald-400">Step 2 &middot; Link &amp; Sign In</div>
             <h3 class="text-sm font-medium text-zinc-100">Open the Link &amp; Sign In URL</h3>
             <p class="text-xs leading-relaxed text-zinc-400">
-              The installer automatically starts your encrypted <code class="text-zinc-200">*.{{ domain }}</code> tunnel and prints a 1-click <code class="text-emerald-300">homebody.cloud/connect/claim</code> link &mdash; works on headless VPS/Droplets and laptops alike (or open <code class="text-zinc-200">http://127.0.0.1:4480/sign-in</code> locally).
+              The installer automatically starts your encrypted <code class="text-zinc-200">*.{{ domain }}</code> tunnel and prints a 1-click <code class="text-emerald-300">homebody.cloud/connect/claim</code> link, working on headless VPS/Droplets and laptops alike (or open <code class="text-zinc-200">http://127.0.0.1:4480/sign-in</code> locally).
             </p>
             <div class="terminal-box px-2.5 py-2 text-[11px] text-emerald-300">
               <code>https://homebody.cloud/connect/claim?code=...</code>

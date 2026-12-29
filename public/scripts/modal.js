@@ -37,8 +37,11 @@ document.addEventListener("htmx:afterSwap", function (event) {
     modalWrapper.classList.remove("closing");
     modalWrapper.hidden = false;
     setPageInert(true);
-    const field = modalDialog.querySelector(
+    const candidates = modalDialog.querySelectorAll(
         "[autofocus], input:not([type=hidden]), select, textarea",
+    );
+    const field = [...candidates].find(
+        (el) => el.offsetParent !== null && !el.disabled && !el.closest("[hidden]"),
     );
     (field || modalDialog).focus();
 });

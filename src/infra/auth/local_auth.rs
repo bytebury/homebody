@@ -1,11 +1,8 @@
 //! Self-hosted authentication helpers:
-//! - Argon2id local passwords (no external mailer or Google OAuth required)
 //! - 1-click single-use QR phone pairing tokens (5-minute TTL, inline SVG QR)
 
 use crate::domain::user::User;
 use crate::prelude::*;
-use argon2::password_hash::phc::PasswordHash;
-use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use qrcode::QrCode;
@@ -37,107 +34,6 @@ fn random_pair_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     format!("hbp_{}", URL_SAFE_NO_PAD.encode(bytes))
-}
-
-pub fn hash_password(plain: &str) -> Result<String> {
-    if plain.len() < 8 {
-        return Err(AppError::BadRequest(
-            "Password must be at least 8 characters long.".into(),
-        ));
-    }
-    if plain.len() > 128 {
-        return Err(AppError::BadRequest(
-            "Password must be 128 characters or fewer.".into(),
-        ));
-    }
-    Argon2::default()
-        .hash_password(plain.as_bytes())
-        .map(|h| h.to_string())
-        .map_err(|e| AppError::Internal(format!("Password hashing failed: {e}")))
-}
-
-pub fn verify_password(plain: &str, stored_hash: &str) -> bool {
-    if stored_hash.trim().is_empty() {
-        return false;
-    }
-    let Ok(parsed) = PasswordHash::new(stored_hash) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(plain.as_bytes(), &parsed)
-        .is_ok()
-}
-
-pub async fn set_user_password(db: &PgPool, user_id: PrimaryKey, plain: &str) -> Result<()> {
-    let plain_owned = plain.to_string();
-    let hash = tokio::task::spawn_blocking(move || hash_password(&plain_owned))
-        .await
-        .map_err(|e| AppError::Internal(format!("Password hashing task failed: {e}")))??;
-    sqlx::query!(
-        "UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2",
-        hash,
-        user_id
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-pub async fn clear_user_password(db: &PgPool, user_id: PrimaryKey) -> Result<()> {
-    sqlx::query!(
-        "UPDATE users SET password_hash = '', updated_at = NOW() WHERE id = $1",
-        user_id
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-pub async fn user_has_password(db: &PgPool, user_id: PrimaryKey) -> Result<bool> {
-    let hash = sqlx::query_scalar!("SELECT password_hash FROM users WHERE id = $1", user_id)
-        .fetch_optional(db)
-        .await?
-        .unwrap_or_default();
-    Ok(!hash.trim().is_empty())
-}
-
-pub async fn any_local_password_configured(db: &PgPool) -> Result<bool> {
-    let exists =
-        sqlx::query_scalar!("SELECT EXISTS(SELECT 1 FROM users WHERE password_hash <> '')")
-            .fetch_one(db)
-            .await?
-            .unwrap_or(false);
-    Ok(exists)
-}
-
-pub async fn authenticate_password(db: &PgPool, email: &str, password: &str) -> Result<User> {
-    let invalid = || AppError::BadRequest("Invalid email or password.".into());
-    let clean_email = email.trim().to_ascii_lowercase();
-    if clean_email.is_empty() || password.is_empty() {
-        return Err(invalid());
-    }
-    let user = User::find_by_email(db, &clean_email)
-        .await
-        .map_err(|_| invalid())?;
-    if user.locked {
-        return Err(AppError::Forbidden("This account is locked.".into()));
-    }
-    let stored_hash = sqlx::query_scalar!("SELECT password_hash FROM users WHERE id = $1", user.id)
-        .fetch_optional(db)
-        .await?
-        .unwrap_or_default();
-
-    let plain_owned = password.to_string();
-    let verified = tokio::task::spawn_blocking(move || verify_password(&plain_owned, &stored_hash))
-        .await
-        .map_err(|e| AppError::Internal(format!("Password verify task failed: {e}")))?;
-    if !verified {
-        return Err(invalid());
-    }
-    if !user.verified {
-        User::mark_verified(db, user.id).await?;
-    }
-    Ok(user)
 }
 
 pub async fn create_pair_token(
@@ -221,18 +117,4 @@ pub async fn consume_pair_token(db: &PgPool, raw_token: &str) -> Result<User> {
         return Err(AppError::Forbidden("This account is locked.".into()));
     }
     Ok(user)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hashes_and_verifies_argon2_passwords() {
-        assert!(hash_password("short").is_err());
-        let hashed = hash_password("correct-horse-battery").unwrap();
-        assert!(hashed.starts_with("$argon2"));
-        assert!(verify_password("correct-horse-battery", &hashed));
-        assert!(!verify_password("wrong-password", &hashed));
-    }
 }

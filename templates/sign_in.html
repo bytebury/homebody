@@ -19,9 +19,17 @@
         {% endif %}
 
         {% if show_cloud_sso || !remote_self_hosted %}
-          <a href="/auth/cloud-sso/start" class="btn-mint w-full justify-center py-2.5">
+          <button
+            type="button"
+            hx-post="/auth/cloud-sso/start"
+            hx-target="#main"
+            hx-select="#main"
+            hx-swap="outerHTML"
+            hx-disabled-elt="this"
+            class="btn-mint w-full justify-center py-2.5"
+          >
             Sign in with homebody.cloud &nearr;
-          </a>
+          </button>
           {% if show_cloud_sso %}
             <p class="text-center font-mono text-[11px] text-zinc-500">
               Authenticated through your linked <code class="text-zinc-300">homebody.cloud</code> account.

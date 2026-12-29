@@ -55,12 +55,13 @@ pub fn configured() -> Option<String> {
 
 /// Infers `scheme://host` from reverse-proxy / HTTP headers.
 pub fn from_headers(headers: &HeaderMap) -> Option<String> {
-    // Take the rightmost entry on multi-value forwarded headers: reverse
-    // proxies append the trusted hop value, whereas a client can prepend
-    // spoofed entries to the left.
+    // Take the rightmost value from the rightmost header line: reverse proxies
+    // append the trusted hop value, whereas a client can prepend spoofed entries.
     let last = |name: &str| {
         headers
-            .get(name)
+            .get_all(name)
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next_back())
             .map(str::trim)
@@ -89,7 +90,9 @@ pub fn from_headers(headers: &HeaderMap) -> Option<String> {
 pub fn is_local_request(headers: &HeaderMap) -> bool {
     let last = |name: &str| {
         headers
-            .get(name)
+            .get_all(name)
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next_back())
             .map(str::trim)

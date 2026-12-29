@@ -10,10 +10,13 @@ use crate::prelude::*;
 use std::time::Duration;
 
 const TICK_EVERY: Duration = Duration::from_secs(60 * 60);
+const STARTUP_DELAY: Duration = Duration::from_secs(20);
 
-/// Runs `run_tick` now and then every `TICK_EVERY`, on a background task.
+/// Runs `run_tick` after a brief startup delay (so boot HTTP traffic isn't
+/// contended) and then every `TICK_EVERY` on a background task.
 pub fn start(state: SharedState) {
     tokio::spawn(async move {
+        tokio::time::sleep(STARTUP_DELAY).await;
         let mut interval = tokio::time::interval(TICK_EVERY);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -30,26 +33,25 @@ pub async fn run_tick(state: &SharedState) {
         return;
     };
 
-    if let Err(error) = state
-        .user_use_cases
-        .process_plan_expirations
-        .execute()
-        .await
-    {
+    let (plan_res, signin_res, img_res, purge_res) = tokio::join!(
+        state.user_use_cases.process_plan_expirations.execute(),
+        state.user_use_cases.prune_sign_ins.execute(),
+        state.blog_use_cases.prune_images.execute(),
+        state.orchestrator.purge_expired_scheduled_deletions(),
+    );
+
+    if let Err(error) = plan_res {
         error!(%error, "plan expiration job failed");
     }
-
-    if let Err(error) = state.user_use_cases.prune_sign_ins.execute().await {
+    if let Err(error) = signin_res {
         error!(%error, "sign-in pruning job failed");
     }
-
-    match state.blog_use_cases.prune_images.execute().await {
+    match img_res {
         Ok(0) => {}
         Ok(count) => info!(count, "deleted blog images no post was saved with"),
         Err(error) => error!(%error, "blog image pruning job failed"),
     }
-
-    match state.orchestrator.purge_expired_scheduled_deletions().await {
+    match purge_res {
         Ok(0) => {}
         Ok(count) => info!(
             count,
@@ -59,21 +61,20 @@ pub async fn run_tick(state: &SharedState) {
     }
 
     if !crate::infra::connect::is_relay_enabled() {
-        let _ =
-            crate::domain::status_page::DailyRollup::prune_older_than(state.db.as_ref(), 90).await;
-        match crate::infra::backups::run_due_scheduled_backups(state.db.as_ref()).await {
+        let (_, backup_res, plugin_sync_res, template_sync_res, ()) = tokio::join!(
+            crate::domain::status_page::DailyRollup::prune_older_than(state.db.as_ref(), 90),
+            crate::infra::backups::run_due_scheduled_backups(state.db.as_ref()),
+            state.orchestrator.sync_plugin_registry_and_auto_upgrade(),
+            state.orchestrator.sync_template_registry(),
+            crate::infra::releases_sync::warm_cache(),
+        );
+
+        match backup_res {
             Ok(0) => {}
             Ok(count) => info!(count, "completed scheduled service backups"),
             Err(error) => error!(%error, "scheduled service backups job failed"),
         }
-    }
-
-    if !crate::infra::connect::is_relay_enabled() {
-        match state
-            .orchestrator
-            .sync_plugin_registry_and_auto_upgrade()
-            .await
-        {
+        match plugin_sync_res {
             Ok(report) => {
                 if report.plugins_updated > 0 || report.services_auto_upgraded > 0 {
                     info!(
@@ -89,7 +90,9 @@ pub async fn run_tick(state: &SharedState) {
                 warn!(%error, "plugin registry sync skipped");
             }
         }
-        crate::infra::releases_sync::warm_cache().await;
+        if let Err(error) = template_sync_res {
+            warn!(%error, "template registry sync skipped");
+        }
     }
 
     release_tick_lock(state.db.as_ref(), lease).await;

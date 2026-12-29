@@ -1,0 +1,32 @@
+name: PR Title Check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+jobs:
+  conventional-title:
+    name: Conventional Commit PR Title
+    runs-on: ubuntu-latest
+    # Allow dev -> main release PRs to use any clean release title (and preserve
+    # individual Conventional Commits via merge commit).
+    if: ${{ !(github.head_ref == 'dev' && github.base_ref == 'main') }}
+    steps:
+      - name: Validate PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          title = os.environ.get("PR_TITLE", "").strip()
+          pattern = r"^(feat|fix|perf|security|refactor|docs|chore|test|ci|build|style|revert)(\([a-z0-9._/-]+\))?!?: .+"
+          if not re.match(pattern, title):
+              print(f"PR title does not follow Conventional Commits: {title!r}")
+              print("Examples:")
+              print("  feat(status-page): add dark and light SVG status badges")
+              print("  fix(security): scrub webhook error URLs")
+              print("  perf(proxy): batch docker loopback port lookups")
+              sys.exit(1)
+          print(f"Valid Conventional Commit PR title: {title}")
+          PY

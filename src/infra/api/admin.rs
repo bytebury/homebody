@@ -7,7 +7,6 @@ use crate::prelude::*;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::routing::get;
-use num_format::{Locale, ToFormattedString};
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
@@ -24,7 +23,7 @@ fn int(value: &dyn Display) -> String {
     value
         .to_string()
         .parse::<i64>()
-        .map(|n| n.to_formatted_string(&Locale::en))
+        .map(crate::infra::pagination::format_commas)
         .unwrap_or_else(|_| value.to_string())
 }
 
@@ -76,13 +75,16 @@ async fn monitoring_page(
     Query(query): Query<LogQuery>,
 ) -> Result<MonitoringTemplate> {
     let level = LogLevel::from_key(&query.level);
+    let (status, shared) = tokio::join!(
+        SystemStatus::load(state.db.as_ref()),
+        SharedContext::new(&state),
+    );
     Ok(MonitoringTemplate {
-        status: SystemStatus::load(state.db.as_ref()).await,
+        status,
         logs: monitoring::recent_logs(level, &query.q, LOG_PAGE),
         level: query.level,
         q: query.q,
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(Some(user))
             .with_canonical_path("/admin/monitoring")
             .with_meta(PageMeta::private("Monitoring")),

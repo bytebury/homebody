@@ -130,6 +130,114 @@ fn format_sign_in_alert_body(method: &str, ip: &str, location: Option<&str>) -> 
     }
 }
 
+/// Context for an unauthorized attempt by an authenticated user to access or
+/// manage someone else's linked home server.
+pub struct UnauthorizedNodeAccessAlert {
+    pub owner_user_id: PrimaryKey,
+    pub node_id: PrimaryKey,
+    pub node_name: String,
+    pub actor_user_id: PrimaryKey,
+    pub actor_name: String,
+    pub actor_email: String,
+    pub action: &'static str,
+    pub ip: String,
+}
+
+/// Emits a critical security alert to a linked server's owner when an
+/// unauthorized authenticated user attempts to open or manage that server.
+///
+/// The requester's name, email, IP, and approximate location are stored inside
+/// the owner's AES-256-GCM encrypted in-app alert history (`notification_events`),
+/// while external Web Push and Discord/Slack/webhook notifications receive a
+/// PII-redacted summary so third-party delivery channels and lock screens never
+/// receive another user's personal data.
+pub fn emit_unauthorized_node_access(db: SharedDatabase, alert: UnauthorizedNodeAccessAlert) {
+    tokio::spawn(async move {
+        let location = if let Ok(addr) = alert.ip.trim().parse::<std::net::IpAddr>() {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::infra::geolocation::LocationDetails::lookup(addr),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .and_then(|loc| loc.display_label())
+        } else {
+            None
+        };
+        let title = format!("Blocked unauthorized access to {}", alert.node_name);
+        let in_app_body = format_unauthorized_access_in_app_body(
+            &alert.actor_name,
+            &alert.actor_email,
+            alert.action,
+            &alert.node_name,
+            &alert.ip,
+            location.as_deref(),
+        );
+        let external_body =
+            format_unauthorized_access_external_body(alert.action, &alert.node_name);
+        let dedupe_tag = format!(
+            "unauth-node-{}-actor-{}",
+            alert.node_id, alert.actor_user_id
+        );
+        tracing::warn!(
+            owner_user_id = alert.owner_user_id,
+            node_id = alert.node_id,
+            actor_user_id = alert.actor_user_id,
+            action = alert.action,
+            "blocked unauthorized server access attempt"
+        );
+        let _ = emit_alert_dispatch(
+            db.as_ref(),
+            AlertDispatch {
+                user_id: alert.owner_user_id,
+                event: AlertEvent::UnauthorizedNodeAccess,
+                title: &title,
+                in_app_body: &in_app_body,
+                external_body: &external_body,
+                url: "/settings?tab=history",
+                dedupe_tag: &dedupe_tag,
+            },
+        )
+        .await;
+    });
+}
+
+fn format_unauthorized_access_in_app_body(
+    actor_name: &str,
+    actor_email: &str,
+    action: &str,
+    node_name: &str,
+    ip: &str,
+    location: Option<&str>,
+) -> String {
+    let clean_name = actor_name.trim();
+    let clean_email = actor_email.trim();
+    let who = match (clean_name.is_empty(), clean_email.is_empty()) {
+        (false, false) => format!("{clean_name} ({clean_email})"),
+        (true, false) => clean_email.to_string(),
+        (false, true) => clean_name.to_string(),
+        (true, true) => "An unknown account".to_string(),
+    };
+    let clean_ip = ip.trim();
+    let source = match (
+        clean_ip.is_empty(),
+        location.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (false, Some(loc)) => format!(" from {clean_ip} ({loc})"),
+        (false, None) => format!(" from {clean_ip}"),
+        (true, Some(loc)) => format!(" ({loc})"),
+        (true, None) => String::new(),
+    };
+    format!("{who} tried to {action} \"{node_name}\"{source}. Access was blocked.")
+}
+
+fn format_unauthorized_access_external_body(action: &str, node_name: &str) -> String {
+    format!(
+        "Blocked an unauthorized attempt to {action} \"{node_name}\". Open Homebody to review account and IP details."
+    )
+}
+
 /// Evaluates user subscription & cooldown, stores the alert in
 /// `notification_events`, and sends Web Push notifications if subscribed.
 /// Returns `Ok(true)` if the alert fired, or `Ok(false)` if suppressed.
@@ -142,28 +250,72 @@ pub async fn emit_for_user_now(
     url: &str,
     dedupe_tag: &str,
 ) -> Result<bool> {
-    let pref = notification_event::get_effective_preference(db, user_id, event).await?;
+    emit_alert_dispatch(
+        db,
+        AlertDispatch {
+            user_id,
+            event,
+            title,
+            in_app_body: body,
+            external_body: body,
+            url,
+            dedupe_tag,
+        },
+    )
+    .await
+}
+
+struct AlertDispatch<'a> {
+    user_id: PrimaryKey,
+    event: AlertEvent,
+    title: &'a str,
+    in_app_body: &'a str,
+    external_body: &'a str,
+    url: &'a str,
+    dedupe_tag: &'a str,
+}
+
+async fn emit_alert_dispatch(db: &DbPool, d: AlertDispatch<'_>) -> Result<bool> {
+    let pref = notification_event::get_effective_preference(db, d.user_id, d.event).await?;
     if !pref.enabled {
         return Ok(false);
     }
-    if !check_and_stamp_cooldown(user_id, event, dedupe_tag, Instant::now()) {
+    if !check_and_stamp_cooldown(d.user_id, d.event, d.dedupe_tag, Instant::now()) {
         return Ok(false);
     }
 
-    let severity = event.spec().default_severity;
-    let _ = notification_event::record_event(db, user_id, event, severity, title, body, url).await;
+    let severity = d.event.spec().default_severity;
+    let _ = notification_event::record_event(
+        db,
+        d.user_id,
+        d.event,
+        severity,
+        d.title,
+        d.in_app_body,
+        d.url,
+    )
+    .await;
 
     let msg = match severity {
         AlertSeverity::Critical | AlertSeverity::Warning => {
-            PushMessage::alert(title, body, url, dedupe_tag)
+            PushMessage::alert(d.title, d.external_body, d.url, d.dedupe_tag)
         }
-        AlertSeverity::Info => PushMessage::info(title, body, url, dedupe_tag),
+        AlertSeverity::Info => PushMessage::info(d.title, d.external_body, d.url, d.dedupe_tag),
     };
-    if let Err(err) = push::send_to_user(db, user_id, &msg).await {
-        tracing::warn!(user_id, event = event.key(), %err, "web push delivery failed");
+    if let Err(err) = push::send_to_user(db, d.user_id, &msg).await {
+        tracing::warn!(user_id = d.user_id, event = d.event.key(), %err, "web push delivery failed");
     }
 
-    deliver_to_user_channels(db, user_id, event, severity, title, body, url).await;
+    deliver_to_user_channels(
+        db,
+        d.user_id,
+        d.event,
+        severity,
+        d.title,
+        d.external_body,
+        d.url,
+    )
+    .await;
     Ok(true)
 }
 
@@ -306,41 +458,6 @@ pub fn build_webhook_payload(
     })
 }
 
-async fn verify_dns_is_public(url: &url::Url) -> std::result::Result<(), String> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| "error: webhook URL missing host".to_string())?;
-    let port = url.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| "error: DNS lookup timed out".to_string())?
-    .map_err(|e| format!("error: DNS lookup failed ({e})"))?;
-
-    let mut resolved = false;
-    for addr in addrs {
-        resolved = true;
-        if notification_event::is_disallowed_webhook_ip(addr.ip()) {
-            return Err("error: webhook host resolved to a private/loopback IP".into());
-        }
-    }
-    if !resolved {
-        return Err("error: webhook host did not resolve".into());
-    }
-    Ok(())
-}
-
-static ALERT_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(WEBHOOK_TIMEOUT)
-        .user_agent("Homebody-Alerts/1.0")
-        .build()
-        .expect("Alert webhook HTTP client init")
-});
-
 async fn deliver_to_channel(
     channel: &NotificationChannel,
     event: AlertEvent,
@@ -355,9 +472,6 @@ async fn deliver_to_channel(
         .map_err(|_| "error: failed to decrypt webhook URL".to_string())?;
     let valid_url = notification_event::validate_webhook_url(kind, &raw_url)
         .map_err(|e| format!("error: {e}"))?;
-    let parsed_url =
-        url::Url::parse(&valid_url).map_err(|_| "error: invalid webhook URL".to_string())?;
-    verify_dns_is_public(&parsed_url).await?;
 
     let timestamp = Utc::now().to_rfc3339();
     let payload = match kind {
@@ -374,10 +488,9 @@ async fn deliver_to_channel(
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("error: failed to serialize payload ({e})"))?;
 
-    let client = &*ALERT_HTTP_CLIENT;
-
-    let mut req = client
+    let mut req = crate::infra::plugins::hooks::public_http_client()
         .post(valid_url)
+        .timeout(WEBHOOK_TIMEOUT)
         .header("Content-Type", "application/json")
         .header("X-Homebody-Event", event.key())
         .header("X-Homebody-Severity", severity.as_str());
@@ -394,7 +507,7 @@ async fn deliver_to_channel(
         .body(body_bytes)
         .send()
         .await
-        .map_err(|e| format!("error: request failed ({e})"))?;
+        .map_err(|e| format!("error: request failed ({})", e.without_url()))?;
 
     let status = resp.status();
     if status.is_success() {
@@ -426,22 +539,33 @@ async fn deliver_to_user_channels(
     }
 
     let full_url = resolve_alert_url(db, url).await;
+    let mut set = tokio::task::JoinSet::new();
     for ch in active {
-        let status_text =
-            match deliver_to_channel(&ch, event, severity, title, body, &full_url).await {
-                Ok(ok_status) => ok_status,
-                Err(err_status) => {
-                    tracing::warn!(
-                        user_id,
-                        channel_id = ch.id,
-                        channel_kind = %ch.kind,
-                        status = %err_status,
-                        "webhook alert delivery failed"
-                    );
-                    err_status
-                }
-            };
-        let _ = notification_event::record_channel_delivery(db, ch.id, &status_text).await;
+        let title = title.to_string();
+        let body = body.to_string();
+        let full_url = full_url.clone();
+        set.spawn(async move {
+            let status_text =
+                match deliver_to_channel(&ch, event, severity, &title, &body, &full_url).await {
+                    Ok(ok_status) => ok_status,
+                    Err(err_status) => {
+                        tracing::warn!(
+                            user_id,
+                            channel_id = ch.id,
+                            channel_kind = %ch.kind,
+                            status = %err_status,
+                            "webhook alert delivery failed"
+                        );
+                        err_status
+                    }
+                };
+            (ch.id, status_text)
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok((channel_id, status_text)) = res {
+            let _ = notification_event::record_channel_delivery(db, channel_id, &status_text).await;
+        }
     }
 }
 
@@ -501,9 +625,11 @@ pub fn start_performance_monitor(db: SharedDatabase) {
 }
 
 async fn evaluate_performance_alerts(db: &DbPool) {
-    evaluate_traffic_alerts(db).await;
-    evaluate_container_resource_alerts(db).await;
-    evaluate_host_disk_alerts(db).await;
+    tokio::join!(
+        evaluate_traffic_alerts(db),
+        evaluate_container_resource_alerts(db),
+        evaluate_host_disk_alerts(db),
+    );
 }
 
 async fn evaluate_traffic_alerts(db: &DbPool) {
@@ -512,27 +638,45 @@ async fn evaluate_traffic_alerts(db: &DbPool) {
         return;
     }
 
-    for (service_id, stats) in snapshots {
-        let row = sqlx::query!(
-            r#"
-            SELECT s.name AS service_name,
-                   s.project_id,
-                   s.environment_id,
-                   p.name AS project_name,
-                   p.user_id
-              FROM services s
-              JOIN projects p ON p.id = s.project_id
-             WHERE s.id = $1
-               AND s.scheduled_delete_at IS NULL
-            "#,
-            service_id
-        )
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
+    let service_ids: Vec<PrimaryKey> = snapshots.iter().map(|(id, _)| *id).collect();
+    let rows = sqlx::query!(
+        r#"
+        SELECT s.id AS service_id,
+               s.name AS service_name,
+               s.project_id,
+               s.environment_id,
+               p.name AS project_name,
+               p.user_id
+          FROM services s
+          JOIN projects p ON p.id = s.project_id
+         WHERE s.id = ANY($1)
+           AND s.scheduled_delete_at IS NULL
+        "#,
+        &service_ids,
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    if rows.is_empty() {
+        return;
+    }
 
-        let Some(r) = row else {
+    let mut user_ids: Vec<PrimaryKey> = rows.iter().map(|r| r.user_id).collect();
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    let prefs = notification_event::get_effective_preferences_for_users(
+        db,
+        &user_ids,
+        &[AlertEvent::HighLatency, AlertEvent::Http5xxSpike],
+    )
+    .await
+    .unwrap_or_default();
+
+    let by_service: std::collections::HashMap<PrimaryKey, _> =
+        rows.into_iter().map(|r| (r.service_id, r)).collect();
+
+    for (service_id, stats) in snapshots {
+        let Some(r) = by_service.get(&service_id) else {
             continue;
         };
         let deep_link = format!(
@@ -541,9 +685,7 @@ async fn evaluate_traffic_alerts(db: &DbPool) {
         );
 
         if let Some(p95_ms) = stats.p95_latency_ms
-            && let Ok(pref) =
-                notification_event::get_effective_preference(db, r.user_id, AlertEvent::HighLatency)
-                    .await
+            && let Some(pref) = prefs.get(&(r.user_id, AlertEvent::HighLatency))
             && pref.enabled
         {
             let limit_ms = pref.threshold.unwrap_or(500).max(50) as u64;
@@ -571,12 +713,7 @@ async fn evaluate_traffic_alerts(db: &DbPool) {
         }
 
         if stats.errors_5xx > 0
-            && let Ok(pref) = notification_event::get_effective_preference(
-                db,
-                r.user_id,
-                AlertEvent::Http5xxSpike,
-            )
-            .await
+            && let Some(pref) = prefs.get(&(r.user_id, AlertEvent::Http5xxSpike))
             && pref.enabled
         {
             let min_errors = pref.threshold.unwrap_or(3).max(1) as u64;
@@ -627,11 +764,24 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
         return;
     }
 
-    // Reuse the shared 10s cached Docker stats snapshot so background alerts
-    // don't spawn an extra `docker stats --no-stream` process every minute.
-    let Some(stats_by_key) = project_metrics::cached_local_cpu_mem_map().await else {
+    let mut user_ids: Vec<PrimaryKey> = running.iter().map(|r| r.user_id).collect();
+    user_ids.sort_unstable();
+    user_ids.dedup();
+
+    // Reuse the shared 10s cached Docker stats snapshot and batch-load all
+    // user preferences in parallel (1 DB query instead of 2N per tick).
+    let (stats_opt, prefs_res) = tokio::join!(
+        project_metrics::cached_local_cpu_mem_map(),
+        notification_event::get_effective_preferences_for_users(
+            db,
+            &user_ids,
+            &[AlertEvent::HighCpu, AlertEvent::HighMemory],
+        )
+    );
+    let Some(stats_by_key) = stats_opt else {
         return;
     };
+    let prefs = prefs_res.unwrap_or_default();
 
     for r in running {
         let rid = r.runtime_id.trim();
@@ -645,8 +795,7 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
             r.project_id, r.environment_id
         );
 
-        if let Ok(pref) =
-            notification_event::get_effective_preference(db, r.user_id, AlertEvent::HighCpu).await
+        if let Some(pref) = prefs.get(&(r.user_id, AlertEvent::HighCpu))
             && pref.enabled
         {
             let limit = f64::from(pref.threshold.unwrap_or(85).clamp(20, 100));
@@ -669,9 +818,7 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
             }
         }
 
-        if let Ok(pref) =
-            notification_event::get_effective_preference(db, r.user_id, AlertEvent::HighMemory)
-                .await
+        if let Some(pref) = prefs.get(&(r.user_id, AlertEvent::HighMemory))
             && pref.enabled
         {
             let limit = f64::from(pref.threshold.unwrap_or(85).clamp(20, 99));
@@ -706,19 +853,26 @@ async fn evaluate_host_disk_alerts(db: &DbPool) {
         return;
     }
 
-    let Some((hostname, disk_total_bytes, disk_used_bytes, _disk_avail, disk_pct)) =
-        node::cached_root_disk().await
+    let (disk_opt, prefs_res) = tokio::join!(
+        node::cached_root_disk(),
+        notification_event::get_effective_preferences_for_users(
+            db,
+            &admin_ids,
+            &[AlertEvent::LowDisk],
+        )
+    );
+    let Some((hostname, disk_total_bytes, disk_used_bytes, _disk_avail, disk_pct)) = disk_opt
     else {
         return;
     };
     if disk_total_bytes == 0 {
         return;
     }
+    let prefs = prefs_res.unwrap_or_default();
     let used_pct = f64::from(disk_pct);
 
     for admin_id in admin_ids {
-        if let Ok(pref) =
-            notification_event::get_effective_preference(db, admin_id, AlertEvent::LowDisk).await
+        if let Some(pref) = prefs.get(&(admin_id, AlertEvent::LowDisk))
             && pref.enabled
         {
             let limit = f64::from(pref.threshold.unwrap_or(85).clamp(50, 98));
@@ -837,5 +991,23 @@ mod tests {
             format_sign_in_alert_body("with Google", "127.0.0.1", None),
             "Signed in with Google from 127.0.0.1"
         );
+
+        let in_app = format_unauthorized_access_in_app_body(
+            "Eve Intruder",
+            "eve@example.com",
+            "sign in to",
+            "home-lab",
+            "203.0.113.42",
+            Some("Miami, FL, US"),
+        );
+        assert!(in_app.contains("Eve Intruder (eve@example.com)"));
+        assert!(in_app.contains("203.0.113.42"));
+        assert!(in_app.contains("Miami, FL, US"));
+        assert!(in_app.contains("home-lab"));
+
+        let external = format_unauthorized_access_external_body("sign in to", "home-lab");
+        assert!(external.contains("home-lab"));
+        assert!(!external.contains("eve@example.com"));
+        assert!(!external.contains("203.0.113.42"));
     }
 }

@@ -37,6 +37,46 @@ const MAX_JOB_LOGS_BYTES: usize = 256 * 1024;
 const WORKER_BUILD_MAX_WAIT: Duration = Duration::from_secs(25 * 60);
 const WORKER_CLAIM_WAIT: Duration = Duration::from_secs(60);
 const WORKER_ACTIVE_STALE_SECS: i64 = 120;
+const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB cap against gzip bombs
+const MAX_TAR_ENTRIES: usize = 50_000;
+
+static JOB_ARTIFACT_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PrimaryKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn job_artifact_lock(job_id: PrimaryKey) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut map = JOB_ARTIFACT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    }
+    map.entry(job_id)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn evict_job_artifact_lock(job_id: PrimaryKey) {
+    let mut map = JOB_ARTIFACT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = map.get(&job_id)
+        && std::sync::Arc::strong_count(lock) <= 1
+    {
+        map.remove(&job_id);
+    }
+}
+
+/// Removes stale `/tmp/homebody-build-artifacts-<old-pid>` directories left
+/// behind by previous server processes that crashed mid-upload.
+pub fn cleanup_stale_artifact_dirs() {
+    let current_name = format!("homebody-build-artifacts-{}", std::process::id());
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("homebody-build-artifacts-") && name != current_name {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildWorkerInfo {
@@ -127,8 +167,47 @@ fn generate_worker_token() -> String {
     format!("hbb_{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
-pub fn artifact_temp_path(job_id: PrimaryKey) -> PathBuf {
-    std::env::temp_dir().join(format!("homebody-build-job-{job_id}.tar.gz"))
+pub fn artifact_job_dir(job_id: PrimaryKey) -> PathBuf {
+    std::env::temp_dir()
+        .join(format!("homebody-build-artifacts-{}", std::process::id()))
+        .join(format!("job-{job_id}"))
+}
+
+fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Computes the newly appended suffix of a sliding-window (`RIGHT(..., N)`) log
+/// buffer without risking UTF-8 boundary panics or stalling past 256 KiB.
+fn diff_sliding_logs<'a>(previous: &str, current: &'a str) -> &'a str {
+    if current.is_empty() || current == previous {
+        return "";
+    }
+    if previous.is_empty() {
+        return current;
+    }
+    if let Some(rest) = current.strip_prefix(previous) {
+        return rest;
+    }
+    // `RIGHT(...)` wrapped: find the longest tail anchor from `previous` inside `current`.
+    let anchor_len = previous.len().min(512);
+    let mut anchor_start = previous.len() - anchor_len;
+    while anchor_start < previous.len() && !previous.is_char_boundary(anchor_start) {
+        anchor_start += 1;
+    }
+    let anchor = &previous[anchor_start..];
+    if !anchor.is_empty()
+        && let Some(pos) = current.rfind(anchor)
+    {
+        return &current[pos + anchor.len()..];
+    }
+    current
 }
 
 pub fn build_install_command(server_url: &str, token: &str) -> String {
@@ -384,6 +463,25 @@ pub async fn write_job_artifact_chunk(
     part: u32,
     bytes: &[u8],
 ) -> Result<()> {
+    if bytes.is_empty() {
+        return Err(AppError::BadRequest("Artifact chunk is empty.".into()));
+    }
+    if bytes.len() > MAX_CHUNK_BYTES {
+        return Err(AppError::BadRequest(
+            "Artifact chunk exceeds 16 MB limit.".into(),
+        ));
+    }
+    if part >= 256 {
+        return Err(AppError::BadRequest(
+            "Artifact chunk index exceeds maximum allowed parts.".into(),
+        ));
+    }
+
+    // Acquire the per-job lock BEFORE checking DB status so a retried chunk
+    // cannot race past `complete_job` and revert a terminal status to 'uploading'.
+    let job_lock = job_artifact_lock(job_id);
+    let _job_guard = job_lock.lock().await;
+
     let owned = sqlx::query_scalar!(
         "SELECT id FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
         job_id,
@@ -396,40 +494,59 @@ pub async fn write_job_artifact_chunk(
             "Build job not found or not owned by this worker.".into(),
         ));
     }
-    if bytes.len() > MAX_CHUNK_BYTES {
-        return Err(AppError::BadRequest(
-            "Artifact chunk exceeds 16 MB limit.".into(),
-        ));
-    }
 
-    let path = artifact_temp_path(job_id);
+    let job_dir = artifact_job_dir(job_id);
     if part == 0 {
-        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
     }
+    if let Some(parent) = job_dir.parent() {
+        ensure_private_dir(parent)
+            .map_err(|e| AppError::Internal(format!("Failed preparing artifact dir: {e}")))?;
+    }
+    ensure_private_dir(&job_dir)
+        .map_err(|e| AppError::Internal(format!("Failed preparing job artifact dir: {e}")))?;
 
-    let existing_len = tokio::fs::metadata(&path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if existing_len.saturating_add(bytes.len() as u64) > MAX_ARTIFACT_BYTES {
-        let _ = tokio::fs::remove_file(&path).await;
+    let part_path = job_dir.join(format!("part-{part:06}.bin"));
+
+    // Compute total bytes across all parts excluding any overwrite of `part` so
+    // network retries of the same chunk are idempotent and cannot corrupt the archive.
+    let mut existing_total = 0u64;
+    if let Ok(mut entries) = tokio::fs::read_dir(&job_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.path() == part_path {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata().await {
+                existing_total = existing_total.saturating_add(meta.len());
+            }
+        }
+    }
+    if existing_total.saturating_add(bytes.len() as u64) > MAX_ARTIFACT_BYTES {
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
         return Err(AppError::BadRequest(
             "Built image archive exceeds 1.5 GB maximum size.".into(),
         ));
     }
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
+    let tmp_part = job_dir.join(format!("part-{part:06}-{}.tmp", uuid::Uuid::new_v4()));
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = open_opts
+        .open(&tmp_part)
         .await
         .map_err(|e| AppError::Internal(format!("Failed to write build artifact: {e}")))?;
     file.write_all(bytes)
         .await
-        .map_err(|e| AppError::Internal(format!("Failed to append build artifact: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("Failed to write build artifact: {e}")))?;
     file.flush()
         .await
         .map_err(|e| AppError::Internal(format!("Failed to flush build artifact: {e}")))?;
+    drop(file);
+    tokio::fs::rename(&tmp_part, &part_path)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to commit build artifact chunk: {e}")))?;
 
     let _ = sqlx::query!(
         "UPDATE homebody_build_workers SET last_seen_at = NOW() WHERE id = $1",
@@ -438,14 +555,542 @@ pub async fn write_job_artifact_chunk(
     .execute(db)
     .await;
 
-    sqlx::query!(
-        "UPDATE homebody_build_jobs SET status = 'uploading', updated_at = NOW() WHERE id = $1 AND worker_id = $2",
+    let updated = sqlx::query!(
+        "UPDATE homebody_build_jobs SET status = 'uploading', updated_at = NOW() WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
         job_id,
         worker_id
     )
     .execute(db)
     .await?;
+    if updated.rows_affected() == 0 {
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        return Err(AppError::Forbidden(
+            "Build job is no longer accepting artifact chunks.".into(),
+        ));
+    }
     Ok(())
+}
+
+const MAX_MANIFEST_JSON_BYTES: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+struct DockerArchiveManifest {
+    #[serde(rename = "RepoTags", default)]
+    repo_tags: Option<Vec<String>>,
+}
+
+async fn mark_job_failed(
+    db: &PgPool,
+    worker_id: PrimaryKey,
+    job_id: PrimaryKey,
+    job_dir: &Path,
+    err: &str,
+) {
+    let _ = tokio::fs::remove_dir_all(job_dir).await;
+    let err_clean: String = err.trim().chars().take(500).collect();
+    let _ = sqlx::query!(
+        r#"
+        UPDATE homebody_build_jobs
+           SET status = 'failed',
+               error_message = $3,
+               github_token_encrypted = '',
+               updated_at = NOW()
+         WHERE id = $1 AND worker_id = $2
+        "#,
+        job_id,
+        worker_id,
+        err_clean,
+    )
+    .execute(db)
+    .await;
+}
+
+fn normalize_tar_path(raw: &str) -> std::result::Result<String, String> {
+    if raw.contains('\0') {
+        return Err("Build archive contains a NUL byte in a tar entry path.".to_string());
+    }
+    if raw.starts_with('/') {
+        return Err(format!(
+            "Build archive contains forbidden absolute path '{raw}'."
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!(
+                "Build archive contains path traversal entry '{raw}'."
+            ));
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+fn parse_tar_size(field: &[u8]) -> std::result::Result<u64, String> {
+    if field.is_empty() {
+        return Ok(0);
+    }
+    // GNU/PAX base-256 binary encoding when high bit is set.
+    if (field[0] & 0x80) != 0 {
+        let mut val = u64::from(field[0] & 0x7f);
+        for &b in &field[1..] {
+            val = val
+                .checked_shl(8)
+                .and_then(|v| v.checked_add(u64::from(b)))
+                .ok_or_else(|| "Build archive tar entry size overflow.".to_string())?;
+        }
+        return Ok(val);
+    }
+    let s = std::str::from_utf8(field)
+        .map_err(|_| "Build archive tar entry has invalid UTF-8 size.".to_string())?
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8)
+        .map_err(|_| format!("Build archive tar entry has invalid octal size '{s}'."))
+}
+
+fn parse_tar_cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn parse_pax_headers(data: &[u8]) -> (Option<String>, Option<String>, Option<u64>) {
+    let mut path = None;
+    let mut linkpath = None;
+    let mut size = None;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let Some(sp) = rest.iter().position(|&b| b == b' ') else {
+            break;
+        };
+        let Ok(len_str) = std::str::from_utf8(&rest[..sp]) else {
+            break;
+        };
+        let Ok(rec_len) = len_str.parse::<usize>() else {
+            break;
+        };
+        if rec_len <= sp + 1 || rec_len > rest.len() {
+            break;
+        }
+        let kv = &rest[sp + 1..rec_len];
+        let kv = kv.strip_suffix(b"\n").unwrap_or(kv);
+        if let Some(eq) = kv.iter().position(|&b| b == b'=') {
+            let key = &kv[..eq];
+            let val = &kv[eq + 1..];
+            if key == b"path" {
+                path = Some(String::from_utf8_lossy(val).into_owned());
+            } else if key == b"linkpath" {
+                linkpath = Some(String::from_utf8_lossy(val).into_owned());
+            } else if key == b"size"
+                && let Ok(s) = std::str::from_utf8(val)
+                && let Ok(n) = s.parse::<u64>()
+            {
+                size = Some(n);
+            }
+        }
+        rest = &rest[rec_len..];
+    }
+    (path, linkpath, size)
+}
+
+async fn read_exact_or_eof<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> std::result::Result<bool, String> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader
+            .read(&mut buf[filled..])
+            .await
+            .map_err(|e| format!("Failed reading decompressed build archive: {e}"))?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(false);
+            }
+            return Err("Build archive ended unexpectedly mid-block.".to_string());
+        }
+        filled += n;
+    }
+    Ok(true)
+}
+
+async fn skip_exact_bytes<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    mut remaining: u64,
+    total_decompressed: &mut u64,
+) -> std::result::Result<(), String> {
+    let mut discard = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(discard.len() as u64) as usize;
+        let n = reader
+            .read(&mut discard[..to_read])
+            .await
+            .map_err(|e| format!("Failed skipping tar entry payload: {e}"))?;
+        if n == 0 {
+            return Err("Build archive truncated inside tar entry payload.".to_string());
+        }
+        remaining -= n as u64;
+        *total_decompressed = total_decompressed.saturating_add(n as u64);
+        if *total_decompressed > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            return Err("Decompressed build archive exceeds 4 GiB safety limit.".to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn read_exact_payload<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    size: u64,
+    max_allowed: usize,
+    total_decompressed: &mut u64,
+) -> std::result::Result<Vec<u8>, String> {
+    if size > max_allowed as u64 {
+        return Err(format!(
+            "Build archive metadata entry exceeds {} KiB limit.",
+            max_allowed / 1024
+        ));
+    }
+    let mut buf = vec![0u8; size as usize];
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader
+            .read(&mut buf[filled..])
+            .await
+            .map_err(|e| format!("Failed reading tar metadata entry: {e}"))?;
+        if n == 0 {
+            return Err("Build archive truncated inside metadata entry.".to_string());
+        }
+        filled += n;
+        *total_decompressed = total_decompressed.saturating_add(n as u64);
+        if *total_decompressed > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            return Err("Decompressed build archive exceeds 4 GiB safety limit.".to_string());
+        }
+    }
+    let pad = (512 - (size % 512)) % 512;
+    if pad > 0 {
+        skip_exact_bytes(reader, pad, total_decompressed).await?;
+    }
+    Ok(buf)
+}
+
+async fn drain_trailing_zero_blocks<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    total_decompressed: &mut u64,
+) -> std::result::Result<(), String> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("Failed draining tar archive trailer: {e}"))?;
+        if n == 0 {
+            return Ok(());
+        }
+        *total_decompressed = total_decompressed.saturating_add(n as u64);
+        if *total_decompressed > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            return Err("Decompressed build archive exceeds 4 GiB safety limit.".to_string());
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Err(
+                "Build archive contains unexpected non-zero data after end-of-archive marker."
+                    .to_string(),
+            );
+        }
+    }
+}
+
+async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    expected_tag: &str,
+) -> std::result::Result<(), String> {
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut index_bytes: Option<Vec<u8>> = None;
+    let mut next_long_name: Option<String> = None;
+    let mut next_long_link: Option<String> = None;
+    let mut next_pax_path: Option<String> = None;
+    let mut next_pax_linkpath: Option<String> = None;
+    let mut next_pax_size: Option<u64> = None;
+    let mut total_decompressed: u64 = 0;
+    let mut entry_count: usize = 0;
+    let mut header = [0u8; 512];
+
+    while read_exact_or_eof(reader, &mut header).await? {
+        total_decompressed = total_decompressed.saturating_add(512);
+        if total_decompressed > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            return Err("Decompressed build archive exceeds 4 GiB safety limit.".to_string());
+        }
+        if header.iter().all(|&b| b == 0) {
+            // Drain all remaining zero padding blocks to EOF so `gzip -dc`
+            // finishes CRC/ISIZE verification without SIGPIPE and no trailing
+            // non-zero data or concatenated gzip members can sneak past.
+            drain_trailing_zero_blocks(reader, &mut total_decompressed).await?;
+            break;
+        }
+        entry_count += 1;
+        if entry_count > MAX_TAR_ENTRIES {
+            return Err("Build archive exceeds maximum tar entry count.".to_string());
+        }
+
+        let typeflag = header[156];
+        let raw_size = parse_tar_size(&header[124..136])?;
+
+        match typeflag {
+            b'L' => {
+                let data = read_exact_payload(reader, raw_size, 16 * 1024, &mut total_decompressed)
+                    .await?;
+                next_long_name = Some(parse_tar_cstr(&data));
+                continue;
+            }
+            b'K' => {
+                let data = read_exact_payload(reader, raw_size, 16 * 1024, &mut total_decompressed)
+                    .await?;
+                next_long_link = Some(parse_tar_cstr(&data));
+                continue;
+            }
+            b'x' => {
+                let data = read_exact_payload(reader, raw_size, 64 * 1024, &mut total_decompressed)
+                    .await?;
+                let (p, lp, s) = parse_pax_headers(&data);
+                if p.is_some() {
+                    next_pax_path = p;
+                }
+                if lp.is_some() {
+                    next_pax_linkpath = lp;
+                }
+                if s.is_some() {
+                    next_pax_size = s;
+                }
+                continue;
+            }
+            b'g' => {
+                let data = read_exact_payload(reader, raw_size, 64 * 1024, &mut total_decompressed)
+                    .await?;
+                let (p, lp, s) = parse_pax_headers(&data);
+                if p.is_some() || lp.is_some() || s.is_some() {
+                    return Err(
+                        "Build archive contains forbidden global PAX path/linkpath/size override."
+                            .to_string(),
+                    );
+                }
+                continue;
+            }
+            b'3' | b'4' | b'6' => {
+                return Err("Build archive contains forbidden device or FIFO entry.".to_string());
+            }
+            _ => {}
+        }
+
+        let size = next_pax_size.take().unwrap_or(raw_size);
+        let resolved_link_override = next_pax_linkpath.take().or_else(|| next_long_link.take());
+        next_long_link = None;
+
+        let raw_path = if let Some(p) = next_pax_path.take() {
+            next_long_name = None;
+            p
+        } else if let Some(p) = next_long_name.take() {
+            p
+        } else {
+            let name = parse_tar_cstr(&header[0..100]);
+            let prefix = parse_tar_cstr(&header[345..500]);
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        let norm_path = normalize_tar_path(&raw_path)?;
+        if norm_path.is_empty() {
+            let padded = size.div_ceil(512).saturating_mul(512);
+            skip_exact_bytes(reader, padded, &mut total_decompressed).await?;
+            continue;
+        }
+
+        // Reject legacy Docker `repositories` fallback file so `docker load`
+        // can only ever consult the verified `manifest.json` / `index.json`.
+        if norm_path == "repositories" {
+            return Err("Build archive contains forbidden legacy 'repositories' file.".to_string());
+        }
+
+        let is_dir = typeflag == b'5';
+        let is_regular = typeflag == b'0' || typeflag == 0;
+        if !is_dir && !seen_paths.insert(norm_path.clone()) {
+            return Err(format!(
+                "Build archive contains duplicate normalized entry '{norm_path}'."
+            ));
+        }
+
+        if matches!(typeflag, b'1' | b'2') {
+            let linkname =
+                resolved_link_override.unwrap_or_else(|| parse_tar_cstr(&header[157..257]));
+            let _ = normalize_tar_path(&linkname)?;
+        }
+
+        if norm_path == "manifest.json" {
+            if !is_regular {
+                return Err("Build archive manifest.json must be a regular file.".to_string());
+            }
+            let bytes = read_exact_payload(
+                reader,
+                size,
+                MAX_MANIFEST_JSON_BYTES,
+                &mut total_decompressed,
+            )
+            .await?;
+            manifest_bytes = Some(bytes);
+        } else if norm_path == "index.json" {
+            if !is_regular {
+                return Err("Build archive index.json must be a regular file.".to_string());
+            }
+            let bytes = read_exact_payload(
+                reader,
+                size,
+                MAX_MANIFEST_JSON_BYTES,
+                &mut total_decompressed,
+            )
+            .await?;
+            index_bytes = Some(bytes);
+        } else {
+            let padded = size.div_ceil(512).saturating_mul(512);
+            skip_exact_bytes(reader, padded, &mut total_decompressed).await?;
+        }
+    }
+
+    let manifest = manifest_bytes.ok_or_else(|| {
+        "Uploaded image archive is missing manifest.json or is not a valid .tar.gz archive."
+            .to_string()
+    })?;
+    validate_manifest_json_bytes(&manifest, expected_tag)?;
+    if let Some(index) = index_bytes {
+        validate_oci_index_json_bytes(&index, expected_tag)?;
+    }
+    Ok(())
+}
+
+fn validate_manifest_json_bytes(
+    bytes: &[u8],
+    expected_tag: &str,
+) -> std::result::Result<(), String> {
+    let manifests: Vec<DockerArchiveManifest> = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid manifest.json in uploaded image archive: {e}"))?;
+    if manifests.is_empty() {
+        return Err("Uploaded image archive manifest.json has no image entries.".to_string());
+    }
+    let mut saw_expected = false;
+    for entry in &manifests {
+        let Some(tags) = entry.repo_tags.as_ref() else {
+            return Err("Uploaded image archive contains an untagged image entry.".to_string());
+        };
+        if tags.is_empty() {
+            return Err("Uploaded image archive contains an empty RepoTags list.".to_string());
+        }
+        for tag in tags {
+            if tag != expected_tag {
+                return Err(format!(
+                    "Uploaded image archive targets unexpected tag '{tag}' (expected '{expected_tag}')."
+                ));
+            }
+            saw_expected = true;
+        }
+    }
+    if !saw_expected {
+        return Err(format!(
+            "Uploaded image archive manifest.json did not contain expected tag '{expected_tag}'."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_oci_index_json_bytes(
+    bytes: &[u8],
+    expected_tag: &str,
+) -> std::result::Result<(), String> {
+    let val: Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid index.json in uploaded image archive: {e}"))?;
+    let Some(manifests) = val.get("manifests").and_then(Value::as_array) else {
+        return Err("Uploaded image archive index.json is missing manifests array.".to_string());
+    };
+    let docker_lib_tag = format!("docker.io/library/{expected_tag}");
+    let tag_suffix = expected_tag.rsplit_once(':').map(|(_, t)| t);
+
+    for desc in manifests {
+        let Some(annotations) = desc.get("annotations").and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(val) = annotations.get("io.containerd.image.name") {
+            let Some(name) = val.as_str() else {
+                return Err("Uploaded image archive has invalid io.containerd.image.name.".into());
+            };
+            if name != expected_tag && name != docker_lib_tag {
+                return Err(format!(
+                    "Uploaded image archive OCI index targets unexpected image '{name}' (expected '{expected_tag}')."
+                ));
+            }
+        }
+        if let Some(val) = annotations.get("org.opencontainers.image.ref.name") {
+            let Some(ref_name) = val.as_str() else {
+                return Err(
+                    "Uploaded image archive has invalid org.opencontainers.image.ref.name.".into(),
+                );
+            };
+            let matches_tag = ref_name == expected_tag
+                || ref_name == docker_lib_tag
+                || tag_suffix.is_some_and(|t| ref_name == t);
+            if !matches_tag {
+                return Err(format!(
+                    "Uploaded image archive OCI ref targets unexpected tag '{ref_name}' (expected '{expected_tag}')."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn verify_archive_manifest_tags(
+    archive_path: &Path,
+    expected_tag: &str,
+) -> std::result::Result<(), String> {
+    // Stream through `gzip -dc` and inspect EVERY tar entry header in-process
+    // with strict path normalization so `./manifest.json`, `.//index.json`,
+    // duplicate entries, or legacy `repositories` files can never bypass checks.
+    let mut child = Command::new("gzip")
+        .args(["-dc", "--"])
+        .arg(archive_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed decompressing build archive for inspection: {e}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed reading gzip stdout while inspecting build archive.".to_string())?;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let audit_res = audit_tar_stream(&mut stdout, expected_tag).await;
+        drop(stdout);
+        if audit_res.is_err() {
+            let _ = child.kill().await;
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed waiting for gzip inspection: {e}"))?;
+        audit_res?;
+        if !status.success() {
+            return Err("Uploaded build archive failed gzip integrity check.".to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Timed out inspecting uploaded build archive.".to_string())?
 }
 
 pub async fn complete_job(
@@ -461,8 +1106,56 @@ pub async fn complete_job(
     )
     .execute(db)
     .await;
+
+    struct JobLockCleanup(PrimaryKey);
+    impl Drop for JobLockCleanup {
+        fn drop(&mut self) {
+            evict_job_artifact_lock(self.0);
+        }
+    }
+    // Declared before `job_lock` and `_job_guard` so it drops AFTER the lock is released.
+    let _lock_cleanup = JobLockCleanup(job_id);
+    let job_lock = job_artifact_lock(job_id);
+    let _job_guard = job_lock.lock().await;
+    let job_dir = artifact_job_dir(job_id);
+
+    if !succeeded {
+        let err_clean: String = error_message.trim().chars().take(500).collect();
+        let updated = sqlx::query_scalar!(
+            r#"
+            UPDATE homebody_build_jobs
+               SET status = 'failed',
+                   error_message = $3,
+                   github_token_encrypted = '',
+                   updated_at = NOW()
+             WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')
+            RETURNING id
+            "#,
+            job_id,
+            worker_id,
+            err_clean,
+        )
+        .fetch_optional(db)
+        .await?;
+        if updated.is_none() {
+            return Err(AppError::Forbidden(
+                "Build job not found or not owned by this worker.".into(),
+            ));
+        }
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        return Ok(());
+    }
+
+    // Atomically transition from ('building', 'uploading') -> 'loading' so
+    // concurrent `complete_job` calls can never race on `image.tar.gz`.
     let row = sqlx::query!(
-        "SELECT id, image_tag FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
+        r#"
+        UPDATE homebody_build_jobs
+           SET status = 'loading',
+               updated_at = NOW()
+         WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')
+        RETURNING id, image_tag
+        "#,
         job_id,
         worker_id
     )
@@ -474,50 +1167,130 @@ pub async fn complete_job(
         ));
     };
 
-    let artifact_path = artifact_temp_path(job_id);
-
-    if !succeeded {
-        let _ = tokio::fs::remove_file(&artifact_path).await;
-        let err_clean: String = error_message.trim().chars().take(500).collect();
-        sqlx::query!(
-            r#"
-            UPDATE homebody_build_jobs
-               SET status = 'failed',
-                   error_message = $3,
-                   github_token_encrypted = '',
-                   updated_at = NOW()
-             WHERE id = $1 AND worker_id = $2
-            "#,
-            job_id,
-            worker_id,
-            err_clean,
-        )
-        .execute(db)
-        .await?;
-        return Ok(());
+    // Reassemble chunks in deterministic numeric part order inside the private 0700 dir.
+    let artifact_path = job_dir.join("image.tar.gz");
+    let mut part_files: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(&job_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(num_str) = name
+                .strip_prefix("part-")
+                .and_then(|s| s.strip_suffix(".bin"))
+                && let Ok(part_num) = num_str.parse::<u32>()
+            {
+                part_files.push((part_num, entry.path()));
+            }
+        }
+    }
+    part_files.sort_by_key(|(num, _)| *num);
+    if part_files.is_empty() {
+        let err = "No uploaded build artifact chunks found for this job.";
+        mark_job_failed(db, worker_id, job_id, &job_dir, err).await;
+        return Err(AppError::BadRequest(err.into()));
+    }
+    let reassemble_res: Result<()> = async {
+        let mut out_opts = tokio::fs::OpenOptions::new();
+        out_opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        out_opts.mode(0o600);
+        let mut combined = out_opts
+            .open(&artifact_path)
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed assembling build artifact: {e}")))?;
+        for (_, part_path) in &part_files {
+            let mut src = tokio::fs::File::open(part_path)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed reading artifact chunk: {e}")))?;
+            tokio::io::copy(&mut src, &mut combined)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed copying artifact chunk: {e}")))?;
+        }
+        combined
+            .flush()
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed flushing assembled artifact: {e}")))?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = reassemble_res {
+        mark_job_failed(db, worker_id, job_id, &job_dir, &err.to_string()).await;
+        return Err(err);
     }
 
-    sqlx::query!(
-        "UPDATE homebody_build_jobs SET status = 'loading', updated_at = NOW() WHERE id = $1 AND worker_id = $2",
-        job_id,
-        worker_id
-    )
-    .execute(db)
-    .await?;
+    // Verify archive manifest tags BEFORE invoking `docker load` so a compromised
+    // worker can never overwrite or delete legitimate host image tags.
+    if let Err(err) = verify_archive_manifest_tags(&artifact_path, &job.image_tag).await {
+        mark_job_failed(db, worker_id, job_id, &job_dir, &err).await;
+        return Err(AppError::Forbidden(err));
+    }
 
-    // Stream the compressed tarball straight into the local Docker Engine.
-    let load_out = tokio::time::timeout(
-        Duration::from_secs(180),
-        Command::new("docker")
-            .args(["load", "-i"])
-            .arg(&artifact_path)
-            .output(),
-    )
-    .await;
-    let _ = tokio::fs::remove_file(&artifact_path).await;
+    // Stream the compressed tarball into local Docker Engine with kill_on_drop.
+    let load_child = Command::new("docker")
+        .args(["load", "-i"])
+        .arg(&artifact_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let load_out = match load_child {
+        Ok(child) => tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()).await,
+        Err(e) => Ok(Err(e)),
+    };
+    let _ = tokio::fs::remove_dir_all(&job_dir).await;
 
     match load_out {
         Ok(Ok(out)) if out.status.success() => {
+            // Defense-in-depth post-load check: confirm Docker only loaded job.image_tag.
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut loaded_tags = Vec::new();
+            for line in stdout.lines() {
+                if let Some(tag) = line.trim().strip_prefix("Loaded image:") {
+                    let t = tag.trim();
+                    if !t.is_empty() {
+                        loaded_tags.push(t.to_string());
+                    }
+                }
+            }
+            let unexpected: Vec<String> = loaded_tags
+                .iter()
+                .filter(|t| t.as_str() != job.image_tag.as_str())
+                .cloned()
+                .collect();
+            if !unexpected.is_empty() || !loaded_tags.iter().any(|t| t == &job.image_tag) {
+                if !unexpected.is_empty() {
+                    warn!(
+                        job_id,
+                        expected_tag = %job.image_tag,
+                        unexpected_tags = ?unexpected,
+                        "docker load reported unexpected tags after pre-load verification"
+                    );
+                }
+                let err = format!(
+                    "Uploaded image archive did not match expected tag '{}' (loaded: {}).",
+                    job.image_tag,
+                    if loaded_tags.is_empty() {
+                        "none".to_string()
+                    } else {
+                        loaded_tags.join(", ")
+                    }
+                );
+                sqlx::query!(
+                    r#"
+                    UPDATE homebody_build_jobs
+                       SET status = 'failed',
+                           error_message = $3,
+                           github_token_encrypted = '',
+                           updated_at = NOW()
+                     WHERE id = $1 AND worker_id = $2
+                    "#,
+                    job_id,
+                    worker_id,
+                    err,
+                )
+                .execute(db)
+                .await?;
+                return Err(AppError::Forbidden(err));
+            }
             let note = format!(
                 "[homebody:builds] ✓ loaded image '{}' into local Docker Engine\n",
                 job.image_tag
@@ -667,7 +1440,7 @@ pub async fn run_paired_worker_build(
     let started = tokio::time::Instant::now();
     let mut queued_without_busy_since: Option<tokio::time::Instant> = None;
     let mut logged_waiting_for_busy = false;
-    let mut streamed_bytes: usize = 0;
+    let mut last_seen_logs = String::new();
     let mut last_status = "queued".to_string();
 
     loop {
@@ -714,13 +1487,15 @@ pub async fn run_paired_worker_build(
             last_status = r.status.clone();
         }
 
-        if r.logs.len() > streamed_bytes {
-            let delta = &r.logs[streamed_bytes..];
+        let delta = diff_sliding_logs(&last_seen_logs, &r.logs);
+        if !delta.is_empty() {
             full_logs.push_str(delta);
             if let Some(tx) = log_tx {
                 let _ = tx.send(delta.to_string());
             }
-            streamed_bytes = r.logs.len();
+        }
+        if r.logs != last_seen_logs {
+            last_seen_logs = r.logs;
         }
 
         match r.status.as_str() {
@@ -763,6 +1538,7 @@ pub async fn run_paired_worker_build(
                     }
                 }
                 if started.elapsed() > WORKER_BUILD_MAX_WAIT {
+                    let _ = tokio::fs::remove_dir_all(artifact_job_dir(job_id)).await;
                     let _ = sqlx::query!(
                         "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
                         job_id
@@ -775,6 +1551,7 @@ pub async fn run_paired_worker_build(
             "building" | "uploading"
                 if (Utc::now() - r.updated_at).num_seconds() > WORKER_ACTIVE_STALE_SECS =>
             {
+                let _ = tokio::fs::remove_dir_all(artifact_job_dir(job_id)).await;
                 let _ = sqlx::query!(
                     "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Lost connection to Build Machine mid-build', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
                     job_id
@@ -787,6 +1564,7 @@ pub async fn run_paired_worker_build(
                 );
             }
             _ if started.elapsed() > WORKER_BUILD_MAX_WAIT => {
+                let _ = tokio::fs::remove_dir_all(artifact_job_dir(job_id)).await;
                 let _ = sqlx::query!(
                     "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
                     job_id
@@ -1419,24 +2197,29 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
     let repo_dir = work_dir.join("src");
     emit(&format!(
         "[worker] cloning {} (branch '{}')...",
-        job.git_repo, job.git_branch
+        crate::infra::docker::scrub_git_url(&job.git_repo),
+        job.git_branch
     ));
 
+    crate::infra::docker::validate_git_source(&job.git_repo, &job.git_branch)?;
+
     let mut git = Command::new("git");
-    git.env("GIT_TERMINAL_PROMPT", "0");
+    git.env("GIT_TERMINAL_PROMPT", "0").kill_on_drop(true);
     if let Some(ref gh_tok) = job.github_token
         && job.git_repo.starts_with("https://github.com/")
         && !job.git_repo.contains('@')
     {
         let basic = BASE64.encode(format!("x-access-token:{gh_tok}"));
-        git.arg("-c").arg(format!(
-            "http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"
-        ));
+        git.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("AUTHORIZATION: basic {basic}"),
+            );
     }
 
-    let clone_out = tokio::time::timeout(
-        Duration::from_secs(120),
-        git.args([
+    let git_child = git
+        .args([
             "clone",
             "--depth",
             "1",
@@ -1447,15 +2230,19 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
             &job.git_repo,
         ])
         .arg(&repo_dir)
-        .output(),
-    )
-    .await
-    .map_err(|_| "Git clone timed out after 120s".to_string())?
-    .map_err(|e| format!("Failed to run git clone: {e}"))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run git clone: {e}"))?;
+    let clone_out = tokio::time::timeout(Duration::from_secs(120), git_child.wait_with_output())
+        .await
+        .map_err(|_| "Git clone timed out after 120s".to_string())?
+        .map_err(|e| format!("Failed to run git clone: {e}"))?;
 
     if !clone_out.status.success() {
         let stderr = String::from_utf8_lossy(&clone_out.stderr);
-        emit(&format!("[worker] git clone failed:\n{}", stderr.trim()));
+        let safe_stderr = crate::infra::docker::scrub_git_output(stderr.trim());
+        emit(&format!("[worker] git clone failed:\n{safe_stderr}"));
         return Err("Git clone failed on Build Machine".to_string());
     }
 
@@ -1489,7 +2276,8 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
         ])
         .current_dir(&repo_dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = build
         .spawn()
@@ -1516,35 +2304,73 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
     }
     drop(line_tx);
 
-    while let Some(line) = line_rx.recv().await {
-        emit(&line);
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("docker buildx wait error: {e}"))?;
+    let status = tokio::time::timeout(Duration::from_secs(1200), async {
+        while let Some(line) = line_rx.recv().await {
+            emit(&line);
+        }
+        child.wait().await
+    })
+    .await
+    .map_err(|_| "Docker build timed out on Build Machine after 20 minutes".to_string())?
+    .map_err(|e| format!("docker buildx wait error: {e}"))?;
     if !status.success() {
         return Err("Docker build failed on Build Machine (see logs)".to_string());
     }
 
-    // Export and gzip-compress the built runtime image.
+    // Export and gzip-compress the built runtime image, verifying BOTH exit statuses.
     let tar_gz_path = work_dir.join("image.tar.gz");
     emit("[worker] packaging & compressing built image...");
-    let save_status = tokio::time::timeout(
-        Duration::from_secs(180),
-        Command::new("sh")
-            .args(["-c", r#"docker save -- "$1" | gzip -1 > "$2""#, "_"])
-            .arg(&job.image_tag)
-            .arg(&tar_gz_path)
-            .status(),
-    )
-    .await
-    .map_err(|_| "Timed out exporting built Docker image".to_string())?
-    .map_err(|e| format!("Failed to export built Docker image: {e}"))?;
+    let out_file = std::fs::File::create(&tar_gz_path)
+        .map_err(|e| format!("Failed creating image archive file: {e}"))?;
+    let mut save_child = Command::new("docker")
+        .args(["save", "--", &job.image_tag])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to start docker save: {e}"))?;
+    let mut save_stdout = save_child
+        .stdout
+        .take()
+        .ok_or_else(|| "docker save stdout unavailable".to_string())?;
+    let mut gzip_child = Command::new("gzip")
+        .arg("-1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to start gzip: {e}"))?;
+    let mut gzip_stdin = gzip_child
+        .stdin
+        .take()
+        .ok_or_else(|| "gzip stdin unavailable".to_string())?;
 
-    if !save_status.success() {
-        return Err("Failed to export built Docker image via docker save".to_string());
+    let pipe_res = tokio::time::timeout(Duration::from_secs(180), async {
+        let copy_res = tokio::io::copy(&mut save_stdout, &mut gzip_stdin).await;
+        drop(save_stdout);
+        drop(gzip_stdin);
+        let (save_res, gzip_res) =
+            tokio::join!(save_child.wait_with_output(), gzip_child.wait_with_output());
+        (copy_res, save_res, gzip_res)
+    })
+    .await
+    .map_err(|_| "Timed out exporting built Docker image".to_string())?;
+
+    let (copy_res, save_res, gzip_res) = pipe_res;
+    copy_res.map_err(|e| format!("Failed piping docker save to gzip: {e}"))?;
+    let save_out = save_res.map_err(|e| format!("Failed waiting for docker save: {e}"))?;
+    let gzip_out = gzip_res.map_err(|e| format!("Failed waiting for gzip: {e}"))?;
+    if !save_out.status.success() {
+        let stderr = String::from_utf8_lossy(&save_out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Failed to export built Docker image via docker save".to_string()
+        } else {
+            format!("docker save failed: {stderr}")
+        });
+    }
+    if !gzip_out.status.success() {
+        return Err("Failed compressing built Docker image with gzip".to_string());
     }
 
     let total_bytes = tokio::fs::metadata(&tar_gz_path)
@@ -1718,5 +2544,127 @@ mod tests {
         assert!(is_valid_resolved_https_url("https://web.homebody.nexus"));
         assert!(!is_valid_resolved_https_url("http://web.homebody.nexus"));
         assert!(!is_valid_resolved_https_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn validates_archive_manifest_and_oci_index_tags() {
+        let expected = "homebody-svc-42:build-99";
+        let ok_manifest = format!(r#"[{{"RepoTags":["{expected}"]}}]"#);
+        assert!(validate_manifest_json_bytes(ok_manifest.as_bytes(), expected).is_ok());
+
+        let rogue_manifest = format!(r#"[{{"RepoTags":["{expected}","postgres:18-alpine"]}}]"#);
+        assert!(validate_manifest_json_bytes(rogue_manifest.as_bytes(), expected).is_err());
+
+        let untagged = r#"[{"RepoTags":null}]"#;
+        assert!(validate_manifest_json_bytes(untagged.as_bytes(), expected).is_err());
+
+        let ok_oci = format!(
+            r#"{{"manifests":[{{"annotations":{{"io.containerd.image.name":"docker.io/library/{expected}","org.opencontainers.image.ref.name":"build-99"}}}}]}}"#
+        );
+        assert!(validate_oci_index_json_bytes(ok_oci.as_bytes(), expected).is_ok());
+
+        let rogue_oci = r#"{"manifests":[{"annotations":{"io.containerd.image.name":"docker.io/library/postgres:18-alpine"}}]}"#;
+        assert!(validate_oci_index_json_bytes(rogue_oci.as_bytes(), expected).is_err());
+
+        assert_eq!(
+            normalize_tar_path("./manifest.json").unwrap(),
+            "manifest.json"
+        );
+        assert_eq!(normalize_tar_path(".//index.json").unwrap(), "index.json");
+        assert!(normalize_tar_path("../etc/passwd").is_err());
+        assert!(normalize_tar_path("/etc/passwd").is_err());
+    }
+
+    fn make_tar_header(name: &str, typeflag: u8, size: u64, linkname: &str) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        let size_oct = format!("{size:011o}\0");
+        h[124..136].copy_from_slice(size_oct.as_bytes());
+        h[156] = typeflag;
+        h[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].fill(b' ');
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        let chk = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(chk.as_bytes());
+        h
+    }
+
+    fn append_tar_entry(buf: &mut Vec<u8>, name: &str, typeflag: u8, data: &[u8], linkname: &str) {
+        buf.extend_from_slice(&make_tar_header(
+            name,
+            typeflag,
+            data.len() as u64,
+            linkname,
+        ));
+        buf.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            buf.resize(buf.len() + (512 - rem), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_tar_stream_drains_zero_blocks_and_blocks_pax_and_gnu_longlink_escapes() {
+        let expected = "homebody-svc-7:build-1";
+        let manifest = format!(r#"[{{"RepoTags":["{expected}"]}}]"#);
+
+        // 1. Valid archive with multiple trailing zero blocks (10 KiB padding like docker save)
+        let mut valid_tar = Vec::new();
+        append_tar_entry(
+            &mut valid_tar,
+            "manifest.json",
+            b'0',
+            manifest.as_bytes(),
+            "",
+        );
+        valid_tar.resize(valid_tar.len() + 2048, 0);
+        let mut cursor = std::io::Cursor::new(valid_tar.clone());
+        assert!(audit_tar_stream(&mut cursor, expected).await.is_ok());
+        assert_eq!(cursor.position() as usize, valid_tar.len());
+
+        // 2. Trailing non-zero garbage after EOF zero blocks must fail
+        let mut bad_tail = valid_tar.clone();
+        bad_tail.extend_from_slice(&[b'x'; 512]);
+        let mut cursor = std::io::Cursor::new(bad_tail);
+        assert!(audit_tar_stream(&mut cursor, expected).await.is_err());
+
+        // 3. Global PAX header overriding path must fail
+        let mut pax_global = Vec::new();
+        let rec = "19 path=../etc/pwn\n";
+        assert_eq!(rec.len(), 19);
+        append_tar_entry(&mut pax_global, "pax_global", b'g', rec.as_bytes(), "");
+        append_tar_entry(
+            &mut pax_global,
+            "manifest.json",
+            b'0',
+            manifest.as_bytes(),
+            "",
+        );
+        pax_global.resize(pax_global.len() + 1024, 0);
+        let mut cursor = std::io::Cursor::new(pax_global);
+        assert!(audit_tar_stream(&mut cursor, expected).await.is_err());
+
+        // 4. GNU LongLink ('K') pointing outside archive root must fail
+        let mut gnu_longlink = Vec::new();
+        append_tar_entry(
+            &mut gnu_longlink,
+            "manifest.json",
+            b'0',
+            manifest.as_bytes(),
+            "",
+        );
+        append_tar_entry(
+            &mut gnu_longlink,
+            "././@LongLink",
+            b'K',
+            b"/etc/shadow\0",
+            "",
+        );
+        append_tar_entry(&mut gnu_longlink, "leak", b'2', b"", "placeholder");
+        gnu_longlink.resize(gnu_longlink.len() + 1024, 0);
+        let mut cursor = std::io::Cursor::new(gnu_longlink);
+        assert!(audit_tar_stream(&mut cursor, expected).await.is_err());
     }
 }

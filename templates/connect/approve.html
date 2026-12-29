@@ -64,7 +64,7 @@
               Sign in to your <strong>{{ domain }}</strong> account to approve this home server and claim your instant HTTPS URL.
             </p>
             <div class="flex items-center justify-between gap-3">
-              <a href="/sign-in" class="btn-primary flex-1 text-center">Sign in to Approve</a>
+              <a href="{{ sign_in_href }}" class="btn-primary flex-1 text-center">Sign in to Approve</a>
             </div>
           </div>
         {% when Some with (_u) %}
@@ -106,7 +106,7 @@
                   <span class="shrink-0 font-mono text-xs text-zinc-400">.{{ ch.domain }}</span>
                 </div>
                 <span class="mt-1 block text-[11px] text-zinc-500">
-                  Pre-filled with a smart default &mdash; customize if you like, then click Approve.
+                  Pre-filled with a smart default; customize if you like, then click Approve.
                 </span>
               </label>
 

@@ -268,23 +268,10 @@ pub fn normalize_platform_arch(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Reads total host RAM in bytes (`/proc/meminfo`) to decide whether this node
-/// benefits from automatic serverless build offloading.
+/// Reads total host RAM in bytes (`/proc/meminfo`, cached in `node.rs`) to
+/// decide whether this node benefits from automatic serverless build offloading.
 pub fn host_total_ram_bytes() -> u64 {
-    let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
-        return 0;
-    };
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            return kb.saturating_mul(1024);
-        }
-    }
-    0
+    crate::infra::node::host_total_ram_bytes()
 }
 
 pub fn is_small_host() -> bool {
@@ -736,6 +723,7 @@ async fn run_github_actions_build(
     } else {
         spec.git_branch.trim()
     };
+    crate::infra::docker::validate_git_source(spec.git_repo.trim(), branch)?;
 
     let token = spec
         .env_vars
@@ -751,15 +739,11 @@ async fn run_github_actions_build(
             msg
         })?;
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("homebody-builds/0.1")
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+    let client = crate::infra::plugins::hooks::trusted_http_client();
 
     // Step 1: Ensure `.github/workflows/homebody-build.yml` exists in the repo.
     let installed_fresh = ensure_github_workflow(
-        &client, &token, &owner, &repo, branch, platform, full_logs, log_tx,
+        client, &token, &owner, &repo, branch, platform, full_logs, log_tx,
     )
     .await?;
 
@@ -1116,10 +1100,29 @@ async fn run_remote_buildkit_build(
     } else {
         spec.git_branch.trim()
     };
+    crate::infra::docker::validate_git_source(spec.git_repo.trim(), branch)?;
 
     // Determine build context: either local folder or remote git URL.
+    // If the git URL embeds credentials, strip them from the argv context and
+    // pass the secret via BuildKit's `--secret id=GIT_AUTH_TOKEN` env mechanism
+    // so credentials never appear in `/proc/<pid>/cmdline` or build logs.
+    let mut git_auth_secret: Option<String> = None;
     let context = if spec.git_repo.starts_with('/') && Path::new(&spec.git_repo).is_dir() {
         spec.git_repo.clone()
+    } else if let Ok(mut parsed) = url::Url::parse(spec.git_repo.trim()) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let token = parsed
+                .password()
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| parsed.username())
+                .to_string();
+            if !token.is_empty() {
+                git_auth_secret = Some(token);
+            }
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        format!("{parsed}#{branch}")
     } else {
         format!("{}#{branch}", spec.git_repo.trim())
     };
@@ -1139,7 +1142,8 @@ async fn run_remote_buildkit_build(
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         if let Ok(mut child) = login.spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 use tokio::io::AsyncWriteExt;
@@ -1157,22 +1161,27 @@ async fn run_remote_buildkit_build(
     send_log(log_tx, &start_line);
 
     let mut cmd = Command::new("docker");
-    cmd.env("DOCKER_HOST", endpoint)
-        .args([
-            "buildx",
-            "build",
-            "--platform",
-            platform,
-            "--push",
-            "-t",
-            &image,
-            "-t",
-            &latest,
-            "--progress=plain",
-            &context,
-        ])
+    cmd.env("DOCKER_HOST", endpoint).args([
+        "buildx",
+        "build",
+        "--platform",
+        platform,
+        "--push",
+        "-t",
+        &image,
+        "-t",
+        &latest,
+        "--progress=plain",
+    ]);
+    if let Some(ref secret) = git_auth_secret {
+        cmd.args(["--secret", "id=GIT_AUTH_TOKEN,env=HB_GIT_AUTH_TOKEN"])
+            .env("HB_GIT_AUTH_TOKEN", secret);
+    }
+    cmd.arg("--")
+        .arg(&context)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
@@ -1202,16 +1211,20 @@ async fn run_remote_buildkit_build(
     }
     drop(line_tx);
 
-    while let Some(line) = line_rx.recv().await {
-        full_logs.push_str(&line);
-        full_logs.push('\n');
-        send_log(log_tx, &line);
-    }
-
-    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
-        .await
-        .map_err(|_| "Timed out waiting for remote builder process".to_string())?
-        .map_err(|e| format!("Remote builder process failed: {e}"))?;
+    let status = tokio::time::timeout(Duration::from_secs(1200), async {
+        while let Some(line) = line_rx.recv().await {
+            let safe_line = crate::infra::docker::scrub_git_output(&line);
+            if full_logs.len() < 256 * 1024 {
+                full_logs.push_str(&safe_line);
+                full_logs.push('\n');
+            }
+            send_log(log_tx, &safe_line);
+        }
+        child.wait().await
+    })
+    .await
+    .map_err(|_| "Remote BuildKit build timed out after 20 minutes".to_string())?
+    .map_err(|e| format!("Remote builder process failed: {e}"))?;
 
     if !status.success() {
         return Err("Remote BuildKit build failed (see build logs)".to_string());
@@ -1232,8 +1245,9 @@ fn extract_github_error_message(body: &str) -> String {
         return msg.trim().to_string();
     }
     let clean = body.trim();
-    if clean.len() > 200 {
-        format!("{}...", &clean[..200])
+    if clean.chars().count() > 200 {
+        let truncated: String = clean.chars().take(200).collect();
+        format!("{truncated}...")
     } else if clean.is_empty() {
         "unexpected GitHub API response".to_string()
     } else {

@@ -23,9 +23,13 @@ impl ChangeProfilePhotoUseCase {
     /// and a new upload is deleted again if the account can't be updated.
     pub async fn execute(&self, user: &User, photo: Option<Vec<u8>>) -> Result<()> {
         if !user.signs_in_with_email() {
-            return Err(AppError::Forbidden(
-                "Your photo comes from your Google account.".into(),
-            ));
+            let provider = match user.auth_provider {
+                crate::domain::user::AuthProvider::Github => "GitHub",
+                _ => "Google",
+            };
+            return Err(AppError::Forbidden(format!(
+                "Your photo comes from your {provider} account."
+            )));
         }
         if !FeatureToggle::is_on(self.db.as_ref(), Feature::ProfilePhotoUploads).await? {
             return Err(AppError::Forbidden(

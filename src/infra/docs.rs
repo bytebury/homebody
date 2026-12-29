@@ -70,6 +70,14 @@ pub const DOC_PAGES: &[DocPage] = &[
         markdown: include_str!("../../docs/creating-plugins.md"),
     },
     DocPage {
+        slug: "templates",
+        title: "Project Templates",
+        short_title: "Templates",
+        section: "Extending Homebody",
+        description: "Spin up or share multi-service homebody-template.toml stacks with Postgres, backups, status pages, and community blueprints.",
+        markdown: include_str!("../../docs/templates.md"),
+    },
+    DocPage {
         slug: "mcp",
         title: "MCP Server (AI Agents)",
         short_title: "MCP Server",
