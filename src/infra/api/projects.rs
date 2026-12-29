@@ -2136,21 +2136,27 @@ async fn load_inspect_modal_ext(
         } else {
             badge_path.clone()
         };
-        let badge_alt = page
+        let badge_alt_raw = page
             .as_ref()
             .map(|p| p.title.as_str())
             .unwrap_or("Service Status");
+        let badge_alt_html = badge_alt_raw
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let badge_alt_md = badge_alt_raw.replace(['[', ']'], "");
         let badge_html = if badge_share_url.is_empty() {
             String::new()
         } else {
             format!(
-                r#"<a href="{share_url}" target="_blank" rel="noopener noreferrer"><img src="{badge_share_url}" alt="{badge_alt}" /></a>"#
+                r#"<a href="{share_url}" target="_blank" rel="noopener noreferrer"><img src="{badge_share_url}" alt="{badge_alt_html}" /></a>"#
             )
         };
         let badge_md = if badge_share_url.is_empty() {
             String::new()
         } else {
-            format!("[![{badge_alt}]({badge_share_url})]({share_url})")
+            format!("[![{badge_alt_md}]({badge_share_url})]({share_url})")
         };
         (
             page,

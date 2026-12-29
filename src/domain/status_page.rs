@@ -424,13 +424,13 @@ impl StatusPage {
     /// parallel (zero N+1 queries) and assembles the public status page view model.
     pub async fn build_public_view(db: &PgPool, page: Self) -> Result<StatusPagePublicView> {
         let since = Utc::now().date_naive() - Duration::days(HISTORY_DAYS - 1);
-        let (monitors_res, rollups_res, incidents_res, logo_res) = tokio::join!(
+        let (monitors_res, rollups_res, incidents_res, meta_res) = tokio::join!(
             StatusMonitor::list_for_page(db, page.service_id),
             DailyRollup::list_for_page_since(db, page.service_id, since),
             StatusIncident::list_for_page(db, page.service_id, 20),
-            sqlx::query_scalar!(
+            sqlx::query!(
                 r#"
-                SELECT p.logo
+                SELECT p.logo, s.status
                   FROM services s
                   JOIN projects p ON p.id = s.project_id
                  WHERE s.id = $1
@@ -442,7 +442,10 @@ impl StatusPage {
         let monitors = monitors_res?;
         let rollups = rollups_res?;
         let incidents = incidents_res?;
-        let project_logo = logo_res.ok().flatten().unwrap_or_else(|| "rocket".into());
+        let (project_logo, monitoring_paused) = match meta_res.ok().flatten() {
+            Some(row) => (row.logo, row.status != "running"),
+            None => ("rocket".into(), false),
+        };
         let project_custom_logo_url = if let Some(hash) = project_logo.strip_prefix("custom:")
             && !hash.is_empty()
             && hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -479,6 +482,7 @@ impl StatusPage {
             let uptime_label = match uptime_pct {
                 Some(pct) if (pct - 100.0).abs() < 0.005 => "100%".to_string(),
                 Some(pct) => format!("{pct:.2}%"),
+                None if monitor.current_state == "sleeping" => String::new(),
                 None => "Pending".to_string(),
             };
             let avg_latency_ms = if lat_samples > 0 {
@@ -511,7 +515,14 @@ impl StatusPage {
             || active_incidents.iter().any(|i| i.impact == "minor");
 
         let (overall_state, overall_label, overall_led_class, overall_banner_class) =
-            if monitor_views.is_empty() && active_incidents.is_empty() {
+            if monitoring_paused {
+                (
+                    "paused",
+                    "Monitoring Paused",
+                    "led-stopped",
+                    "status-banner-neutral",
+                )
+            } else if monitor_views.is_empty() && active_incidents.is_empty() {
                 (
                     "empty",
                     "No Monitors Attached Yet",
@@ -587,20 +598,22 @@ fn build_day_bars(
             && r.checks_total > 0
         {
             let tot = i64::from(r.checks_total);
-            let ok = i64::from(r.checks_ok);
+            let up = (i64::from(r.checks_ok) + i64::from(r.checks_degraded)).min(tot);
             total_checks += tot;
-            ok_checks += ok;
+            ok_checks += up;
             latency_sum += r.latency_sum_ms;
             latency_samples += i64::from(r.latency_samples);
 
-            let pct = (ok as f64 / tot as f64) * 100.0;
-            let css_class = if r.checks_down > 0 && pct < 95.0 {
-                "uptime-bar-down"
-            } else if r.checks_down > 0 || r.checks_degraded > 0 {
-                "uptime-bar-degraded"
-            } else {
-                "uptime-bar-ok"
-            };
+            let pct = (up as f64 / tot as f64) * 100.0;
+            let degraded_ratio = f64::from(r.checks_degraded) / tot as f64;
+            let css_class =
+                if (r.checks_down >= 2 && pct < 98.0) || (r.checks_down > 0 && pct < 95.0) {
+                    "uptime-bar-down"
+                } else if r.checks_down > 0 || (r.checks_degraded >= 3 && degraded_ratio > 0.05) {
+                    "uptime-bar-degraded"
+                } else {
+                    "uptime-bar-ok"
+                };
             let lat_part = if r.latency_samples > 0 {
                 format!(
                     " ({} ms avg)",
@@ -809,20 +822,31 @@ impl StatusMonitor {
         error_msg: &str,
     ) -> Result<ProbeTransition> {
         let is_failure = raw_state == "down";
+        let is_explicit_service_down = error_msg.starts_with("Service is ");
         let consecutive_failures = if is_failure {
             monitor.consecutive_failures.saturating_add(1)
         } else {
             0
         };
 
-        // Require 2 consecutive failures before flipping a healthy monitor to `down`
-        // (unless the service itself is explicitly stopped/failed).
-        let effective_state =
-            if is_failure && consecutive_failures < 2 && !error_msg.starts_with("Service is ") {
-                "degraded"
+        // Absorb isolated 1-check network blips completely:
+        // - 1st transient failure: keep previous healthy state and skip rollup
+        // - 2nd consecutive failure: flip to `degraded`
+        // - 3rd consecutive failure (or explicit stopped/failed service): `down`
+        let is_absorbed_blip = is_failure && !is_explicit_service_down && consecutive_failures == 1;
+        let effective_state = if is_explicit_service_down {
+            raw_state
+        } else if is_absorbed_blip {
+            if monitor.current_state == "operational" {
+                "operational"
             } else {
-                raw_state
-            };
+                monitor.current_state.as_str()
+            }
+        } else if is_failure && consecutive_failures == 2 {
+            "degraded"
+        } else {
+            raw_state
+        };
 
         let changed = monitor.current_state != effective_state;
         let trimmed_err: String = error_msg.chars().take(240).collect();
@@ -850,8 +874,9 @@ impl StatusMonitor {
         .execute(db)
         .await?;
 
-        // Roll up active probe outcomes (skip sleeping/deploying so they never count as downtime).
-        if matches!(effective_state, "operational" | "degraded" | "down") {
+        // Roll up confirmed probe outcomes (skip sleeping, deploying, and
+        // unconfirmed 1st-tick network blips so little hiccups never stain bars).
+        if !is_absorbed_blip && matches!(effective_state, "operational" | "degraded" | "down") {
             let today = Utc::now().date_naive();
             let inc_ok: i32 = i32::from(effective_state == "operational");
             let inc_deg: i32 = i32::from(effective_state == "degraded");
@@ -1254,7 +1279,21 @@ mod tests {
         .unwrap();
         assert!(custom.is_custom_url());
 
-        // Probe transitions: 1st failure -> degraded, 2nd failure -> down, sleeping does not penalize.
+        // Mark the status-page service running so public view isn't in paused state.
+        Service::update_runtime_state(
+            &db,
+            status_svc.id,
+            crate::domain::value_objects::orchestrator::ServiceStatus::Running,
+            "builtin:status-page",
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Probe transitions:
+        // - 1st transient failure is absorbed (stays operational, doesn't stain rollup)
+        // - 2nd consecutive failure -> degraded
+        // - 3rd consecutive failure -> down
         let monitors = StatusMonitor::list_for_page(&db, status_svc.id)
             .await
             .unwrap();
@@ -1273,6 +1312,34 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(t1.new_state, "operational");
+
+        let monitors = StatusMonitor::list_for_page(&db, status_svc.id)
+            .await
+            .unwrap();
+        let web_mon = monitors
+            .iter()
+            .find(|m| m.target_service_id == Some(web.id))
+            .unwrap();
+        let blip = StatusMonitor::record_probe_result(
+            &db,
+            web_mon,
+            "down",
+            None,
+            None,
+            "Request timed out",
+        )
+        .await
+        .unwrap();
+        assert_eq!(blip.new_state, "operational");
+        let after_blip = StatusPage::build_public_view(&db, page.clone())
+            .await
+            .unwrap();
+        assert_eq!(after_blip.overall_state, "operational");
+        assert_eq!(after_blip.overall_uptime_label, "100%");
+        assert_eq!(
+            after_blip.monitors[0].bars.last().unwrap().css_class,
+            "uptime-bar-ok"
+        );
 
         let monitors = StatusMonitor::list_for_page(&db, status_svc.id)
             .await

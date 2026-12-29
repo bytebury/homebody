@@ -29,6 +29,7 @@ use url::Url;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const BLIP_RETRY_DELAY: Duration = Duration::from_millis(1500);
 const DEGRADED_LATENCY_MS: i32 = 3000;
 const MAX_CONCURRENT_PROBES: usize = 6;
 const MANUAL_CHECK_COOLDOWN: Duration = Duration::from_secs(5);
@@ -313,34 +314,36 @@ async fn probe_attached_service(
 
 async fn probe_tcp_or_container(service: &Service) -> ProbeOutcome {
     if let Some(addr) = parse_local_socket_addr(&service.local_url) {
-        let start = Instant::now();
-        match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr)).await {
-            Ok(Ok(_)) => {
-                let ms = start.elapsed().as_millis().min(i32::MAX as u128) as i32;
-                return ProbeOutcome {
-                    state: "operational",
-                    status_code: None,
-                    latency_ms: Some(ms),
-                    error: String::new(),
-                };
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let start = Instant::now();
+            match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addr)).await {
+                Ok(Ok(_)) => {
+                    let ms = start.elapsed().as_millis().min(i32::MAX as u128) as i32;
+                    return ProbeOutcome {
+                        state: "operational",
+                        status_code: None,
+                        latency_ms: Some(ms),
+                        error: String::new(),
+                    };
+                }
+                Ok(Err(err)) => {
+                    last_err = format!("TCP probe failed: {err}");
+                }
+                Err(_) => {
+                    last_err = "TCP probe timed out".into();
+                }
             }
-            Ok(Err(err)) => {
-                return ProbeOutcome {
-                    state: "down",
-                    status_code: None,
-                    latency_ms: None,
-                    error: format!("TCP probe failed: {err}"),
-                };
-            }
-            Err(_) => {
-                return ProbeOutcome {
-                    state: "down",
-                    status_code: None,
-                    latency_ms: None,
-                    error: "TCP probe timed out".into(),
-                };
+            if attempt == 0 {
+                tokio::time::sleep(BLIP_RETRY_DELAY).await;
             }
         }
+        return ProbeOutcome {
+            state: "down",
+            status_code: None,
+            latency_ms: None,
+            error: last_err,
+        };
     }
 
     let container_id = service.runtime_id.trim();
@@ -455,6 +458,25 @@ async fn probe_external_url(raw_url: &str, expected_status: i32) -> ProbeOutcome
 }
 
 async fn execute_http_probe(client: &Client, url: &str, expected_status: i32) -> ProbeOutcome {
+    // Retry once after a short pause on transient network/502-504 blips so a
+    // brief packet drop or container reload never counts against uptime.
+    for attempt in 0..2 {
+        let outcome = execute_http_probe_once(client, url, expected_status).await;
+        if outcome.state != "down" {
+            return outcome;
+        }
+        let is_transient = outcome.status_code.is_none()
+            || matches!(outcome.status_code, Some(502 | 503 | 504 | 520..=524));
+        if attempt == 0 && is_transient {
+            tokio::time::sleep(BLIP_RETRY_DELAY).await;
+            continue;
+        }
+        return outcome;
+    }
+    execute_http_probe_once(client, url, expected_status).await
+}
+
+async fn execute_http_probe_once(client: &Client, url: &str, expected_status: i32) -> ProbeOutcome {
     let start = Instant::now();
     match client.get(url).send().await {
         Ok(resp) => {

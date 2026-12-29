@@ -1,0 +1,193 @@
+name: Auto Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump (auto inspects commits since last tag)"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    name: Bump Version & Tag Release
+    runs-on: ubuntu-latest
+    outputs:
+      released: ${{ steps.bump.outputs.released }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Compute next version, bump Cargo files, tag, and publish release
+        id: bump
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          BUMP_OVERRIDE: ${{ inputs.bump || 'auto' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          HEAD_MSG="$(git log -1 --pretty=%B)"
+          if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
+            if [[ "${HEAD_MSG}" == chore\(release\):* ]] || [[ "${HEAD_MSG}" == *"[skip release]"* ]]; then
+              echo "Skipping release for commit: $(git log -1 --pretty=%s)"
+              echo "released=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if git tag --points-at HEAD --list 'v[0-9]*' | grep -q .; then
+              echo "HEAD is already tagged with a release; skipping."
+              echo "released=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          LAST_TAG="$(git tag -l 'v[0-9]*' --sort=-v:refname | head -n1 || true)"
+          if [ -z "${LAST_TAG}" ]; then
+            LAST_TAG="v0.0.0"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${LAST_TAG}" >/dev/null; then
+            COMMITS="$(git log "${LAST_TAG}..HEAD" --pretty=%s%n%b)"
+          else
+            COMMITS="$(git log -1 --pretty=%s%n%b)"
+          fi
+
+          NEXT_VER="$(COMMITS_TEXT="${COMMITS}" python3 - "${LAST_TAG}" "${BUMP_OVERRIDE}" <<'PY'
+          import os, re, sys
+
+          last_tag = sys.argv[1].lstrip("vV")
+          override = sys.argv[2]
+          commits = os.environ.get("COMMITS_TEXT", "")
+
+          m = re.match(r"^(\d+)\.(\d+)\.(\d+)", last_tag)
+          major, minor, patch = (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else (0, 0, 0)
+
+          if override in ("major", "minor", "patch"):
+              bump = override
+          else:
+              has_breaking = bool(re.search(r"(^BREAKING CHANGE:|^[a-z]+(\([^)]+\))?!:)", commits, re.M))
+              has_feat = bool(re.search(r"^feat(\([^)]+\))?:", commits, re.M))
+              if has_breaking:
+                  bump = "major" if major > 0 else "minor"
+              elif has_feat:
+                  bump = "minor"
+              else:
+                  bump = "patch"
+
+          if bump == "major":
+              major += 1
+              minor = 0
+              patch = 0
+          elif bump == "minor":
+              minor += 1
+              patch = 0
+          else:
+              patch += 1
+
+          print(f"{major}.{minor}.{patch}")
+          PY
+          )"
+
+          NEXT_TAG="v${NEXT_VER}"
+          echo "Last tag: ${LAST_TAG} -> Next release: ${NEXT_TAG}"
+
+          python3 - "${NEXT_VER}" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              toml = f.read()
+          toml_new, n = re.subn(
+              r'(\[package\]\s+name\s*=\s*"homebody-server"\s+version\s*=\s*")[^"]+(")',
+              rf"\g<1>{ver}\g<2>",
+              toml,
+              count=1,
+          )
+          if n != 1:
+              raise SystemExit("Failed to update homebody-server version in Cargo.toml")
+          with open("Cargo.toml", "w", encoding="utf-8") as f:
+              f.write(toml_new)
+
+          with open("Cargo.lock", "r", encoding="utf-8") as f:
+              lock = f.read()
+          lock_new, n = re.subn(
+              r'(\[\[package\]\]\s+name\s*=\s*"homebody-server"\s+version\s*=\s*")[^"]+(")',
+              rf"\g<1>{ver}\g<2>",
+              lock,
+              count=1,
+          )
+          if n != 1:
+              raise SystemExit("Failed to update homebody-server version in Cargo.lock")
+          with open("Cargo.lock", "w", encoding="utf-8") as f:
+              f.write(lock_new)
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          BASE_SHA="$(git rev-parse HEAD)"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): ${NEXT_TAG}"
+
+          if git push origin HEAD:main; then
+            echo "Pushed version bump commit directly to main."
+            TAG_TARGET="HEAD"
+          else
+            echo "Direct push to main blocked by branch ruleset; tagging merged commit and syncing version bump to dev."
+            BUMP_SHA="$(git rev-parse HEAD)"
+            TAG_TARGET="${BASE_SHA}"
+            if git fetch origin dev 2>/dev/null; then
+              git checkout -B dev origin/dev
+              git merge --no-edit "${BUMP_SHA}" || true
+              git push origin HEAD:dev || true
+            else
+              git push origin "${BUMP_SHA}:refs/heads/dev" || true
+            fi
+            git checkout "${BASE_SHA}"
+          fi
+
+          git tag -a "${NEXT_TAG}" "${TAG_TARGET}" -m "Release ${NEXT_TAG}"
+          git push origin "refs/tags/${NEXT_TAG}"
+
+          # Keep dev fast-forwarded when main accepted the bump commit directly.
+          if [ "${TAG_TARGET}" = "HEAD" ] && git fetch origin dev 2>/dev/null; then
+            git checkout -B dev origin/dev
+            if git merge --ff-only "${NEXT_TAG}" 2>/dev/null; then
+              git push origin HEAD:dev || true
+            fi
+            git checkout "${NEXT_TAG}"
+          fi
+
+          gh release create "${NEXT_TAG}" --title "${NEXT_TAG}" --generate-notes
+
+          echo "released=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+
+  docker:
+    name: Build & Publish Docker Image
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    secrets: inherit

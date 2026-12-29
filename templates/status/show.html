@@ -99,7 +99,9 @@
                 {% if let Some(ms) = item.avg_latency_ms %}
                   <span class="font-mono text-[11px] cozy-muted">{{ ms }} ms</span>
                 {% endif %}
-                <span class="font-mono text-[11px] text-zinc-200">{{ item.uptime_label }}</span>
+                {% if !item.uptime_label.is_empty() %}
+                  <span class="font-mono text-[11px] text-zinc-200">{{ item.uptime_label }}</span>
+                {% endif %}
                 <span class="{{ mon.badge_class() }}">{{ mon.state_label() }}</span>
               </div>
             </div>

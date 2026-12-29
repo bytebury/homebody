@@ -2,12 +2,22 @@ name: Publish Docker Image
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to build (defaults to latest v* tag)"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.2.1)"
+        required: true
+        type: string
 
 concurrency:
-  group: docker-${{ github.ref }}
+  group: docker-${{ inputs.tag || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -33,17 +43,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || '' }}
           fetch-depth: 0
 
       - name: Resolve build version
         id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/[vV]* ]]; then
+          if [ -n "${INPUT_TAG}" ]; then
+            VER="v${INPUT_TAG#[vV]}"
+          elif [[ "${GITHUB_REF}" == refs/tags/[vV]* ]]; then
             VER="v${GITHUB_REF_NAME#[vV]}"
           else
             VER="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || git tag -l 'v[0-9]*' --sort=-v:refname | head -n1 || true)"
           fi
+          SHA="$(git rev-parse HEAD)"
           echo "app_version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "git_sha=${SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -63,7 +80,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
-            GIT_HASH=${{ github.sha }}
+            GIT_HASH=${{ steps.version.outputs.git_sha }}
             APP_VERSION=${{ steps.version.outputs.app_version }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,scope=${{ matrix.arch }},mode=max
@@ -120,6 +137,7 @@ jobs:
       - name: Create and push multi-arch manifest list
         env:
           DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
@@ -128,9 +146,24 @@ jobs:
             d="$(tr -d '[:space:]' < "$f")"
             SOURCES+=("${IMAGE}@${d}")
           done
-          TAGS=()
+
+          TAG_LIST=()
           while IFS= read -r tag; do
-            [ -n "$tag" ] && TAGS+=(-t "$tag")
+            [ -n "$tag" ] && TAG_LIST+=("$tag")
           done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+
+          if [ -n "${INPUT_TAG}" ]; then
+            SEMVER="${INPUT_TAG#[vV]}"
+            TAG_LIST+=("${IMAGE}:${SEMVER}")
+            if [[ "${SEMVER}" != *-* ]]; then
+              TAG_LIST+=("${IMAGE}:latest")
+            fi
+          fi
+
+          TAGS=()
+          while IFS= read -r unique_tag; do
+            [ -n "$unique_tag" ] && TAGS+=(-t "$unique_tag")
+          done < <(printf '%s\n' "${TAG_LIST[@]}" | awk '!seen[$0]++')
+
           docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
           docker buildx imagetools inspect "${IMAGE}:latest" || true

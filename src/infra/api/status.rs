@@ -225,6 +225,10 @@ fn render_status_badge_svg(view: &StatusPagePublicView, raw_label: &str, light: 
             let color = if light { "#be123c" } else { "#fb7185" };
             ("disruption".to_string(), "#f43f5e", color)
         }
+        "paused" => {
+            let color = if light { "#52525b" } else { "#a1a1aa" };
+            ("paused".to_string(), "#71717a", color)
+        }
         _ => {
             let color = if light { "#52525b" } else { "#a1a1aa" };
             ("pending".to_string(), "#71717a", color)
