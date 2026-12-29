@@ -652,7 +652,7 @@ impl OrchestratorUseCases {
                     Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
                 let initial_ids: Vec<PrimaryKey> = existing
                     .into_iter()
-                    .filter(|s| !s.is_native_builtin_plugin())
+                    .filter(|s| s.is_status_page_eligible())
                     .map(|s| s.id)
                     .collect();
                 Service::encode_status_page_attached_ids(&initial_ids)
@@ -1990,9 +1990,10 @@ impl OrchestratorUseCases {
         if target.project_id != project.id || target.environment_id != status_svc.environment_id {
             return Err(AppError::NotFound("Target service not found.".into()));
         }
-        if target.is_native_builtin_plugin() {
+        if attach && !target.is_status_page_eligible() {
             return Err(AppError::BadRequest(
-                "Status Page monitors runnable services, not native plugins.".into(),
+                "Status Page only monitors application services (databases and infrastructure plugins are excluded)."
+                    .into(),
             ));
         }
 

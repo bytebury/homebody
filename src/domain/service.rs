@@ -277,6 +277,14 @@ impl Service {
             && crate::infra::db_viewer::DatabaseKind::detect(self).is_some()
     }
 
+    /// True if this service is an application service eligible for Status Page
+    /// HTTP uptime monitoring (excludes databases and plugin infrastructure).
+    pub fn is_status_page_eligible(&self) -> bool {
+        !self.is_native_builtin_plugin()
+            && !self.is_database_service()
+            && self.source_kind != ServiceSourceKind::Plugin
+    }
+
     /// Returns the list of sibling service IDs explicitly attached to this
     /// Telemetry, Homebody Builds, or Homebody Backups plugin service.
     pub fn telemetry_attached_ids(&self) -> Vec<PrimaryKey> {

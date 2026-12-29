@@ -179,6 +179,14 @@ pub fn routes() -> Router<SharedState> {
             post(update_status_monitor_path),
         )
         .route(
+            "/projects/{id}/services/{service_id}/status-page/targets/{target_service_id}/paths",
+            post(add_status_service_path),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/status-page/paths/{monitor_id}",
+            axum::routing::delete(delete_status_service_path),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/status-page/monitors/{monitor_id}",
             axum::routing::delete(delete_status_custom_monitor),
         )
@@ -1740,16 +1748,24 @@ struct FormattedBackup {
     log_lines: Vec<FormattedLogLine>,
 }
 
-struct StatusTargetOption {
-    service_id: PrimaryKey,
-    monitor_id: Option<PrimaryKey>,
-    name: String,
-    probe_target: String,
+struct StatusPathMonitorOption {
+    monitor_id: PrimaryKey,
+    label: String,
     probe_path: String,
     state_label: &'static str,
     led_class: &'static str,
     latency_label: String,
+}
+
+struct StatusTargetOption {
+    service_id: PrimaryKey,
+    name: String,
+    probe_target: String,
+    state_label: &'static str,
+    led_class: &'static str,
+    latency_label: String,
     is_attached: bool,
+    paths: Vec<StatusPathMonitorOption>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -1780,6 +1796,9 @@ struct InspectServiceModal {
     status_badge_path: String,
     status_badge_html: String,
     status_badge_md: String,
+    status_badge_light_path: String,
+    status_badge_light_html: String,
+    status_badge_light_md: String,
     status_targets: Vec<StatusTargetOption>,
     status_custom_monitors: Vec<crate::domain::status_page::StatusMonitor>,
     status_incidents: Vec<crate::domain::status_page::StatusIncident>,
@@ -2028,6 +2047,9 @@ async fn load_inspect_modal_ext(
         status_badge_path,
         status_badge_html,
         status_badge_md,
+        status_badge_light_path,
+        status_badge_light_html,
+        status_badge_light_md,
         status_targets,
         status_custom_monitors,
         status_incidents,
@@ -2050,21 +2072,21 @@ async fn load_inspect_modal_ext(
         );
         let mut monitors = monitors_res.unwrap_or_default();
         let incidents = incidents_res.unwrap_or_default();
-        let attached_set: std::collections::HashSet<PrimaryKey> =
-            attached_ids.iter().copied().collect();
+        let eligible_set: std::collections::HashSet<PrimaryKey> = siblings
+            .iter()
+            .filter(|s| s.id != service.id && s.is_status_page_eligible())
+            .map(|s| s.id)
+            .collect();
+        let eligible_attached_set: std::collections::HashSet<PrimaryKey> = attached_ids
+            .iter()
+            .copied()
+            .filter(|id| eligible_set.contains(id))
+            .collect();
         let existing_target_set: std::collections::HashSet<PrimaryKey> = monitors
             .iter()
             .filter_map(|m| m.target_service_id)
             .collect();
-        let labels_match = monitors.iter().all(|m| {
-            m.target_service_id.is_none_or(|tid| {
-                siblings
-                    .iter()
-                    .find(|s| s.id == tid)
-                    .is_some_and(|s| s.name == m.label)
-            })
-        });
-        if existing_target_set != attached_set || !labels_match {
+        if existing_target_set != eligible_attached_set {
             let _ = crate::domain::status_page::StatusMonitor::sync_attached_services(
                 state.db.as_ref(),
                 service.id,
@@ -2081,9 +2103,13 @@ async fn load_inspect_modal_ext(
         }
         let targets: Vec<StatusTargetOption> = siblings
             .iter()
-            .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
+            .filter(|s| s.id != service.id && s.is_status_page_eligible())
             .map(|s| {
-                let mon = monitors.iter().find(|m| m.target_service_id == Some(s.id));
+                let svc_monitors: Vec<&crate::domain::status_page::StatusMonitor> = monitors
+                    .iter()
+                    .filter(|m| m.target_service_id == Some(s.id))
+                    .collect();
+                let first_mon = svc_monitors.first().copied();
                 let probe_target = if !s.public_domain.is_empty() {
                     s.public_domain.clone()
                 } else if !s.local_url.is_empty() {
@@ -2091,21 +2117,42 @@ async fn load_inspect_modal_ext(
                 } else {
                     format!("container:{}", s.slug)
                 };
+                let (state_label, led_class) =
+                    if svc_monitors.iter().any(|m| m.current_state == "down") {
+                        ("Down", "led-failed")
+                    } else if svc_monitors.iter().any(|m| m.current_state == "degraded") {
+                        ("Degraded", "led-building")
+                    } else if let Some(m) = first_mon {
+                        (m.state_label(), m.led_class())
+                    } else {
+                        ("Not monitored", "led-stopped")
+                    };
+                let paths: Vec<StatusPathMonitorOption> = svc_monitors
+                    .iter()
+                    .map(|m| StatusPathMonitorOption {
+                        monitor_id: m.id,
+                        label: m.label.clone(),
+                        probe_path: m.probe_path.clone(),
+                        state_label: m.state_label(),
+                        led_class: m.led_class(),
+                        latency_label: m
+                            .last_latency_ms
+                            .map(|ms| format!("{ms} ms"))
+                            .unwrap_or_default(),
+                    })
+                    .collect();
                 StatusTargetOption {
                     service_id: s.id,
-                    monitor_id: mon.map(|m| m.id),
                     name: s.name.clone(),
                     probe_target,
-                    probe_path: mon
-                        .map(|m| m.probe_path.clone())
-                        .unwrap_or_else(|| "/".to_string()),
-                    state_label: mon.map(|m| m.state_label()).unwrap_or("Not monitored"),
-                    led_class: mon.map(|m| m.led_class()).unwrap_or("led-stopped"),
-                    latency_label: mon
+                    state_label,
+                    led_class,
+                    latency_label: first_mon
                         .and_then(|m| m.last_latency_ms)
                         .map(|ms| format!("{ms} ms"))
                         .unwrap_or_default(),
-                    is_attached: attached_set.contains(&s.id),
+                    is_attached: eligible_attached_set.contains(&s.id),
+                    paths,
                 }
             })
             .collect();
@@ -2127,6 +2174,11 @@ async fn load_inspect_modal_ext(
             .as_ref()
             .map(|p| format!("/status/{}/badge.svg", p.public_slug))
             .unwrap_or_default();
+        let badge_light_path = if badge_path.is_empty() {
+            String::new()
+        } else {
+            format!("{badge_path}?theme=light")
+        };
         let badge_share_url = if badge_path.is_empty() {
             String::new()
         } else if let Some(ref cfg) = connect_client
@@ -2135,6 +2187,11 @@ async fn load_inspect_modal_ext(
             format!("{}{}", cfg.dashboard_url.trim_end_matches('/'), badge_path)
         } else {
             badge_path.clone()
+        };
+        let badge_light_share_url = if badge_share_url.is_empty() {
+            String::new()
+        } else {
+            format!("{badge_share_url}?theme=light")
         };
         let badge_alt_raw = page
             .as_ref()
@@ -2158,6 +2215,18 @@ async fn load_inspect_modal_ext(
         } else {
             format!("[![{badge_alt_md}]({badge_share_url})]({share_url})")
         };
+        let badge_light_html = if badge_light_share_url.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<a href="{share_url}" target="_blank" rel="noopener noreferrer"><img src="{badge_light_share_url}" alt="{badge_alt_html}" /></a>"#
+            )
+        };
+        let badge_light_md = if badge_light_share_url.is_empty() {
+            String::new()
+        } else {
+            format!("[![{badge_alt_md}]({badge_light_share_url})]({share_url})")
+        };
         (
             page,
             path,
@@ -2165,6 +2234,9 @@ async fn load_inspect_modal_ext(
             badge_path,
             badge_html,
             badge_md,
+            badge_light_path,
+            badge_light_html,
+            badge_light_md,
             targets,
             custom_monitors,
             incidents,
@@ -2172,6 +2244,9 @@ async fn load_inspect_modal_ext(
     } else {
         (
             None,
+            String::new(),
+            String::new(),
+            String::new(),
             String::new(),
             String::new(),
             String::new(),
@@ -2209,6 +2284,9 @@ async fn load_inspect_modal_ext(
         status_badge_path,
         status_badge_html,
         status_badge_md,
+        status_badge_light_path,
+        status_badge_light_html,
+        status_badge_light_md,
         status_targets,
         status_custom_monitors,
         status_incidents,
@@ -2962,6 +3040,79 @@ async fn update_status_monitor_path(
     .await
     {
         Ok(()) => (Some("Probe path updated.".to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
+}
+
+#[derive(Deserialize)]
+struct AddServicePathForm {
+    #[serde(default)]
+    label: String,
+    probe_path: String,
+}
+
+impl Validate for AddServicePathForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn add_status_service_path(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, target_service_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<AddServicePathForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let target = Service::find_by_id(state.db.as_ref(), target_service_id).await?;
+    if target.project_id != project.id || target.environment_id != service.environment_id {
+        return Err(AppError::NotFound("Target service not found.".into()));
+    }
+    if !service.status_page_attached_ids().contains(&target.id) {
+        return Err(AppError::BadRequest(
+            "Attach this service before adding extra health paths.".into(),
+        ));
+    }
+    let (notice, err) = match crate::domain::status_page::StatusMonitor::add_service_path(
+        state.db.as_ref(),
+        service.id,
+        &target,
+        &form.label,
+        &form.probe_path,
+    )
+    .await
+    {
+        Ok(mon) => {
+            let db_bg = state.db.clone();
+            let sid = service.id;
+            tokio::spawn(async move {
+                let _ =
+                    crate::infra::status_monitor::probe_status_page_now(db_bg.as_ref(), sid).await;
+            });
+            (Some(format!("Added path '{}'.", mon.probe_path)), None)
+        }
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
+}
+
+async fn delete_status_service_path(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, monitor_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let (notice, err) = match crate::domain::status_page::StatusMonitor::delete_service_path(
+        state.db.as_ref(),
+        service.id,
+        monitor_id,
+    )
+    .await
+    {
+        Ok(()) => (Some("Removed health path.".to_string()), None),
         Err(e) => (None, Some(e.to_string())),
     };
     render_status_modal(&state, &user, project, service.id, notice, err, false).await
