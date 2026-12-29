@@ -18,7 +18,7 @@ impl ChangeProfilePhotoUseCase {
         Self { db, images }
     }
 
-    /// `Some(bytes)` uploads a new photo, `None` goes back to a farm animal.
+    /// `Some(bytes)` uploads a new photo, `None` resets to a Homebody pixel avatar.
     /// The photo it replaces is deleted once the account no longer shows it,
     /// and a new upload is deleted again if the account can't be updated.
     pub async fn execute(&self, user: &User, photo: Option<Vec<u8>>) -> Result<()> {
@@ -114,7 +114,7 @@ mod db_tests {
         assert_ne!(user.uploaded_photo_id(), Some(first_id.as_str()));
         assert_eq!(bytebury.deleted(&first), vec![first_id]);
 
-        // Removing it goes back to a farm animal and deletes it.
+        // Removing it resets back to a Homebody pixel avatar and deletes it.
         let second_id = user.uploaded_photo_id().unwrap().to_string();
         use_case(&db).execute(&user, None).await.unwrap();
         let user = reload(&db, &user).await;

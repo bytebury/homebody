@@ -1,5 +1,5 @@
-use crate::domain::blog::Blog;
 use crate::domain::plugin::Plugin;
+use crate::domain::release_note::ReleaseNote;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::markdown::escape_html;
@@ -137,7 +137,7 @@ async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoRespon
         ));
     }
 
-    for release in Blog::find_all_for_sitemap(state.db.as_ref()).await? {
+    for release in ReleaseNote::find_all_for_sitemap(state.db.as_ref()).await? {
         urls.push(sitemap_url(
             &site_url,
             &format!("/releases/{}/{}", release.id, release.slug()),

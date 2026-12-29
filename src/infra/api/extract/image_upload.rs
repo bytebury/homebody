@@ -5,7 +5,7 @@ use axum::extract::{FromRequest, Multipart, Request};
 use axum::http::StatusCode;
 
 /// The `image` file of a `multipart/form-data` body (an upload form or the
-/// blog editor's "Insert image"). Ansel checks what the bytes are; the route
+/// release editor's "Insert image"). Bytebury checks what the bytes are; the route
 /// caps their size with `DefaultBodyLimit`.
 pub struct ImageUpload(pub Vec<u8>);
 
@@ -51,7 +51,7 @@ impl<S: Send + Sync> FromRequest<S> for AvatarUpload {
     }
 }
 
-/// The `video` file of a `multipart/form-data` body (the blog editor's
+/// The `video` file of a `multipart/form-data` body (the release editor's
 /// "Insert video"). `Images::upload_video` validates its magic bytes; the route
 /// caps its size with `DefaultBodyLimit`.
 pub struct VideoUpload(pub Vec<u8>);

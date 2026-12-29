@@ -1545,45 +1545,19 @@
           </div>
         </form>
       {% else %}
-        {% if let Some(pending) = connect_pending %}
-          <div
-            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/connect/poll"
-            hx-trigger="every 2s"
-            hx-target="#modal"
-            hx-swap="innerHTML"
-            class="space-y-2.5 border border-emerald-500/30 bg-emerald-500/5 p-3"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="font-mono text-[11px] font-medium text-emerald-300">Waiting for approval on {{ connect_domain }}...</span>
-              <span class="badge-warning font-mono">{{ pending.user_code }}</span>
-            </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <a
-                href="{{ pending.verification_url }}"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="btn-primary px-3 py-1.5 text-xs"
-              >
-                Approve on {{ connect_domain }} &nearr;
-              </a>
-              <span class="font-mono text-[10px] text-zinc-400">This panel updates automatically once approved.</span>
-            </div>
-          </div>
-        {% else %}
-          <div class="space-y-3">
-            <p class="text-xs leading-relaxed text-zinc-300">
-              Publish this app to <code class="text-emerald-300">https://{{ service.slug }}.{{ connect_domain }}</code> with zero Cloudflare account or DNS setup required.
-            </p>
-            <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/connect/start" hx-target="#modal" hx-swap="innerHTML">
-              <button type="submit" class="btn-secondary w-full py-2 text-xs">
-                <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-                  <path fill="currentColor" d="M3 1h6v1h1v1h1v6h-1v1H9v1H3v-1H2V9H1V3h1V2h1V1zm1 2v2h4V3H4zm0 4v2h4V7H4z" />
-                </svg>
-                <span>Connect with {{ connect_domain }}</span>
-              </button>
-            </form>
-          </div>
-        {% endif %}
+        <div class="space-y-3">
+          <p class="text-xs leading-relaxed text-zinc-300">
+            Publish this app to <code class="text-emerald-300">https://{{ service.slug }}.{{ connect_domain }}</code> with zero Cloudflare account or DNS setup required.
+          </p>
+          <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/connect/start" hx-target="#modal" hx-swap="innerHTML">
+            <button type="submit" class="btn-secondary w-full py-2 text-xs">
+              <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                <path fill="currentColor" d="M3 1h6v1h1v1h1v6h-1v1H9v1H3v-1H2V9H1V3h1V2h1V1zm1 2v2h4V3H4zm0 4v2h4V7H4z" />
+              </svg>
+              <span>Connect with {{ connect_domain }}</span>
+            </button>
+          </form>
+        </div>
       {% endif %}
     </div>
   </div>

@@ -94,7 +94,9 @@ impl UserRow {
             first_name: encryption::decrypt(&self.first_name)?,
             last_name: encryption::decrypt_opt(self.last_name.as_deref())?,
             email: encryption::decrypt(&self.email)?,
-            image_url: encryption::decrypt(&self.image_url)?,
+            image_url: crate::domain::avatar::normalize_legacy_url(encryption::decrypt(
+                &self.image_url,
+            )?),
             role: self.role,
             verified: self.verified,
             auth_provider: self.auth_provider,
@@ -923,7 +925,7 @@ impl User {
     }
 
     /// Sets the profile photo: an uploaded one (`avatar::uploaded_url`) or a
-    /// farm animal, atomically returning the previous decrypted `image_url` so
+    /// pixel avatar, atomically returning the previous decrypted `image_url` so
     /// concurrent replacements each delete the exact photo they displaced.
     pub async fn set_image_url<'e, E>(exec: E, id: PrimaryKey, image_url: &str) -> Result<String>
     where

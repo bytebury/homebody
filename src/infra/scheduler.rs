@@ -36,7 +36,7 @@ pub async fn run_tick(state: &SharedState) {
     let (plan_res, signin_res, img_res, purge_res) = tokio::join!(
         state.user_use_cases.process_plan_expirations.execute(),
         state.user_use_cases.prune_sign_ins.execute(),
-        state.blog_use_cases.prune_images.execute(),
+        state.release_note_use_cases.prune_images.execute(),
         state.orchestrator.purge_expired_scheduled_deletions(),
     );
 
@@ -48,8 +48,8 @@ pub async fn run_tick(state: &SharedState) {
     }
     match img_res {
         Ok(0) => {}
-        Ok(count) => info!(count, "deleted blog images no post was saved with"),
-        Err(error) => error!(%error, "blog image pruning job failed"),
+        Ok(count) => info!(count, "deleted orphaned release note images"),
+        Err(error) => error!(%error, "release note image pruning job failed"),
     }
     match purge_res {
         Ok(0) => {}

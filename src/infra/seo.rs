@@ -1,4 +1,4 @@
-use crate::domain::blog::Blog;
+use crate::domain::release_note::ReleaseNote;
 use crate::prelude::*;
 
 /// Default display name for the application, overridable via `APP_NAME`.
@@ -139,7 +139,7 @@ impl PageMeta {
         self
     }
 
-    pub fn article(blog: &Blog) -> Self {
+    pub fn article(blog: &ReleaseNote) -> Self {
         let mut meta = Self::new()
             .title(&blog.title)
             .description(blog.excerpt())

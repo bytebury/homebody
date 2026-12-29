@@ -59,7 +59,8 @@ impl UserNote {
         .await?;
         for note in &mut notes {
             note.author_name = encryption::decrypt_opt(note.author_name.as_deref())?;
-            note.author_image_url = encryption::decrypt_opt(note.author_image_url.as_deref())?;
+            note.author_image_url = encryption::decrypt_opt(note.author_image_url.as_deref())?
+                .map(crate::domain::avatar::normalize_legacy_url);
             note.body = encryption::decrypt(&note.body)?;
         }
         Ok(notes)
@@ -190,7 +191,7 @@ mod db_tests {
                 first_name: "Note".into(),
                 last_name: Some("Target".into()),
                 email: "note-target@example.com".into(),
-                image_url: "/assets/avatars/cow.svg".into(),
+                image_url: "/assets/images/avatars/pixel-hoodie.svg".into(),
                 last_known_ip: "127.0.0.1".into(),
                 country_id: None,
                 region_id: None,

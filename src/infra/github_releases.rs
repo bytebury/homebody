@@ -4,7 +4,7 @@
 //! admin-only MCP `draft_release_from_github` tool so publishing a changelog
 //! with grouped changes and contributor GitHub avatars takes one click.
 
-use crate::domain::blog::{Blog, ReleaseContributor, sanitize_contributors};
+use crate::domain::release_note::{ReleaseContributor, ReleaseNote, sanitize_contributors};
 use crate::prelude::*;
 use base64::Engine as _;
 use std::collections::BTreeMap;
@@ -22,7 +22,7 @@ pub struct PreviousReleaseRef {
 }
 
 impl PreviousReleaseRef {
-    pub fn from_blog(blog: &Blog) -> Self {
+    pub fn from_release_note(blog: &ReleaseNote) -> Self {
         let title = blog.title.trim();
         let sha = blog.commit_sha.trim();
         Self {
@@ -760,7 +760,7 @@ fn build_draft(
 
     let head_commit_sha = commits
         .first()
-        .map(|c| crate::domain::blog::sanitize_commit_sha(&c.sha))
+        .map(|c| crate::domain::release_note::sanitize_commit_sha(&c.sha))
         .unwrap_or_default();
 
     DraftedRelease {

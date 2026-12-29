@@ -119,6 +119,23 @@ pub fn random() -> String {
     choice.url()
 }
 
+/// Maps any removed legacy built-in avatar URL (e.g. old farm-animal SVGs)
+/// deterministically onto one of the 16 Homebody pixel avatars so existing
+/// accounts never render a broken image.
+pub fn normalize_legacy_url(url: String) -> String {
+    if let Some(rest) = url.strip_prefix("/assets/images/avatars/")
+        && let Some(slug) = rest.strip_suffix(".svg")
+        && !PIXEL_AVATARS.iter().any(|a| a.slug == slug)
+    {
+        let idx = slug
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_add(usize::from(b)))
+            % PIXEL_AVATARS.len();
+        return PIXEL_AVATARS[idx].url();
+    }
+    url
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +171,20 @@ mod tests {
             Some("/assets/images/avatars/pixel-wizard.svg".to_string())
         );
         assert_eq!(preset_url("../etc/passwd"), None);
+    }
+
+    #[test]
+    fn maps_removed_legacy_avatars_to_valid_pixel_avatars() {
+        let mapped = normalize_legacy_url("/assets/images/avatars/cow-berry.svg".to_string());
+        assert!(mapped.starts_with("/assets/images/avatars/pixel-"));
+        assert_eq!(
+            mapped,
+            normalize_legacy_url("/assets/images/avatars/cow-berry.svg".to_string())
+        );
+        let current = "/assets/images/avatars/pixel-cat.svg".to_string();
+        assert_eq!(normalize_legacy_url(current.clone()), current);
+        let uploaded = "/avatars/4821".to_string();
+        assert_eq!(normalize_legacy_url(uploaded.clone()), uploaded);
     }
 
     #[test]

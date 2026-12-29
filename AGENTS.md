@@ -23,7 +23,7 @@ Homebody is a self-hosted Railway alternative in a single Rust binary, structure
 src/
 ├── domain/                 # Models + value objects. Models own their own SQL.
 │   ├── api_token.rs        # Personal Access Tokens (SHA-256 hashed)
-│   ├── blog.rs             # Releases & GitHub contributor credits
+│   ├── release_note.rs     # Releases & GitHub contributor credits
 │   ├── plugin.rs           # Plugin catalog, duplicate checks, approval state
 │   ├── project.rs          # Projects, team membership, webhooks
 │   ├── service.rs          # Services, env refs, soft-delete trash
@@ -31,7 +31,7 @@ src/
 │   └── value_objects/      # Newtypes (Slug, Email, Markdown, PluginManifest, etc.)
 ├── use_cases/              # Business logic. One struct per use case with .execute(...)
 │   ├── orchestrator/       # Docker deploys, plugins, backups, domains, trash/purge
-│   ├── blog/               # Releases + media lifecycle
+│   ├── release_note/       # Releases + media lifecycle
 │   └── user/               # Auth, profile, search, plan lifecycle
 └── infra/
     ├── api/                # Axum handlers + extractors + Streamable HTTP MCP (/mcp)

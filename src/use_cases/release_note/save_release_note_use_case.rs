@@ -1,17 +1,19 @@
-use crate::domain::blog::{self, Blog, BlogForm, BlogSubmission, Cover};
-use crate::domain::blog_image::BlogImage;
+use crate::domain::release_note::{
+    self, Cover, ReleaseNote, ReleaseNoteForm, ReleaseNoteSubmission,
+};
+use crate::domain::release_note_image::ReleaseNoteImage;
 use crate::domain::user::User;
 use crate::infra::db::SharedDatabase;
 use crate::infra::images::Images;
 use crate::infra::webhooks;
 use crate::prelude::*;
 
-pub struct SaveBlogUseCase {
+pub struct SaveReleaseNoteUseCase {
     db: SharedDatabase,
     images: Images,
 }
 
-impl SaveBlogUseCase {
+impl SaveReleaseNoteUseCase {
     pub fn new(db: SharedDatabase, images: Images) -> Self {
         Self { db, images }
     }
@@ -26,10 +28,10 @@ impl SaveBlogUseCase {
     pub async fn execute(
         &self,
         author: &User,
-        existing: Option<&Blog>,
-        submission: BlogSubmission,
-    ) -> Result<Blog> {
-        let BlogSubmission { form, image } = submission;
+        existing: Option<&ReleaseNote>,
+        submission: ReleaseNoteSubmission,
+    ) -> Result<ReleaseNote> {
+        let ReleaseNoteSubmission { form, image } = submission;
         let uploaded_id = match image {
             Some(bytes) => Some(self.images.upload(bytes, author.id).await?),
             None => None,
@@ -48,7 +50,7 @@ impl SaveBlogUseCase {
         if let Ok((blog, _)) = &saved {
             crate::infra::api::releases::invalidate_releases_feed_cache();
             if existing.is_none() {
-                webhooks::blog_published(blog);
+                webhooks::release_note_published(blog);
             }
         }
         saved.map(|(blog, _)| blog)
@@ -61,10 +63,10 @@ impl SaveBlogUseCase {
     async fn save(
         &self,
         author: &User,
-        existing: Option<&Blog>,
-        form: &BlogForm,
+        existing: Option<&ReleaseNote>,
+        form: &ReleaseNoteForm,
         uploaded_id: Option<&str>,
-    ) -> Result<(Blog, Vec<String>)> {
+    ) -> Result<(ReleaseNote, Vec<String>)> {
         let mut tx = self.db.begin().await?;
         let (blog, replaced_cover) = match existing {
             Some(blog) => {
@@ -79,20 +81,20 @@ impl SaveBlogUseCase {
                     uploaded_id.map(str::to_string),
                     form,
                 );
-                let updated = Blog::update(&mut *tx, blog.id, form, &cover).await?;
+                let updated = ReleaseNote::update(&mut *tx, blog.id, form, &cover).await?;
                 let replaced =
                     current_image_id.filter(|old| cover.id.as_deref() != Some(old.as_str()));
                 (updated, replaced)
             }
             None => {
                 let cover = Cover::resolve(None, uploaded_id.map(str::to_string), form);
-                let created = Blog::create(&mut *tx, author.id, form, &cover).await?;
+                let created = ReleaseNote::create(&mut *tx, author.id, form, &cover).await?;
                 (created, None)
             }
         };
-        let linked = blog::referenced_image_ids(blog.content.raw());
-        BlogImage::claim(&mut *tx, blog.id, &linked).await?;
-        let mut released = BlogImage::release_unused(&mut *tx, blog.id, &linked).await?;
+        let linked = release_note::referenced_image_ids(blog.content.raw());
+        ReleaseNoteImage::claim(&mut *tx, blog.id, &linked).await?;
+        let mut released = ReleaseNoteImage::release_unused(&mut *tx, blog.id, &linked).await?;
         if let Some(old) = replaced_cover {
             released.push(old);
         }
@@ -104,10 +106,10 @@ impl SaveBlogUseCase {
 #[cfg(test)]
 mod db_tests {
     use super::*;
-    use crate::domain::blog_image::BlogImage;
+    use crate::domain::release_note_image::ReleaseNoteImage;
     use crate::domain::user::Role;
     use crate::test_support::{FakeBytebury, insert_user};
-    use crate::use_cases::blog::BlogUseCases;
+    use crate::use_cases::release_note::ReleaseNoteUseCases;
     use sqlx::PgPool;
     use std::sync::Arc;
 
@@ -117,9 +119,13 @@ mod db_tests {
         format!("image for {test}").into_bytes()
     }
 
-    fn submission(image_url: &str, remove_image: bool, image: Option<Vec<u8>>) -> BlogSubmission {
-        BlogSubmission {
-            form: BlogForm {
+    fn submission(
+        image_url: &str,
+        remove_image: bool,
+        image: Option<Vec<u8>>,
+    ) -> ReleaseNoteSubmission {
+        ReleaseNoteSubmission {
+            form: ReleaseNoteForm {
                 title: "Hello".into(),
                 content: "Body".to_string().into(),
                 image_url: image_url.into(),
@@ -131,16 +137,16 @@ mod db_tests {
         }
     }
 
-    fn blogs(db: &PgPool) -> (BlogUseCases, &'static FakeBytebury) {
+    fn blogs(db: &PgPool) -> (ReleaseNoteUseCases, &'static FakeBytebury) {
         let bytebury = FakeBytebury::get();
         (
-            BlogUseCases::new(Arc::new(db.clone()), bytebury.images(db)),
+            ReleaseNoteUseCases::new(Arc::new(db.clone()), bytebury.images(db)),
             bytebury,
         )
     }
 
     fn id_of(path: &str) -> String {
-        blog::referenced_image_ids(path).remove(0)
+        release_note::referenced_image_ids(path).remove(0)
     }
 
     #[sqlx::test]
@@ -183,7 +189,7 @@ mod db_tests {
 
         // Deleting the post deletes its image.
         blogs.delete.execute(&replaced).await.unwrap();
-        assert!(Blog::find_by_id(&db, replaced.id).await.is_err());
+        assert!(ReleaseNote::find_by_id(&db, replaced.id).await.is_err());
 
         let request = |method: &str, id: &String| (method.to_string(), id.clone());
         assert_eq!(
@@ -253,9 +259,9 @@ mod db_tests {
         let (blogs, bytebury) = blogs(&db);
         let bytes = image("cannot_be_saved");
         let admin = insert_user(&db, "admin@example.com", Role::Admin, "10.0.0.1").await;
-        let gone = Blog {
+        let gone = ReleaseNote {
             id: 9999,
-            ..Blog::default()
+            ..ReleaseNote::default()
         };
 
         assert!(
@@ -275,7 +281,7 @@ mod db_tests {
         assert_eq!(requests[1], ("DELETE".to_string(), requests[0].1.clone()));
     }
 
-    fn with_content(content: &str) -> BlogSubmission {
+    fn with_content(content: &str) -> ReleaseNoteSubmission {
         let mut submission = submission("", false, None);
         submission.form.content = content.to_string().into();
         submission
@@ -307,7 +313,9 @@ mod db_tests {
             .await
             .unwrap();
         assert_eq!(
-            BlogImage::ids_for_blog(&db, post.id).await.unwrap(),
+            ReleaseNoteImage::ids_for_release_note(&db, post.id)
+                .await
+                .unwrap(),
             vec![id_of(&one), id_of(&two)]
         );
 
@@ -318,7 +326,9 @@ mod db_tests {
             .await
             .unwrap();
         assert_eq!(
-            BlogImage::ids_for_blog(&db, post.id).await.unwrap(),
+            ReleaseNoteImage::ids_for_release_note(&db, post.id)
+                .await
+                .unwrap(),
             vec![id_of(&two)]
         );
 
@@ -349,7 +359,7 @@ mod db_tests {
             .await
             .unwrap();
         assert!(
-            BlogImage::ids_for_blog(&db, second.id)
+            ReleaseNoteImage::ids_for_release_note(&db, second.id)
                 .await
                 .unwrap()
                 .is_empty()
@@ -359,7 +369,9 @@ mod db_tests {
         blogs.delete.execute(&second).await.unwrap();
         assert!(bytebury.deleted(&bytes).is_empty());
         assert_eq!(
-            BlogImage::ids_for_blog(&db, first.id).await.unwrap(),
+            ReleaseNoteImage::ids_for_release_note(&db, first.id)
+                .await
+                .unwrap(),
             vec![id_of(&shared)]
         );
     }
@@ -379,7 +391,7 @@ mod db_tests {
         submission.image = Some(bytes);
         let post = blogs.save.execute(&admin, None, submission).await.unwrap();
 
-        let mut ids = Blog::image_ids_by_user(&db, admin.id).await.unwrap();
+        let mut ids = ReleaseNote::image_ids_by_user(&db, admin.id).await.unwrap();
         ids.sort();
         let mut expected = vec![post.image_id.unwrap(), id_of(&body)];
         expected.sort();

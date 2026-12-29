@@ -1,4 +1,4 @@
-use crate::domain::blog::{Blog, BlogForm, BlogSubmission};
+use crate::domain::release_note::{ReleaseNote, ReleaseNoteForm, ReleaseNoteSubmission};
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::admin::Admin;
 use crate::infra::api::extract::image_upload::{ImageUpload, VideoUpload, field_error, unreadable};
@@ -67,14 +67,14 @@ fn video_upload_limit() -> DefaultBodyLimit {
 #[template(path = "releases/releases.html")]
 struct ReleasesTemplate {
     shared: SharedContext,
-    releases: Paginated<Blog>,
+    releases: Paginated<ReleaseNote>,
 }
 
 #[derive(Template, WebTemplate)]
 #[template(path = "releases/release.html")]
 struct ReleaseTemplate {
     shared: SharedContext,
-    release: Blog,
+    release: ReleaseNote,
     default_repo: String,
     is_admin: bool,
 }
@@ -91,12 +91,12 @@ struct NewReleaseModal {
 #[derive(Template, WebTemplate)]
 #[template(path = "releases/_edit_release.html")]
 struct EditReleaseModal {
-    release: Blog,
+    release: ReleaseNote,
     uploads_enabled: bool,
     default_repo: String,
 }
 
-impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
+impl<S: Send + Sync> FromRequest<S> for ReleaseNoteSubmission {
     type Rejection = AppError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self> {
@@ -126,7 +126,7 @@ impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
                 _ => {}
             }
         }
-        let form = BlogForm {
+        let form = ReleaseNoteForm {
             title,
             content: content.into(),
             image_url,
@@ -162,10 +162,10 @@ async fn releases_feed(
         ));
     }
 
-    let rows = Blog::list_recent(state.db.as_ref(), 50).await?;
+    let rows = ReleaseNote::list_recent(state.db.as_ref(), 50).await?;
     let releases: Vec<SyncedReleaseEntry> = rows
         .iter()
-        .map(|b| SyncedReleaseEntry::from_blog(b, &base_origin))
+        .map(|b| SyncedReleaseEntry::from_release_note(b, &base_origin))
         .collect();
     let payload = Bytes::from(
         serde_json::to_vec(&ReleasesFeedBody { releases })
@@ -197,7 +197,7 @@ async fn releases(
                     return Ok(releases_sync::paginate_slice(&synced, &params));
                 }
             }
-            Blog::paginate_where(
+            ReleaseNote::paginate_where(
                 &state.db,
                 "ORDER BY created_at DESC, id DESC",
                 vec![],
@@ -222,13 +222,13 @@ async fn releases(
     })
 }
 
-async fn find_release_for_view(state: &SharedState, id: PrimaryKey) -> Result<Blog> {
+async fn find_release_for_view(state: &SharedState, id: PrimaryKey) -> Result<ReleaseNote> {
     if !crate::infra::connect::is_relay_enabled()
         && let Some(synced) = releases_sync::find_synced_release(id).await
     {
         return Ok(synced);
     }
-    Blog::find_by_id(state.db.as_ref(), id).await
+    ReleaseNote::find_by_id(state.db.as_ref(), id).await
 }
 
 async fn view_release_redirect(
@@ -281,7 +281,7 @@ async fn upload_release_image(
     ImageUpload(bytes): ImageUpload,
 ) -> Result<String> {
     state
-        .blog_use_cases
+        .release_note_use_cases
         .upload_image
         .execute(bytes, &admin)
         .await
@@ -302,7 +302,7 @@ async fn upload_release_video(
     VideoUpload(bytes): VideoUpload,
 ) -> Result<String> {
     state
-        .blog_use_cases
+        .release_note_use_cases
         .upload_image
         .execute_video(bytes, &admin)
         .await
@@ -318,11 +318,11 @@ async fn release_video(
 }
 
 async fn new_release_modal(State(state): State<SharedState>, Admin(_): Admin) -> NewReleaseModal {
-    let prev = Blog::latest_release(state.db.as_ref())
+    let prev = ReleaseNote::latest_release(state.db.as_ref())
         .await
         .ok()
         .flatten()
-        .map(|b| github_releases::PreviousReleaseRef::from_blog(&b));
+        .map(|b| github_releases::PreviousReleaseRef::from_release_note(&b));
     let last_release_label = prev.as_ref().and_then(|p| p.display_label());
     let next_version_hint = prev.as_ref().and_then(|p| p.next_version_hint());
     NewReleaseModal {
@@ -352,11 +352,11 @@ async fn draft_from_github(
     Admin(_): Admin,
     Json(req): Json<DraftGithubRequest>,
 ) -> Result<impl IntoResponse> {
-    let prev = Blog::latest_release(state.db.as_ref())
+    let prev = ReleaseNote::latest_release(state.db.as_ref())
         .await
         .ok()
         .flatten()
-        .map(|b| github_releases::PreviousReleaseRef::from_blog(&b));
+        .map(|b| github_releases::PreviousReleaseRef::from_release_note(&b));
     let drafted = github_releases::draft_release_from_github(
         (!req.repo.trim().is_empty()).then_some(req.repo.trim()),
         (!req.from_ref.trim().is_empty()).then_some(req.from_ref.trim()),
@@ -373,10 +373,10 @@ async fn create_release(
     State(state): State<SharedState>,
     Admin(user): Admin,
     headers: HeaderMap,
-    submission: BlogSubmission,
+    submission: ReleaseNoteSubmission,
 ) -> Result<impl IntoResponse> {
     let release = state
-        .blog_use_cases
+        .release_note_use_cases
         .save
         .execute(&user, None, submission)
         .await?;
@@ -391,7 +391,7 @@ async fn edit_release_modal(
     Path(id): Path<PrimaryKey>,
     Admin(admin): Admin,
 ) -> Result<impl IntoResponse> {
-    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    let release = ReleaseNote::find_by_id(state.db.as_ref(), id).await?;
     admin.ensure_can_write(&release)?;
     Ok(EditReleaseModal {
         release,
@@ -406,12 +406,12 @@ async fn edit_release(
     Admin(user): Admin,
     Path(id): Path<PrimaryKey>,
     headers: HeaderMap,
-    submission: BlogSubmission,
+    submission: ReleaseNoteSubmission,
 ) -> Result<impl IntoResponse> {
-    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    let release = ReleaseNote::find_by_id(state.db.as_ref(), id).await?;
     user.ensure_can_write(&release)?;
     let release = state
-        .blog_use_cases
+        .release_note_use_cases
         .save
         .execute(&user, Some(&release), submission)
         .await?;
@@ -427,8 +427,12 @@ async fn destroy_release(
     Admin(admin): Admin,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    let release = ReleaseNote::find_by_id(state.db.as_ref(), id).await?;
     admin.ensure_can_write(&release)?;
-    state.blog_use_cases.delete.execute(&release).await?;
+    state
+        .release_note_use_cases
+        .delete
+        .execute(&release)
+        .await?;
     Ok(crate::redirect!("/releases", &headers))
 }

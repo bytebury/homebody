@@ -318,29 +318,7 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
-    // 11. homebody_connect_pending (device_code_encrypted)
-    {
-        let rows = sqlx::query!(
-            "SELECT id, device_code_encrypted FROM homebody_connect_pending WHERE $1 OR (device_code_encrypted <> '' AND device_code_encrypted NOT LIKE 'enc:v1:%')",
-            rotating
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        for row in rows {
-            if let Some(enc) = rotate_non_empty(ring, &row.device_code_encrypted)? {
-                sqlx::query!(
-                    "UPDATE homebody_connect_pending SET device_code_encrypted = $1 WHERE id = $2",
-                    enc,
-                    row.id
-                )
-                .execute(&mut *tx)
-                .await?;
-                updated += 1;
-            }
-        }
-    }
-
-    // 12. connect_device_challenges (issued_node_token_encrypted)
+    // 11. connect_device_challenges (issued_node_token_encrypted)
     {
         let rows = sqlx::query!(
             "SELECT id, issued_node_token_encrypted FROM connect_device_challenges WHERE $1 OR (issued_node_token_encrypted <> '' AND issued_node_token_encrypted NOT LIKE 'enc:v1:%')",
