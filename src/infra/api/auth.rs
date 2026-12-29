@@ -237,7 +237,7 @@ fn detect_container_default_gateway() -> Option<IpAddr> {
             && let Ok(hex_le) = u32::from_str_radix(cols[2], 16)
             && hex_le != 0
         {
-            let bytes = hex_le.to_le_bytes();
+            let bytes = hex_le.to_ne_bytes();
             return Some(IpAddr::V4(std::net::Ipv4Addr::from(bytes)));
         }
     }

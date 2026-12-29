@@ -463,18 +463,6 @@ pub async fn write_job_artifact_chunk(
     part: u32,
     bytes: &[u8],
 ) -> Result<()> {
-    let owned = sqlx::query_scalar!(
-        "SELECT id FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
-        job_id,
-        worker_id
-    )
-    .fetch_optional(db)
-    .await?;
-    if owned.is_none() {
-        return Err(AppError::Forbidden(
-            "Build job not found or not owned by this worker.".into(),
-        ));
-    }
     if bytes.is_empty() {
         return Err(AppError::BadRequest("Artifact chunk is empty.".into()));
     }
@@ -489,8 +477,23 @@ pub async fn write_job_artifact_chunk(
         ));
     }
 
+    // Acquire the per-job lock BEFORE checking DB status so a retried chunk
+    // cannot race past `complete_job` and revert a terminal status to 'uploading'.
     let job_lock = job_artifact_lock(job_id);
     let _job_guard = job_lock.lock().await;
+
+    let owned = sqlx::query_scalar!(
+        "SELECT id FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
+        job_id,
+        worker_id
+    )
+    .fetch_optional(db)
+    .await?;
+    if owned.is_none() {
+        return Err(AppError::Forbidden(
+            "Build job not found or not owned by this worker.".into(),
+        ));
+    }
 
     let job_dir = artifact_job_dir(job_id);
     if part == 0 {
@@ -552,13 +555,19 @@ pub async fn write_job_artifact_chunk(
     .execute(db)
     .await;
 
-    sqlx::query!(
-        "UPDATE homebody_build_jobs SET status = 'uploading', updated_at = NOW() WHERE id = $1 AND worker_id = $2",
+    let updated = sqlx::query!(
+        "UPDATE homebody_build_jobs SET status = 'uploading', updated_at = NOW() WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
         job_id,
         worker_id
     )
     .execute(db)
     .await?;
+    if updated.rows_affected() == 0 {
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        return Err(AppError::Forbidden(
+            "Build job is no longer accepting artifact chunks.".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -650,8 +659,9 @@ fn parse_tar_cstr(field: &[u8]) -> String {
     String::from_utf8_lossy(&field[..end]).into_owned()
 }
 
-fn parse_pax_headers(data: &[u8]) -> (Option<String>, Option<u64>) {
+fn parse_pax_headers(data: &[u8]) -> (Option<String>, Option<String>, Option<u64>) {
     let mut path = None;
+    let mut linkpath = None;
     let mut size = None;
     let mut rest = data;
     while !rest.is_empty() {
@@ -674,6 +684,8 @@ fn parse_pax_headers(data: &[u8]) -> (Option<String>, Option<u64>) {
             let val = &kv[eq + 1..];
             if key == b"path" {
                 path = Some(String::from_utf8_lossy(val).into_owned());
+            } else if key == b"linkpath" {
+                linkpath = Some(String::from_utf8_lossy(val).into_owned());
             } else if key == b"size"
                 && let Ok(s) = std::str::from_utf8(val)
                 && let Ok(n) = s.parse::<u64>()
@@ -683,7 +695,7 @@ fn parse_pax_headers(data: &[u8]) -> (Option<String>, Option<u64>) {
         }
         rest = &rest[rec_len..];
     }
-    (path, size)
+    (path, linkpath, size)
 }
 
 async fn read_exact_or_eof<R: tokio::io::AsyncRead + Unpin>(
@@ -766,6 +778,32 @@ async fn read_exact_payload<R: tokio::io::AsyncRead + Unpin>(
     Ok(buf)
 }
 
+async fn drain_trailing_zero_blocks<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    total_decompressed: &mut u64,
+) -> std::result::Result<(), String> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("Failed draining tar archive trailer: {e}"))?;
+        if n == 0 {
+            return Ok(());
+        }
+        *total_decompressed = total_decompressed.saturating_add(n as u64);
+        if *total_decompressed > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            return Err("Decompressed build archive exceeds 4 GiB safety limit.".to_string());
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Err(
+                "Build archive contains unexpected non-zero data after end-of-archive marker."
+                    .to_string(),
+            );
+        }
+    }
+}
+
 async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     expected_tag: &str,
@@ -774,7 +812,9 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut index_bytes: Option<Vec<u8>> = None;
     let mut next_long_name: Option<String> = None;
+    let mut next_long_link: Option<String> = None;
     let mut next_pax_path: Option<String> = None;
+    let mut next_pax_linkpath: Option<String> = None;
     let mut next_pax_size: Option<u64> = None;
     let mut total_decompressed: u64 = 0;
     let mut entry_count: usize = 0;
@@ -786,6 +826,10 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
             return Err("Decompressed build archive exceeds 4 GiB safety limit.".to_string());
         }
         if header.iter().all(|&b| b == 0) {
+            // Drain all remaining zero padding blocks to EOF so `gzip -dc`
+            // finishes CRC/ISIZE verification without SIGPIPE and no trailing
+            // non-zero data or concatenated gzip members can sneak past.
+            drain_trailing_zero_blocks(reader, &mut total_decompressed).await?;
             break;
         }
         entry_count += 1;
@@ -795,26 +839,29 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
 
         let typeflag = header[156];
         let raw_size = parse_tar_size(&header[124..136])?;
-        let size = next_pax_size.take().unwrap_or(raw_size);
 
         match typeflag {
             b'L' => {
-                let data =
-                    read_exact_payload(reader, size, 16 * 1024, &mut total_decompressed).await?;
+                let data = read_exact_payload(reader, raw_size, 16 * 1024, &mut total_decompressed)
+                    .await?;
                 next_long_name = Some(parse_tar_cstr(&data));
                 continue;
             }
             b'K' => {
-                let padded = size.div_ceil(512).saturating_mul(512);
-                skip_exact_bytes(reader, padded, &mut total_decompressed).await?;
+                let data = read_exact_payload(reader, raw_size, 16 * 1024, &mut total_decompressed)
+                    .await?;
+                next_long_link = Some(parse_tar_cstr(&data));
                 continue;
             }
             b'x' => {
-                let data =
-                    read_exact_payload(reader, size, 64 * 1024, &mut total_decompressed).await?;
-                let (p, s) = parse_pax_headers(&data);
+                let data = read_exact_payload(reader, raw_size, 64 * 1024, &mut total_decompressed)
+                    .await?;
+                let (p, lp, s) = parse_pax_headers(&data);
                 if p.is_some() {
                     next_pax_path = p;
+                }
+                if lp.is_some() {
+                    next_pax_linkpath = lp;
                 }
                 if s.is_some() {
                     next_pax_size = s;
@@ -822,8 +869,15 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
                 continue;
             }
             b'g' => {
-                let padded = size.div_ceil(512).saturating_mul(512);
-                skip_exact_bytes(reader, padded, &mut total_decompressed).await?;
+                let data = read_exact_payload(reader, raw_size, 64 * 1024, &mut total_decompressed)
+                    .await?;
+                let (p, lp, s) = parse_pax_headers(&data);
+                if p.is_some() || lp.is_some() || s.is_some() {
+                    return Err(
+                        "Build archive contains forbidden global PAX path/linkpath/size override."
+                            .to_string(),
+                    );
+                }
                 continue;
             }
             b'3' | b'4' | b'6' => {
@@ -831,6 +885,10 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
             }
             _ => {}
         }
+
+        let size = next_pax_size.take().unwrap_or(raw_size);
+        let resolved_link_override = next_pax_linkpath.take().or_else(|| next_long_link.take());
+        next_long_link = None;
 
         let raw_path = if let Some(p) = next_pax_path.take() {
             next_long_name = None;
@@ -869,7 +927,8 @@ async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
         }
 
         if matches!(typeflag, b'1' | b'2') {
-            let linkname = parse_tar_cstr(&header[157..257]);
+            let linkname =
+                resolved_link_override.unwrap_or_else(|| parse_tar_cstr(&header[157..257]));
             let _ = normalize_tar_path(&linkname)?;
         }
 
@@ -1048,6 +1107,14 @@ pub async fn complete_job(
     .execute(db)
     .await;
 
+    struct JobLockCleanup(PrimaryKey);
+    impl Drop for JobLockCleanup {
+        fn drop(&mut self) {
+            evict_job_artifact_lock(self.0);
+        }
+    }
+    // Declared before `job_lock` and `_job_guard` so it drops AFTER the lock is released.
+    let _lock_cleanup = JobLockCleanup(job_id);
     let job_lock = job_artifact_lock(job_id);
     let _job_guard = job_lock.lock().await;
     let job_dir = artifact_job_dir(job_id);
@@ -1076,8 +1143,6 @@ pub async fn complete_job(
             ));
         }
         let _ = tokio::fs::remove_dir_all(&job_dir).await;
-        drop(_job_guard);
-        evict_job_artifact_lock(job_id);
         return Ok(());
     }
 
@@ -2508,5 +2573,98 @@ mod tests {
         assert_eq!(normalize_tar_path(".//index.json").unwrap(), "index.json");
         assert!(normalize_tar_path("../etc/passwd").is_err());
         assert!(normalize_tar_path("/etc/passwd").is_err());
+    }
+
+    fn make_tar_header(name: &str, typeflag: u8, size: u64, linkname: &str) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        let size_oct = format!("{size:011o}\0");
+        h[124..136].copy_from_slice(size_oct.as_bytes());
+        h[156] = typeflag;
+        h[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].fill(b' ');
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        let chk = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(chk.as_bytes());
+        h
+    }
+
+    fn append_tar_entry(buf: &mut Vec<u8>, name: &str, typeflag: u8, data: &[u8], linkname: &str) {
+        buf.extend_from_slice(&make_tar_header(
+            name,
+            typeflag,
+            data.len() as u64,
+            linkname,
+        ));
+        buf.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            buf.resize(buf.len() + (512 - rem), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_tar_stream_drains_zero_blocks_and_blocks_pax_and_gnu_longlink_escapes() {
+        let expected = "homebody-svc-7:build-1";
+        let manifest = format!(r#"[{{"RepoTags":["{expected}"]}}]"#);
+
+        // 1. Valid archive with multiple trailing zero blocks (10 KiB padding like docker save)
+        let mut valid_tar = Vec::new();
+        append_tar_entry(
+            &mut valid_tar,
+            "manifest.json",
+            b'0',
+            manifest.as_bytes(),
+            "",
+        );
+        valid_tar.resize(valid_tar.len() + 2048, 0);
+        let mut cursor = std::io::Cursor::new(valid_tar.clone());
+        assert!(audit_tar_stream(&mut cursor, expected).await.is_ok());
+        assert_eq!(cursor.position() as usize, valid_tar.len());
+
+        // 2. Trailing non-zero garbage after EOF zero blocks must fail
+        let mut bad_tail = valid_tar.clone();
+        bad_tail.extend_from_slice(&[b'x'; 512]);
+        let mut cursor = std::io::Cursor::new(bad_tail);
+        assert!(audit_tar_stream(&mut cursor, expected).await.is_err());
+
+        // 3. Global PAX header overriding path must fail
+        let mut pax_global = Vec::new();
+        let rec = "19 path=../etc/pwn\n";
+        assert_eq!(rec.len(), 19);
+        append_tar_entry(&mut pax_global, "pax_global", b'g', rec.as_bytes(), "");
+        append_tar_entry(
+            &mut pax_global,
+            "manifest.json",
+            b'0',
+            manifest.as_bytes(),
+            "",
+        );
+        pax_global.resize(pax_global.len() + 1024, 0);
+        let mut cursor = std::io::Cursor::new(pax_global);
+        assert!(audit_tar_stream(&mut cursor, expected).await.is_err());
+
+        // 4. GNU LongLink ('K') pointing outside archive root must fail
+        let mut gnu_longlink = Vec::new();
+        append_tar_entry(
+            &mut gnu_longlink,
+            "manifest.json",
+            b'0',
+            manifest.as_bytes(),
+            "",
+        );
+        append_tar_entry(
+            &mut gnu_longlink,
+            "././@LongLink",
+            b'K',
+            b"/etc/shadow\0",
+            "",
+        );
+        append_tar_entry(&mut gnu_longlink, "leak", b'2', b"", "placeholder");
+        gnu_longlink.resize(gnu_longlink.len() + 1024, 0);
+        let mut cursor = std::io::Cursor::new(gnu_longlink);
+        assert!(audit_tar_stream(&mut cursor, expected).await.is_err());
     }
 }

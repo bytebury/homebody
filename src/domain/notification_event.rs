@@ -6,7 +6,6 @@ use crate::infra::encryption;
 use crate::prelude::*;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::net::IpAddr;
 use url::{Host, Url};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -370,6 +369,60 @@ pub async fn get_effective_preference(
     }
 }
 
+/// Batch-loads effective preferences for `(user_id, event)` pairs in a single
+/// Postgres query (falling back to each event's defaults when no override row
+/// exists), eliminating N+1 queries in the 60-second performance alert tick.
+pub async fn get_effective_preferences_for_users(
+    db: &PgPool,
+    user_ids: &[PrimaryKey],
+    events: &[AlertEvent],
+) -> Result<std::collections::HashMap<(PrimaryKey, AlertEvent), EffectivePreference>> {
+    let mut out = std::collections::HashMap::with_capacity(user_ids.len() * events.len());
+    if user_ids.is_empty() || events.is_empty() {
+        return Ok(out);
+    }
+
+    for &uid in user_ids {
+        for &ev in events {
+            let spec = ev.spec();
+            out.insert(
+                (uid, ev),
+                EffectivePreference {
+                    enabled: spec.default_enabled,
+                    threshold: spec.default_threshold,
+                },
+            );
+        }
+    }
+
+    let event_keys: Vec<String> = events.iter().map(|e| e.key().to_string()).collect();
+    let rows = sqlx::query!(
+        r#"
+        SELECT user_id, event_key, enabled, threshold_value
+          FROM user_notification_preferences
+         WHERE user_id = ANY($1)
+           AND event_key = ANY($2)
+        "#,
+        user_ids,
+        &event_keys,
+    )
+    .fetch_all(db)
+    .await?;
+
+    for r in rows {
+        if let Some(ev) = AlertEvent::from_key(&r.event_key) {
+            out.insert(
+                (r.user_id, ev),
+                EffectivePreference {
+                    enabled: r.enabled,
+                    threshold: ev.clamp_threshold(r.threshold_value),
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
 pub async fn list_preferences_grouped(
     db: &PgPool,
     user_id: PrimaryKey,
@@ -684,12 +737,6 @@ impl NotificationChannelView {
     }
 }
 
-/// Returns `true` if `ip` is loopback, private, link-local, CGNAT, metadata,
-/// multicast, or otherwise unsafe for outbound user-supplied webhook delivery.
-pub fn is_disallowed_webhook_ip(ip: IpAddr) -> bool {
-    !crate::infra::plugins::hooks::is_public_ip(ip)
-}
-
 /// Validates and normalizes a user-supplied webhook URL for `kind`, blocking
 /// non-HTTPS schemes and internal/private hosts to prevent SSRF.
 pub fn validate_webhook_url(kind: ChannelKind, raw: &str) -> Result<String> {
@@ -700,55 +747,16 @@ pub fn validate_webhook_url(kind: ChannelKind, raw: &str) -> Result<String> {
     if trimmed.len() > 2048 {
         return Err(AppError::BadRequest("Webhook URL is too long.".into()));
     }
+    crate::infra::plugins::hooks::validate_webhook_url(trimmed)?;
     let parsed = Url::parse(trimmed)
         .map_err(|_| AppError::BadRequest("Enter a valid HTTPS webhook URL.".into()))?;
 
-    if parsed.scheme() != "https" {
-        return Err(AppError::BadRequest(
-            "Webhook URLs must use https://.".into(),
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AppError::BadRequest(
-            "Webhook URLs must not contain embedded credentials.".into(),
-        ));
-    }
-
-    let Some(host) = parsed.host() else {
-        return Err(AppError::BadRequest(
-            "Webhook URL must include a host.".into(),
-        ));
-    };
-
-    match host {
-        Host::Ipv4(ip) => {
-            if is_disallowed_webhook_ip(IpAddr::V4(ip)) {
-                return Err(AppError::BadRequest(
-                    "Webhook URL cannot target a private or loopback IP address.".into(),
-                ));
-            }
-        }
-        Host::Ipv6(ip) => {
-            if is_disallowed_webhook_ip(IpAddr::V6(ip)) {
-                return Err(AppError::BadRequest(
-                    "Webhook URL cannot target a private or loopback IP address.".into(),
-                ));
-            }
-        }
-        Host::Domain(domain) => {
-            let d = domain.trim_end_matches('.').to_ascii_lowercase();
-            if d.is_empty()
-                || d == "localhost"
-                || d.ends_with(".localhost")
-                || d.ends_with(".local")
-                || d.ends_with(".internal")
-                || d.ends_with(".home.arpa")
-                || !d.contains('.')
-            {
-                return Err(AppError::BadRequest(
-                    "Webhook URL must point to a public internet hostname.".into(),
-                ));
-            }
+    if let Some(Host::Domain(domain)) = parsed.host() {
+        let d = domain.trim_end_matches('.').to_ascii_lowercase();
+        if !d.contains('.') {
+            return Err(AppError::BadRequest(
+                "Webhook URL must point to a public internet hostname.".into(),
+            ));
         }
     }
 

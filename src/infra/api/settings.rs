@@ -274,7 +274,10 @@ async fn choose_pixel_avatar(
     }
     let url = avatar::preset_url(&form.slug)
         .ok_or_else(|| AppError::BadRequest("Unknown pixel avatar.".into()))?;
-    User::set_image_url(state.db.as_ref(), user.id, &url).await?;
+    let previous_url = User::set_image_url(state.db.as_ref(), user.id, &url).await?;
+    if let Some(old) = avatar::uploaded_id(&previous_url) {
+        state.images.delete_or_log(old).await;
+    }
     Ok(refresh!(&headers))
 }
 

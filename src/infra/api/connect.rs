@@ -419,15 +419,21 @@ async fn connect_dashboard(
 ) -> Result<impl IntoResponse> {
     let relay_enabled = connect::is_relay_enabled();
     let domain = connect::relay_domain();
-    let (nodes, user_teams, max_nodes) = match &user {
-        Some(u) => (
-            connect::relay_list_user_nodes(state.db.as_ref(), u).await?,
-            Team::list_for_user(state.db.as_ref(), u)
-                .await
-                .unwrap_or_default(),
-            connect::max_nodes_for_user(u),
-        ),
-        None => (Vec::new(), Vec::new(), 3),
+    let (shared, nodes, user_teams, max_nodes) = match &user {
+        Some(u) => {
+            let (shared, nodes_res, teams_res) = tokio::join!(
+                SharedContext::new(&state),
+                connect::relay_list_user_nodes(state.db.as_ref(), u),
+                Team::list_for_user(state.db.as_ref(), u),
+            );
+            (
+                shared,
+                nodes_res?,
+                teams_res.unwrap_or_default(),
+                connect::max_nodes_for_user(u),
+            )
+        }
+        None => (SharedContext::new(&state).await, Vec::new(), Vec::new(), 3),
     };
 
     let meta = if user.is_some() {
@@ -441,8 +447,7 @@ async fn connect_dashboard(
     };
 
     Ok(ConnectDashboardTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(user)
             .with_canonical_path("/connect")
             .with_meta(meta),

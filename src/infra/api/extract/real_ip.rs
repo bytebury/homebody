@@ -35,6 +35,12 @@ fn trust_cloudflare_headers_env() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+fn is_railway_or_cloud_hub() -> bool {
+    crate::infra::connect::is_relay_enabled()
+        || std::env::var_os("RAILWAY_ENVIRONMENT").is_some()
+        || std::env::var_os("RAILWAY_PUBLIC_DOMAIN").is_some()
+}
+
 fn should_trust_cloudflare_headers(peer_ip: IpAddr, headers: &axum::http::HeaderMap) -> bool {
     if !headers.contains_key("cf-ray") || !is_trusted_proxy_peer(peer_ip) {
         return false;
@@ -45,10 +51,7 @@ fn should_trust_cloudflare_headers(peer_ip: IpAddr, headers: &axum::http::Header
     // On Railway / cloud hub deployments, Railway's edge proxy sets authoritative
     // `X-Real-IP` and forwards client-supplied `CF-Ray`/`CF-Connecting-IP` untouched,
     // so never trust Cloudflare headers there unless explicitly opted in.
-    if crate::infra::connect::is_relay_enabled()
-        || std::env::var_os("RAILWAY_ENVIRONMENT").is_some()
-        || std::env::var_os("RAILWAY_PUBLIC_DOMAIN").is_some()
-    {
+    if is_railway_or_cloud_hub() {
         return false;
     }
     // On self-hosted nodes (bare metal 127.0.0.1 OR Docker bridge 172.x.x.x),
@@ -66,18 +69,20 @@ pub fn resolve_client_ip(peer_ip: IpAddr, headers: &axum::http::HeaderMap) -> Ip
         peer_ip,
         headers,
         should_trust_cloudflare_headers(peer_ip, headers),
+        is_railway_or_cloud_hub(),
     )
 }
 
 /// The client's IP address.
 ///
-/// Behind Railway, Nginx, or Homebody's outer `app_proxy`, the client comes
-/// from `X-Real-IP`. Behind a local Cloudflare Tunnel (`homebody-cloudflared`)
-/// or explicit `TRUST_CLOUDFLARE_HEADERS=1`, `CF-Connecting-IP` is preferred
-/// when `CF-Ray` is present so remote callers cannot spoof `X-Real-IP`. Behind
-/// proxies that only set `X-Forwarded-For` (Caddy, Traefik, Tailscale Serve),
-/// the rightmost valid hop in `X-Forwarded-For` is used so clients cannot spoof
-/// earlier hops. Public TCP peers are never trusted for forwarded IP headers.
+/// Behind Railway, `X-Real-IP` is authoritative. Behind a local Cloudflare
+/// Tunnel (`homebody-cloudflared`) or explicit `TRUST_CLOUDFLARE_HEADERS=1`,
+/// `CF-Connecting-IP` is preferred when `CF-Ray` is present so remote callers
+/// cannot spoof `X-Real-IP`. Behind self-hosted reverse proxies (Caddy,
+/// Traefik, Tailscale Serve, Nginx, or Homebody's outer `app_proxy`), the
+/// rightmost valid hop in `X-Forwarded-For` is preferred over `X-Real-IP`
+/// because proxies like Caddy/Traefik/Tailscale do not strip client-supplied
+/// `X-Real-IP` headers. Public TCP peers are never trusted for forwarded headers.
 #[derive(Clone)]
 pub struct RealIp(pub String);
 
@@ -97,23 +102,29 @@ where
 }
 
 fn extract_rightmost_xff(headers: &axum::http::HeaderMap) -> Option<IpAddr> {
-    // Walk header values in reverse and split each comma-delimited list from
-    // the right so we pick the hop appended by the trusted proxy directly in
-    // front of Homebody (never the client-spoofable leftmost hop).
+    // Only inspect the single rightmost non-empty token appended by the trusted
+    // proxy directly in front of Homebody; never walk left into client-spoofable
+    // hops if the rightmost token is malformed or "unknown".
     for value in headers.get_all("x-forwarded-for").iter().rev() {
         let Ok(raw) = value.to_str() else {
-            continue;
+            return None;
         };
         for part in raw.rsplit(',') {
-            if let Some(ip) = parse_ip(part) {
-                return Some(ip);
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                return parse_ip(trimmed);
             }
         }
     }
     None
 }
 
-fn extract_real_ip(peer_ip: IpAddr, headers: &axum::http::HeaderMap, trust_cf: bool) -> IpAddr {
+fn extract_real_ip(
+    peer_ip: IpAddr,
+    headers: &axum::http::HeaderMap,
+    trust_cf: bool,
+    prefer_x_real_ip: bool,
+) -> IpAddr {
     if !is_trusted_proxy_peer(peer_ip) {
         return peer_ip;
     }
@@ -125,15 +136,23 @@ fn extract_real_ip(peer_ip: IpAddr, headers: &axum::http::HeaderMap, trust_cf: b
     } else {
         None
     };
-    cf_ip
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|value| value.to_str().ok())
-                .and_then(parse_ip)
-        })
-        .or_else(|| extract_rightmost_xff(headers))
-        .unwrap_or(peer_ip)
+    let x_real_ip = || {
+        headers
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_ip)
+    };
+    if prefer_x_real_ip {
+        cf_ip
+            .or_else(x_real_ip)
+            .or_else(|| extract_rightmost_xff(headers))
+            .unwrap_or(peer_ip)
+    } else {
+        cf_ip
+            .or_else(|| extract_rightmost_xff(headers))
+            .or_else(x_real_ip)
+            .unwrap_or(peer_ip)
+    }
 }
 
 /// Whether `ip` is a loopback, private (RFC 1918 / ULA), link-local, or CGNAT
@@ -220,31 +239,40 @@ mod tests {
         let proxy_peer: IpAddr = "100.64.0.12".parse().unwrap();
         let public_peer: IpAddr = "198.51.100.9".parse().unwrap();
 
-        // Behind Railway/Nginx (trust_cf = false), spoofed CF-Connecting-IP is ignored in favor of X-Real-IP.
+        // Behind Railway (trust_cf = false, prefer_x_real_ip = true), spoofed CF-Connecting-IP is ignored in favor of X-Real-IP.
         let mut h = axum::http::HeaderMap::new();
         h.insert("cf-ray", "fake-ray".parse().unwrap());
         h.insert("cf-connecting-ip", "1.2.3.4".parse().unwrap());
         h.insert("x-real-ip", "203.0.113.55".parse().unwrap());
         assert_eq!(
-            extract_real_ip(proxy_peer, &h, false),
+            extract_real_ip(proxy_peer, &h, false, true),
             "203.0.113.55".parse::<IpAddr>().unwrap()
         );
 
         // Behind Cloudflare Tunnel (trust_cf = true), CF-Connecting-IP beats spoofed X-Real-IP.
         assert_eq!(
-            extract_real_ip(proxy_peer, &h, true),
+            extract_real_ip(proxy_peer, &h, true, false),
             "1.2.3.4".parse::<IpAddr>().unwrap()
         );
 
-        // Behind Caddy / Tailscale Serve (no X-Real-IP), rightmost X-Forwarded-For hop is used.
-        let mut xff_only = axum::http::HeaderMap::new();
-        xff_only.insert("x-forwarded-for", "9.9.9.9, 198.51.100.42".parse().unwrap());
+        // Behind Caddy / Tailscale Serve (prefer_x_real_ip = false), rightmost X-Forwarded-For beats spoofed X-Real-IP.
+        let mut xff_spoof = axum::http::HeaderMap::new();
+        xff_spoof.insert("x-real-ip", "1.1.1.1".parse().unwrap());
+        xff_spoof.insert("x-forwarded-for", "9.9.9.9, 198.51.100.42".parse().unwrap());
         assert_eq!(
-            extract_real_ip(proxy_peer, &xff_only, false),
+            extract_real_ip(proxy_peer, &xff_spoof, false, false),
             "198.51.100.42".parse::<IpAddr>().unwrap()
         );
 
+        // Unparseable rightmost XFF token does not walk left into client-spoofable hops.
+        let mut xff_bad = axum::http::HeaderMap::new();
+        xff_bad.insert("x-forwarded-for", "9.9.9.9, unknown".parse().unwrap());
+        assert_eq!(
+            extract_real_ip(proxy_peer, &xff_bad, false, false),
+            proxy_peer
+        );
+
         // Direct public TCP peer never trusts any forwarded header.
-        assert_eq!(extract_real_ip(public_peer, &h, true), public_peer);
+        assert_eq!(extract_real_ip(public_peer, &h, true, true), public_peer);
     }
 }

@@ -76,13 +76,16 @@ async fn monitoring_page(
     Query(query): Query<LogQuery>,
 ) -> Result<MonitoringTemplate> {
     let level = LogLevel::from_key(&query.level);
+    let (status, shared) = tokio::join!(
+        SystemStatus::load(state.db.as_ref()),
+        SharedContext::new(&state),
+    );
     Ok(MonitoringTemplate {
-        status: SystemStatus::load(state.db.as_ref()).await,
+        status,
         logs: monitoring::recent_logs(level, &query.q, LOG_PAGE),
         level: query.level,
         q: query.q,
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared
             .with_user(Some(user))
             .with_canonical_path("/admin/monitoring")
             .with_meta(PageMeta::private("Monitoring")),

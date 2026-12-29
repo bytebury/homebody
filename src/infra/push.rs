@@ -14,7 +14,6 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hkdf::Hkdf;
-use p256::ecdh::EphemeralSecret;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -319,7 +318,9 @@ async fn send_single(
         .body(encrypted_body)
         .send()
         .await
-        .map_err(|e| AppError::Internal(format!("Push relay request error: {e}")))?;
+        .map_err(|e| {
+            AppError::Internal(format!("Push relay request error: {}", e.without_url()))
+        })?;
 
     let status = response.status();
     if status.is_success() {
@@ -459,10 +460,6 @@ fn encrypt_aes128gcm_with_inputs(
 
     Ok(body)
 }
-
-// Suppress unused import warning on EphemeralSecret if only SecretKey is used
-#[allow(dead_code)]
-fn _touch_ecdh(_: Option<EphemeralSecret>) {}
 
 #[cfg(test)]
 mod tests {

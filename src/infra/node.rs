@@ -68,6 +68,37 @@ pub fn is_container_mode() -> bool {
     env::var_os("HOMEBODY_CONTAINER").is_some() || Path::new("/.dockerenv").exists()
 }
 
+/// Returns this container's validated hostname/ID when running inside Docker,
+/// cached once per process.
+pub fn self_container_id() -> Option<&'static str> {
+    static SELF_CONTAINER_ID: LazyLock<Option<String>> = LazyLock::new(|| {
+        if !is_container_mode() {
+            return None;
+        }
+        let raw = std::fs::read_to_string("/etc/hostname").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        Some(trimmed.to_string())
+    });
+    SELF_CONTAINER_ID.as_deref()
+}
+
+/// Returns total host RAM in bytes from `/proc/meminfo`, cached once per process.
+pub fn host_total_ram_bytes() -> u64 {
+    static HOST_TOTAL_RAM_BYTES: LazyLock<u64> = LazyLock::new(|| {
+        let (mem_total_kb, _, _, _) = read_meminfo();
+        mem_total_kb.saturating_mul(1024)
+    });
+    *HOST_TOTAL_RAM_BYTES
+}
+
 /// True when the bind address listens on all network interfaces (`0.0.0.0` / `::`).
 pub fn is_wildcard_bind(host: &str) -> bool {
     matches!(host.trim(), "0.0.0.0" | "::" | "[::]" | "*")
@@ -2903,27 +2934,36 @@ fn read_local_hostname() -> String {
 }
 
 fn read_os_release_pretty() -> Option<String> {
-    let raw = std::fs::read_to_string("/etc/os-release").ok()?;
-    for line in raw.lines() {
-        if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
-            return Some(val.trim().trim_matches('"').to_string());
+    static OS_RELEASE_PRETTY: LazyLock<Option<String>> = LazyLock::new(|| {
+        let raw = std::fs::read_to_string("/etc/os-release").ok()?;
+        for line in raw.lines() {
+            if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                return Some(val.trim().trim_matches('"').to_string());
+            }
         }
-    }
-    None
+        None
+    });
+    OS_RELEASE_PRETTY.clone()
 }
 
 fn read_kernel_release() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    static KERNEL_RELEASE: LazyLock<Option<String>> = LazyLock::new(|| {
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    KERNEL_RELEASE.clone()
 }
 
 fn read_cpu_info() -> (String, u32) {
-    let Ok(raw) = std::fs::read_to_string("/proc/cpuinfo") else {
-        return ("Unknown CPU".to_string(), 0);
-    };
-    parse_proc_cpuinfo(&raw)
+    static CPU_INFO: LazyLock<(String, u32)> = LazyLock::new(|| {
+        let Ok(raw) = std::fs::read_to_string("/proc/cpuinfo") else {
+            return ("Unknown CPU".to_string(), 0);
+        };
+        parse_proc_cpuinfo(&raw)
+    });
+    CPU_INFO.clone()
 }
 
 fn parse_proc_cpuinfo(raw: &str) -> (String, u32) {
@@ -3101,7 +3141,11 @@ async fn inspect_root_disk_uncached() -> Option<(u64, u64, u64, u8)> {
     if !ok {
         return None;
     }
-    let line = out.lines().nth(1)?;
+    parse_df_root_output(&out)
+}
+
+fn parse_df_root_output(raw: &str) -> Option<(u64, u64, u64, u8)> {
+    let line = raw.lines().nth(1)?;
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() < 5 {
         return None;
@@ -3377,5 +3421,12 @@ mod tests {
         assert_eq!(format_uptime_secs(93_780), "1d 2h 3m");
         assert_eq!(format_uptime_secs(3_720), "1h 2m");
         assert_eq!(format_uptime_secs(420), "7m");
+
+        let df_sample = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 10485760 5242880 4399104 50% /\n";
+        assert_eq!(
+            parse_df_root_output(df_sample),
+            Some((10_737_418_240, 5_368_709_120, 4_504_682_496, 50))
+        );
+        assert_eq!(parse_df_root_output("invalid"), None);
     }
 }

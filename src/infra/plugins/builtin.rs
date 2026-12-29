@@ -213,7 +213,7 @@ repository = "https://github.com/homebody-sh/plugins"
 [runtime]
 image = "redis:7-alpine"
 internal_port = 6379
-command = ["sh", "-c", "if [ -n \"${REDIS_PASSWORD:-}\" ]; then exec redis-server --appendonly yes --requirepass \"$REDIS_PASSWORD\"; else exec redis-server --appendonly yes; fi"]
+command = ["sh", "-c", "if [ -n \"${REDIS_PASSWORD:-}\" ]; then exec docker-entrypoint.sh redis-server --appendonly yes --requirepass \"$REDIS_PASSWORD\"; else exec docker-entrypoint.sh redis-server --appendonly yes; fi"]
 volumes = ["/data"]
 healthcheck = "redis-cli ping"
 

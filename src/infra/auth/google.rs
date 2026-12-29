@@ -13,7 +13,9 @@ use std::sync::LazyLock;
 struct GoogleUser {
     email: String,
     email_verified: bool,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     picture: String,
     given_name: Option<String>,
     family_name: Option<String>,
@@ -126,15 +128,25 @@ pub async fn exchange_code(code: &str, verifier: &str) -> Result<CreateUser> {
 
 impl From<GoogleUser> for CreateUser {
     fn from(google_user: GoogleUser) -> Self {
+        let email = google_user.email.trim().to_ascii_lowercase();
+        let display_name = if google_user.name.trim().is_empty() {
+            email.split('@').next().unwrap_or("User").to_string()
+        } else {
+            google_user.name.trim().to_string()
+        };
         Self {
-            email: google_user.email,
+            email,
             // Only an address Google has verified proves who owns it; an
             // unverified one can still verify itself with an emailed code.
             verified: google_user.email_verified,
             auth_provider: AuthProvider::Google,
-            first_name: google_user.given_name.unwrap_or(google_user.name.clone()),
+            first_name: google_user
+                .given_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| display_name.clone()),
             last_name: google_user.family_name,
-            full_name: google_user.name,
+            full_name: display_name,
             image_url: google_user.picture,
             role: Role::Free,
             locked: false,

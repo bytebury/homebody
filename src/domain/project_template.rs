@@ -937,6 +937,26 @@ impl ProjectTemplate {
             )));
         }
 
+        if reset_approval {
+            let current = sqlx::query!(
+                "SELECT approval_status, submitted_by_user_id FROM project_templates WHERE slug = $1",
+                parsed_slug.as_str(),
+            )
+            .fetch_optional(db)
+            .await?;
+            if let Some(curr) = current
+                && curr.approval_status != "pending"
+                && let Some(uid) = curr.submitted_by_user_id
+            {
+                let pending_count = Self::count_pending_by_user(db, uid).await?;
+                if pending_count >= MAX_PENDING_TEMPLATES_PER_USER {
+                    return Err(AppError::BadRequest(format!(
+                        "You already have {MAX_PENDING_TEMPLATES_PER_USER} templates awaiting approval. Wait for a review before resubmitting another."
+                    )));
+                }
+            }
+        }
+
         let clean_toml = toml::to_string_pretty(&manifest)
             .map_err(|e| AppError::Internal(format!("Failed to format template TOML: {e}")))?;
 

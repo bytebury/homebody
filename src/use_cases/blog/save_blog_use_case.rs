@@ -45,10 +45,11 @@ impl SaveBlogUseCase {
         for id in &unused {
             self.images.delete_or_log(id).await;
         }
-        if existing.is_none()
-            && let Ok((blog, _)) = &saved
-        {
-            webhooks::blog_published(blog);
+        if let Ok((blog, _)) = &saved {
+            crate::infra::api::releases::invalidate_releases_feed_cache();
+            if existing.is_none() {
+                webhooks::blog_published(blog);
+            }
         }
         saved.map(|(blog, _)| blog)
     }

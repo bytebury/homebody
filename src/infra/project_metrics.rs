@@ -25,7 +25,6 @@ const DOCKER_CMD_TIMEOUT: Duration = Duration::from_secs(6);
 const LOCAL_STATS_FRESH_TTL: Duration = Duration::from_secs(10);
 const LOCAL_STATS_STALE_TTL: Duration = Duration::from_secs(60);
 const LOCAL_DISK_PS_TTL: Duration = Duration::from_secs(60);
-const HOST_DISK_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
 struct SamplePoint {
@@ -89,7 +88,7 @@ impl TrafficBucket {
         }
     }
 
-    fn summarize(&mut self, now: Instant) -> TrafficStats {
+    fn summarize_light(&mut self, now: Instant) -> TrafficStats {
         self.prune(now);
         if self.samples.is_empty() {
             return TrafficStats {
@@ -117,6 +116,29 @@ impl TrafficBucket {
             }
         }
 
+        let avg_latency_ms = sum_ms.checked_div(latencies.len() as u64);
+        latencies.sort_unstable();
+        let p95_idx = ((latencies.len() as f64) * 0.95).ceil() as usize;
+        let p95_latency_ms = latencies.get(p95_idx.saturating_sub(1)).copied();
+
+        TrafficStats {
+            total_requests: self.total_lifetime,
+            recent_requests: self.samples.len() as u64,
+            requests_per_min: reqs_1m,
+            avg_latency_ms,
+            p95_latency_ms,
+            errors_4xx,
+            errors_5xx,
+            latency_sparkline: String::new(),
+            latency_chart: MetricChart::default(),
+        }
+    }
+
+    fn summarize(&mut self, now: Instant) -> TrafficStats {
+        let mut stats = self.summarize_light(now);
+        if self.samples.is_empty() {
+            return stats;
+        }
         // Keep chronological order for the interactive chart (last 48 real requests)
         let recent_start = self.samples.len().saturating_sub(HISTORY_CAPACITY);
         let chart_samples: Vec<(f64, i64, String)> = self
@@ -132,29 +154,13 @@ impl TrafficBucket {
             })
             .collect();
         let spark_vals: Vec<f64> = chart_samples.iter().map(|(v, _, _)| *v).collect();
-        let latency_sparkline = sparkline_points(&spark_vals, 120.0, 26.0);
-        let latency_chart = build_metric_chart(
+        stats.latency_sparkline = sparkline_points(&spark_vals, 120.0, 26.0);
+        stats.latency_chart = build_metric_chart(
             &chart_samples,
             format_ms_value,
             format!("last {} reqs", chart_samples.len()),
         );
-
-        let avg_latency_ms = sum_ms.checked_div(latencies.len() as u64);
-        latencies.sort_unstable();
-        let p95_idx = ((latencies.len() as f64) * 0.95).ceil() as usize;
-        let p95_latency_ms = latencies.get(p95_idx.saturating_sub(1)).copied();
-
-        TrafficStats {
-            total_requests: self.total_lifetime,
-            recent_requests: self.samples.len() as u64,
-            requests_per_min: reqs_1m,
-            avg_latency_ms,
-            p95_latency_ms,
-            errors_4xx,
-            errors_5xx,
-            latency_sparkline,
-            latency_chart,
-        }
+        stats
     }
 }
 
@@ -262,6 +268,14 @@ fn read_service_traffic(service_id: PrimaryKey) -> TrafficStats {
         .unwrap_or_default()
 }
 
+fn read_service_traffic_light(service_id: PrimaryKey) -> TrafficStats {
+    let mut guard = SERVICE_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_mut(&service_id)
+        .map(|b| b.summarize_light(Instant::now()))
+        .unwrap_or_default()
+}
+
 /// Returns recent traffic summaries for all services with active observations
 /// in the last 5 minutes, used by the background performance alert monitor.
 pub fn snapshot_service_traffic_for_alerts() -> Vec<(PrimaryKey, TrafficStats)> {
@@ -270,7 +284,7 @@ pub fn snapshot_service_traffic_for_alerts() -> Vec<(PrimaryKey, TrafficStats)> 
     guard
         .iter_mut()
         .filter_map(|(&service_id, bucket)| {
-            let stats = bucket.summarize(now);
+            let stats = bucket.summarize_light(now);
             (stats.recent_requests > 0).then_some((service_id, stats))
         })
         .collect()
@@ -519,11 +533,130 @@ struct RawDockerStats {
     pids: String,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ParsedContainerStats {
+    cpu_pct: f64,
+    mem_used_bytes: u64,
+    mem_limit_bytes: u64,
+    mem_pct: f64,
+    net_ingress_bytes: u64,
+    net_egress_bytes: u64,
+    block_read_bytes: u64,
+    block_write_bytes: u64,
+    pids: u32,
+}
+
+impl From<&RawDockerStats> for ParsedContainerStats {
+    fn from(st: &RawDockerStats) -> Self {
+        let (mem_used_bytes, mem_limit_bytes) = parse_size_pair(&st.mem_usage);
+        let (net_ingress_bytes, net_egress_bytes) = parse_size_pair(&st.net_io);
+        let (block_read_bytes, block_write_bytes) = parse_size_pair(&st.block_io);
+        Self {
+            cpu_pct: parse_percent(&st.cpu_perc),
+            mem_used_bytes,
+            mem_limit_bytes,
+            mem_pct: parse_percent(&st.mem_perc),
+            net_ingress_bytes,
+            net_egress_bytes,
+            block_read_bytes,
+            block_write_bytes,
+            pids: st.pids.trim().parse::<u32>().unwrap_or(0),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct ContainerDiskInfo {
     writable_bytes: u64,
     virtual_bytes: u64,
     uptime: String,
+}
+
+fn build_service_usage_row(
+    svc: &Service,
+    stats_map: &HashMap<String, ParsedContainerStats>,
+    disk_map: &HashMap<String, ContainerDiskInfo>,
+    telemetry_enabled: bool,
+) -> ServiceUsageRow {
+    let cname = svc.runtime_id.trim();
+    let is_builtin_plugin = cname.starts_with("builtin:");
+    let parsed = if is_builtin_plugin {
+        None
+    } else {
+        stats_map.get(cname).copied()
+    };
+    let disk = if is_builtin_plugin {
+        None
+    } else {
+        disk_map.get(cname)
+    };
+    let running = if is_builtin_plugin {
+        svc.status == ServiceStatus::Running
+    } else {
+        parsed.is_some()
+    };
+    let st = parsed.unwrap_or_default();
+    let disk_writable_bytes = disk.map(|d| d.writable_bytes).unwrap_or(0);
+    let disk_virtual_bytes = disk.map(|d| d.virtual_bytes).unwrap_or(0);
+    let uptime = if is_builtin_plugin {
+        if running {
+            "active (built-in)".to_string()
+        } else {
+            "stopped".to_string()
+        }
+    } else {
+        disk.map(|d| d.uptime.clone())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "-".to_string())
+    };
+
+    let (cpu_chart, mem_chart, egress_chart) = record_and_charts_service(
+        svc.id,
+        SamplePoint {
+            at: Instant::now(),
+            wall_at: Utc::now(),
+            cpu_pct: st.cpu_pct,
+            mem_bytes: st.mem_used_bytes,
+            net_egress_bytes: st.net_egress_bytes,
+        },
+    );
+    let traffic = read_service_traffic(svc.id);
+
+    ServiceUsageRow {
+        service_id: svc.id,
+        name: svc.name.clone(),
+        slug: svc.slug.to_string(),
+        status: svc.status,
+        running,
+        is_builtin_plugin,
+        telemetry_enabled,
+        cpu_pct: st.cpu_pct,
+        mem_used_bytes: st.mem_used_bytes,
+        mem_limit_bytes: st.mem_limit_bytes,
+        mem_pct: st.mem_pct,
+        disk_writable_bytes,
+        disk_virtual_bytes,
+        net_ingress_bytes: st.net_ingress_bytes,
+        net_egress_bytes: st.net_egress_bytes,
+        block_read_bytes: st.block_read_bytes,
+        block_write_bytes: st.block_write_bytes,
+        pids: st.pids,
+        uptime,
+        latency_ms: traffic.avg_latency_ms,
+        p95_latency_ms: traffic.p95_latency_ms,
+        requests_per_min: traffic.requests_per_min,
+        total_requests: traffic.total_requests,
+        errors_4xx: traffic.errors_4xx,
+        errors_5xx: traffic.errors_5xx,
+        cpu_sparkline: cpu_chart.line_points.clone(),
+        mem_sparkline: mem_chart.line_points.clone(),
+        egress_sparkline: egress_chart.line_points.clone(),
+        latency_sparkline: traffic.latency_sparkline,
+        cpu_chart,
+        mem_chart,
+        egress_chart,
+        latency_chart: traffic.latency_chart,
+    }
 }
 
 /// Collects live CPU, RAM, Disk, Network Ingress/Egress, Block I/O, and
@@ -558,7 +691,7 @@ pub async fn collect_project_usage(
 
     let (docker_available, stats_map) = match stats_res {
         Ok(map) => (true, map),
-        Err(_) => (false, HashMap::new()),
+        Err(_) => (false, std::sync::Arc::new(HashMap::new())),
     };
 
     let mut rows = Vec::with_capacity(services.len());
@@ -572,122 +705,26 @@ pub async fn collect_project_usage(
     let mut total_net_egress_bytes = 0u64;
 
     for svc in services {
-        let cname = svc.runtime_id.trim();
-        let is_builtin_plugin = cname.starts_with("builtin:");
-        let raw = if is_builtin_plugin {
-            None
-        } else {
-            stats_map.get(cname)
-        };
-        let disk = if is_builtin_plugin {
-            None
-        } else {
-            disk_map.get(cname)
-        };
-
-        let running = if is_builtin_plugin {
-            svc.status == ServiceStatus::Running
-        } else {
-            raw.is_some()
-        };
-        if running {
+        let row = build_service_usage_row(
+            svc,
+            stats_map.as_ref(),
+            disk_map.as_ref(),
+            attached_service_ids.contains(&svc.id),
+        );
+        if row.running {
             running_count += 1;
         }
-
-        let (
-            cpu_pct,
-            mem_used_bytes,
-            svc_mem_limit,
-            mem_pct,
-            net_ingress_bytes,
-            net_egress_bytes,
-            block_read_bytes,
-            block_write_bytes,
-            pids,
-        ) = if let Some(st) = raw {
-            let cpu = parse_percent(&st.cpu_perc);
-            let (mu, ml) = parse_size_pair(&st.mem_usage);
-            let mp = parse_percent(&st.mem_perc);
-            let (ni, ne) = parse_size_pair(&st.net_io);
-            let (br, bw) = parse_size_pair(&st.block_io);
-            let pids = st.pids.trim().parse::<u32>().unwrap_or(0);
-            (cpu, mu, ml, mp, ni, ne, br, bw, pids)
-        } else {
-            (0.0, 0, 0, 0.0, 0, 0, 0, 0, 0)
-        };
-
-        let disk_writable_bytes = disk.map(|d| d.writable_bytes).unwrap_or(0);
-        let disk_virtual_bytes = disk.map(|d| d.virtual_bytes).unwrap_or(0);
-        let uptime = if is_builtin_plugin {
-            if running {
-                "active (built-in)".to_string()
-            } else {
-                "stopped".to_string()
-            }
-        } else {
-            disk.map(|d| d.uptime.clone())
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| "—".to_string())
-        };
-
-        total_cpu_pct += cpu_pct;
-        total_mem_bytes = total_mem_bytes.saturating_add(mem_used_bytes);
-        if svc_mem_limit > mem_limit_bytes {
-            mem_limit_bytes = svc_mem_limit;
+        total_cpu_pct += row.cpu_pct;
+        total_mem_bytes = total_mem_bytes.saturating_add(row.mem_used_bytes);
+        if row.mem_limit_bytes > mem_limit_bytes {
+            mem_limit_bytes = row.mem_limit_bytes;
         }
-        total_disk_writable_bytes = total_disk_writable_bytes.saturating_add(disk_writable_bytes);
-        total_disk_virtual_bytes = total_disk_virtual_bytes.saturating_add(disk_virtual_bytes);
-        total_net_ingress_bytes = total_net_ingress_bytes.saturating_add(net_ingress_bytes);
-        total_net_egress_bytes = total_net_egress_bytes.saturating_add(net_egress_bytes);
-
-        let (cpu_chart, mem_chart, egress_chart) = record_and_charts_service(
-            svc.id,
-            SamplePoint {
-                at: Instant::now(),
-                wall_at: Utc::now(),
-                cpu_pct,
-                mem_bytes: mem_used_bytes,
-                net_egress_bytes,
-            },
-        );
-        let traffic = read_service_traffic(svc.id);
-
-        let svc_telemetry = attached_service_ids.contains(&svc.id);
-        rows.push(ServiceUsageRow {
-            service_id: svc.id,
-            name: svc.name.clone(),
-            slug: svc.slug.to_string(),
-            status: svc.status,
-            running,
-            is_builtin_plugin,
-            telemetry_enabled: svc_telemetry,
-            cpu_pct,
-            mem_used_bytes,
-            mem_limit_bytes: svc_mem_limit,
-            mem_pct,
-            disk_writable_bytes,
-            disk_virtual_bytes,
-            net_ingress_bytes,
-            net_egress_bytes,
-            block_read_bytes,
-            block_write_bytes,
-            pids,
-            uptime,
-            latency_ms: traffic.avg_latency_ms,
-            p95_latency_ms: traffic.p95_latency_ms,
-            requests_per_min: traffic.requests_per_min,
-            total_requests: traffic.total_requests,
-            errors_4xx: traffic.errors_4xx,
-            errors_5xx: traffic.errors_5xx,
-            cpu_sparkline: cpu_chart.line_points.clone(),
-            mem_sparkline: mem_chart.line_points.clone(),
-            egress_sparkline: egress_chart.line_points.clone(),
-            latency_sparkline: traffic.latency_sparkline,
-            cpu_chart,
-            mem_chart,
-            egress_chart,
-            latency_chart: traffic.latency_chart,
-        });
+        total_disk_writable_bytes =
+            total_disk_writable_bytes.saturating_add(row.disk_writable_bytes);
+        total_disk_virtual_bytes = total_disk_virtual_bytes.saturating_add(row.disk_virtual_bytes);
+        total_net_ingress_bytes = total_net_ingress_bytes.saturating_add(row.net_ingress_bytes);
+        total_net_egress_bytes = total_net_egress_bytes.saturating_add(row.net_egress_bytes);
+        rows.push(row);
     }
 
     let mem_pct = if mem_limit_bytes > 0 {
@@ -805,7 +842,7 @@ pub async fn collect_project_card_usages(
     container_refs.dedup();
 
     let stats_map = if container_refs.is_empty() {
-        Ok(HashMap::new())
+        Ok(std::sync::Arc::new(HashMap::new()))
     } else {
         tokio::time::timeout(Duration::from_secs(3), fetch_docker_stats(&container_refs))
             .await
@@ -814,7 +851,7 @@ pub async fn collect_project_card_usages(
 
     let (docker_ok, stats) = match stats_map {
         Ok(m) => (true, m),
-        Err(()) => (false, HashMap::new()),
+        Err(()) => (false, std::sync::Arc::new(HashMap::new())),
     };
 
     let mut out = HashMap::with_capacity(by_project.len());
@@ -830,7 +867,7 @@ pub async fn collect_project_card_usages(
         for s in svcs {
             let rt = s.runtime_id.trim();
             let is_builtin = rt.starts_with("builtin:");
-            let raw = if !rt.is_empty() && !is_builtin {
+            let parsed = if !rt.is_empty() && !is_builtin {
                 stats.get(rt).or_else(|| {
                     stats
                         .iter()
@@ -844,23 +881,21 @@ pub async fn collect_project_card_usages(
             let running = if is_builtin {
                 s.status == ServiceStatus::Running
             } else {
-                raw.is_some()
+                parsed.is_some()
             };
             if running {
                 usage.running_count += 1;
             }
-            if let Some(st) = raw {
-                usage.cpu_pct += parse_percent(&st.cpu_perc);
-                let (mu, ml) = parse_size_pair(&st.mem_usage);
-                usage.mem_used_bytes = usage.mem_used_bytes.saturating_add(mu);
-                if ml > usage.mem_limit_bytes {
-                    usage.mem_limit_bytes = ml;
+            if let Some(st) = parsed {
+                usage.cpu_pct += st.cpu_pct;
+                usage.mem_used_bytes = usage.mem_used_bytes.saturating_add(st.mem_used_bytes);
+                if st.mem_limit_bytes > usage.mem_limit_bytes {
+                    usage.mem_limit_bytes = st.mem_limit_bytes;
                 }
-                let (_, ne) = parse_size_pair(&st.net_io);
-                usage.net_egress_bytes = usage.net_egress_bytes.saturating_add(ne);
+                usage.net_egress_bytes = usage.net_egress_bytes.saturating_add(st.net_egress_bytes);
             }
 
-            let t = read_service_traffic(s.id);
+            let t = read_service_traffic_light(s.id);
             usage.requests_per_min = usage.requests_per_min.saturating_add(t.requests_per_min);
             usage.total_requests = usage.total_requests.saturating_add(t.total_requests);
             usage.errors_5xx = usage.errors_5xx.saturating_add(t.errors_5xx);
@@ -881,76 +916,41 @@ pub async fn collect_project_card_usages(
 }
 
 /// Collects live metrics for a single service (used by the Service Inspector
-/// `Usage` tab).
+/// `Usage` tab) without polluting project-wide `PROJECT_HISTORY`.
 pub async fn collect_service_usage(
     service: &Service,
-    telemetry_service_id: Option<PrimaryKey>,
+    _telemetry_service_id: Option<PrimaryKey>,
     is_attached: bool,
 ) -> (ServiceUsageRow, Option<HostDiskStats>) {
-    let mut attached = std::collections::HashSet::new();
-    if is_attached {
-        attached.insert(service.id);
-    }
-    let snap = collect_project_usage(
-        service.project_id,
-        service.environment_id,
-        std::slice::from_ref(service),
-        telemetry_service_id,
-        &attached,
-    )
-    .await;
-    let row = snap.services.into_iter().next().unwrap_or(ServiceUsageRow {
-        service_id: service.id,
-        name: service.name.clone(),
-        slug: service.slug.to_string(),
-        status: service.status,
-        running: false,
-        is_builtin_plugin: false,
-        telemetry_enabled: is_attached,
-        cpu_pct: 0.0,
-        mem_used_bytes: 0,
-        mem_limit_bytes: 0,
-        mem_pct: 0.0,
-        disk_writable_bytes: 0,
-        disk_virtual_bytes: 0,
-        net_ingress_bytes: 0,
-        net_egress_bytes: 0,
-        block_read_bytes: 0,
-        block_write_bytes: 0,
-        pids: 0,
-        uptime: "—".to_string(),
-        latency_ms: None,
-        p95_latency_ms: None,
-        requests_per_min: 0,
-        total_requests: 0,
-        errors_4xx: 0,
-        errors_5xx: 0,
-        cpu_sparkline: String::new(),
-        mem_sparkline: String::new(),
-        egress_sparkline: String::new(),
-        latency_sparkline: String::new(),
-        cpu_chart: MetricChart::default(),
-        mem_chart: MetricChart::default(),
-        egress_chart: MetricChart::default(),
-        latency_chart: MetricChart::default(),
-    });
-    (row, snap.host_disk)
+    let rid = service.runtime_id.trim();
+    let container_refs: Vec<String> = if !rid.is_empty()
+        && !rid.starts_with("builtin:")
+        && crate::infra::docker::validate_runtime_id(rid).is_ok()
+    {
+        vec![rid.to_string()]
+    } else {
+        Vec::new()
+    };
+
+    let (stats_res, disk_map, host_disk) = tokio::join!(
+        fetch_docker_stats(&container_refs),
+        fetch_container_disk_and_uptime(&container_refs),
+        fetch_host_disk_stats(),
+    );
+    let stats_map = stats_res.unwrap_or_else(|_| std::sync::Arc::new(HashMap::new()));
+    let row = build_service_usage_row(service, stats_map.as_ref(), disk_map.as_ref(), is_attached);
+    (row, host_disk)
 }
 
 struct CachedDockerStats {
     fetched_at: Instant,
     ok: bool,
-    map: HashMap<String, RawDockerStats>,
+    map: std::sync::Arc<HashMap<String, ParsedContainerStats>>,
 }
 
 struct CachedContainerDisks {
     fetched_at: Instant,
-    map: HashMap<String, ContainerDiskInfo>,
-}
-
-struct CachedHostDisk {
-    fetched_at: Instant,
-    stats: Option<HostDiskStats>,
+    map: std::sync::Arc<HashMap<String, ContainerDiskInfo>>,
 }
 
 static LOCAL_STATS_CACHE: LazyLock<tokio::sync::RwLock<Option<CachedDockerStats>>> =
@@ -960,8 +960,6 @@ static LOCAL_STATS_FETCH_LOCK: LazyLock<tokio::sync::Mutex<()>> =
 static LOCAL_STATS_BG_REFRESH: AtomicBool = AtomicBool::new(false);
 
 static LOCAL_DISK_PS_CACHE: LazyLock<tokio::sync::Mutex<Option<CachedContainerDisks>>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(None));
-static HOST_DISK_CACHE: LazyLock<tokio::sync::Mutex<Option<CachedHostDisk>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(None));
 
 /// Spawns a non-blocking warm-up of local Docker stats & disk caches at server
@@ -977,48 +975,49 @@ pub fn warm_caches() {
 pub async fn cached_local_cpu_mem_map() -> Option<HashMap<String, (f64, f64)>> {
     let stats = fetch_local_docker_stats_cached(true).await.ok()?;
     let mut out = HashMap::with_capacity(stats.len());
-    for (k, v) in stats {
-        out.insert(k, (parse_percent(&v.cpu_perc), parse_percent(&v.mem_perc)));
+    for (k, v) in stats.iter() {
+        out.insert(k.clone(), (v.cpu_pct, v.mem_pct));
     }
     Some(out)
 }
 
-async fn refresh_local_docker_stats() -> std::result::Result<HashMap<String, RawDockerStats>, ()> {
+async fn refresh_local_docker_stats()
+-> std::result::Result<std::sync::Arc<HashMap<String, ParsedContainerStats>>, ()> {
     let _guard = LOCAL_STATS_FETCH_LOCK.lock().await;
     // Double-check if another caller refreshed while we waited for the lock.
     if let Some(cached) = LOCAL_STATS_CACHE.read().await.as_ref()
         && cached.fetched_at.elapsed() < LOCAL_STATS_FRESH_TTL
     {
         return if cached.ok {
-            Ok(cached.map.clone())
+            Ok(std::sync::Arc::clone(&cached.map))
         } else {
             Err(())
         };
     }
 
-    let res = run_docker_stats_cmd(&[]).await;
+    let res = run_docker_stats_cmd().await;
     let (ok, map) = match res {
-        Ok(m) => (true, m),
-        Err(()) => (false, HashMap::new()),
+        Ok(m) => (true, std::sync::Arc::new(m)),
+        Err(()) => (false, std::sync::Arc::new(HashMap::new())),
     };
     *LOCAL_STATS_CACHE.write().await = Some(CachedDockerStats {
         fetched_at: Instant::now(),
         ok,
-        map: map.clone(),
+        map: std::sync::Arc::clone(&map),
     });
     if ok { Ok(map) } else { Err(()) }
 }
 
 async fn fetch_local_docker_stats_cached(
     stale_while_revalidate: bool,
-) -> std::result::Result<HashMap<String, RawDockerStats>, ()> {
+) -> std::result::Result<std::sync::Arc<HashMap<String, ParsedContainerStats>>, ()> {
     {
         let guard = LOCAL_STATS_CACHE.read().await;
         if let Some(cached) = guard.as_ref() {
             let age = cached.fetched_at.elapsed();
             if age < LOCAL_STATS_FRESH_TTL {
                 return if cached.ok {
-                    Ok(cached.map.clone())
+                    Ok(std::sync::Arc::clone(&cached.map))
                 } else {
                     Err(())
                 };
@@ -1034,7 +1033,7 @@ async fn fetch_local_docker_stats_cached(
                     });
                 }
                 return if cached.ok {
-                    Ok(cached.map.clone())
+                    Ok(std::sync::Arc::clone(&cached.map))
                 } else {
                     Err(())
                 };
@@ -1046,21 +1045,17 @@ async fn fetch_local_docker_stats_cached(
 
 async fn fetch_docker_stats(
     containers: &[String],
-) -> std::result::Result<HashMap<String, RawDockerStats>, ()> {
+) -> std::result::Result<std::sync::Arc<HashMap<String, ParsedContainerStats>>, ()> {
     if containers.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(std::sync::Arc::new(HashMap::new()));
     }
     fetch_local_docker_stats_cached(true).await
 }
 
-async fn run_docker_stats_cmd(
-    containers: &[String],
-) -> std::result::Result<HashMap<String, RawDockerStats>, ()> {
+async fn run_docker_stats_cmd() -> std::result::Result<HashMap<String, ParsedContainerStats>, ()> {
     let mut cmd = Command::new("docker");
-    cmd.args(["stats", "--no-stream", "--format", "{{json .}}"]);
-    for c in containers {
-        cmd.arg(c);
-    }
+    cmd.args(["stats", "--no-stream", "--format", "{{json .}}"])
+        .kill_on_drop(true);
     let out = tokio::time::timeout(DOCKER_CMD_TIMEOUT, cmd.output())
         .await
         .map_err(|_| ())?
@@ -1075,23 +1070,12 @@ async fn run_docker_stats_cmd(
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(parsed) = serde_json::from_str::<RawDockerStats>(trimmed) {
-            let name_key = parsed.name.trim_start_matches('/').to_string();
-            let id_key: String = parsed.id.trim().chars().take(12).collect();
+        if let Ok(raw) = serde_json::from_str::<RawDockerStats>(trimmed) {
+            let parsed = ParsedContainerStats::from(&raw);
+            let name_key = raw.name.trim_start_matches('/').to_string();
+            let id_key: String = raw.id.trim().chars().take(12).collect();
             if !id_key.is_empty() && id_key != name_key {
-                map.insert(
-                    id_key,
-                    RawDockerStats {
-                        id: parsed.id.clone(),
-                        name: parsed.name.clone(),
-                        cpu_perc: parsed.cpu_perc.clone(),
-                        mem_usage: parsed.mem_usage.clone(),
-                        mem_perc: parsed.mem_perc.clone(),
-                        net_io: parsed.net_io.clone(),
-                        block_io: parsed.block_io.clone(),
-                        pids: parsed.pids.clone(),
-                    },
-                );
+                map.insert(id_key, parsed);
             }
             map.insert(name_key, parsed);
         }
@@ -1101,9 +1085,9 @@ async fn run_docker_stats_cmd(
 
 async fn fetch_container_disk_and_uptime(
     containers: &[String],
-) -> HashMap<String, ContainerDiskInfo> {
+) -> std::sync::Arc<HashMap<String, ContainerDiskInfo>> {
     if containers.is_empty() {
-        return HashMap::new();
+        return std::sync::Arc::new(HashMap::new());
     }
 
     // `docker ps -a --size` walks overlay2 container layers on disk — cache for
@@ -1112,12 +1096,12 @@ async fn fetch_container_disk_and_uptime(
     if let Some(cached) = cache.as_ref()
         && cached.fetched_at.elapsed() < LOCAL_DISK_PS_TTL
     {
-        return cached.map.clone();
+        return std::sync::Arc::clone(&cached.map);
     }
-    let fresh = run_container_disk_ps().await;
+    let fresh = std::sync::Arc::new(run_container_disk_ps().await);
     *cache = Some(CachedContainerDisks {
         fetched_at: Instant::now(),
-        map: fresh.clone(),
+        map: std::sync::Arc::clone(&fresh),
     });
     fresh
 }
@@ -1131,7 +1115,8 @@ async fn run_container_disk_ps() -> HashMap<String, ContainerDiskInfo> {
         "--size",
         "--format",
         "{{.ID}}\t{{.Names}}\t{{.Size}}\t{{.Status}}",
-    ]);
+    ])
+    .kill_on_drop(true);
     let Ok(Ok(out)) = tokio::time::timeout(DOCKER_CMD_TIMEOUT, cmd.output()).await else {
         return map;
     };
@@ -1165,46 +1150,8 @@ async fn run_container_disk_ps() -> HashMap<String, ContainerDiskInfo> {
 }
 
 async fn fetch_host_disk_stats() -> Option<HostDiskStats> {
-    let mut cache = HOST_DISK_CACHE.lock().await;
-    if let Some(cached) = cache.as_ref()
-        && cached.fetched_at.elapsed() < HOST_DISK_TTL
-    {
-        return cached.stats.clone();
-    }
-    let stats = run_host_disk_df().await;
-    *cache = Some(CachedHostDisk {
-        fetched_at: Instant::now(),
-        stats: stats.clone(),
-    });
-    stats
-}
-
-async fn run_host_disk_df() -> Option<HostDiskStats> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(2),
-        Command::new("df")
-            .args(["-k", "/"])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let data_line = text.lines().nth(1)?;
-    let cols: Vec<&str> = data_line.split_whitespace().collect();
-    if cols.len() < 4 {
-        return None;
-    }
-    let total_kb = cols[1].parse::<u64>().ok()?;
-    let used_kb = cols[2].parse::<u64>().ok()?;
-    let avail_kb = cols[3].parse::<u64>().ok()?;
-    let total_bytes = total_kb.saturating_mul(1024);
-    let used_bytes = used_kb.saturating_mul(1024);
-    let avail_bytes = avail_kb.saturating_mul(1024);
+    let (_host, total_bytes, used_bytes, avail_bytes, _pct) =
+        crate::infra::node::cached_root_disk().await?;
     let used_pct = if total_bytes > 0 {
         (used_bytes as f64 / total_bytes as f64) * 100.0
     } else {

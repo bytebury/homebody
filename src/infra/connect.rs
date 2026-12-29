@@ -859,31 +859,32 @@ async fn is_hostname_taken(
     exclude_node_id: Option<PrimaryKey>,
 ) -> Result<bool> {
     let lower = hostname.to_ascii_lowercase();
-    let rows = sqlx::query!(
+    let taken = sqlx::query_scalar!(
         r#"
-        SELECT id, dashboard_hostname, routes_json
-        FROM connect_nodes
-        "#
+        SELECT EXISTS(
+            SELECT 1
+              FROM connect_nodes
+             WHERE ($2::INT4 IS NULL OR id <> $2)
+               AND (
+                   LOWER(dashboard_hostname) = $1
+                   OR (
+                       routes_json LIKE '[%'
+                       AND EXISTS (
+                           SELECT 1
+                             FROM jsonb_array_elements(routes_json::jsonb) AS r
+                            WHERE LOWER(COALESCE(r->>'hostname', '')) = $1
+                       )
+                   )
+               )
+        )
+        "#,
+        lower,
+        exclude_node_id,
     )
-    .fetch_all(db)
-    .await?;
-
-    for row in rows {
-        if exclude_node_id == Some(row.id) {
-            continue;
-        }
-        if row.dashboard_hostname.eq_ignore_ascii_case(&lower) {
-            return Ok(true);
-        }
-        let routes: Vec<NodeRoute> = serde_json::from_str(&row.routes_json).unwrap_or_default();
-        if routes
-            .iter()
-            .any(|r| r.hostname.eq_ignore_ascii_case(&lower))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    .fetch_one(db)
+    .await?
+    .unwrap_or(false);
+    Ok(taken)
 }
 
 async fn suggest_available_slug(db: &PgPool, node_name: &str, domain: &str) -> Result<String> {
@@ -2337,6 +2338,8 @@ pub async fn relay_remove_node_route(
 }
 
 pub async fn relay_teardown_node(db: &PgPool, node: &ConnectNodeRow) -> Result<()> {
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
     if let Ok(cf) = relay_cloudflare().await
         && let Ok(client) = http_client()
     {

@@ -1457,6 +1457,35 @@ impl Service {
         Ok(rows)
     }
 
+    /// Batch-loads `service_domains` for a slice of service IDs in a single
+    /// Postgres query (eliminating N+1 queries in watchdogs & telemetry sync).
+    pub async fn list_domains_for_services(
+        db: &sqlx::PgPool,
+        service_ids: &[PrimaryKey],
+    ) -> Result<std::collections::HashMap<PrimaryKey, Vec<ServiceDomain>>> {
+        let mut by_service: std::collections::HashMap<PrimaryKey, Vec<ServiceDomain>> =
+            std::collections::HashMap::new();
+        if service_ids.is_empty() {
+            return Ok(by_service);
+        }
+        let rows = sqlx::query_as!(
+            ServiceDomain,
+            r#"
+            SELECT id, service_id, hostname, url, provider, zone_id, created_at
+              FROM service_domains
+             WHERE service_id = ANY($1)
+             ORDER BY CASE WHEN provider = 'connect' THEN 1 ELSE 0 END ASC, id ASC
+            "#,
+            service_ids
+        )
+        .fetch_all(db)
+        .await?;
+        for row in rows {
+            by_service.entry(row.service_id).or_default().push(row);
+        }
+        Ok(by_service)
+    }
+
     /// Returns the `service_id` currently owning `hostname`, if any.
     pub async fn find_domain_owner(
         db: &sqlx::PgPool,

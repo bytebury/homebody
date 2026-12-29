@@ -33,6 +33,7 @@ impl DeleteBlogUseCase {
         ids.extend(current_cover);
         Blog::destroy(&mut *tx, blog.id).await?;
         tx.commit().await?;
+        crate::infra::api::releases::invalidate_releases_feed_cache();
 
         webhooks::blog_deleted(blog);
         for id in &ids {

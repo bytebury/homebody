@@ -355,7 +355,7 @@ async fn deliver_to_channel(
         .body(body_bytes)
         .send()
         .await
-        .map_err(|e| format!("error: request failed ({e})"))?;
+        .map_err(|e| format!("error: request failed ({})", e.without_url()))?;
 
     let status = resp.status();
     if status.is_success() {
@@ -387,22 +387,33 @@ async fn deliver_to_user_channels(
     }
 
     let full_url = resolve_alert_url(db, url).await;
+    let mut set = tokio::task::JoinSet::new();
     for ch in active {
-        let status_text =
-            match deliver_to_channel(&ch, event, severity, title, body, &full_url).await {
-                Ok(ok_status) => ok_status,
-                Err(err_status) => {
-                    tracing::warn!(
-                        user_id,
-                        channel_id = ch.id,
-                        channel_kind = %ch.kind,
-                        status = %err_status,
-                        "webhook alert delivery failed"
-                    );
-                    err_status
-                }
-            };
-        let _ = notification_event::record_channel_delivery(db, ch.id, &status_text).await;
+        let title = title.to_string();
+        let body = body.to_string();
+        let full_url = full_url.clone();
+        set.spawn(async move {
+            let status_text =
+                match deliver_to_channel(&ch, event, severity, &title, &body, &full_url).await {
+                    Ok(ok_status) => ok_status,
+                    Err(err_status) => {
+                        tracing::warn!(
+                            user_id,
+                            channel_id = ch.id,
+                            channel_kind = %ch.kind,
+                            status = %err_status,
+                            "webhook alert delivery failed"
+                        );
+                        err_status
+                    }
+                };
+            (ch.id, status_text)
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok((channel_id, status_text)) = res {
+            let _ = notification_event::record_channel_delivery(db, channel_id, &status_text).await;
+        }
     }
 }
 
@@ -462,9 +473,11 @@ pub fn start_performance_monitor(db: SharedDatabase) {
 }
 
 async fn evaluate_performance_alerts(db: &DbPool) {
-    evaluate_traffic_alerts(db).await;
-    evaluate_container_resource_alerts(db).await;
-    evaluate_host_disk_alerts(db).await;
+    tokio::join!(
+        evaluate_traffic_alerts(db),
+        evaluate_container_resource_alerts(db),
+        evaluate_host_disk_alerts(db),
+    );
 }
 
 async fn evaluate_traffic_alerts(db: &DbPool) {
@@ -473,27 +486,45 @@ async fn evaluate_traffic_alerts(db: &DbPool) {
         return;
     }
 
-    for (service_id, stats) in snapshots {
-        let row = sqlx::query!(
-            r#"
-            SELECT s.name AS service_name,
-                   s.project_id,
-                   s.environment_id,
-                   p.name AS project_name,
-                   p.user_id
-              FROM services s
-              JOIN projects p ON p.id = s.project_id
-             WHERE s.id = $1
-               AND s.scheduled_delete_at IS NULL
-            "#,
-            service_id
-        )
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
+    let service_ids: Vec<PrimaryKey> = snapshots.iter().map(|(id, _)| *id).collect();
+    let rows = sqlx::query!(
+        r#"
+        SELECT s.id AS service_id,
+               s.name AS service_name,
+               s.project_id,
+               s.environment_id,
+               p.name AS project_name,
+               p.user_id
+          FROM services s
+          JOIN projects p ON p.id = s.project_id
+         WHERE s.id = ANY($1)
+           AND s.scheduled_delete_at IS NULL
+        "#,
+        &service_ids,
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    if rows.is_empty() {
+        return;
+    }
 
-        let Some(r) = row else {
+    let mut user_ids: Vec<PrimaryKey> = rows.iter().map(|r| r.user_id).collect();
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    let prefs = notification_event::get_effective_preferences_for_users(
+        db,
+        &user_ids,
+        &[AlertEvent::HighLatency, AlertEvent::Http5xxSpike],
+    )
+    .await
+    .unwrap_or_default();
+
+    let by_service: std::collections::HashMap<PrimaryKey, _> =
+        rows.into_iter().map(|r| (r.service_id, r)).collect();
+
+    for (service_id, stats) in snapshots {
+        let Some(r) = by_service.get(&service_id) else {
             continue;
         };
         let deep_link = format!(
@@ -502,9 +533,7 @@ async fn evaluate_traffic_alerts(db: &DbPool) {
         );
 
         if let Some(p95_ms) = stats.p95_latency_ms
-            && let Ok(pref) =
-                notification_event::get_effective_preference(db, r.user_id, AlertEvent::HighLatency)
-                    .await
+            && let Some(pref) = prefs.get(&(r.user_id, AlertEvent::HighLatency))
             && pref.enabled
         {
             let limit_ms = pref.threshold.unwrap_or(500).max(50) as u64;
@@ -532,12 +561,7 @@ async fn evaluate_traffic_alerts(db: &DbPool) {
         }
 
         if stats.errors_5xx > 0
-            && let Ok(pref) = notification_event::get_effective_preference(
-                db,
-                r.user_id,
-                AlertEvent::Http5xxSpike,
-            )
-            .await
+            && let Some(pref) = prefs.get(&(r.user_id, AlertEvent::Http5xxSpike))
             && pref.enabled
         {
             let min_errors = pref.threshold.unwrap_or(3).max(1) as u64;
@@ -588,11 +612,24 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
         return;
     }
 
-    // Reuse the shared 10s cached Docker stats snapshot so background alerts
-    // don't spawn an extra `docker stats --no-stream` process every minute.
-    let Some(stats_by_key) = project_metrics::cached_local_cpu_mem_map().await else {
+    let mut user_ids: Vec<PrimaryKey> = running.iter().map(|r| r.user_id).collect();
+    user_ids.sort_unstable();
+    user_ids.dedup();
+
+    // Reuse the shared 10s cached Docker stats snapshot and batch-load all
+    // user preferences in parallel (1 DB query instead of 2N per tick).
+    let (stats_opt, prefs_res) = tokio::join!(
+        project_metrics::cached_local_cpu_mem_map(),
+        notification_event::get_effective_preferences_for_users(
+            db,
+            &user_ids,
+            &[AlertEvent::HighCpu, AlertEvent::HighMemory],
+        )
+    );
+    let Some(stats_by_key) = stats_opt else {
         return;
     };
+    let prefs = prefs_res.unwrap_or_default();
 
     for r in running {
         let rid = r.runtime_id.trim();
@@ -606,8 +643,7 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
             r.project_id, r.environment_id
         );
 
-        if let Ok(pref) =
-            notification_event::get_effective_preference(db, r.user_id, AlertEvent::HighCpu).await
+        if let Some(pref) = prefs.get(&(r.user_id, AlertEvent::HighCpu))
             && pref.enabled
         {
             let limit = f64::from(pref.threshold.unwrap_or(85).clamp(20, 100));
@@ -630,9 +666,7 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
             }
         }
 
-        if let Ok(pref) =
-            notification_event::get_effective_preference(db, r.user_id, AlertEvent::HighMemory)
-                .await
+        if let Some(pref) = prefs.get(&(r.user_id, AlertEvent::HighMemory))
             && pref.enabled
         {
             let limit = f64::from(pref.threshold.unwrap_or(85).clamp(20, 99));
@@ -667,19 +701,26 @@ async fn evaluate_host_disk_alerts(db: &DbPool) {
         return;
     }
 
-    let Some((hostname, disk_total_bytes, disk_used_bytes, _disk_avail, disk_pct)) =
-        node::cached_root_disk().await
+    let (disk_opt, prefs_res) = tokio::join!(
+        node::cached_root_disk(),
+        notification_event::get_effective_preferences_for_users(
+            db,
+            &admin_ids,
+            &[AlertEvent::LowDisk],
+        )
+    );
+    let Some((hostname, disk_total_bytes, disk_used_bytes, _disk_avail, disk_pct)) = disk_opt
     else {
         return;
     };
     if disk_total_bytes == 0 {
         return;
     }
+    let prefs = prefs_res.unwrap_or_default();
     let used_pct = f64::from(disk_pct);
 
     for admin_id in admin_ids {
-        if let Ok(pref) =
-            notification_event::get_effective_preference(db, admin_id, AlertEvent::LowDisk).await
+        if let Some(pref) = prefs.get(&(admin_id, AlertEvent::LowDisk))
             && pref.enabled
         {
             let limit = f64::from(pref.threshold.unwrap_or(85).clamp(50, 98));

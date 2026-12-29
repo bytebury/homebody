@@ -268,23 +268,10 @@ pub fn normalize_platform_arch(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Reads total host RAM in bytes (`/proc/meminfo`) to decide whether this node
-/// benefits from automatic serverless build offloading.
+/// Reads total host RAM in bytes (`/proc/meminfo`, cached in `node.rs`) to
+/// decide whether this node benefits from automatic serverless build offloading.
 pub fn host_total_ram_bytes() -> u64 {
-    let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
-        return 0;
-    };
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            return kb.saturating_mul(1024);
-        }
-    }
-    0
+    crate::infra::node::host_total_ram_bytes()
 }
 
 pub fn is_small_host() -> bool {

@@ -464,17 +464,19 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
         return;
     };
     let proxy_target = proxy_target_url();
+    let service_ids: Vec<PrimaryKey> = services.iter().map(|s| s.id).collect();
+    let domains_by_service = Service::list_domains_for_services(db, &service_ids)
+        .await
+        .unwrap_or_default();
 
     for svc in services {
         if !cloudflare::is_valid_loopback_target(&svc.local_url) {
             continue;
         }
-        let mut urls: Vec<String> = Service::list_domains(db, svc.id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| d.url)
-            .collect();
+        let mut urls: Vec<String> = domains_by_service
+            .get(&svc.id)
+            .map(|list| list.iter().map(|d| d.url.clone()).collect())
+            .unwrap_or_default();
         if svc.public_domain.starts_with("https://") && !urls.contains(&svc.public_domain) {
             urls.push(svc.public_domain.clone());
         }
@@ -684,10 +686,19 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
             }
         }
     } else {
-        LAST_ACTIVITY
-            .write()
+        // Avoid acquiring the global write lock on every single HTTP request:
+        // check under a shared read lock first and only stamp once every 5s.
+        let needs_stamp = LAST_ACTIVITY
+            .read()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(target.service_id, Instant::now());
+            .get(&target.service_id)
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if needs_stamp {
+            LAST_ACTIVITY
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(target.service_id, Instant::now());
+        }
     }
 
     let path_and_query = parts
@@ -732,7 +743,9 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
     let forwarded_proto = if peer_is_trusted_proxy {
         parts
             .headers
-            .get("x-forwarded-proto")
+            .get_all("x-forwarded-proto")
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next_back())
             .map(str::trim)
@@ -755,8 +768,11 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
                 .collect();
             if !existing.is_empty() {
                 let joined = existing.join(", ");
-                let last_hop = joined.rsplit(',').next().map(str::trim).unwrap_or("");
-                if last_hop == ip_str {
+                let last_hop_ip = joined
+                    .rsplit(',')
+                    .next()
+                    .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok());
+                if last_hop_ip == Some(ip) {
                     return joined;
                 }
                 return format!("{joined}, {ip_str}");
@@ -1469,24 +1485,11 @@ async fn check_and_heal_tunnel(
 
     warn!(reason, "watchdog restarting homebody-cloudflared");
     *consecutive_unready = 0;
-    if connect_cfg.is_some() {
-        if let Err(err) = crate::infra::connect::restart_client_tunnel(db).await {
-            warn!(error = %err, "watchdog failed to restart Homebody Connect tunnel");
-        } else {
-            *checked_upgrade = true;
-            info!(reason, "watchdog recovered Homebody Connect tunnel");
-        }
-    } else if byo_cf_cfg.is_some() {
-        match cloudflare::restart_configured_tunnel(db).await {
-            Ok(true) => {
-                *checked_upgrade = true;
-                info!(reason, "watchdog recovered Cloudflare tunnel");
-            }
-            Ok(false) => {}
-            Err(err) => {
-                warn!(error = %err, "watchdog failed to restart Cloudflare tunnel");
-            }
-        }
+    if let Err(err) = crate::infra::connect::restart_client_tunnel(db).await {
+        warn!(error = %err, "watchdog failed to restart Homebody Connect tunnel");
+    } else {
+        *checked_upgrade = true;
+        info!(reason, "watchdog recovered Homebody Connect tunnel");
     }
 }
 
@@ -1527,29 +1530,50 @@ async fn reconcile_published_service_ports(db: &PgPool) {
         return;
     }
 
-    let telemetry_attached: std::collections::HashSet<PrimaryKey> =
-        Service::list_published_for_telemetry_proxy(db)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(service_id, _, _, _, _)| service_id)
-            .collect();
+    let service_ids: Vec<PrimaryKey> = rows.iter().map(|r| r.id).collect();
+    let (telemetry_list, domains_by_service, live_ports_by_ref) = tokio::join!(
+        Service::list_published_for_telemetry_proxy(db),
+        Service::list_domains_for_services(db, &service_ids),
+        crate::infra::docker::batch_inspect_live_loopback_urls(),
+    );
+    let telemetry_attached: std::collections::HashSet<PrimaryKey> = telemetry_list
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(service_id, _, _, _, _)| service_id)
+        .collect();
+    let domains_by_service = domains_by_service.unwrap_or_default();
 
     for row in rows {
-        let runtime_id = (!row.runtime_id.trim().is_empty()).then_some(row.runtime_id.as_str());
-        let Some(live_url) = crate::infra::docker::inspect_live_loopback_url(
-            &row.project_slug,
-            &row.env_slug,
-            &row.service_slug,
-            runtime_id,
-        )
-        .await
-        else {
+        let rid = row.runtime_id.trim();
+        let short_rid: String = rid.chars().take(12).collect();
+        let base_name = format!(
+            "hb-{}-{}-{}",
+            row.project_slug, row.env_slug, row.service_slug
+        );
+        let live_url = (!rid.is_empty())
+            .then(|| {
+                live_ports_by_ref
+                    .get(rid)
+                    .or_else(|| live_ports_by_ref.get(&short_rid))
+            })
+            .flatten()
+            .or_else(|| live_ports_by_ref.get(&format!("{base_name}-blue")))
+            .or_else(|| live_ports_by_ref.get(&format!("{base_name}-green")))
+            .or_else(|| live_ports_by_ref.get(&base_name))
+            .cloned();
+        let Some(live_url) = live_url else {
             continue;
         };
 
         let is_telemetry = telemetry_attached.contains(&row.id);
         let port_changed = live_url != row.local_url;
+        let mut urls: Vec<String> = domains_by_service
+            .get(&row.id)
+            .map(|list| list.iter().map(|d| d.url.clone()).collect())
+            .unwrap_or_default();
+        if row.public_domain.starts_with("https://") && !urls.contains(&row.public_domain) {
+            urls.push(row.public_domain.clone());
+        }
 
         if port_changed {
             info!(
@@ -1567,15 +1591,6 @@ async fn reconcile_published_service_ports(db: &PgPool) {
             .await;
 
             let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
-            let mut urls: Vec<String> = Service::list_domains(db, row.id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|d| d.url)
-                .collect();
-            if row.public_domain.starts_with("https://") && !urls.contains(&row.public_domain) {
-                urls.push(row.public_domain.clone());
-            }
             for u in urls {
                 register_route(
                     &u,
@@ -1587,15 +1602,6 @@ async fn reconcile_published_service_ports(db: &PgPool) {
                 );
             }
         } else {
-            let mut urls: Vec<String> = Service::list_domains(db, row.id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|d| d.url)
-                .collect();
-            if row.public_domain.starts_with("https://") && !urls.contains(&row.public_domain) {
-                urls.push(row.public_domain.clone());
-            }
             let needs_any = urls.iter().any(|u| {
                 cloudflare::hostname_from_url(u).is_some_and(|h| lookup_target(&h).is_none())
             });

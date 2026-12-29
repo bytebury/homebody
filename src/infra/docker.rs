@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub struct DeploySpec {
+    pub service_id: PrimaryKey,
     pub project_slug: String,
     pub environment_slug: String,
     pub service_slug: String,
@@ -222,29 +223,10 @@ impl DockerDriver {
     }
 
     fn volume_name(spec: &DeploySpec, idx: usize) -> String {
-        let raw = format!(
-            "hb-vol-{}-{}-{}-{}",
-            spec.project_slug, spec.environment_slug, spec.service_slug, idx
-        );
-        let mut clean: String = raw
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        if clean.len() > 63 {
-            use sha2::{Digest, Sha256};
-            let digest = Sha256::digest(raw.as_bytes());
-            let hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
-            clean.truncate(54);
-            clean.push('-');
-            clean.push_str(&hash);
-        }
-        clean
+        // Key persistent volumes on immutable `service_id` so renaming a
+        // database/plugin never detaches its stored data, and deleting +
+        // recreating a service with the same slug never inherits stale PGDATA.
+        format!("hb-vol-s{}-{idx}", spec.service_id)
     }
 
     fn latest_image_tag(spec: &DeploySpec) -> String {
@@ -926,10 +908,6 @@ impl DockerDriver {
         // and databases), `container == base_container == active_existing`, so
         // the `docker rm -f` above has already removed the previous container.
         let preserve_existing = blue_green && active_existing.is_some();
-        // When doing a blue/green swap over a live container, defer attaching
-        // the shared `<slug>.homebody.internal` DNS alias until the new slot
-        // passes readiness so sibling services never hit an unready container.
-        let defer_internal_alias = preserve_existing;
 
         // Security-first container defaults:
         // - NEVER publish on 0.0.0.0 (zero public internet or LAN exposure)
@@ -948,14 +926,8 @@ impl DockerDriver {
             &container,
             "--network",
             &network,
-        ]);
-        if !defer_internal_alias {
-            run.args([
-                "--network-alias",
-                &format!("{}.homebody.internal", spec.service_slug),
-            ]);
-        }
-        run.args([
+            "--network-alias",
+            &format!("{}.homebody.internal", spec.service_slug),
             "--label",
             "managed-by=homebody",
             "--label",
@@ -971,6 +943,7 @@ impl DockerDriver {
         for (idx, mount) in spec.volumes.iter().enumerate() {
             let mount = mount.trim();
             if !mount.starts_with('/')
+                || mount.trim_matches('/').is_empty()
                 || mount.contains("..")
                 || mount.contains(':')
                 || mount.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -1156,13 +1129,14 @@ impl DockerDriver {
         run.arg("--").arg(&image_to_run);
         if !spec.start_command.trim().is_empty() {
             // Self-heal legacy built-in Redis installs that stored the literal
-            // `{{REDIS_PASSWORD}}` placeholder in `start_command` by reading
-            // `$REDIS_PASSWORD` from the container environment instead.
+            // `{{REDIS_PASSWORD}}` placeholder in `start_command` by invoking
+            // `docker-entrypoint.sh redis-server` (preserving non-root `redis`
+            // privilege drop) and expanding `$REDIS_PASSWORD` from container env.
             let cmd_args = if spec.start_command.contains("{{REDIS_PASSWORD}}") {
                 vec![
                     "sh".to_string(),
                     "-c".to_string(),
-                    r#"if [ -n "${REDIS_PASSWORD:-}" ]; then exec redis-server --appendonly yes --requirepass "$REDIS_PASSWORD"; else exec redis-server --appendonly yes; fi"#.to_string(),
+                    r#"if [ -n "${REDIS_PASSWORD:-}" ]; then exec docker-entrypoint.sh redis-server --appendonly yes --requirepass "$REDIS_PASSWORD"; else exec docker-entrypoint.sh redis-server --appendonly yes; fi"#.to_string(),
                 ]
             } else {
                 split_command_args(&spec.start_command)
@@ -1208,7 +1182,7 @@ impl DockerDriver {
                     &format!("[docker] container running: {short_id}"),
                 );
 
-                let mut access_url = if spec.expose_loopback {
+                let access_url = if spec.expose_loopback {
                     let url = Self::resolve_loopback_url(&container, effective_port).await;
                     if let Some(ref u) = url {
                         emit(
@@ -1278,25 +1252,6 @@ impl DockerDriver {
                             retiring_runtime_id: None,
                             preserve_existing_on_failure: preserve_existing,
                         });
-                    }
-                    if defer_internal_alias {
-                        let alias = format!("{}.homebody.internal", spec.service_slug);
-                        let _ = Self::command()
-                            .args(["network", "disconnect", &network, &container])
-                            .output()
-                            .await;
-                        let _ = Self::command()
-                            .args([
-                                "network", "connect", "--alias", &alias, &network, &container,
-                            ])
-                            .output()
-                            .await;
-                        if spec.expose_loopback
-                            && let Some(refreshed) =
-                                Self::resolve_loopback_url(&container, effective_port).await
-                        {
-                            access_url = Some(refreshed);
-                        }
                     }
                     emit(
                         &mut logs,
@@ -1544,34 +1499,17 @@ impl DockerDriver {
     }
 }
 
-fn self_container_id() -> Option<String> {
-    if !crate::infra::node::is_container_mode() {
-        return None;
-    }
-    let raw = std::fs::read_to_string("/etc/hostname").ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
 /// When Homebody itself runs inside Docker, attaches the Homebody container to
 /// an environment's bridge network so `app_proxy` can forward directly to
 /// `http://hb-<project>-<env>-<service>:<port>` across Docker DNS.
 pub async fn attach_self_to_network(network: &str) {
-    let Some(self_id) = self_container_id() else {
+    let Some(self_id) = crate::infra::node::self_container_id() else {
         return;
     };
     match tokio::time::timeout(
         Duration::from_secs(4),
         Command::new("docker")
-            .args(["network", "connect", "--", network, &self_id])
+            .args(["network", "connect", "--", network, self_id])
             .output(),
     )
     .await
@@ -1600,13 +1538,13 @@ pub async fn attach_self_to_network(network: &str) {
 /// Detaches the Homebody container from an environment bridge network before
 /// deleting that network during environment/project teardown.
 pub async fn detach_self_from_network(network: &str) {
-    let Some(self_id) = self_container_id() else {
+    let Some(self_id) = crate::infra::node::self_container_id() else {
         return;
     };
     let _ = tokio::time::timeout(
         Duration::from_secs(4),
         Command::new("docker")
-            .args(["network", "disconnect", "-f", "--", network, &self_id])
+            .args(["network", "disconnect", "-f", "--", network, self_id])
             .output(),
     )
     .await;
@@ -1700,6 +1638,74 @@ pub async fn resolve_container_proxy_target(
     Some(format!("http://{container}:{port}"))
 }
 
+/// Fetches live `http://127.0.0.1:<HostPort>` mappings for all running
+/// containers in a single `docker ps` subprocess call, keyed by container ID,
+/// 12-char short ID, and container name.
+pub async fn batch_inspect_live_loopback_urls() -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        DockerDriver::command()
+            .args(["ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Ports}}"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(raw_id) = parts.next() else { continue };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        let Some(raw_ports) = parts.next() else {
+            continue;
+        };
+        let Some(port) = extract_loopback_port_from_ps_ports(raw_ports) else {
+            continue;
+        };
+        let url = format!("http://127.0.0.1:{port}");
+        let id = raw_id.trim();
+        let short_id: String = id.chars().take(12).collect();
+        let name = raw_name.trim().trim_start_matches('/');
+        if !id.is_empty() {
+            map.insert(id.to_string(), url.clone());
+        }
+        if !short_id.is_empty() && short_id != id {
+            map.insert(short_id, url.clone());
+        }
+        if !name.is_empty() {
+            map.insert(name.to_string(), url);
+        }
+    }
+    map
+}
+
+fn extract_loopback_port_from_ps_ports(ports: &str) -> Option<u16> {
+    // Matches Docker `ps` port strings such as `127.0.0.1:32769->8080/tcp`.
+    for entry in ports.split(',') {
+        let trimmed = entry.trim();
+        let Some((host_part, target_part)) = trimmed.split_once("->") else {
+            continue;
+        };
+        if !target_part.to_ascii_lowercase().contains("/tcp") {
+            continue;
+        }
+        if let Some(port_str) = host_part.trim().strip_prefix("127.0.0.1:")
+            && let Ok(port) = port_str.parse::<u16>()
+            && port > 0
+        {
+            return Some(port);
+        }
+    }
+    None
+}
+
 /// Inspects a running Homebody container's live loopback mapping
 /// (`http://127.0.0.1:<HostPort>`) across blue/green slots so the watchdog can
 /// detect ephemeral host port changes after a container restart or host reboot.
@@ -1788,30 +1794,11 @@ async fn docker_login_ghcr(token: &str) -> bool {
         .is_some_and(|s| s.success())
 }
 
-/// Returns `(available_mib, used_percent)` for the root filesystem `/`.
+/// Returns `(available_mib, used_percent)` for the root filesystem `/` using
+/// the shared 15s cached check in `node.rs`.
 pub async fn disk_usage_root() -> Option<(u64, u8)> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new("df").args(["-Pk", "/"]).output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_df_root_output(&String::from_utf8_lossy(&out.stdout))
-}
-
-fn parse_df_root_output(raw: &str) -> Option<(u64, u8)> {
-    let line = raw.lines().nth(1)?;
-    let cols: Vec<&str> = line.split_whitespace().collect();
-    if cols.len() < 5 {
-        return None;
-    }
-    let avail_kb: u64 = cols[3].parse().ok()?;
-    let pct: u8 = cols[4].trim_end_matches('%').parse().ok()?;
-    Some((avail_kb / 1024, pct))
+    let (_, _, _, avail_bytes, pct) = crate::infra::node::cached_root_disk().await?;
+    Some((avail_bytes / (1024 * 1024), pct))
 }
 
 /// Automatic background disk hygiene for small VPSes & Raspberry Pis.
@@ -1897,14 +1884,8 @@ pub async fn auto_reclaim_disk_if_needed(only_if_tight: bool) -> bool {
 }
 
 fn host_total_memory_mb() -> Option<u64> {
-    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
-        }
-    }
-    None
+    let bytes = crate::infra::node::host_total_ram_bytes();
+    (bytes > 0).then_some(bytes / (1024 * 1024))
 }
 
 fn summarize_build_failure(lines: &[String]) -> String {
@@ -2179,6 +2160,14 @@ pub(crate) fn scrub_git_url(url: &str) -> String {
         let _ = parsed.set_password(None);
         return parsed.to_string();
     }
+    // Fallback redaction for malformed/partially-quoted `http(s)://creds@host` strings.
+    if let Some(scheme_end) = url.find("://") {
+        let after = &url[scheme_end + 3..];
+        let auth_end = after.find('/').unwrap_or(after.len());
+        if let Some(at_pos) = after[..auth_end].rfind('@') {
+            return format!("{}://{}", &url[..scheme_end], &after[at_pos + 1..]);
+        }
+    }
     url.to_string()
 }
 
@@ -2193,8 +2182,8 @@ pub(crate) fn scrub_git_output(raw: &str) -> String {
                     if let Some(start) = scheme_pos {
                         let prefix = &tok[..start];
                         let rest = &tok[start..];
-                        let trimmed =
-                            rest.trim_end_matches(&['\'', '"', ')', ']', '>', ',', ';'][..]);
+                        let trimmed = rest
+                            .trim_end_matches(&['\'', '"', ')', ']', '>', ',', ';', ':', '.'][..]);
                         let suffix = &rest[trimmed.len()..];
                         format!("{prefix}{}{suffix}", scrub_git_url(trimmed))
                     } else {
@@ -2466,13 +2455,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_df_root_disk_usage() {
-        let sample = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/vda1          9070000 4260000   4400000      50% /\n";
-        assert_eq!(parse_df_root_output(sample), Some((4296, 50)));
-        assert_eq!(parse_df_root_output("invalid"), None);
-    }
-
-    #[test]
     fn summarizes_common_docker_build_failures() {
         let oom = vec![
             "#12 45.2 Compiling serde v1.0".to_string(),
@@ -2664,5 +2646,11 @@ mod tests {
         let scrubbed = scrub_git_output(stderr);
         assert!(!scrubbed.contains("ghp_supersecret"));
         assert!(scrubbed.contains("https://github.com/org/repo.git/"));
+
+        let stderr_colon =
+            "fatal: could not read from https://user:secret_tok@github.com/org/repo.git:";
+        let scrubbed_colon = scrub_git_output(stderr_colon);
+        assert!(!scrubbed_colon.contains("secret_tok"));
+        assert!(scrubbed_colon.contains("https://github.com/org/repo.git"));
     }
 }

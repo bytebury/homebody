@@ -697,22 +697,26 @@ pub async fn inspect_status(
 }
 
 pub fn local_backups_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("HOMEBODY_BACKUPS_DIR")
-        && !explicit.trim().is_empty()
-    {
-        return PathBuf::from(explicit.trim());
-    }
-    let system_dir = PathBuf::from("/var/lib/homebody/backups");
-    if std::fs::create_dir_all(&system_dir).is_ok() {
-        return system_dir;
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let user_dir = PathBuf::from(home).join(".homebody").join("backups");
-        if std::fs::create_dir_all(&user_dir).is_ok() {
-            return user_dir;
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Ok(explicit) = std::env::var("HOMEBODY_BACKUPS_DIR")
+            && !explicit.trim().is_empty()
+        {
+            return PathBuf::from(explicit.trim());
         }
-    }
-    PathBuf::from(".homebody-backups")
+        let system_dir = PathBuf::from("/var/lib/homebody/backups");
+        if std::fs::create_dir_all(&system_dir).is_ok() {
+            return system_dir;
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let user_dir = PathBuf::from(home).join(".homebody").join("backups");
+            if std::fs::create_dir_all(&user_dir).is_ok() {
+                return user_dir;
+            }
+        }
+        PathBuf::from(".homebody-backups")
+    })
+    .clone()
 }
 
 /// Runs a database-aware encrypted snapshot for `service`, stores it in the
@@ -971,9 +975,17 @@ pub async fn recover_interrupted_backups(db: &DbPool) {
 /// are not silently orphaned when S3/disk removal fails.
 pub async fn delete_backup(db: &DbPool, backup: &ServiceBackup) -> Result<()> {
     let cfg = load_config(db).await.unwrap_or_default();
+    delete_backup_with_config(db, &cfg, backup).await
+}
+
+async fn delete_backup_with_config(
+    db: &DbPool,
+    cfg: &BackupsConfig,
+    backup: &ServiceBackup,
+) -> Result<()> {
     if !backup.storage_key.is_empty() {
         let backend = BackupStorageBackend::parse(&backup.storage_backend);
-        delete_stored_backup(&cfg, backend, &backup.storage_key).await?;
+        delete_stored_backup(cfg, backend, &backup.storage_key).await?;
     }
     sqlx::query!("DELETE FROM service_backups WHERE id = $1", backup.id)
         .execute(db)
@@ -1008,7 +1020,7 @@ async fn prune_old_backups_for_service(
 
     let mut removed = 0usize;
     for old in all {
-        if delete_backup(db, &old).await.is_ok() {
+        if delete_backup_with_config(db, cfg, &old).await.is_ok() {
             removed += 1;
         }
     }
@@ -1606,6 +1618,23 @@ async fn restore_redis(container: &str, rdb_bytes: &[u8]) -> Result<()> {
         .await;
 
     let swap_and_restart: Result<()> = async {
+        // Disable live AOF appending BEFORE swapping `/data/appendonlydir` so
+        // an active `BGREWRITEAOF` cannot overwrite our restored manifest.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Command::new("docker")
+                .args([
+                    "exec",
+                    container,
+                    "sh",
+                    "-c",
+                    r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning CONFIG SET appendonly no >/dev/null 2>&1 || true"#,
+                ])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+
         // Atomically install the restored RDB AND seed Redis 7 MP-AOF
         // (`appendonlydir/appendonly.aof.manifest` + RDB base file) or legacy
         // single-file `appendonly.aof` so `--appendonly yes` boots cleanly
@@ -1624,6 +1653,9 @@ if [ -d /data/appendonlydir ]; then
   rm -rf /data/appendonlydir.hb-old
 elif [ -f /data/appendonly.aof ]; then
   cp /data/dump.rdb /data/appendonly.aof
+fi
+if id redis >/dev/null 2>&1; then
+  chown -R redis:redis /data/dump.rdb /data/appendonlydir /data/appendonly.aof 2>/dev/null || true
 fi
 "#;
         let mv_out = tokio::time::timeout(
@@ -1644,8 +1676,6 @@ fi
             )));
         }
 
-        // Disable live AOF appending for the split second before `SHUTDOWN NOSAVE`
-        // so Redis never flushes old in-memory state back onto the swapped files.
         let nosave = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             Command::new("docker")
@@ -1654,7 +1684,7 @@ fi
                     container,
                     "sh",
                     "-c",
-                    r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning CONFIG SET appendonly no >/dev/null 2>&1 || true; REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning SHUTDOWN NOSAVE"#,
+                    r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning SHUTDOWN NOSAVE"#,
                 ])
                 .kill_on_drop(true)
                 .output(),
@@ -1880,14 +1910,13 @@ static S3_LAN_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::Laz
 });
 
 fn s3_http_client(url: &str) -> Result<&'static reqwest::Client> {
-    if url.starts_with("https://") {
-        Ok(&S3_HTTPS_CLIENT)
-    } else if url.starts_with("http://") {
-        Ok(&S3_LAN_HTTP_CLIENT)
-    } else {
-        Err(AppError::BadRequest(
+    let lower_scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    match lower_scheme.as_deref() {
+        Some("https") => Ok(&S3_HTTPS_CLIENT),
+        Some("http") => Ok(&S3_LAN_HTTP_CLIENT),
+        _ => Err(AppError::BadRequest(
             "S3 endpoint must use https:// or local http://.".into(),
-        ))
+        )),
     }
 }
 

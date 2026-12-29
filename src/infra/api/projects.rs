@@ -1232,14 +1232,12 @@ async fn project_usage_partial(
         .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?;
 
     let services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
-    let active_tel =
-        Service::find_active_telemetry_for_environment(state.db.as_ref(), active_env.id)
-            .await
-            .ok()
-            .flatten();
-    let telemetry_service_id = active_tel.as_ref().map(|t| t.id);
+    let active_tel = services.iter().find(|s| {
+        s.is_telemetry_plugin()
+            && s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+    });
+    let telemetry_service_id = active_tel.map(|t| t.id);
     let attached_ids: std::collections::HashSet<PrimaryKey> = active_tel
-        .as_ref()
         .map(|t| t.telemetry_attached_ids().into_iter().collect())
         .unwrap_or_default();
     let usage = project_metrics::collect_project_usage(
@@ -2622,21 +2620,31 @@ async fn service_deployments_partial(
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
-    let siblings = Service::list_for_environment(state.db.as_ref(), service.environment_id).await?;
-    let (deployments, has_active_deployments, active_build_count) =
-        load_deployments_for_inspector(state.db.as_ref(), &service, &siblings).await?;
-    let runtime_log_lines = if service.is_native_builtin_plugin() {
-        Vec::new()
+    let siblings_owned;
+    let siblings: &[Service] = if service.is_builds_plugin() {
+        siblings_owned =
+            Service::list_for_environment(state.db.as_ref(), service.environment_id).await?;
+        &siblings_owned
     } else {
-        state
-            .orchestrator
-            .runtime_logs(&user, service.id)
-            .await
-            .ok()
-            .flatten()
-            .map(|raw| log_format::format_log_lines(&raw))
-            .unwrap_or_default()
+        std::slice::from_ref(&service)
     };
+    let (deploys_res, runtime_logs) = tokio::join!(
+        load_deployments_for_inspector(state.db.as_ref(), &service, siblings),
+        async {
+            if service.is_native_builtin_plugin() {
+                None
+            } else {
+                state
+                    .orchestrator
+                    .runtime_logs_for_authorized_service(&service)
+                    .await
+            }
+        }
+    );
+    let (deployments, has_active_deployments, active_build_count) = deploys_res?;
+    let runtime_log_lines = runtime_logs
+        .map(|raw| log_format::format_log_lines(&raw))
+        .unwrap_or_default();
     let panel = ServiceDeploymentsPartial {
         project,
         service,

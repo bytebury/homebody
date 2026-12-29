@@ -1807,6 +1807,7 @@ impl OrchestratorUseCases {
             .map(|rt| rt.volumes.clone())
             .unwrap_or_default();
         let mut spec = DeploySpec {
+            service_id: service.id,
             project_slug: project.slug.to_string(),
             environment_slug: env.slug.to_string(),
             service_slug: service.slug.to_string(),
@@ -2196,10 +2197,16 @@ impl OrchestratorUseCases {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         Project::ensure_user_can_read(self.db.as_ref(), user, &project).await?;
+        Ok(self.runtime_logs_for_authorized_service(&service).await)
+    }
+
+    /// Fetches container logs for a service whose project read access has
+    /// already been verified by the caller (avoids duplicate DB lookups).
+    pub async fn runtime_logs_for_authorized_service(&self, service: &Service) -> Option<String> {
         if service.runtime_id.trim().is_empty() {
-            return Ok(None);
+            return None;
         }
-        Ok(self.docker.container_logs(&service.runtime_id).await)
+        self.docker.container_logs(&service.runtime_id).await
     }
 
     pub async fn stop_service(&self, user: &User, service_id: PrimaryKey) -> Result<()> {

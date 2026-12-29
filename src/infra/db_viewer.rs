@@ -1438,12 +1438,19 @@ exec sqlite3 "$1" .dump"#;
             .ok_or_else(|| AppError::Internal("gzip stdin unavailable.".into()))?;
 
         let (copy_res, dump_res, gzip_res) = tokio::time::timeout(DUMP_IMPORT_TIMEOUT, async {
-            let copy_res = tokio::io::copy(&mut dump_stdout, &mut gzip_stdin).await;
-            drop(dump_stdout);
-            drop(gzip_stdin);
-            let (dump_res, gzip_res) =
-                tokio::join!(dump_child.wait_with_output(), gzip_child.wait_with_output());
-            (copy_res, dump_res, gzip_res)
+            // Run the pipe copy concurrently with both `wait_with_output()` calls
+            // so >64 KiB of stderr warnings from `pg_dump`/`sqlite3` can never deadlock.
+            let copy_fut = async {
+                let res = tokio::io::copy(&mut dump_stdout, &mut gzip_stdin).await;
+                drop(dump_stdout);
+                drop(gzip_stdin);
+                res
+            };
+            tokio::join!(
+                copy_fut,
+                dump_child.wait_with_output(),
+                gzip_child.wait_with_output()
+            )
         })
         .await
         .map_err(|_| AppError::Internal("Database dump timed out after 2 minutes.".into()))?;
@@ -1453,6 +1460,14 @@ exec sqlite3 "$1" .dump"#;
         let gzip_out =
             gzip_res.map_err(|e| AppError::Internal(format!("Failed to compress dump: {e}")))?;
 
+        if copy_res.is_err() && !gzip_out.status.success() {
+            let stderr = String::from_utf8_lossy(&gzip_out.stderr).trim().to_string();
+            return Err(AppError::Internal(if stderr.is_empty() {
+                "Failed compressing database dump with gzip.".to_string()
+            } else {
+                format!("gzip failed: {stderr}")
+            }));
+        }
         if !dump_out.status.success() {
             let stderr = String::from_utf8_lossy(&dump_out.stderr).trim().to_string();
             return Err(AppError::Internal(if stderr.is_empty() {

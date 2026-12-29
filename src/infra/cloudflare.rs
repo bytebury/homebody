@@ -423,6 +423,8 @@ pub async fn connect_with_api_token(db: &PgPool, raw_token: &str) -> Result<Clou
     .execute(db)
     .await?;
 
+    crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
+
     let existing_dashboard =
         sqlx::query_scalar!("SELECT dashboard_url FROM cloudflare_config WHERE id = 1")
             .fetch_optional(db)

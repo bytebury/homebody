@@ -206,6 +206,7 @@ impl PluginManifest {
             for mount in &rt.volumes {
                 let m = mount.trim();
                 if !m.starts_with('/')
+                    || m.trim_matches('/').is_empty()
                     || m.contains("..")
                     || m.contains(':')
                     || m.chars().any(|c| c.is_whitespace() || c.is_control())

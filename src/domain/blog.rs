@@ -125,6 +125,46 @@ pub struct BlogSummary {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Minimal projection for `/sitemap.xml` so sitemap generation never fetches
+/// full Markdown bodies from Postgres.
+#[derive(Debug, Clone)]
+pub struct SitemapRelease {
+    pub id: PrimaryKey,
+    pub title: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl SitemapRelease {
+    pub fn slug(&self) -> String {
+        slugify_title(&self.title)
+    }
+}
+
+pub fn slugify_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut last_dash = true;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.extend(ch.to_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "post".to_string()
+    } else {
+        trimmed
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .trim_end_matches('-')
+            .to_string()
+    }
+}
+
 impl BlogSummary {
     pub fn contributors(&self) -> Vec<ReleaseContributor> {
         serde_json::from_str(&self.contributors_json).unwrap_or_default()
@@ -295,32 +335,11 @@ impl Blog {
     }
 
     /// URL-safe slug derived from the title — e.g. "Three Jobs Every…"
-    /// becomes "three-jobs-every". Used for `/blogs/{id}/{slug}` SEO URLs.
+    /// becomes "three-jobs-every". Used for `/releases/{id}/{slug}` SEO URLs.
     /// Always returns at least `"post"` so the route never collapses to
-    /// `/blogs/{id}/`.
+    /// `/releases/{id}/`.
     pub fn slug(&self) -> String {
-        let mut out = String::with_capacity(self.title.len());
-        let mut last_dash = true;
-        for ch in self.title.chars() {
-            if ch.is_ascii_alphanumeric() {
-                out.extend(ch.to_lowercase());
-                last_dash = false;
-            } else if !last_dash {
-                out.push('-');
-                last_dash = true;
-            }
-        }
-        let trimmed = out.trim_matches('-');
-        if trimmed.is_empty() {
-            "post".to_string()
-        } else {
-            trimmed
-                .chars()
-                .take(80)
-                .collect::<String>()
-                .trim_end_matches('-')
-                .to_string()
-        }
+        slugify_title(&self.title)
     }
 
     /// Returns the most recently published release, used to auto-populate the
@@ -444,7 +463,24 @@ impl Blog {
         Ok(blog)
     }
 
-    pub async fn find_all_for_sitemap<'e, E>(exec: E) -> Result<Vec<Blog>>
+    pub async fn find_all_for_sitemap<'e, E>(exec: E) -> Result<Vec<SitemapRelease>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            SitemapRelease,
+            r#"
+            SELECT id, title, updated_at
+            FROM release_notes
+            ORDER BY updated_at DESC, id DESC
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_recent<'e, E>(exec: E, limit: i64) -> Result<Vec<Blog>>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
@@ -463,8 +499,10 @@ impl Blog {
                 created_at,
                 updated_at
             FROM release_notes
-            ORDER BY updated_at DESC, id DESC
-            "#
+            ORDER BY created_at DESC, id DESC
+            LIMIT $1
+            "#,
+            limit.clamp(1, 100)
         )
         .fetch_all(exec)
         .await?;
