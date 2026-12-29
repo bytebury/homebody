@@ -115,7 +115,7 @@ impl ReleaseContributor {
 
 /// Lightweight release summary omitting full Markdown body for compact MCP lists.
 #[derive(Debug, Clone)]
-pub struct BlogSummary {
+pub struct ReleaseNoteSummary {
     pub id: PrimaryKey,
     pub title: String,
     pub image_url: String,
@@ -165,7 +165,7 @@ pub fn slugify_title(title: &str) -> String {
     }
 }
 
-impl BlogSummary {
+impl ReleaseNoteSummary {
     pub fn contributors(&self) -> Vec<ReleaseContributor> {
         serde_json::from_str(&self.contributors_json).unwrap_or_default()
     }
@@ -253,7 +253,7 @@ pub fn sanitize_commit_sha(raw: &str) -> String {
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone, FromRow)]
-pub struct Blog {
+pub struct ReleaseNote {
     pub id: PrimaryKey,
     pub user_id: PrimaryKey,
     pub title: String,
@@ -271,7 +271,7 @@ pub struct Blog {
     pub updated_at: DateTime<Utc>,
 }
 
-impl Blog {
+impl ReleaseNote {
     /// Parsed GitHub contributor credits for this release.
     pub fn contributors(&self) -> Vec<ReleaseContributor> {
         let parsed: Vec<ReleaseContributor> =
@@ -345,12 +345,12 @@ impl Blog {
     /// Returns the most recently published release, used to auto-populate the
     /// diff baseline and suggest the next release version without requiring
     /// manual tags or a GitHub lookup first.
-    pub async fn latest_release<'e, E>(exec: E) -> Result<Option<Blog>>
+    pub async fn latest_release<'e, E>(exec: E) -> Result<Option<ReleaseNote>>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let blog = sqlx::query_as!(
-            Blog,
+            ReleaseNote,
             r#"
             SELECT
                 id,
@@ -373,41 +373,19 @@ impl Blog {
         Ok(blog)
     }
 
-    /// Returns the commit SHA of the most recently published release that
-    /// recorded one, so the next release automatically diffs from it.
-    pub async fn latest_commit_sha<'e, E>(exec: E) -> Result<Option<String>>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let sha = sqlx::query_scalar!(
-            r#"
-            SELECT commit_sha
-            FROM release_notes
-            WHERE commit_sha <> ''
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            "#
-        )
-        .fetch_optional(exec)
-        .await?;
-        Ok(sha
-            .map(|s| sanitize_commit_sha(&s))
-            .filter(|s| !s.is_empty()))
-    }
-
     pub async fn create<'e, E>(
         exec: E,
         user_id: PrimaryKey,
-        request: &BlogForm,
+        request: &ReleaseNoteForm,
         cover: &Cover,
-    ) -> Result<Blog>
+    ) -> Result<ReleaseNote>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let contributors_json = sanitize_contributors_json(&request.contributors_json);
         let commit_sha = sanitize_commit_sha(&request.commit_sha);
         let blog = sqlx::query_as!(
-            Blog,
+            ReleaseNote,
             r#"
             INSERT INTO release_notes (user_id, title, content, image_url, image_id, contributors_json, commit_sha)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -436,12 +414,12 @@ impl Blog {
         Ok(blog)
     }
 
-    pub async fn find_by_id<'e, E>(exec: E, id: PrimaryKey) -> Result<Blog>
+    pub async fn find_by_id<'e, E>(exec: E, id: PrimaryKey) -> Result<ReleaseNote>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let blog = sqlx::query_as!(
-            Blog,
+            ReleaseNote,
             r#"
             SELECT
                 id,
@@ -480,12 +458,12 @@ impl Blog {
         Ok(rows)
     }
 
-    pub async fn list_recent<'e, E>(exec: E, limit: i64) -> Result<Vec<Blog>>
+    pub async fn list_recent<'e, E>(exec: E, limit: i64) -> Result<Vec<ReleaseNote>>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let blogs = sqlx::query_as!(
-            Blog,
+            ReleaseNote,
             r#"
             SELECT
                 id,
@@ -509,12 +487,15 @@ impl Blog {
         Ok(blogs)
     }
 
-    pub async fn list_recent_summaries<'e, E>(exec: E, limit: i64) -> Result<Vec<BlogSummary>>
+    pub async fn list_recent_summaries<'e, E>(
+        exec: E,
+        limit: i64,
+    ) -> Result<Vec<ReleaseNoteSummary>>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let rows = sqlx::query_as!(
-            BlogSummary,
+            ReleaseNoteSummary,
             r#"
             SELECT
                 id,
@@ -537,10 +518,10 @@ impl Blog {
 
     pub async fn update<'e, E>(
         exec: E,
-        blog_id: PrimaryKey,
-        request: &BlogForm,
+        release_note_id: PrimaryKey,
+        request: &ReleaseNoteForm,
         cover: &Cover,
-    ) -> Result<Blog>
+    ) -> Result<ReleaseNote>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
@@ -570,7 +551,7 @@ impl Blog {
         .bind(&cover.id)
         .bind(&contributors_json)
         .bind(&commit_sha)
-        .bind(blog_id)
+        .bind(release_note_id)
         .fetch_one(exec)
         .await?;
         Ok(blog)
@@ -608,14 +589,14 @@ impl Blog {
     }
 }
 
-impl Paginate for Blog {
+impl Paginate for ReleaseNote {
     fn table_name() -> &'static str {
         "release_notes"
     }
 }
 
 #[derive(Deserialize)]
-pub struct BlogForm {
+pub struct ReleaseNoteForm {
     pub title: String,
     pub content: Markdown,
     #[serde(default)]
@@ -632,8 +613,8 @@ pub struct BlogForm {
 }
 
 /// A submitted post: its fields plus the cover image, if one was chosen.
-pub struct BlogSubmission {
-    pub form: BlogForm,
+pub struct ReleaseNoteSubmission {
+    pub form: ReleaseNoteForm,
     pub image: Option<Vec<u8>>,
 }
 
@@ -652,7 +633,7 @@ impl Cover {
     pub fn resolve(
         existing_id: Option<&str>,
         uploaded_id: Option<String>,
-        form: &BlogForm,
+        form: &ReleaseNoteForm,
     ) -> Self {
         let url = form.image_url.trim();
         let (url, id) = if uploaded_id.is_some() {
@@ -671,7 +652,7 @@ impl Cover {
     }
 }
 
-impl Validate for BlogForm {
+impl Validate for ReleaseNoteForm {
     fn validate(&self) -> Result<()> {
         if self.title.trim().is_empty() {
             return Err(AppError::BadRequest("Title is required.".into()));
@@ -684,8 +665,8 @@ impl Validate for BlogForm {
 }
 
 /// Site content: anyone may read it, only admins may change it.
-impl Access<Blog> for User {
-    fn can_write(&self, _: &Blog) -> bool {
+impl Access<ReleaseNote> for User {
+    fn can_write(&self, _: &ReleaseNote) -> bool {
         self.is_admin()
     }
 }
@@ -694,8 +675,8 @@ impl Access<Blog> for User {
 mod tests {
     use super::*;
 
-    fn form(image_url: &str, remove_image: bool) -> BlogForm {
-        BlogForm {
+    fn form(image_url: &str, remove_image: bool) -> ReleaseNoteForm {
+        ReleaseNoteForm {
             title: "T".into(),
             content: Markdown("c".into()),
             image_url: image_url.into(),
@@ -754,26 +735,26 @@ mod tests {
 
     #[test]
     fn uploaded_covers_are_served_by_the_app() {
-        let blog = Blog {
+        let blog = ReleaseNote {
             image_id: Some(A.to_string()),
             image_url: "https://ignored".into(),
-            ..Blog::default()
+            ..ReleaseNote::default()
         };
         assert_eq!(blog.cover_url(), Some(format!("/releases/images/{A}")));
 
-        let linked = Blog {
+        let linked = ReleaseNote {
             image_url: "https://x/y.png".into(),
-            ..Blog::default()
+            ..ReleaseNote::default()
         };
         assert_eq!(linked.cover_url().as_deref(), Some("https://x/y.png"));
-        assert_eq!(Blog::default().cover_url(), None);
+        assert_eq!(ReleaseNote::default().cover_url(), None);
     }
 
     #[test]
     fn only_uploaded_covers_offer_smaller_files() {
-        let uploaded = Blog {
+        let uploaded = ReleaseNote {
             image_id: Some(A.to_string()),
-            ..Blog::default()
+            ..ReleaseNote::default()
         };
         assert_eq!(
             uploaded.cover_srcset().unwrap(),
@@ -782,9 +763,9 @@ mod tests {
                  /releases/images/{A}?w=1200 1200w, /releases/images/{A} 1600w"
             )
         );
-        let linked = Blog {
+        let linked = ReleaseNote {
             image_url: "https://x/y.png".into(),
-            ..Blog::default()
+            ..ReleaseNote::default()
         };
         assert_eq!(linked.cover_srcset(), None);
     }

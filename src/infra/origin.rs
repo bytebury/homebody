@@ -5,8 +5,7 @@
 //!    poison links, redirects, or sitemaps).
 //! 2. The incoming HTTP request (`X-Forwarded-Proto` + `X-Forwarded-Host` / `Host`),
 //!    captured once per request by [`capture_request_origin`].
-//! 3. Environment fallbacks: `RAILWAY_PUBLIC_DOMAIN` (with `https://`), or
-//!    `http://localhost:{PORT}`.
+//! 3. Environment fallback: `http://localhost:{PORT}`.
 
 use crate::prelude::*;
 use axum::extract::Request;
@@ -76,9 +75,6 @@ pub fn from_headers(headers: &HeaderMap) -> Option<String> {
     let proto = match last("x-forwarded-proto").map(|p| p.to_ascii_lowercase()) {
         Some(p) if p == "https" || p == "http" => p,
         _ if is_local_host(host) => "http".to_string(),
-        _ if env::var("RAILWAY_PUBLIC_DOMAIN").is_ok_and(|v| !v.trim().is_empty()) => {
-            "https".to_string()
-        }
         _ => "http".to_string(),
     };
 
@@ -125,22 +121,13 @@ pub fn from_env_or_local() -> String {
     if let Some(url) = configured() {
         return url;
     }
-    if let Ok(domain) = env::var("RAILWAY_PUBLIC_DOMAIN") {
-        let trimmed = domain.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                return trimmed.to_string();
-            }
-            return format!("https://{trimmed}");
-        }
-    }
     let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
     format!("http://localhost:{port}")
 }
 
 /// Resolves the best origin available: configured `PUBLIC_SITE_URL` /
 /// `APP_ORIGIN`, else the explicit or task-local request headers, else
-/// `RAILWAY_PUBLIC_DOMAIN` / localhost.
+/// localhost.
 pub fn resolve(headers: Option<&HeaderMap>) -> String {
     if let Some(url) = configured() {
         return url;

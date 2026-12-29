@@ -308,26 +308,6 @@ impl ConnectClientConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PendingConnect {
-    pub relay_url: String,
-    pub user_code: String,
-    pub verification_url: String,
-    pub expires_at: DateTime<Utc>,
-    device_code: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum ClientPollOutcome {
-    None,
-    Pending(PendingConnect),
-    Connected {
-        config: ConnectClientConfig,
-        tunnel_warning: Option<String>,
-    },
-    Expired,
-}
-
 /// Base URL of the Homebody Connect relay (defaults to `https://homebody.cloud`).
 pub fn relay_url() -> String {
     env::var("HOMEBODY_CONNECT_URL")
@@ -2263,6 +2243,15 @@ pub async fn relay_sync_node_route(
     else {
         return Ok(false);
     };
+    if route.local_target == local_target {
+        let _ = sqlx::query!(
+            "UPDATE connect_nodes SET last_seen_at = NOW() WHERE id = $1",
+            node.id,
+        )
+        .execute(db)
+        .await;
+        return Ok(true);
+    }
     route.local_target = local_target.to_string();
 
     let cf = relay_cloudflare().await?;
@@ -2490,41 +2479,6 @@ pub async fn load_client(db: &PgPool) -> Result<Option<ConnectClientConfig>> {
     }))
 }
 
-pub async fn load_pending(db: &PgPool) -> Result<Option<PendingConnect>> {
-    let row = sqlx::query!(
-        r#"
-        SELECT relay_url, device_code_encrypted, user_code, verification_url, expires_at
-        FROM homebody_connect_pending
-        WHERE id = 1
-        "#
-    )
-    .fetch_optional(db)
-    .await?;
-
-    let Some(r) = row else {
-        return Ok(None);
-    };
-    if r.expires_at <= Utc::now() {
-        let _ = cancel_pending(db).await;
-        return Ok(None);
-    }
-    let device_code = encryption::decrypt(&r.device_code_encrypted)?;
-    Ok(Some(PendingConnect {
-        relay_url: r.relay_url,
-        user_code: r.user_code,
-        verification_url: r.verification_url,
-        expires_at: r.expires_at,
-        device_code,
-    }))
-}
-
-pub async fn cancel_pending(db: &PgPool) -> Result<()> {
-    sqlx::query!("DELETE FROM homebody_connect_pending WHERE id = 1")
-        .execute(db)
-        .await?;
-    Ok(())
-}
-
 fn parse_relay_error(status: reqwest::StatusCode, body: &str, fallback: &str) -> AppError {
     if let Ok(v) = serde_json::from_str::<Value>(body)
         && let Some(msg) = v
@@ -2615,7 +2569,6 @@ pub async fn instant_client_connect(
     .execute(db)
     .await?;
 
-    let _ = cancel_pending(db).await;
     crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
 
     let tunnel_warning = match node::execute_action(
@@ -2651,203 +2604,6 @@ pub async fn instant_client_connect(
         },
         tunnel_warning,
     ))
-}
-
-pub async fn start_client_connect(
-    db: &PgPool,
-    relay_override: Option<&str>,
-    node_name: Option<&str>,
-    local_port: Option<u16>,
-) -> Result<PendingConnect> {
-    let relay = relay_override
-        .map(|v| v.trim().trim_end_matches('/').to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(relay_url);
-    let name = node_name
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(detect_host_name);
-    let port =
-        local_port.unwrap_or_else(|| node::host_port().parse::<u16>().unwrap_or(8080)) as i32;
-
-    let client = http_client()?;
-    let resp = client
-        .post(format!("{relay}/api/connect/device/start"))
-        .json(&json!({
-            "node_name": name,
-            "local_port": port,
-        }))
-        .send()
-        .await
-        .map_err(|e| {
-            AppError::BadRequest(format!("Could not reach Homebody Connect at {relay}: {e}"))
-        })?;
-
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(parse_relay_error(
-            status,
-            &text,
-            "Failed to start Homebody Connect",
-        ));
-    }
-
-    let started: DeviceStartResponse = serde_json::from_str(&text)
-        .map_err(|e| AppError::BadRequest(format!("Invalid relay response: {e}")))?;
-    let expires_at = Utc::now() + chrono::Duration::seconds(started.expires_in);
-    let encrypted_code = encryption::encrypt(&started.device_code)?;
-
-    sqlx::query!(
-        r#"
-        INSERT INTO homebody_connect_pending (
-            id, relay_url, device_code_encrypted, user_code, verification_url, expires_at
-        )
-        VALUES (1, $1, $2, $3, $4, $5)
-        ON CONFLICT (id) DO UPDATE SET
-            relay_url = EXCLUDED.relay_url,
-            device_code_encrypted = EXCLUDED.device_code_encrypted,
-            user_code = EXCLUDED.user_code,
-            verification_url = EXCLUDED.verification_url,
-            expires_at = EXCLUDED.expires_at,
-            created_at = NOW()
-        "#,
-        relay,
-        encrypted_code,
-        started.user_code,
-        started.verification_url,
-        expires_at,
-    )
-    .execute(db)
-    .await?;
-
-    Ok(PendingConnect {
-        relay_url: relay,
-        user_code: started.user_code,
-        verification_url: started.verification_url,
-        expires_at,
-        device_code: started.device_code,
-    })
-}
-
-pub async fn poll_client_connect(db: &PgPool) -> Result<ClientPollOutcome> {
-    let Some(pending) = load_pending(db).await? else {
-        return Ok(ClientPollOutcome::None);
-    };
-
-    let client = http_client()?;
-    let resp = client
-        .post(format!("{}/api/connect/device/poll", pending.relay_url))
-        .json(&json!({ "device_code": pending.device_code }))
-        .send()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("Could not poll Homebody Connect: {e}")))?;
-
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(parse_relay_error(
-            status,
-            &text,
-            "Homebody Connect poll failed",
-        ));
-    }
-
-    let polled: DevicePollResponse = serde_json::from_str(&text)
-        .map_err(|e| AppError::BadRequest(format!("Invalid relay poll response: {e}")))?;
-
-    match polled.status.as_str() {
-        "pending" => Ok(ClientPollOutcome::Pending(pending)),
-        "approved" => {
-            let node_id = polled
-                .node_id
-                .ok_or_else(|| AppError::BadRequest("Relay response missing node_id.".into()))?;
-            let node_slug = polled
-                .node_slug
-                .ok_or_else(|| AppError::BadRequest("Relay response missing node_slug.".into()))?;
-            let domain = polled
-                .domain
-                .unwrap_or_else(|| DEFAULT_CONNECT_DOMAIN.to_string());
-            let dashboard_url = polled.dashboard_url.ok_or_else(|| {
-                AppError::BadRequest("Relay response missing dashboard_url.".into())
-            })?;
-            let node_token = polled
-                .node_token
-                .ok_or_else(|| AppError::BadRequest("Relay response missing node_token.".into()))?;
-            let tunnel_token = polled.tunnel_token.ok_or_else(|| {
-                AppError::BadRequest("Relay response missing tunnel_token.".into())
-            })?;
-
-            let node_token_enc = encryption::encrypt(&node_token)?;
-            let tunnel_token_enc = encryption::encrypt(&tunnel_token)?;
-
-            sqlx::query!(
-                r#"
-                INSERT INTO homebody_connect_client (
-                    id, relay_url, domain, node_id, node_slug, dashboard_url,
-                    node_token_encrypted, tunnel_token_encrypted, updated_at
-                )
-                VALUES (1, $1, $2, $3, $4, $5, $6, $7, NOW())
-                ON CONFLICT (id) DO UPDATE SET
-                    relay_url = EXCLUDED.relay_url,
-                    domain = EXCLUDED.domain,
-                    node_id = EXCLUDED.node_id,
-                    node_slug = EXCLUDED.node_slug,
-                    dashboard_url = EXCLUDED.dashboard_url,
-                    node_token_encrypted = EXCLUDED.node_token_encrypted,
-                    tunnel_token_encrypted = EXCLUDED.tunnel_token_encrypted,
-                    updated_at = NOW()
-                "#,
-                pending.relay_url,
-                domain,
-                node_id,
-                node_slug,
-                dashboard_url,
-                node_token_enc,
-                tunnel_token_enc,
-            )
-            .execute(db)
-            .await?;
-
-            cancel_pending(db).await?;
-            crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
-
-            let tunnel_warning = match node::execute_action(
-                NodeAction::StartCloudflareTunnel,
-                ActionInput {
-                    sudo_password: None,
-                    tunnel_token: Some(&tunnel_token),
-                    wg_host: None,
-                },
-            )
-            .await
-            {
-                ActionOutcome::Succeeded(_) | ActionOutcome::OpenLoginUrl { .. } => None,
-                ActionOutcome::Failed(msg) => Some(msg),
-                ActionOutcome::NeedsPassword => {
-                    Some("Docker needs permission to start homebody-cloudflared — click Fix Docker on /node, then Restart Tunnel.".to_string())
-                }
-            };
-
-            Ok(ClientPollOutcome::Connected {
-                config: ConnectClientConfig {
-                    relay_url: pending.relay_url,
-                    domain,
-                    node_id,
-                    node_slug,
-                    dashboard_url,
-                    linked_account_email: String::new(),
-                    node_token,
-                    tunnel_token,
-                },
-                tunnel_warning,
-            })
-        }
-        _ => {
-            cancel_pending(db).await?;
-            Ok(ClientPollOutcome::Expired)
-        }
-    }
 }
 
 pub async fn restart_client_tunnel(db: &PgPool) -> Result<()> {
@@ -3222,7 +2978,6 @@ pub async fn disconnect_client(db: &PgPool) -> Result<()> {
     sqlx::query!("DELETE FROM homebody_connect_client WHERE id = 1")
         .execute(db)
         .await?;
-    cancel_pending(db).await?;
     if let Some(config) = existing {
         let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
         crate::infra::app_proxy::clear_zone(&config.domain);

@@ -12,7 +12,7 @@ use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::cloudflare::{self, CloudflareConfig};
-use crate::infra::connect::{self, ClientPollOutcome, ConnectClientConfig, PendingConnect};
+use crate::infra::connect::{self, ConnectClientConfig};
 use crate::infra::log_format::{self, FormattedLogLine};
 use crate::infra::origin;
 use crate::infra::project_metrics::{self, HostDiskStats, ProjectUsageSnapshot, ServiceUsageRow};
@@ -268,10 +268,6 @@ pub fn routes() -> Router<SharedState> {
         .route(
             "/projects/{id}/services/{service_id}/connect/start",
             post(start_service_connect),
-        )
-        .route(
-            "/projects/{id}/services/{service_id}/connect/poll",
-            get(poll_service_connect),
         )
         .route(
             "/projects/{id}/services/{service_id}/cloudflare/connect",
@@ -2170,7 +2166,6 @@ struct InspectServiceModal {
     active_tab: &'static str,
     cloudflare: Option<CloudflareConfig>,
     connect_client: Option<ConnectClientConfig>,
-    connect_pending: Option<PendingConnect>,
     connect_domain: String,
     default_subdomain: String,
     service_domains: Vec<crate::domain::service::ServiceDomain>,
@@ -2234,7 +2229,6 @@ async fn load_inspect_modal_ext(
         runtime_log_lines,
         cloudflare_res,
         connect_client_res,
-        connect_pending_res,
         service_domains_res,
         update_notice,
         builds_cfg_res,
@@ -2256,7 +2250,6 @@ async fn load_inspect_modal_ext(
         },
         cloudflare::load_config(db),
         connect::load_client(db),
-        connect::load_pending(db),
         Service::list_domains(db, service.id),
         async {
             match service.plugin_id {
@@ -2272,7 +2265,6 @@ async fn load_inspect_modal_ext(
     );
     let cloudflare = cloudflare_res.ok().flatten();
     let connect_client = connect_client_res.ok().flatten();
-    let connect_pending = connect_pending_res.ok().flatten();
     let connect_domain = connect::relay_domain();
     let default_subdomain = match &connect_client {
         Some(hc) => hc.default_app_subdomain(service.slug.as_str()),
@@ -2788,7 +2780,6 @@ async fn load_inspect_modal_ext(
         active_tab,
         cloudflare,
         connect_client,
-        connect_pending,
         connect_domain,
         default_subdomain,
         service_domains,
@@ -4631,41 +4622,6 @@ async fn start_service_connect(
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
     ))
-}
-
-async fn poll_service_connect(
-    CurrentUser(user): CurrentUser,
-    State(state): State<SharedState>,
-    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
-) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to poll Homebody Connect.".into(),
-        ));
-    }
-    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
-    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
-    if service.project_id != project.id {
-        return Err(AppError::NotFound("Service not found.".into()));
-    }
-    let err = match connect::poll_client_connect(state.db.as_ref()).await {
-        Ok(ClientPollOutcome::Connected { tunnel_warning, .. }) => tunnel_warning,
-        Ok(ClientPollOutcome::Pending(_)) => {
-            return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
-        }
-        Ok(ClientPollOutcome::None) => None,
-        Ok(ClientPollOutcome::Expired) => {
-            Some("Connect code expired. Click Connect again.".to_string())
-        }
-        Err(e) => Some(e.to_string()),
-    };
-    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
-    Ok((
-        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
-        modal,
-    )
-        .into_response())
 }
 
 async fn connect_service_cloudflare(

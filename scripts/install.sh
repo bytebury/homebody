@@ -54,8 +54,8 @@ else
 fi
 
 echo "==> [4/6] Installing hardened systemd unit (${UNIT_FILE})..."
-if [[ -f "${SCRIPT_DIR}/../target/release/homebody" ]] && [[ ! -f "${HOMEBODY_BIN}" ]]; then
-  cp "${SCRIPT_DIR}/../target/release/homebody" "${HOMEBODY_BIN}"
+if [[ -f "${SCRIPT_DIR}/../target/release/homebody-server" ]] && [[ ! -f "${HOMEBODY_BIN}" ]]; then
+  cp "${SCRIPT_DIR}/../target/release/homebody-server" "${HOMEBODY_BIN}"
   cp -r "${SCRIPT_DIR}/../public" /opt/homebody/public
   chmod 0755 "${HOMEBODY_BIN}"
 fi

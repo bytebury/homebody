@@ -326,7 +326,7 @@ async fn upload_photo(
     Ok(refresh!(&headers))
 }
 
-/// Goes back to a farm-animal avatar.
+/// Resets back to a Homebody pixel avatar.
 async fn remove_photo(
     State(state): State<SharedState>,
     CurrentUser(user): CurrentUser,

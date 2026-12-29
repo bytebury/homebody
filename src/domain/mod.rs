@@ -1,8 +1,6 @@
 pub mod announcement;
 pub mod api_token;
 pub mod avatar;
-pub mod blog;
-pub mod blog_image;
 pub mod city;
 pub mod country;
 pub mod deployment;
@@ -17,6 +15,8 @@ pub mod project;
 pub mod project_template;
 pub mod push_subscription;
 pub mod region;
+pub mod release_note;
+pub mod release_note_image;
 pub mod service;
 pub mod sign_in;
 pub mod status_page;

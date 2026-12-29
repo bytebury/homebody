@@ -20,20 +20,14 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Smart security default: `127.0.0.1` (loopback only) on self-hosted home
 /// servers so Homebody is NEVER accidentally exposed to the public internet.
-/// On managed PaaS environments like Railway (`RAILWAY_ENVIRONMENT` /
-/// `RAILWAY_PUBLIC_DOMAIN`), automatically binds `0.0.0.0` so the platform
-/// proxy can route traffic to the container.
+/// Set `HOMEBODY_BIND=0.0.0.0` explicitly inside containers or reverse-proxied
+/// hosts where an upstream proxy forwards traffic to the process.
 pub fn configured_bind_host() -> String {
     if let Ok(v) = env::var("HOMEBODY_BIND") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
-    }
-    if env::var_os("RAILWAY_ENVIRONMENT").is_some()
-        || env::var_os("RAILWAY_PUBLIC_DOMAIN").is_some()
-    {
-        return "0.0.0.0".to_string();
     }
     "127.0.0.1".to_string()
 }
@@ -451,10 +445,6 @@ impl NodePosture {
 
     pub fn total_count(&self) -> usize {
         self.checks.len()
-    }
-
-    pub fn tailscale_serve_command(&self) -> String {
-        format!("tailscale serve --bg http://127.0.0.1:{}", self.port)
     }
 }
 
@@ -1781,12 +1771,6 @@ pub async fn stop_custom_cloudflared() {
 
 pub async fn custom_cloudflared_status() -> Option<String> {
     docker_container_status("homebody-cloudflared-custom").await
-}
-
-pub async fn custom_cloudflared_running() -> bool {
-    custom_cloudflared_status()
-        .await
-        .is_some_and(|s| s == "running")
 }
 
 async fn run_elevated(

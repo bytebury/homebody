@@ -1,4 +1,4 @@
-use crate::domain::blog::Blog;
+use crate::domain::release_note::ReleaseNote;
 use crate::domain::sign_in::{SIGN_IN_RETENTION_DAYS, SharedIpAccount, SignIn, SignInLocation};
 use crate::domain::user::{Role, User, UserForm, UserUpdate};
 use crate::domain::user_activity::{ACTIVITY_WINDOW_DAYS, ActiveDay};
@@ -413,7 +413,7 @@ async fn destroy_user(
     // in the dashboard rather than an account pointing at a dead one.
     // Their posts go with them (ON DELETE CASCADE), so their images do too,
     // and so does a profile photo they uploaded.
-    let mut image_ids = Blog::image_ids_by_user(&mut *tx, user.id).await?;
+    let mut image_ids = ReleaseNote::image_ids_by_user(&mut *tx, user.id).await?;
     let decrypted_image_url = crate::infra::encryption::decrypt(&encrypted_image_url)?;
     image_ids.extend(crate::domain::avatar::uploaded_id(&decrypted_image_url).map(str::to_string));
     let deleted = sqlx::query("DELETE FROM users WHERE id = $1 AND role <> 'admin'")

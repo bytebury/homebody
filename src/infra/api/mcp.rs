@@ -9,12 +9,12 @@
 
 use crate::SharedState;
 use crate::domain::api_token::ApiToken;
-use crate::domain::blog::{Blog, BlogForm, BlogSubmission};
 use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::Plugin;
 use crate::domain::project::{Project, UpdateProject};
 use crate::domain::project_template::ProjectTemplate;
+use crate::domain::release_note::{ReleaseNote, ReleaseNoteForm, ReleaseNoteSubmission};
 use crate::domain::service::Service;
 use crate::domain::status_page::{StatusIncident, StatusPage};
 use crate::domain::user::User;
@@ -2594,18 +2594,18 @@ fn parse_contributors_arg(args: &Value) -> Option<String> {
     let mut list = Vec::with_capacity(arr.len());
     for item in arr {
         if let Some(login) = item.as_str() {
-            list.push(crate::domain::blog::ReleaseContributor {
+            list.push(crate::domain::release_note::ReleaseContributor {
                 login: login.to_string(),
                 commits: 1,
                 ..Default::default()
             });
         } else if let Ok(c) =
-            serde_json::from_value::<crate::domain::blog::ReleaseContributor>(item.clone())
+            serde_json::from_value::<crate::domain::release_note::ReleaseContributor>(item.clone())
         {
             list.push(c);
         }
     }
-    let cleaned = crate::domain::blog::sanitize_contributors(&list);
+    let cleaned = crate::domain::release_note::sanitize_contributors(&list);
     Some(serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string()))
 }
 
@@ -2622,11 +2622,11 @@ async fn tool_draft_release_from_github(state: &SharedState, user: &User, args: 
         .and_then(Value::as_u64)
         .unwrap_or(30)
         .clamp(1, 100) as usize;
-    let prev = Blog::latest_release(state.db.as_ref())
+    let prev = ReleaseNote::latest_release(state.db.as_ref())
         .await
         .ok()
         .flatten()
-        .map(|b| crate::infra::github_releases::PreviousReleaseRef::from_blog(&b));
+        .map(|b| crate::infra::github_releases::PreviousReleaseRef::from_release_note(&b));
     match crate::infra::github_releases::draft_release_from_github(
         repo,
         from_ref,
@@ -2681,7 +2681,8 @@ async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
             return tool_ok(json!({ "releases": items, "count": items.len() }));
         }
     }
-    let summaries = match Blog::list_recent_summaries(state.db.as_ref(), limit as i64).await {
+    let summaries = match ReleaseNote::list_recent_summaries(state.db.as_ref(), limit as i64).await
+    {
         Ok(r) => r,
         Err(e) => return tool_err(e.to_string()),
     };
@@ -2717,7 +2718,7 @@ async fn tool_get_release(state: &SharedState, args: &Value) -> Value {
     {
         synced
     } else {
-        match Blog::find_by_id(state.db.as_ref(), release_id).await {
+        match ReleaseNote::find_by_id(state.db.as_ref(), release_id).await {
             Ok(b) => b,
             Err(e) => return tool_err(e.to_string()),
         }
@@ -2769,7 +2770,7 @@ async fn tool_create_release(
         .to_string();
     let contributors_json = parse_contributors_arg(args).unwrap_or_else(|| "[]".to_string());
 
-    let form = BlogForm {
+    let form = ReleaseNoteForm {
         title,
         content,
         image_url,
@@ -2781,9 +2782,9 @@ async fn tool_create_release(
         return tool_err(e.to_string());
     }
     match state
-        .blog_use_cases
+        .release_note_use_cases
         .save
-        .execute(user, None, BlogSubmission { form, image: None })
+        .execute(user, None, ReleaseNoteSubmission { form, image: None })
         .await
     {
         Ok(blog) => tool_ok(json!({
@@ -2814,7 +2815,7 @@ async fn tool_update_release(
         Ok(id) => id,
         Err(e) => return tool_err(e),
     };
-    let existing = match Blog::find_by_id(state.db.as_ref(), release_id).await {
+    let existing = match ReleaseNote::find_by_id(state.db.as_ref(), release_id).await {
         Ok(b) => b,
         Err(e) => return tool_err(e.to_string()),
     };
@@ -2839,7 +2840,7 @@ async fn tool_update_release(
     let contributors_json =
         parse_contributors_arg(args).unwrap_or_else(|| existing.contributors_json.clone());
 
-    let form = BlogForm {
+    let form = ReleaseNoteForm {
         title,
         content,
         image_url,
@@ -2851,9 +2852,13 @@ async fn tool_update_release(
         return tool_err(e.to_string());
     }
     match state
-        .blog_use_cases
+        .release_note_use_cases
         .save
-        .execute(user, Some(&existing), BlogSubmission { form, image: None })
+        .execute(
+            user,
+            Some(&existing),
+            ReleaseNoteSubmission { form, image: None },
+        )
         .await
     {
         Ok(blog) => tool_ok(json!({

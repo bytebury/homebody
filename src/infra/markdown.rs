@@ -1,4 +1,4 @@
-use crate::domain::blog;
+use crate::domain::release_note;
 use crate::infra::images;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
 use std::sync::LazyLock;
@@ -71,13 +71,13 @@ pub fn render(source: &str) -> String {
             Event::Start(Tag::Image {
                 dest_url, title, ..
             }) => {
-                if let Some(id) = blog::uploaded_video(dest_url) {
+                if let Some(id) = release_note::uploaded_video(dest_url) {
                     let alt = alt_text(&mut parser);
                     events.push(Event::InlineHtml(
                         uploaded_video_html(id, &alt, title).into(),
                     ));
                 } else {
-                    match blog::uploaded_image(dest_url) {
+                    match release_note::uploaded_image(dest_url) {
                         Some((id, Some(width))) => {
                             let alt = alt_text(&mut parser);
                             events.push(Event::InlineHtml(
@@ -88,7 +88,7 @@ pub fn render(source: &str) -> String {
                             events.push(Event::InlineHtml(
                                 format!(
                                     r#"<picture><source media="{NARROW_SCREEN}" srcset="{}?w={NARROW_IMAGE_WIDTH}">"#,
-                                    blog::image_path(id)
+                                    release_note::image_path(id)
                                 )
                                 .into(),
                             ));
@@ -167,7 +167,7 @@ fn alt_text<'a>(parser: &mut impl Iterator<Item = Event<'a>>) -> String {
 
 /// An uploaded video: rendered as a responsive HTML5 `<video controls>` player.
 fn uploaded_video_html(id: &str, alt: &str, title: &str) -> String {
-    let path = blog::video_path(id);
+    let path = release_note::video_path(id);
     let label = if alt.is_empty() {
         String::new()
     } else {
@@ -185,7 +185,7 @@ fn uploaded_video_html(id: &str, alt: &str, title: &str) -> String {
 /// that size, or the double-width one on sharp screens when there is one.
 /// `max-w-full` in `.prose` still shrinks it to a narrow column.
 fn sized_image(id: &str, width: u32, alt: &str, title: &str) -> String {
-    let path = blog::image_path(id);
+    let path = release_note::image_path(id);
     let srcset = match images::double_size(width) {
         Some(double) => format!(r#" srcset="{path}?w={double} 2x""#),
         None => String::new(),

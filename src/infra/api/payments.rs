@@ -96,9 +96,18 @@ async fn checkout_success(
         return Ok(redirect!("/upgrade", &headers).into_response());
     }
     let features = vec![
-        ("Unlimited usage", "Use every feature without limits."),
-        ("Priority support", "Get help faster when you need it."),
-        ("Early access", "Try new features before everyone else."),
+        (
+            "20 Homebody Connect servers",
+            "Connect up to 20 self-hosted servers over zero-open-port *.homebody.nexus HTTPS tunnels.",
+        ),
+        (
+            "Teams & shared access",
+            "Create Teams and collaborate on projects and connected servers with role-based permissions.",
+        ),
+        (
+            "Supporting Homebody",
+            "Thank you for funding ongoing open-source Homebody development.",
+        ),
     ];
     let shared = SharedContext::new(&state)
         .await

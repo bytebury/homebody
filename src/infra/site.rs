@@ -4,8 +4,8 @@
 //! database pool connections on every request.
 
 use crate::domain::announcement::Announcement;
-use crate::domain::blog::Blog;
 use crate::domain::feature_toggle::{FeatureToggle, FeatureToggles};
+use crate::domain::release_note::ReleaseNote;
 use crate::infra::connect;
 use crate::infra::db::DbPool;
 use crate::infra::self_update;
@@ -73,7 +73,7 @@ impl SiteSnapshot {
             FeatureToggle::all(db),
             async {
                 if connect::is_relay_enabled() {
-                    Blog::latest_release(db).await.ok().flatten()
+                    ReleaseNote::latest_release(db).await.ok().flatten()
                 } else {
                     None
                 }

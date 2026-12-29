@@ -699,6 +699,25 @@ async fn upsert_tunnel_ingress(
         .cloned()
         .unwrap_or_default();
 
+    // Skip the Cloudflare API PUT when the ingress table already has the exact
+    // desired mapping so `cloudflared` doesn't reload its proxy on every deploy.
+    let matching_services: Vec<Option<&str>> = existing_ingress
+        .iter()
+        .filter(|rule| {
+            rule.get("hostname")
+                .and_then(|v| v.as_str())
+                .is_some_and(|h| h.eq_ignore_ascii_case(hostname))
+        })
+        .map(|rule| rule.get("service").and_then(|v| v.as_str()))
+        .collect();
+    let unchanged = match target_service {
+        Some(svc) => matching_services.len() == 1 && matching_services[0] == Some(svc),
+        None => matching_services.is_empty(),
+    };
+    if unchanged {
+        return Ok(());
+    }
+
     let mut rules: Vec<Value> = Vec::new();
     let mut catch_all: Option<Value> = None;
 

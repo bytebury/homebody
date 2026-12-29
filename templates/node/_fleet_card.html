@@ -1,16 +1,22 @@
-<div id="homebody_fleet_card" class="card space-y-4 p-5">
+{% import "_macros/logos.html" as logos %}
+<div id="homebody_fleet_card" class="card {% if fleet_online_count > 0 %}border-emerald-500/30{% else %}border-amber-500/30{% endif %} space-y-4 p-5">
   <div class="flex flex-wrap items-start justify-between gap-3">
-    <div class="space-y-1">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="led {% if fleet_online_count > 0 %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
-        <h3 class="text-sm font-semibold text-zinc-100">Regional Fleet Servers</h3>
-        <span class="{% if fleet_online_count > 0 %}badge-success{% else %}badge-neutral{% endif %} text-[10px]">
-          {{ fleet_online_count }}/{{ fleet_nodes.len() }} online
-        </span>
+    <div class="flex min-w-0 items-start gap-3.5">
+      <div class="flex h-11 w-11 shrink-0 items-center justify-center border {% if fleet_online_count > 0 %}border-emerald-500/40 shadow-[2px_2px_0_#34d399]{% else %}border-amber-500/40 shadow-[2px_2px_0_#f59e0b]{% endif %} bg-[#0a0a0d]">
+        {% call logos::fleet_logo("h-7 w-7") %}{% endcall %}
       </div>
-      <p class="text-xs leading-relaxed text-zinc-400">
-        Pair additional servers in other regions (zero open ports, outbound HTTPS polling). Services assigned to fleet regions roll out automatically on every deploy and sync straight into your Load Balancer.
-      </p>
+      <div class="min-w-0 space-y-1.5">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="led {% if fleet_online_count > 0 %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+          <h3 class="text-sm font-semibold text-zinc-100">Homebody Fleet</h3>
+          <span class="{% if fleet_online_count > 0 %}badge-success{% else %}badge-neutral{% endif %} text-[10px]">
+            {{ fleet_online_count }}/{{ fleet_nodes.len() }} online
+          </span>
+        </div>
+        <p class="text-xs leading-relaxed text-zinc-400">
+          Pair additional servers in other regions (zero open ports, outbound HTTPS polling). Services assigned to fleet regions roll out automatically on every deploy and sync straight into your Load Balancer.
+        </p>
+      </div>
     </div>
   </div>
 

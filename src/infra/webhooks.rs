@@ -5,7 +5,7 @@
 //! `homebody.user.created`) and published asynchronously in the
 //! background so webhook delivery never slows down or fails a user request.
 
-use crate::domain::blog::Blog;
+use crate::domain::release_note::ReleaseNote;
 use crate::domain::user::{AuthProvider, Role, User};
 use crate::infra::bytebury;
 use crate::prelude::*;
@@ -91,11 +91,11 @@ pub fn user_deleted(user: &User) {
     emit("user.deleted", request.payload);
 }
 
-pub fn blog_published(blog: &Blog) {
+pub fn release_note_published(blog: &ReleaseNote) {
     emit(
-        "blog.published",
+        "release.published",
         json!({
-            "blog_id": blog.id,
+            "release_id": blog.id,
             "title": blog.title,
             "slug": blog.slug(),
             "author_id": blog.user_id,
@@ -103,11 +103,11 @@ pub fn blog_published(blog: &Blog) {
     );
 }
 
-pub fn blog_deleted(blog: &Blog) {
+pub fn release_note_deleted(blog: &ReleaseNote) {
     emit(
-        "blog.deleted",
+        "release.deleted",
         json!({
-            "blog_id": blog.id,
+            "release_id": blog.id,
             "title": blog.title,
         }),
     );

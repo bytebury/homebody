@@ -1,8 +1,7 @@
-use crate::domain::blog::Blog;
+use crate::domain::release_note::ReleaseNote;
 use crate::prelude::*;
 
-/// Default display name for the application. Replaced automatically by
-/// `./init.sh` and overridable via the `APP_NAME` environment variable.
+/// Default display name for the application, overridable via `APP_NAME`.
 pub const DEFAULT_APP_NAME: &str = "Homebody";
 
 pub fn app_name_from_env() -> String {
@@ -56,8 +55,6 @@ impl SeoConfig {
 pub struct WebAppConfig {
     pub name: String,
     pub short_name: String,
-    pub theme_color: String,
-    pub background_color: String,
     pub display: String,
     pub service_worker_enabled: bool,
 }
@@ -81,10 +78,6 @@ impl WebAppConfig {
         Self {
             name: env_non_empty("WEB_APP_NAME").unwrap_or_else(|| app_name.to_string()),
             short_name: env_non_empty("WEB_APP_SHORT_NAME").unwrap_or_else(|| app_name.to_string()),
-            theme_color: env_non_empty("WEB_APP_THEME_COLOR")
-                .unwrap_or_else(|| "#1a1410".to_string()),
-            background_color: env_non_empty("WEB_APP_BACKGROUND_COLOR")
-                .unwrap_or_else(|| "#1a1410".to_string()),
             display,
             service_worker_enabled,
         }
@@ -146,7 +139,7 @@ impl PageMeta {
         self
     }
 
-    pub fn article(blog: &Blog) -> Self {
+    pub fn article(blog: &ReleaseNote) -> Self {
         let mut meta = Self::new()
             .title(&blog.title)
             .description(blog.excerpt())

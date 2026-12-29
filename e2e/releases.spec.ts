@@ -3,7 +3,7 @@ import { test, expect, signInAs, testEmail } from "./fixtures";
 // The release form posts multipart (so it can carry an uploaded banner). CI runs
 // without Bytebury, so this drives the same form through a linked banner; the
 // upload and image cleanup are covered by the Rust tests in
-// `use_cases/blog/save_blog_use_case.rs`.
+// `use_cases/release_note/save_release_note_use_case.rs`.
 test("an admin publishes, removes the cover of, and deletes a release", async ({
   page,
   context,

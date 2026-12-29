@@ -226,20 +226,6 @@ fn matches_allowed_origin(candidate: &str, headers: &HeaderMap) -> bool {
                 origins.push(norm);
             }
         }
-        if let Ok(domain) = env::var("RAILWAY_PUBLIC_DOMAIN") {
-            let trimmed = domain.trim().trim_end_matches('/');
-            if !trimmed.is_empty() {
-                let with_scheme =
-                    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                        trimmed.to_string()
-                    } else {
-                        format!("https://{trimmed}")
-                    };
-                if let Some(norm) = normalize_origin(&with_scheme) {
-                    origins.push(norm);
-                }
-            }
-        }
         origins
     });
 

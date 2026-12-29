@@ -4,7 +4,7 @@
   With a `target`, the links swap that element over HTMX instead of navigating.
 
   {% import "_macros/pagination.html" as pagination %}
-  {% call pagination::pager(self.blogs, "/blogs?") %}{% endcall %}
+  {% call pagination::pager(self.releases, "/releases?") %}{% endcall %}
 -#}
 {% macro pager(paged, base, target = "") %}
 {% if paged.has_previous_page || paged.has_next_page %}

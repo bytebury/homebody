@@ -45,4 +45,4 @@ npx tailwindcss \
 # embedded SQLx migrations automatically.
 echo "🦀 Starting Rust dev server..."
 export GIT_HASH=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
-cargo watch -x 'run --bin homebody'
+cargo watch -x 'run --bin homebody-server'

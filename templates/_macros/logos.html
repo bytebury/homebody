@@ -398,6 +398,55 @@
 </svg>
 {% endmacro %}
 
+{% macro fleet_logo(class = "h-7 w-7") %}
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 16 16"
+  shape-rendering="crispEdges"
+  class="pixel-art shrink-0 {{ class }}"
+  aria-hidden="true"
+>
+  {# Homebody Fleet: animated pixel rocket squadron launching in V-formation #}
+  <rect class="fleet-rkt-star" x="2" y="2" width="1" height="1" fill="var(--hb-text-dim)" />
+  <rect class="fleet-rkt-star" x="13" y="3" width="1" height="1" fill="var(--hb-text-dim)" />
+  {# Center flagship rocket #}
+  <g class="fleet-rkt-lead">
+    <rect x="7" y="1" width="2" height="1" fill="#e59355" />
+    <rect x="6" y="2" width="4" height="5" fill="var(--hb-buddy-body)" />
+    <rect x="7" y="3" width="2" height="2" fill="#38bdf8" />
+    <rect x="5" y="6" width="1" height="2" fill="#c45d3a" />
+    <rect x="10" y="6" width="1" height="2" fill="#c45d3a" />
+    <rect x="6" y="7" width="4" height="1" fill="#71717a" />
+    <g class="fleet-rkt-flame">
+      <rect x="7" y="8" width="2" height="1" fill="#fbbf24" />
+      <rect x="7" y="9" width="2" height="1" fill="#e59355" />
+    </g>
+  </g>
+  {# Left wingman #}
+  <g class="fleet-rkt-wing">
+    <rect x="2" y="7" width="2" height="1" fill="#7eb08a" />
+    <rect x="2" y="8" width="2" height="3" fill="var(--hb-buddy-body-dim)" />
+    <rect x="1" y="10" width="1" height="2" fill="#5d946b" />
+    <rect x="4" y="10" width="1" height="2" fill="#5d946b" />
+    <g class="fleet-rkt-flame">
+      <rect x="2" y="11" width="2" height="1" fill="#fbbf24" />
+      <rect x="2" y="12" width="1" height="1" fill="#e59355" />
+    </g>
+  </g>
+  {# Right wingman #}
+  <g class="fleet-rkt-wing">
+    <rect x="12" y="7" width="2" height="1" fill="#38bdf8" />
+    <rect x="12" y="8" width="2" height="3" fill="var(--hb-buddy-body-dim)" />
+    <rect x="11" y="10" width="1" height="2" fill="#0284c7" />
+    <rect x="14" y="10" width="1" height="2" fill="#0284c7" />
+    <g class="fleet-rkt-flame">
+      <rect x="12" y="11" width="2" height="1" fill="#fbbf24" />
+      <rect x="13" y="12" width="1" height="1" fill="#e59355" />
+    </g>
+  </g>
+</svg>
+{% endmacro %}
+
 {% macro status_page_logo(class = "h-7 w-7") %}
 <svg
   xmlns="http://www.w3.org/2000/svg"

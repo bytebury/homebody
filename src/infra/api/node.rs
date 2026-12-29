@@ -7,7 +7,7 @@ use crate::infra::backups::{
 };
 use crate::infra::builds::{self, BuildsBackend, BuildsStatusView, UpdateBuildsConfig};
 use crate::infra::cloudflare::{self, CloudflareConfig};
-use crate::infra::connect::{self, ClientPollOutcome, ConnectClientConfig, PendingConnect};
+use crate::infra::connect::{self, ConnectClientConfig};
 use crate::infra::log_format::{self, FormattedLogLine};
 use crate::infra::node::{
     self, ActionInput, ActionOutcome, HostTelemetry, NodeAction, NodePosture, NodeSectionDetails,
@@ -50,8 +50,6 @@ pub fn routes() -> Router<SharedState> {
         .route("/node/fleet/nodes/{id}/delete", post(delete_fleet_node))
         .route("/node/inspect/{section}", get(inspect_section_modal))
         .route("/node/connect/start", post(start_node_connect))
-        .route("/node/connect/poll", get(poll_node_connect))
-        .route("/node/connect/cancel", post(cancel_node_connect))
         .route("/node/connect/rename", post(rename_node_connect))
         .route("/node/connect/link", post(link_node_to_cloud))
         .route("/node/connect/unlink", post(unlink_node_from_cloud))
@@ -98,7 +96,6 @@ struct NodeIndexTemplate {
     fleet_error: Option<String>,
     cloudflare: Option<CloudflareConfig>,
     connect_client: Option<ConnectClientConfig>,
-    connect_pending: Option<PendingConnect>,
     connect_domain: String,
     connect_relay_enabled: bool,
     connect_relay_url: String,
@@ -167,7 +164,6 @@ struct FleetPairTemplate {
 #[template(path = "node/_connect_card.html")]
 struct ConnectCardTemplate {
     connect_client: Option<ConnectClientConfig>,
-    connect_pending: Option<PendingConnect>,
     connect_domain: String,
     connect_relay_enabled: bool,
     connect_relay_url: String,
@@ -191,7 +187,6 @@ async fn node_page(
         backups_status,
         cloudflare,
         connect_client,
-        connect_pending,
         meta,
     ) = match &user {
         Some(_) => {
@@ -204,7 +199,6 @@ async fn node_page(
                 backups_status,
                 cloudflare_cfg,
                 connect_cfg,
-                connect_pend,
             ) = tokio::join!(
                 SharedContext::new(&state),
                 node::inspect_node(),
@@ -213,7 +207,6 @@ async fn node_page(
                 backups::inspect_status(state.db.as_ref(), None, None),
                 cloudflare::load_config(state.db.as_ref()),
                 connect::load_client(state.db.as_ref()),
-                connect::load_pending(state.db.as_ref()),
             );
             (
                 shared,
@@ -223,13 +216,11 @@ async fn node_page(
                 Some(backups_status),
                 cloudflare_cfg.ok().flatten(),
                 connect_cfg.ok().flatten(),
-                connect_pend.ok().flatten(),
                 PageMeta::private("Node & Security"),
             )
         }
         None => (
             SharedContext::new(&state).await,
-            None,
             None,
             None,
             None,
@@ -267,7 +258,6 @@ async fn node_page(
         fleet_error: None,
         cloudflare,
         connect_client,
-        connect_pending,
         connect_domain,
         connect_relay_enabled: connect::is_relay_enabled(),
         connect_relay_url: connect::relay_url(),
@@ -738,14 +728,12 @@ async fn build_connect_card(
     is_admin: bool,
     error: Option<String>,
 ) -> ConnectCardTemplate {
-    let (cf_status, connect_client, connect_pending) = tokio::join!(
+    let (cf_status, connect_client) = tokio::join!(
         node::cloudflared_container_status(),
         connect::load_client(state.db.as_ref()),
-        connect::load_pending(state.db.as_ref()),
     );
     ConnectCardTemplate {
         connect_client: connect_client.ok().flatten(),
-        connect_pending: connect_pending.ok().flatten(),
         connect_domain: connect::relay_domain(),
         connect_relay_enabled: connect::is_relay_enabled(),
         connect_relay_url: connect::relay_url(),
@@ -774,56 +762,6 @@ async fn start_node_connect(
             .await
             .into_response()),
     }
-}
-
-async fn poll_node_connect(
-    CurrentUser(user): CurrentUser,
-    State(state): State<SharedState>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to poll Homebody Connect.".into(),
-        ));
-    }
-    match connect::poll_client_connect(state.db.as_ref()).await {
-        Ok(ClientPollOutcome::Connected {
-            tunnel_warning: None,
-            ..
-        }) => Ok(refresh!(&headers)),
-        Ok(ClientPollOutcome::Connected { tunnel_warning, .. }) => {
-            Ok(build_connect_card(&state, true, tunnel_warning)
-                .await
-                .into_response())
-        }
-        Ok(ClientPollOutcome::Pending(_)) => Ok(axum::http::StatusCode::NO_CONTENT.into_response()),
-        Ok(ClientPollOutcome::None) => {
-            Ok(build_connect_card(&state, true, None).await.into_response())
-        }
-        Ok(ClientPollOutcome::Expired) => Ok(build_connect_card(
-            &state,
-            true,
-            Some("Connect code expired. Click Connect again for a fresh code.".to_string()),
-        )
-        .await
-        .into_response()),
-        Err(e) => Ok(build_connect_card(&state, true, Some(e.to_string()))
-            .await
-            .into_response()),
-    }
-}
-
-async fn cancel_node_connect(
-    CurrentUser(user): CurrentUser,
-    State(state): State<SharedState>,
-) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to cancel Homebody Connect.".into(),
-        ));
-    }
-    let _ = connect::cancel_pending(state.db.as_ref()).await;
-    Ok(build_connect_card(&state, true, None).await)
 }
 
 #[derive(Deserialize)]

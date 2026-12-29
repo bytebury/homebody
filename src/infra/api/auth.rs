@@ -1433,8 +1433,8 @@ mod tests {
             Some("/settings?tab=profile".to_string())
         );
         assert_eq!(
-            referer_local_path(&headers(&[("referer", "http://localhost:8080/blogs")])),
-            Some("/blogs".to_string())
+            referer_local_path(&headers(&[("referer", "http://localhost:8080/releases")])),
+            Some("/releases".to_string())
         );
         assert_eq!(
             referer_local_path(&headers(&[("referer", "not-a-url")])),

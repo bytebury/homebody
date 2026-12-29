@@ -8,9 +8,9 @@
 //! lossless, which suits drawings, not photos).
 //!
 //! Every image goes in and out through here, so this is also what keeps the
-//! `uploads` table (`/admin/uploads`) in step with Bytebury, for every
-//! feature. That table is also where an image's format and size are read
-//! from, so a size the stored file already is never costs a resize.
+//! `uploads` table in step with Bytebury for every feature. That table is also
+//! where an image's format and size are read from, so a size the stored file
+//! already is never costs a resize.
 
 use crate::domain::upload::{StoredImage, Upload};
 use crate::infra::bytebury::{self, Bibby};
@@ -43,7 +43,7 @@ pub const CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// zoom a reader uses, and far smaller than a phone photo.
 const MAX_WIDTH: u32 = 1600;
 
-/// The widths and heights `/blogs/images/{id}?w=…&h=…` may ask for. Every
+/// The widths and heights `/releases/images/{id}?w=…&h=…` may ask for. Every
 /// resize is a paid Bytebury request made with the app's key, so a fixed
 /// list keeps anyone from asking for every size from 1 to 1600.
 pub const SIZES: [u32; 14] = [

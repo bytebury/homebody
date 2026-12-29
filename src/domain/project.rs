@@ -252,29 +252,6 @@ impl Project {
         Ok(row)
     }
 
-    pub async fn list_for_user<'e, E>(exec: E, user_id: PrimaryKey) -> Result<Vec<Self>>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let rows = sqlx::query_as!(
-            Project,
-            r#"
-            SELECT id, user_id, name,
-                   slug as "slug: Slug",
-                   description, logo, team_id,
-                   auto_deploy, pr_environments, pr_base_environment_id, cdn_caching, webhook_secret,
-                   created_at, updated_at
-              FROM projects
-             WHERE user_id = $1
-             ORDER BY updated_at DESC, id DESC
-            "#,
-            user_id
-        )
-        .fetch_all(exec)
-        .await?;
-        Ok(rows)
-    }
-
     pub async fn list_for_team<'e, E>(exec: E, team_id: PrimaryKey) -> Result<Vec<Self>>
     where
         E: Executor<'e, Database = sqlx::Postgres>,

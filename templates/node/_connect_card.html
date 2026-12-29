@@ -186,52 +186,6 @@
         </a>
       </div>
     </div>
-  {% else if let Some(pending) = connect_pending %}
-    <div
-      hx-get="/node/connect/poll"
-      hx-trigger="every 2s"
-      hx-target="#homebody_connect_card"
-      hx-swap="outerHTML"
-      class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"
-    >
-      <div class="flex items-start gap-3.5 min-w-0">
-        <div class="flex h-11 w-11 shrink-0 items-center justify-center border border-emerald-500/40 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
-          {% call logos::connect_logo("h-7 w-7") %}{% endcall %}
-        </div>
-        <div class="min-w-0 space-y-1.5">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="led led-building" aria-hidden="true"></span>
-            <h3 class="text-sm font-semibold text-zinc-100">Waiting for 1-Click Approval</h3>
-            <span class="badge-warning font-mono">{{ pending.user_code }}</span>
-          </div>
-          <p class="text-xs leading-relaxed text-zinc-300">
-            Click <strong>Approve on homebody.cloud</strong> below. Once approved, this server automatically starts its encrypted <code class="text-emerald-300">*.{{ connect_domain }}</code> tunnel and goes live in seconds.
-          </p>
-        </div>
-      </div>
-
-      <div class="flex shrink-0 flex-wrap items-center gap-2">
-        <a
-          href="{{ pending.verification_url }}"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="btn-primary px-4 py-2 text-xs"
-        >
-          Approve on homebody.cloud &nearr;
-        </a>
-        {% if is_admin %}
-          <button
-            type="button"
-            hx-post="/node/connect/cancel"
-            hx-target="#homebody_connect_card"
-            hx-swap="outerHTML"
-            class="btn-secondary px-3 py-2 text-xs"
-          >
-            Cancel
-          </button>
-        {% endif %}
-      </div>
-    </div>
   {% else %}
     <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
       <div class="flex items-start gap-3.5">

@@ -256,22 +256,6 @@ impl Plugin {
         Ok(rows)
     }
 
-    pub async fn find_slugs_by_ids<'e, E>(
-        exec: E,
-        ids: &[PrimaryKey],
-    ) -> Result<std::collections::HashMap<PrimaryKey, String>>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        if ids.is_empty() {
-            return Ok(std::collections::HashMap::new());
-        }
-        let rows = sqlx::query!("SELECT id, slug FROM plugins WHERE id = ANY($1)", ids)
-            .fetch_all(exec)
-            .await?;
-        Ok(rows.into_iter().map(|r| (r.id, r.slug)).collect())
-    }
-
     pub fn hook_count(&self) -> usize {
         self.manifest_summary().hook_count
     }

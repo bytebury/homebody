@@ -233,14 +233,46 @@ impl DockerDriver {
 
             if let Some((ref host, port)) = probe_addr {
                 let target = format!("{host}:{port}");
-                if matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(1),
-                        tokio::net::TcpStream::connect(&target),
-                    )
-                    .await,
-                    Ok(Ok(_))
-                ) {
+                let ready = match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    tokio::net::TcpStream::connect(&target),
+                )
+                .await
+                {
+                    Ok(Ok(mut stream)) => {
+                        // On Linux bare-metal, `docker-proxy` binds the published loopback port
+                        // before the container process starts listening, accepting TCP and
+                        // immediately closing with EOF/RST. Send a lightweight HTTP probe to
+                        // verify the actual app inside the container is serving (or holding
+                        // the socket open for non-HTTP TCP services).
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let probe_req = b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nUser-Agent: homebody-readiness/1.0\r\n\r\n";
+                        let wrote = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            stream.write_all(probe_req),
+                        )
+                        .await;
+                        if matches!(wrote, Ok(Ok(()))) {
+                            let mut buf = [0u8; 64];
+                            match tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                stream.read(&mut buf),
+                            )
+                            .await
+                            {
+                                Ok(Ok(1..)) => true,
+                                // Slow `/` route or non-HTTP TCP listener keeping socket open
+                                // (`docker-proxy` without a backend closes immediately with EOF/RST).
+                                Err(_) => true,
+                                Ok(Ok(0)) | Ok(Err(_)) => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if ready {
                     // Brief stability check to catch apps that bind then immediately crash.
                     tokio::time::sleep(Duration::from_millis(400)).await;
                     let still_running = tokio::time::timeout(
@@ -1618,29 +1650,6 @@ impl DockerDriver {
                 }
             }
         }
-        Ok(())
-    }
-
-    pub async fn retire_container(&self, runtime_id: &str) -> Result<()> {
-        let id = runtime_id.trim();
-        if id.is_empty() || validate_runtime_id(id).is_err() {
-            return Ok(());
-        }
-        // Allow in-flight HTTP requests on the previous slot to finish cleanly
-        // after app_proxy swaps routes before sending SIGTERM.
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(15),
-            Self::command()
-                .args(["stop", "-t", "10", "--", id])
-                .output(),
-        )
-        .await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            Self::command().args(["rm", "-f", "--", id]).output(),
-        )
-        .await;
         Ok(())
     }
 

@@ -9,7 +9,7 @@
 //! - Rewrites relative `/releases/images/...` and `/releases/videos/...` paths to
 //!   absolute hub URLs so uploaded banners and inline media render cleanly.
 
-use crate::domain::blog::{Blog, sanitize_commit_sha, sanitize_contributors_json};
+use crate::domain::release_note::{ReleaseNote, sanitize_commit_sha, sanitize_contributors_json};
 use crate::domain::value_objects::markdown::Markdown;
 use crate::infra::connect;
 use crate::infra::pagination::{Paginated, PagingInfo};
@@ -43,10 +43,10 @@ pub struct ReleasesFeedBody {
 }
 
 impl SyncedReleaseEntry {
-    /// Builds a feed entry from a local `Blog` row, qualifying any relative
+    /// Builds a feed entry from a local `ReleaseNote` row, qualifying any relative
     /// `/releases/images/...` or `/releases/videos/...` media paths against
     /// `base_origin` so remote self-hosted nodes can display them directly.
-    pub fn from_blog(blog: &Blog, base_origin: &str) -> Self {
+    pub fn from_release_note(blog: &ReleaseNote, base_origin: &str) -> Self {
         let base = base_origin.trim_end_matches('/');
         let cover_url = blog
             .cover_url()
@@ -65,13 +65,13 @@ impl SyncedReleaseEntry {
         }
     }
 
-    /// Converts a feed entry into a sanitized `Blog` view suitable for rendering
+    /// Converts a feed entry into a sanitized `ReleaseNote` view suitable for rendering
     /// with the standard release templates and MCP tools.
-    pub fn into_blog(self, fallback_base_origin: &str) -> Blog {
+    pub fn into_release_note(self, fallback_base_origin: &str) -> ReleaseNote {
         let base = fallback_base_origin.trim_end_matches('/');
         let image_url = absolutize_media_url(&self.cover_url, base);
         let content = rewrite_relative_media_urls(&self.content, base);
-        Blog {
+        ReleaseNote {
             id: self.id,
             user_id: 0,
             title: self.title,
@@ -88,7 +88,7 @@ impl SyncedReleaseEntry {
 
 struct CachedFeed {
     fetched_at: Instant,
-    releases: std::sync::Arc<Vec<Blog>>,
+    releases: std::sync::Arc<Vec<ReleaseNote>>,
 }
 
 static RELEASE_FEED_CACHE: LazyLock<RwLock<Option<CachedFeed>>> =
@@ -125,7 +125,7 @@ pub fn rewrite_relative_media_urls(raw: &str, base_origin: &str) -> String {
         .replace("](/releases/videos/", &format!("]({base}/releases/videos/"))
 }
 
-fn cached_releases_or_empty() -> std::sync::Arc<Vec<Blog>> {
+fn cached_releases_or_empty() -> std::sync::Arc<Vec<ReleaseNote>> {
     if let Ok(guard) = RELEASE_FEED_CACHE.read()
         && let Some(cached) = guard.as_ref()
     {
@@ -146,7 +146,7 @@ fn in_failure_backoff() -> bool {
 /// to `https://homebody.cloud`), using the in-memory 5-minute cache when fresh.
 /// Coalesces concurrent refreshes via a singleflight lock and backs off for 60s
 /// after a failed fetch so offline nodes do not stall every request.
-pub async fn synced_releases() -> std::sync::Arc<Vec<Blog>> {
+pub async fn synced_releases() -> std::sync::Arc<Vec<ReleaseNote>> {
     if let Ok(guard) = RELEASE_FEED_CACHE.read()
         && let Some(cached) = guard.as_ref()
         && cached.fetched_at.elapsed() < CACHE_TTL
@@ -193,7 +193,7 @@ pub async fn synced_releases() -> std::sync::Arc<Vec<Blog>> {
 }
 
 /// Looks up a single release by ID from the synced feed.
-pub async fn find_synced_release(id: PrimaryKey) -> Option<Blog> {
+pub async fn find_synced_release(id: PrimaryKey) -> Option<ReleaseNote> {
     synced_releases().await.iter().find(|b| b.id == id).cloned()
 }
 
@@ -204,8 +204,8 @@ pub async fn warm_cache() {
 }
 
 /// Paginates an in-memory slice of synced releases using the same `PagingInfo`
-/// clamping and `Paginated<T>` shape as `Blog::paginate_where`.
-pub fn paginate_slice(items: &[Blog], paging: &PagingInfo) -> Paginated<Blog> {
+/// clamping and `Paginated<T>` shape as `ReleaseNote::paginate_where`.
+pub fn paginate_slice(items: &[ReleaseNote], paging: &PagingInfo) -> Paginated<ReleaseNote> {
     let (page, page_size) = paging.clamped();
     let total = items.len() as i64;
     let offset = ((page - 1) * page_size).min(total) as usize;
@@ -218,7 +218,7 @@ pub fn paginate_slice(items: &[Blog], paging: &PagingInfo) -> Paginated<Blog> {
     Paginated::new(slice, total, page, page_size)
 }
 
-async fn fetch_from_hub() -> Result<Vec<Blog>> {
+async fn fetch_from_hub() -> Result<Vec<ReleaseNote>> {
     let base = connect::relay_url();
     let url = format!("{}/api/releases/feed", base.trim_end_matches('/'));
     let resp = crate::infra::plugins::hooks::trusted_http_client()
@@ -240,11 +240,11 @@ async fn fetch_from_hub() -> Result<Vec<Blog>> {
         .await
         .map_err(|e| AppError::Internal(format!("Invalid releases feed payload: {e}")))?;
 
-    let mut releases: Vec<Blog> = body
+    let mut releases: Vec<ReleaseNote> = body
         .releases
         .into_iter()
         .take(MAX_SYNCED_RELEASES)
-        .map(|entry| entry.into_blog(&base))
+        .map(|entry| entry.into_release_note(&base))
         .collect();
     releases.sort_by(|a, b| {
         b.created_at
@@ -287,11 +287,11 @@ mod tests {
 
     #[test]
     fn paginates_synced_releases_cleanly() {
-        let blogs: Vec<Blog> = (1..=5)
-            .map(|id| Blog {
+        let blogs: Vec<ReleaseNote> = (1..=5)
+            .map(|id| ReleaseNote {
                 id,
                 title: format!("v0.1.{id}"),
-                ..Blog::default()
+                ..ReleaseNote::default()
             })
             .collect();
         let page1 = paginate_slice(

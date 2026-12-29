@@ -373,7 +373,7 @@ mod db_tests {
                 first_name: "Test".into(),
                 last_name: Some("User".into()),
                 email: email.into(),
-                image_url: "/assets/avatars/cow.svg".into(),
+                image_url: "/assets/images/avatars/pixel-hoodie.svg".into(),
                 last_known_ip: ip.into(),
                 country_id: None,
                 region_id: None,
