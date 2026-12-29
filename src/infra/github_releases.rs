@@ -567,6 +567,29 @@ fn resolve_release_version(
     (format!("Homebody Update ({today})"), "date")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitCategory {
+    Feature,
+    Security,
+    Performance,
+    Fix,
+}
+
+fn is_changelog_noise(first_line: &str) -> bool {
+    if first_line.is_empty()
+        || first_line.starts_with("Merge branch ")
+        || first_line.starts_with("Merge pull request #")
+        || first_line.starts_with("Merge remote-tracking branch ")
+        || first_line.starts_with("Merge tag ")
+    {
+        return true;
+    }
+    let lower = first_line.to_ascii_lowercase();
+    lower.starts_with("chore(release):")
+        || lower.starts_with("chore: release ")
+        || lower.starts_with("release v")
+}
+
 fn build_draft(
     repo: &str,
     compare_range: &str,
@@ -577,12 +600,14 @@ fn build_draft(
     commits: &[GhCommitItem],
 ) -> DraftedRelease {
     let mut features: Vec<String> = Vec::new();
+    let mut security: Vec<String> = Vec::new();
+    let mut performance: Vec<String> = Vec::new();
     let mut fixes: Vec<String> = Vec::new();
     let mut contributor_map: BTreeMap<String, ReleaseContributor> = BTreeMap::new();
 
     for item in commits {
         let first_line = item.commit.message.lines().next().unwrap_or("").trim();
-        if first_line.is_empty() || first_line.starts_with("Merge branch ") {
+        if is_changelog_noise(first_line) {
             continue;
         }
 
@@ -661,16 +686,17 @@ fn build_draft(
         } else {
             format!("https://github.com/{repo}/commit/{}", item.sha)
         };
-        let (is_fix, clean_subject) = classify_commit_subject(first_line);
+        let (category, clean_subject) = classify_commit_subject(first_line);
         let credit = primary_login
             .as_deref()
             .map(|l| format!(" by [@{l}](https://github.com/{l})"))
             .unwrap_or_default();
         let bullet = format!("- {clean_subject} ([`{short_sha}`]({commit_url})){credit}");
-        if is_fix {
-            fixes.push(bullet);
-        } else {
-            features.push(bullet);
+        match category {
+            CommitCategory::Feature => features.push(bullet),
+            CommitCategory::Security => security.push(bullet),
+            CommitCategory::Performance => performance.push(bullet),
+            CommitCategory::Fix => fixes.push(bullet),
         }
     }
 
@@ -687,7 +713,7 @@ fn build_draft(
     );
 
     let mut md = String::new();
-    let total_shown = features.len() + fixes.len();
+    let total_shown = features.len() + security.len() + performance.len() + fixes.len();
     md.push_str(&format!(
         "What shipped in this release ({total_shown} changes from `{compare_range}`).\n\n"
     ));
@@ -695,6 +721,24 @@ fn build_draft(
     if !features.is_empty() {
         md.push_str("## What's New\n\n");
         for line in &features {
+            md.push_str(line);
+            md.push('\n');
+        }
+        md.push('\n');
+    }
+
+    if !security.is_empty() {
+        md.push_str("## Security\n\n");
+        for line in &security {
+            md.push_str(line);
+            md.push('\n');
+        }
+        md.push('\n');
+    }
+
+    if !performance.is_empty() {
+        md.push_str("## Performance\n\n");
+        for line in &performance {
             md.push_str(line);
             md.push('\n');
         }
@@ -710,7 +754,7 @@ fn build_draft(
         md.push('\n');
     }
 
-    if features.is_empty() && fixes.is_empty() {
+    if total_shown == 0 {
         md.push_str("## Changes\n\n- Maintenance and stability improvements.\n");
     }
 
@@ -733,41 +777,53 @@ fn build_draft(
     }
 }
 
-fn classify_commit_subject(subject: &str) -> (bool, String) {
+fn classify_commit_subject(subject: &str) -> (CommitCategory, String) {
     let lower = subject.to_ascii_lowercase();
-    let stripped = if let Some((prefix, rest)) = subject.split_once(':') {
+    let (category, stripped) = if let Some((prefix, rest)) = subject.split_once(':') {
         let p = prefix.trim().to_ascii_lowercase();
-        let base = p.split('(').next().unwrap_or(&p);
-        if matches!(
+        let p_no_bang = p.trim_end_matches('!');
+        let (base, scope) = match p_no_bang.split_once('(') {
+            Some((b, s)) => (b.trim(), s.trim_end_matches(')').trim()),
+            None => (p_no_bang, ""),
+        };
+        let recognized = matches!(
             base,
             "feat"
+                | "feature"
                 | "fix"
+                | "security"
+                | "sec"
+                | "perf"
                 | "chore"
                 | "docs"
                 | "refactor"
                 | "style"
-                | "perf"
                 | "test"
                 | "ci"
                 | "build"
-        ) {
-            rest.trim().to_string()
+                | "revert"
+        );
+        if recognized {
+            let cat = if matches!(base, "security" | "sec")
+                || matches!(
+                    scope,
+                    "security" | "sec" | "auth" | "csrf" | "csp" | "ssrf" | "rbac" | "idor"
+                ) {
+                CommitCategory::Security
+            } else if base == "perf" || matches!(scope, "perf" | "performance") {
+                CommitCategory::Performance
+            } else if matches!(base, "feat" | "feature") {
+                CommitCategory::Feature
+            } else {
+                CommitCategory::Fix
+            };
+            (cat, rest.trim().to_string())
         } else {
-            subject.to_string()
+            (classify_unprefixed(&lower), subject.to_string())
         }
     } else {
-        subject.to_string()
+        (classify_unprefixed(&lower), subject.to_string())
     };
-
-    let is_fix = lower.starts_with("fix")
-        || lower.starts_with("bug")
-        || lower.starts_with("patch")
-        || lower.starts_with("chore")
-        || lower.starts_with("docs")
-        || lower.starts_with("style")
-        || lower.starts_with("refactor")
-        || lower.starts_with("ci")
-        || lower.starts_with("test");
 
     // Capitalize first letter nicely for changelog readability.
     let mut chars = stripped.chars();
@@ -775,7 +831,28 @@ fn classify_commit_subject(subject: &str) -> (bool, String) {
         Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
         None => stripped,
     };
-    (is_fix, formatted)
+    (category, formatted)
+}
+
+fn classify_unprefixed(lower: &str) -> CommitCategory {
+    if lower.starts_with("security") || lower.starts_with("harden") {
+        CommitCategory::Security
+    } else if lower.starts_with("perf") || lower.starts_with("optimize") {
+        CommitCategory::Performance
+    } else if lower.starts_with("fix")
+        || lower.starts_with("bug")
+        || lower.starts_with("patch")
+        || lower.starts_with("chore")
+        || lower.starts_with("docs")
+        || lower.starts_with("style")
+        || lower.starts_with("refactor")
+        || lower.starts_with("ci")
+        || lower.starts_with("test")
+    {
+        CommitCategory::Fix
+    } else {
+        CommitCategory::Feature
+    }
 }
 
 fn extract_github_noreply_login(email: &str) -> Option<String> {
@@ -848,6 +925,42 @@ mod tests {
                     html_url: String::new(),
                 }),
             },
+            GhCommitItem {
+                sha: "2233445566778899".into(),
+                html_url: String::new(),
+                commit: GhCommitDetail {
+                    message: "fix(security): scrub webhook error URLs".into(),
+                    author: None,
+                },
+                author: None,
+            },
+            GhCommitItem {
+                sha: "3344556677889900".into(),
+                html_url: String::new(),
+                commit: GhCommitDetail {
+                    message: "perf(proxy): batch docker port lookups".into(),
+                    author: None,
+                },
+                author: None,
+            },
+            GhCommitItem {
+                sha: "4455667788990011".into(),
+                html_url: String::new(),
+                commit: GhCommitDetail {
+                    message: "Merge pull request #12 from bytebury/dev".into(),
+                    author: None,
+                },
+                author: None,
+            },
+            GhCommitItem {
+                sha: "5566778899001122".into(),
+                html_url: String::new(),
+                commit: GhCommitDetail {
+                    message: "chore(release): v0.3.0".into(),
+                    author: None,
+                },
+                author: None,
+            },
         ];
 
         let draft = build_draft(
@@ -862,15 +975,21 @@ mod tests {
         assert_eq!(draft.title, "v0.2.0");
         assert_eq!(draft.version_source, "explicit");
         assert_eq!(draft.head_commit_sha, "abcdef1234567890");
-        assert_eq!(draft.commit_count, 2);
+        assert_eq!(draft.commit_count, 4);
         assert!(draft.content.contains("## What's New"));
+        assert!(draft.content.contains("## Security"));
+        assert!(draft.content.contains("## Performance"));
         assert!(draft.content.contains("## Fixes & Polish"));
         assert!(draft.content.contains("Add plugin approval bucket"));
+        assert!(draft.content.contains("Scrub webhook error URLs"));
+        assert!(draft.content.contains("Batch docker port lookups"));
         assert!(
             draft
                 .content
                 .contains("Keep notification bell badge visible")
         );
+        assert!(!draft.content.contains("Merge pull request #12"));
+        assert!(!draft.content.contains("v0.3.0"));
         assert_eq!(draft.contributors.len(), 2);
         assert_eq!(draft.contributors[0].login, "rustpls");
         assert_eq!(draft.contributors[0].commits, 2);
