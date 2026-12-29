@@ -2246,6 +2246,7 @@ async fn tool_get_status_page(state: &SharedState, user: &User, args: &Value) ->
     tool_ok(json!({
         "service_id": service.id,
         "public_path": format!("/status/{}", view.page.public_slug),
+        "badge_path": format!("/status/{}/badge.svg", view.page.public_slug),
         "title": view.page.title,
         "is_public": view.page.is_public,
         "check_interval_secs": view.page.check_interval_secs,

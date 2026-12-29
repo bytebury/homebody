@@ -1777,6 +1777,9 @@ struct InspectServiceModal {
     status_page: Option<crate::domain::status_page::StatusPage>,
     status_page_path: String,
     status_page_share_url: String,
+    status_badge_path: String,
+    status_badge_html: String,
+    status_badge_md: String,
     status_targets: Vec<StatusTargetOption>,
     status_custom_monitors: Vec<crate::domain::status_page::StatusMonitor>,
     status_incidents: Vec<crate::domain::status_page::StatusIncident>,
@@ -2022,6 +2025,9 @@ async fn load_inspect_modal_ext(
         status_page,
         status_page_path,
         status_page_share_url,
+        status_badge_path,
+        status_badge_html,
+        status_badge_md,
         status_targets,
         status_custom_monitors,
         status_incidents,
@@ -2117,10 +2123,52 @@ async fn load_inspect_modal_ext(
         } else {
             path.clone()
         };
-        (page, path, share_url, targets, custom_monitors, incidents)
+        let badge_path = page
+            .as_ref()
+            .map(|p| format!("/status/{}/badge.svg", p.public_slug))
+            .unwrap_or_default();
+        let badge_share_url = if badge_path.is_empty() {
+            String::new()
+        } else if let Some(ref cfg) = connect_client
+            && !cfg.dashboard_url.trim().is_empty()
+        {
+            format!("{}{}", cfg.dashboard_url.trim_end_matches('/'), badge_path)
+        } else {
+            badge_path.clone()
+        };
+        let badge_alt = page
+            .as_ref()
+            .map(|p| p.title.as_str())
+            .unwrap_or("Service Status");
+        let badge_html = if badge_share_url.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<a href="{share_url}" target="_blank" rel="noopener noreferrer"><img src="{badge_share_url}" alt="{badge_alt}" /></a>"#
+            )
+        };
+        let badge_md = if badge_share_url.is_empty() {
+            String::new()
+        } else {
+            format!("[![{badge_alt}]({badge_share_url})]({share_url})")
+        };
+        (
+            page,
+            path,
+            share_url,
+            badge_path,
+            badge_html,
+            badge_md,
+            targets,
+            custom_monitors,
+            incidents,
+        )
     } else {
         (
             None,
+            String::new(),
+            String::new(),
+            String::new(),
             String::new(),
             String::new(),
             Vec::new(),
@@ -2152,6 +2200,9 @@ async fn load_inspect_modal_ext(
         status_page,
         status_page_path,
         status_page_share_url,
+        status_badge_path,
+        status_badge_html,
+        status_badge_md,
         status_targets,
         status_custom_monitors,
         status_incidents,

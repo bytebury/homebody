@@ -299,8 +299,14 @@ impl SharedContext {
         &self.state.app_name
     }
 
-    /// Current Homebody release version (e.g. `v0.1.0` or the `APP_VERSION` tag).
+    /// Current Homebody release version (prefers the latest published release
+    /// tag on `homebody.cloud`, otherwise the baked `APP_VERSION`/Git/Cargo tag).
     pub fn app_version(&self) -> String {
+        if self.is_cloud_hub()
+            && let Some(tag) = &self.site.latest_release_tag
+        {
+            return tag.clone();
+        }
         crate::infra::self_update::current_release_version()
     }
 

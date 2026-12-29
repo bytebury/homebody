@@ -81,7 +81,7 @@ impl StatusMonitor {
             "operational" => "badge-success",
             "degraded" => "badge-warning",
             "down" => "badge-danger",
-            "sleeping" => "badge-info",
+            "sleeping" => "badge-indigo",
             "deploying" => "badge-accent",
             _ => "badge-neutral",
         }

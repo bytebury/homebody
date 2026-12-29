@@ -131,6 +131,17 @@ pub fn current_short_version() -> String {
         .unwrap_or_else(|| "dev".to_string())
 }
 
+/// Extracts a normalized semver tag (e.g. `v0.0.7`) from the start of a
+/// release title like `"v0.0.7"` or `"v0.0.7: Status Page"`.
+pub fn extract_release_version_tag(title: &str) -> Option<String> {
+    let first = title
+        .split(|c: char| c.is_whitespace() || c == ':' || c == ',')
+        .find(|s| !s.is_empty())?;
+    let norm = normalize_release_tag(first)?;
+    parse_semver_tuple(&norm)?;
+    Some(norm)
+}
+
 /// Normalizes a release tag or semver string into lowercase `vX.Y.Z` form.
 fn normalize_release_tag(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -883,5 +894,14 @@ mod tests {
             pick_highest_semver_tag(["V0.0.4", "v0.0.5"]).as_deref(),
             Some("v0.0.5")
         );
+        assert_eq!(
+            extract_release_version_tag("v0.0.7: Status Page").as_deref(),
+            Some("v0.0.7")
+        );
+        assert_eq!(
+            extract_release_version_tag("V0.0.4").as_deref(),
+            Some("v0.0.4")
+        );
+        assert_eq!(extract_release_version_tag("Spring Update"), None);
     }
 }

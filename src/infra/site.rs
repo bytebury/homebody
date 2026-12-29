@@ -4,8 +4,11 @@
 //! database pool connections on every request.
 
 use crate::domain::announcement::Announcement;
+use crate::domain::blog::Blog;
 use crate::domain::feature_toggle::{FeatureToggle, FeatureToggles};
+use crate::infra::connect;
 use crate::infra::db::DbPool;
+use crate::infra::self_update;
 use crate::prelude::*;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -16,6 +19,7 @@ const CACHE_TTL: Duration = Duration::from_secs(10);
 pub struct SiteSnapshot {
     pub banner: Option<Announcement>,
     pub toggles: FeatureToggles,
+    pub latest_release_tag: Option<String>,
 }
 
 #[derive(Default)]
@@ -64,8 +68,20 @@ impl SiteSnapshot {
     /// Both queries run at once, so a cache miss waits for one round trip. If
     /// the database fails, the page still renders with defaults.
     pub async fn load(db: &DbPool) -> Self {
-        let (banner, toggles) =
-            tokio::join!(Announcement::find_latest_active(db), FeatureToggle::all(db),);
+        let (banner, toggles, latest_release) = tokio::join!(
+            Announcement::find_latest_active(db),
+            FeatureToggle::all(db),
+            async {
+                if connect::is_relay_enabled() {
+                    Blog::latest_release(db).await.ok().flatten()
+                } else {
+                    None
+                }
+            },
+        );
+        let latest_release_tag = latest_release
+            .as_ref()
+            .and_then(|b| self_update::extract_release_version_tag(&b.title));
         Self {
             banner: banner
                 .inspect_err(|error| warn!(%error, "could not load the banner"))
@@ -75,6 +91,7 @@ impl SiteSnapshot {
                     .inspect_err(|error| warn!(%error, "could not load feature toggles"))
                     .unwrap_or_default(),
             ),
+            latest_release_tag,
         }
     }
 }

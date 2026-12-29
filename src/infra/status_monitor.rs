@@ -14,7 +14,7 @@ use crate::domain::status_page::{StatusMonitor, StatusPage};
 use crate::domain::value_objects::orchestrator::ServiceStatus;
 use crate::infra::db::{DbPool, SharedDatabase};
 use crate::infra::plugins::hooks;
-use crate::infra::{alerts, connect};
+use crate::infra::{alerts, app_proxy, connect};
 use crate::prelude::*;
 use reqwest::Client;
 use std::collections::HashMap;
@@ -252,7 +252,7 @@ async fn probe_attached_service(
             error: String::new(),
         };
     }
-    if service.status == ServiceStatus::Sleeping {
+    if service.status == ServiceStatus::Sleeping || app_proxy::is_service_sleeping(service.id) {
         return ProbeOutcome {
             state: "sleeping",
             status_code: None,
@@ -297,7 +297,11 @@ async fn probe_attached_service(
         return execute_http_probe(&LOCAL_HTTP_CLIENT, &target_url, monitor.expected_status).await;
     }
 
-    if let Some(public_base) = non_empty(&service.public_domain)
+    // Never fall back to probing `public_domain` for serverless services:
+    // hitting the public proxy resets the idle timer and could wake a sleeping
+    // container. Local loopback / container inspection bypasses the proxy.
+    if !service.serverless
+        && let Some(public_base) = non_empty(&service.public_domain)
         && public_base.starts_with("https://")
     {
         let target_url = join_url_path(public_base, path);
@@ -401,6 +405,14 @@ async fn probe_external_url(raw_url: &str, expected_status: i32) -> ProbeOutcome
             error: "Probe URL is missing host".into(),
         };
     };
+    if app_proxy::is_host_sleeping(&host) {
+        return ProbeOutcome {
+            state: "sleeping",
+            status_code: None,
+            latency_ms: None,
+            error: String::new(),
+        };
+    }
     let port = parsed.port_or_known_default().unwrap_or(443);
 
     let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {

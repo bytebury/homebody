@@ -97,6 +97,14 @@ pub fn is_service_sleeping(service_id: PrimaryKey) -> bool {
         .contains(&service_id)
 }
 
+/// True if `host` routes to a local Homebody serverless service that is
+/// currently scaled to zero (sleeping). Used by the uptime monitor so probing
+/// a local serverless URL never wakes the container.
+pub fn is_host_sleeping(host: &str) -> bool {
+    let clean = host.trim().to_ascii_lowercase();
+    lookup_target(&clean).is_some_and(|t| is_service_sleeping(t.service_id))
+}
+
 fn wake_lock_for(service_id: PrimaryKey) -> Arc<tokio::sync::Mutex<()>> {
     let mut map = WAKE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(service_id)

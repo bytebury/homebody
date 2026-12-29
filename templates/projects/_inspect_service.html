@@ -471,6 +471,42 @@
         </details>
       {% endif %}
 
+      {# Embeddable Status Badge #}
+      {% if !status_badge_path.is_empty() %}
+        <details class="border border-zinc-800 bg-[#111116]">
+          <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-zinc-300 hover:text-zinc-100 [&::-webkit-details-marker]:hidden">
+            <span>Embed Status Badge</span>
+            <span class="text-[10px] text-zinc-500">live SVG for your site or README</span>
+          </summary>
+          <div class="space-y-3 border-t border-zinc-800/80 p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800/80 bg-[#0d0d11] px-3 py-2.5">
+              <img src="{{ status_badge_path }}" alt="Live status badge preview" class="h-[22px] w-auto" />
+              <span class="font-mono text-[10px] text-zinc-500">add ?theme=light or ?label=API</span>
+            </div>
+
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">HTML Embed</span>
+                <button type="button" data-copy-text="{{ status_badge_html }}" class="btn-secondary px-2 py-0.5 text-[10px]">
+                  Copy HTML
+                </button>
+              </div>
+              <pre class="terminal-box max-w-full overflow-x-auto px-2.5 py-2 font-mono text-[10px] text-zinc-300"><code>{{ status_badge_html }}</code></pre>
+            </div>
+
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Markdown (README)</span>
+                <button type="button" data-copy-text="{{ status_badge_md }}" class="btn-secondary px-2 py-0.5 text-[10px]">
+                  Copy Markdown
+                </button>
+              </div>
+              <pre class="terminal-box max-w-full overflow-x-auto px-2.5 py-2 font-mono text-[10px] text-zinc-300"><code>{{ status_badge_md }}</code></pre>
+            </div>
+          </div>
+        </details>
+      {% endif %}
+
       {# Custom External HTTPS Monitors #}
       <details class="border border-zinc-800 bg-[#111116]">
         <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-zinc-300 hover:text-zinc-100 [&::-webkit-details-marker]:hidden">
