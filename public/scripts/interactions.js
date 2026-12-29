@@ -712,9 +712,39 @@ initCooldowns();
         wrap.appendChild(pre);
     }
 
+    function enhanceExternalLinks(root) {
+        if (!root || !root.querySelectorAll) return;
+        root.querySelectorAll("a[href]").forEach(function (a) {
+            if (a.hasAttribute("target")) return;
+            const raw = (a.getAttribute("href") || "").trim();
+            if (
+                !raw ||
+                raw.startsWith("#") ||
+                raw.startsWith("/") ||
+                raw.startsWith("mailto:") ||
+                raw.startsWith("tel:")
+            ) {
+                return;
+            }
+            try {
+                const parsed = new URL(a.href, window.location.href);
+                if (
+                    (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+                    parsed.origin !== window.location.origin
+                ) {
+                    a.setAttribute("target", "_blank");
+                    a.setAttribute("rel", "noopener noreferrer");
+                }
+            } catch {
+                // Ignore malformed href values.
+            }
+        });
+    }
+
     function scan(root) {
         if (!root || !root.querySelectorAll) return;
         root.querySelectorAll(".prose pre").forEach(enhancePre);
+        enhanceExternalLinks(root);
     }
 
     document.addEventListener("htmx:afterSwap", function (event) {
