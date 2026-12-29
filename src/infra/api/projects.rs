@@ -895,10 +895,10 @@ async fn show_project(
         Service::list_scheduled_for_deletion(state.db.as_ref(), active_env.id).await?;
     let any_deploying = raw_services.iter().any(|s| s.status.is_in_progress());
     let plugins = Plugin::list_enabled(state.db.as_ref()).await?;
-    let active_telemetry: Option<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
+    let active_telemetry: Vec<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
         raw_services
             .iter()
-            .find(|s| {
+            .filter(|s| {
                 s.is_telemetry_plugin()
                     && s.status
                         == crate::domain::value_objects::orchestrator::ServiceStatus::Running
@@ -909,11 +909,12 @@ async fn show_project(
                     s.slug.to_string(),
                     s.telemetry_attached_ids().into_iter().collect(),
                 )
-            });
-    let active_builds: Option<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
+            })
+            .collect();
+    let active_builds: Vec<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
         raw_services
             .iter()
-            .find(|s| {
+            .filter(|s| {
                 s.is_builds_plugin()
                     && s.status
                         == crate::domain::value_objects::orchestrator::ServiceStatus::Running
@@ -924,11 +925,12 @@ async fn show_project(
                     s.slug.to_string(),
                     s.builds_attached_ids().into_iter().collect(),
                 )
-            });
-    let active_backups: Option<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
+            })
+            .collect();
+    let active_backups: Vec<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
         raw_services
             .iter()
-            .find(|s| {
+            .filter(|s| {
                 s.is_backups_plugin()
                     && s.status
                         == crate::domain::value_objects::orchestrator::ServiceStatus::Running
@@ -939,7 +941,8 @@ async fn show_project(
                     s.slug.to_string(),
                     s.backups_attached_ids().into_iter().collect(),
                 )
-            });
+            })
+            .collect();
 
     let services: Vec<CanvasServiceCard> = raw_services
         .into_iter()
@@ -950,50 +953,46 @@ async fn show_project(
                 .and_then(|plugin| service.update_notice(plugin));
             let mut link_labels = service.linked_summary_pairs();
             let mut linked_slugs = service.linked_service_slugs();
-            if let Some((tel_id, ref tel_slug, ref attached_ids)) = active_telemetry
-                && service.id != tel_id
-                && attached_ids.contains(&service.id)
-                && service.public_domain.starts_with("https://")
-            {
-                let pair = format!("{tel_slug}:HTTP telemetry");
-                if link_labels.is_empty() {
-                    link_labels = pair;
-                } else {
-                    link_labels.push(';');
-                    link_labels.push_str(&pair);
-                }
-                if !linked_slugs.iter().any(|s| s == tel_slug) {
-                    linked_slugs.push(tel_slug.clone());
+            for (tel_id, tel_slug, attached_ids) in &active_telemetry {
+                if service.id != *tel_id && attached_ids.contains(&service.id) {
+                    let pair = format!("{tel_slug}:HTTP telemetry");
+                    if link_labels.is_empty() {
+                        link_labels = pair;
+                    } else {
+                        link_labels.push(';');
+                        link_labels.push_str(&pair);
+                    }
+                    if !linked_slugs.iter().any(|s| s == tel_slug) {
+                        linked_slugs.push(tel_slug.clone());
+                    }
                 }
             }
-            if let Some((builds_id, ref builds_slug, ref attached_ids)) = active_builds
-                && service.id != builds_id
-                && attached_ids.contains(&service.id)
-            {
-                let pair = format!("{builds_slug}:serverless build");
-                if link_labels.is_empty() {
-                    link_labels = pair;
-                } else {
-                    link_labels.push(';');
-                    link_labels.push_str(&pair);
-                }
-                if !linked_slugs.iter().any(|s| s == builds_slug) {
-                    linked_slugs.push(builds_slug.clone());
+            for (builds_id, builds_slug, attached_ids) in &active_builds {
+                if service.id != *builds_id && attached_ids.contains(&service.id) {
+                    let pair = format!("{builds_slug}:serverless build");
+                    if link_labels.is_empty() {
+                        link_labels = pair;
+                    } else {
+                        link_labels.push(';');
+                        link_labels.push_str(&pair);
+                    }
+                    if !linked_slugs.iter().any(|s| s == builds_slug) {
+                        linked_slugs.push(builds_slug.clone());
+                    }
                 }
             }
-            if let Some((backups_id, ref backups_slug, ref attached_ids)) = active_backups
-                && service.id != backups_id
-                && attached_ids.contains(&service.id)
-            {
-                let pair = format!("{backups_slug}:backup");
-                if link_labels.is_empty() {
-                    link_labels = pair;
-                } else {
-                    link_labels.push(';');
-                    link_labels.push_str(&pair);
-                }
-                if !linked_slugs.iter().any(|s| s == backups_slug) {
-                    linked_slugs.push(backups_slug.clone());
+            for (backups_id, backups_slug, attached_ids) in &active_backups {
+                if service.id != *backups_id && attached_ids.contains(&service.id) {
+                    let pair = format!("{backups_slug}:backup");
+                    if link_labels.is_empty() {
+                        link_labels = pair;
+                    } else {
+                        link_labels.push(';');
+                        link_labels.push_str(&pair);
+                    }
+                    if !linked_slugs.iter().any(|s| s == backups_slug) {
+                        linked_slugs.push(backups_slug.clone());
+                    }
                 }
             }
             CanvasServiceCard {

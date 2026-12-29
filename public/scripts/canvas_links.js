@@ -65,7 +65,8 @@
         return `M ${x1} ${y} L ${x2} ${y}`;
       }
 
-      const laneY = Math.min(fy, ty) - 12 - (pairIndex % 3) * 6;
+      const topSpace = Math.min(fy, ty);
+      const laneY = Math.max(4, topSpace - 10 - (pairIndex % 2) * 5);
       return `M ${fCx} ${fy - pad} L ${fCx} ${laneY} L ${tCx} ${laneY} L ${tCx} ${ty - pad}`;
     }
 

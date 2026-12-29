@@ -119,10 +119,15 @@ impl ConnectNodeRow {
     }
 
     pub fn summary(&self) -> ConnectNodeSummary {
-        self.summary_for(true, None)
+        self.summary_for(true, true, None)
     }
 
-    pub fn summary_for(&self, is_owner: bool, team_name: Option<String>) -> ConnectNodeSummary {
+    pub fn summary_for(
+        &self,
+        is_owner: bool,
+        can_manage: bool,
+        team_name: Option<String>,
+    ) -> ConnectNodeSummary {
         let routes = self.routes();
         ConnectNodeSummary {
             id: self.id,
@@ -135,6 +140,7 @@ impl ConnectNodeRow {
             team_id: self.team_id,
             team_name,
             is_owner,
+            can_manage,
             last_seen_at: self.last_seen_at,
             created_at: self.created_at,
         }
@@ -156,6 +162,8 @@ pub struct ConnectNodeSummary {
     pub team_name: Option<String>,
     #[serde(default)]
     pub is_owner: bool,
+    #[serde(default)]
+    pub can_manage: bool,
     pub last_seen_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
@@ -258,6 +266,10 @@ pub struct NodeTeamsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatusResponse {
     pub linked_email: Option<String>,
+    #[serde(default)]
+    pub node_slug: Option<String>,
+    #[serde(default)]
+    pub dashboard_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1543,6 +1555,69 @@ pub async fn relay_user_can_access_node(
     Ok(false)
 }
 
+pub async fn relay_user_can_manage_node(
+    db: &PgPool,
+    user: &User,
+    node: &ConnectNodeRow,
+) -> Result<bool> {
+    if node.user_id == Some(user.id) || user.is_admin() {
+        return Ok(true);
+    }
+    if let Some(team_id) = node.team_id
+        && let Ok(team) = Team::find_by_id(db, team_id).await
+    {
+        return Team::can_manage(db, &team, user).await;
+    }
+    Ok(false)
+}
+
+/// Renames a linked server's friendly display name and/or its
+/// `*.homebody.nexus` dashboard subdomain from `/connect`.
+pub async fn relay_rename_node_details(
+    db: &PgPool,
+    user: &User,
+    node_id: PrimaryKey,
+    raw_name: &str,
+    raw_subdomain: &str,
+) -> Result<ConnectNodeSummary> {
+    let node = relay_find_node_by_id(db, node_id).await?;
+    if !relay_user_can_manage_node(db, user, &node).await? {
+        return Err(AppError::Forbidden(
+            "Only the server owner or a team admin can rename this server.".into(),
+        ));
+    }
+
+    let clean_name = raw_name.trim();
+    if clean_name.is_empty() || clean_name.chars().count() > 64 {
+        return Err(AppError::BadRequest(
+            "Server name must be between 1 and 64 characters.".into(),
+        ));
+    }
+
+    let desired_sub = raw_subdomain.trim();
+    if !desired_sub.is_empty() && !desired_sub.eq_ignore_ascii_case(&node.slug) {
+        relay_rename_node(db, &node, desired_sub).await?;
+    }
+
+    if clean_name != node.name {
+        sqlx::query!(
+            "UPDATE connect_nodes SET name = $1, updated_at = NOW() WHERE id = $2",
+            clean_name,
+            node.id,
+        )
+        .execute(db)
+        .await?;
+    }
+
+    let refreshed = relay_find_node_by_id(db, node.id).await?;
+    let is_owner = refreshed.user_id == Some(user.id);
+    let team_name = match refreshed.team_id {
+        Some(tid) => Team::find_by_id(db, tid).await.ok().map(|t| t.name),
+        None => None,
+    };
+    Ok(refreshed.summary_for(is_owner, true, team_name))
+}
+
 pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<ConnectNodeSummary>> {
     let email_hash = encryption::email_hash(&user.email);
     let rows = sqlx::query_as!(
@@ -1568,12 +1643,19 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let team_name = match row.team_id {
-            Some(tid) => Team::find_by_id(db, tid).await.ok().map(|t| t.name),
+        let team = match row.team_id {
+            Some(tid) => Team::find_by_id(db, tid).await.ok(),
             None => None,
         };
         let is_owner = row.user_id == Some(user.id);
-        out.push(row.summary_for(is_owner, team_name));
+        let can_manage = if is_owner || user.is_admin() {
+            true
+        } else if let Some(ref t) = team {
+            Team::can_manage(db, t, user).await.unwrap_or(false)
+        } else {
+            false
+        };
+        out.push(row.summary_for(is_owner, can_manage, team.map(|t| t.name)));
     }
     Ok(out)
 }
@@ -2754,15 +2836,36 @@ pub async fn sync_client_link_status(db: &PgPool) -> Result<Option<String>> {
     }
     if let Ok(parsed) = resp.json::<NodeStatusResponse>().await {
         let email = parsed.linked_email.unwrap_or_default();
-        if email != config.linked_account_email {
+        let new_slug = parsed
+            .node_slug
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| config.node_slug.clone());
+        let new_dashboard_url = parsed
+            .dashboard_url
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| config.dashboard_url.clone());
+
+        if email != config.linked_account_email
+            || new_slug != config.node_slug
+            || new_dashboard_url != config.dashboard_url
+        {
             let stored_email = if email.is_empty() {
                 String::new()
             } else {
                 encryption::encrypt(&email)?
             };
             let _ = sqlx::query!(
-                "UPDATE homebody_connect_client SET linked_account_email = $1, updated_at = NOW() WHERE id = 1",
-                stored_email
+                r#"
+                UPDATE homebody_connect_client
+                   SET linked_account_email = $1,
+                       node_slug = $2,
+                       dashboard_url = $3,
+                       updated_at = NOW()
+                 WHERE id = 1
+                "#,
+                stored_email,
+                new_slug,
+                new_dashboard_url,
             )
             .execute(db)
             .await;

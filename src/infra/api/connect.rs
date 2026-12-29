@@ -49,6 +49,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node", delete(api_disconnect_node))
         .route("/connect", get(connect_dashboard))
         .route("/connect/nodes/{id}/open", get(open_node_sso))
+        .route("/connect/nodes/{id}/rename", post(rename_node_from_web))
         .route("/connect/nodes/{id}/team", post(update_node_team))
         .route("/connect/nodes/{id}/unlink", post(unlink_node_from_web))
         .route(
@@ -287,7 +288,11 @@ async fn api_node_status(State(state): State<SharedState>, headers: HeaderMap) -
     match connect::relay_node_linked_email(state.db.as_ref(), &node).await {
         Ok(linked_email) => (
             StatusCode::OK,
-            Json(connect::NodeStatusResponse { linked_email }),
+            Json(connect::NodeStatusResponse {
+                linked_email,
+                node_slug: Some(node.slug),
+                dashboard_url: Some(format!("https://{}", node.dashboard_hostname)),
+            }),
         )
             .into_response(),
         Err(err) => json_err(err),
@@ -727,6 +732,25 @@ async fn open_node_sso(
     };
     let url = connect::relay_create_sso_handoff(state.db.as_ref(), &user, id, local_return).await?;
     Ok(axum::response::Redirect::temporary(&url).into_response())
+}
+
+#[derive(Deserialize)]
+struct RenameNodeWebForm {
+    name: String,
+    #[serde(default)]
+    slug: String,
+}
+
+async fn rename_node_from_web(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<RenameNodeWebForm>,
+) -> Result<impl IntoResponse> {
+    connect::relay_rename_node_details(state.db.as_ref(), &user, id, &form.name, &form.slug)
+        .await?;
+    Ok(refresh!(&headers))
 }
 
 #[derive(Deserialize)]
