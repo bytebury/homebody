@@ -179,7 +179,6 @@ pub fn routes() -> Router<SharedState> {
     let mut limited = Router::new()
         .route("/sign-in/code", post(send_sign_in_code))
         .route("/sign-in/code/verify", post(verify_sign_in_code))
-        .route("/sign-in/password", post(sign_in_with_password))
         .route("/sign-up", post(sign_up_with_email));
     if !auth_test::is_enabled() {
         limited = limited.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
@@ -192,7 +191,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/auth/google/callback", get(sign_in_with_google_callback))
         .route("/auth/github", get(sign_in_with_github))
         .route("/auth/github/callback", get(sign_in_with_github_callback))
-        .route("/auth/cloud-sso/start", get(start_cloud_sso))
+        .route("/auth/cloud-sso/start", post(start_cloud_sso))
         .route("/auth/cloud-sso", get(complete_cloud_sso))
         .route("/auth/pair", get(complete_device_pair))
         .route("/auth", delete(sign_out));
@@ -356,20 +355,6 @@ async fn sign_in_page(
 }
 
 #[derive(Debug, Deserialize)]
-struct PasswordSignInForm {
-    #[allow(dead_code)]
-    email: String,
-    #[allow(dead_code)]
-    password: String,
-}
-
-async fn sign_in_with_password(Form(_form): Form<PasswordSignInForm>) -> Result<impl IntoResponse> {
-    Err::<axum::response::Response, _>(AppError::Forbidden(
-        "Self-hosted Homebody servers sign in through homebody.cloud.".into(),
-    ))
-}
-
-#[derive(Debug, Deserialize)]
 struct TokenQuery {
     #[serde(default)]
     token: String,
@@ -405,7 +390,7 @@ async fn start_cloud_sso(
         if let Some((host, port)) = local_return {
             url.push_str(&format!("?local_host={host}&local_port={port}"));
         }
-        return Ok(axum::response::Redirect::temporary(&url).into_response());
+        return Ok(redirect!(&url, &headers));
     }
 
     // Security: only someone physically on localhost (or SSH-tunneled to the
@@ -444,7 +429,7 @@ async fn start_cloud_sso(
         "{}{sep}local_host={local_host}&local_port={local_port}",
         claim.claim_url
     );
-    Ok(axum::response::Redirect::temporary(&url).into_response())
+    Ok(redirect!(&url, &headers))
 }
 
 /// Completes 1-click federated SSO from `homebody.cloud` by verifying the

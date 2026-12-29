@@ -127,8 +127,47 @@ fn generate_worker_token() -> String {
     format!("hbb_{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
-pub fn artifact_temp_path(job_id: PrimaryKey) -> PathBuf {
-    std::env::temp_dir().join(format!("homebody-build-job-{job_id}.tar.gz"))
+pub fn artifact_job_dir(job_id: PrimaryKey) -> PathBuf {
+    std::env::temp_dir()
+        .join(format!("homebody-build-artifacts-{}", std::process::id()))
+        .join(format!("job-{job_id}"))
+}
+
+fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Computes the newly appended suffix of a sliding-window (`RIGHT(..., N)`) log
+/// buffer without risking UTF-8 boundary panics or stalling past 256 KiB.
+fn diff_sliding_logs<'a>(previous: &str, current: &'a str) -> &'a str {
+    if current.is_empty() || current == previous {
+        return "";
+    }
+    if previous.is_empty() {
+        return current;
+    }
+    if let Some(rest) = current.strip_prefix(previous) {
+        return rest;
+    }
+    // `RIGHT(...)` wrapped: find the longest tail anchor from `previous` inside `current`.
+    let anchor_len = previous.len().min(512);
+    let mut anchor_start = previous.len() - anchor_len;
+    while anchor_start < previous.len() && !previous.is_char_boundary(anchor_start) {
+        anchor_start += 1;
+    }
+    let anchor = &previous[anchor_start..];
+    if !anchor.is_empty()
+        && let Some(pos) = current.rfind(anchor)
+    {
+        return &current[pos + anchor.len()..];
+    }
+    current
 }
 
 pub fn build_install_command(server_url: &str, token: &str) -> String {
@@ -402,34 +441,58 @@ pub async fn write_job_artifact_chunk(
         ));
     }
 
-    let path = artifact_temp_path(job_id);
+    let job_dir = artifact_job_dir(job_id);
     if part == 0 {
-        let _ = tokio::fs::remove_file(&path).await;
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
     }
+    if let Some(parent) = job_dir.parent() {
+        ensure_private_dir(parent)
+            .map_err(|e| AppError::Internal(format!("Failed preparing artifact dir: {e}")))?;
+    }
+    ensure_private_dir(&job_dir)
+        .map_err(|e| AppError::Internal(format!("Failed preparing job artifact dir: {e}")))?;
 
-    let existing_len = tokio::fs::metadata(&path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if existing_len.saturating_add(bytes.len() as u64) > MAX_ARTIFACT_BYTES {
-        let _ = tokio::fs::remove_file(&path).await;
+    let part_path = job_dir.join(format!("part-{part:06}.bin"));
+
+    // Compute total bytes across all parts excluding any overwrite of `part` so
+    // network retries of the same chunk are idempotent and cannot corrupt the archive.
+    let mut existing_total = 0u64;
+    if let Ok(mut entries) = tokio::fs::read_dir(&job_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.path() == part_path {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata().await {
+                existing_total = existing_total.saturating_add(meta.len());
+            }
+        }
+    }
+    if existing_total.saturating_add(bytes.len() as u64) > MAX_ARTIFACT_BYTES {
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
         return Err(AppError::BadRequest(
             "Built image archive exceeds 1.5 GB maximum size.".into(),
         ));
     }
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
+    let tmp_part = job_dir.join(format!("part-{part:06}.tmp"));
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = open_opts
+        .open(&tmp_part)
         .await
         .map_err(|e| AppError::Internal(format!("Failed to write build artifact: {e}")))?;
     file.write_all(bytes)
         .await
-        .map_err(|e| AppError::Internal(format!("Failed to append build artifact: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("Failed to write build artifact: {e}")))?;
     file.flush()
         .await
         .map_err(|e| AppError::Internal(format!("Failed to flush build artifact: {e}")))?;
+    drop(file);
+    tokio::fs::rename(&tmp_part, &part_path)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to commit build artifact chunk: {e}")))?;
 
     let _ = sqlx::query!(
         "UPDATE homebody_build_workers SET last_seen_at = NOW() WHERE id = $1",
@@ -474,10 +537,10 @@ pub async fn complete_job(
         ));
     };
 
-    let artifact_path = artifact_temp_path(job_id);
+    let job_dir = artifact_job_dir(job_id);
 
     if !succeeded {
-        let _ = tokio::fs::remove_file(&artifact_path).await;
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
         let err_clean: String = error_message.trim().chars().take(500).collect();
         sqlx::query!(
             r#"
@@ -505,19 +568,113 @@ pub async fn complete_job(
     .execute(db)
     .await?;
 
-    // Stream the compressed tarball straight into the local Docker Engine.
-    let load_out = tokio::time::timeout(
-        Duration::from_secs(180),
-        Command::new("docker")
-            .args(["load", "-i"])
-            .arg(&artifact_path)
-            .output(),
-    )
-    .await;
-    let _ = tokio::fs::remove_file(&artifact_path).await;
+    // Reassemble chunks in deterministic part order inside the private 0700 dir.
+    let artifact_path = job_dir.join("image.tar.gz");
+    let mut part_files = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(&job_dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("part-") && name.ends_with(".bin") {
+                part_files.push(entry.path());
+            }
+        }
+    }
+    part_files.sort();
+    if part_files.is_empty() {
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        return Err(AppError::BadRequest(
+            "No uploaded build artifact chunks found for this job.".into(),
+        ));
+    }
+    {
+        let mut out_opts = tokio::fs::OpenOptions::new();
+        out_opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        out_opts.mode(0o600);
+        let mut combined = out_opts
+            .open(&artifact_path)
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed assembling build artifact: {e}")))?;
+        for part_path in &part_files {
+            let mut src = tokio::fs::File::open(part_path)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed reading artifact chunk: {e}")))?;
+            tokio::io::copy(&mut src, &mut combined)
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed copying artifact chunk: {e}")))?;
+        }
+        combined
+            .flush()
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed flushing assembled artifact: {e}")))?;
+    }
+
+    // Stream the compressed tarball into local Docker Engine with kill_on_drop.
+    let load_child = Command::new("docker")
+        .args(["load", "-i"])
+        .arg(&artifact_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let load_out = match load_child {
+        Ok(child) => tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()).await,
+        Err(e) => Ok(Err(e)),
+    };
+    let _ = tokio::fs::remove_dir_all(&job_dir).await;
 
     match load_out {
         Ok(Ok(out)) if out.status.success() => {
+            // Verify the loaded archive only tagged the expected job.image_tag so
+            // a compromised worker cannot overwrite unrelated host images.
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut loaded_tags = Vec::new();
+            for line in stdout.lines() {
+                if let Some(tag) = line.trim().strip_prefix("Loaded image:") {
+                    let t = tag.trim();
+                    if !t.is_empty() {
+                        loaded_tags.push(t.to_string());
+                    }
+                }
+            }
+            let unexpected: Vec<String> = loaded_tags
+                .iter()
+                .filter(|t| t.as_str() != job.image_tag.as_str())
+                .cloned()
+                .collect();
+            if !unexpected.is_empty() || !loaded_tags.iter().any(|t| t == &job.image_tag) {
+                for bad in &unexpected {
+                    let _ = Command::new("docker")
+                        .args(["rmi", "-f", bad])
+                        .output()
+                        .await;
+                }
+                let err = format!(
+                    "Uploaded image archive did not match expected tag '{}' (loaded: {}).",
+                    job.image_tag,
+                    if loaded_tags.is_empty() {
+                        "none".to_string()
+                    } else {
+                        loaded_tags.join(", ")
+                    }
+                );
+                sqlx::query!(
+                    r#"
+                    UPDATE homebody_build_jobs
+                       SET status = 'failed',
+                           error_message = $3,
+                           github_token_encrypted = '',
+                           updated_at = NOW()
+                     WHERE id = $1 AND worker_id = $2
+                    "#,
+                    job_id,
+                    worker_id,
+                    err,
+                )
+                .execute(db)
+                .await?;
+                return Err(AppError::Forbidden(err));
+            }
             let note = format!(
                 "[homebody:builds] ✓ loaded image '{}' into local Docker Engine\n",
                 job.image_tag
@@ -667,7 +824,7 @@ pub async fn run_paired_worker_build(
     let started = tokio::time::Instant::now();
     let mut queued_without_busy_since: Option<tokio::time::Instant> = None;
     let mut logged_waiting_for_busy = false;
-    let mut streamed_bytes: usize = 0;
+    let mut last_seen_logs = String::new();
     let mut last_status = "queued".to_string();
 
     loop {
@@ -714,13 +871,15 @@ pub async fn run_paired_worker_build(
             last_status = r.status.clone();
         }
 
-        if r.logs.len() > streamed_bytes {
-            let delta = &r.logs[streamed_bytes..];
+        let delta = diff_sliding_logs(&last_seen_logs, &r.logs);
+        if !delta.is_empty() {
             full_logs.push_str(delta);
             if let Some(tx) = log_tx {
                 let _ = tx.send(delta.to_string());
             }
-            streamed_bytes = r.logs.len();
+        }
+        if r.logs != last_seen_logs {
+            last_seen_logs = r.logs;
         }
 
         match r.status.as_str() {
@@ -1425,20 +1584,22 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
     crate::infra::docker::validate_git_source(&job.git_repo, &job.git_branch)?;
 
     let mut git = Command::new("git");
-    git.env("GIT_TERMINAL_PROMPT", "0");
+    git.env("GIT_TERMINAL_PROMPT", "0").kill_on_drop(true);
     if let Some(ref gh_tok) = job.github_token
         && job.git_repo.starts_with("https://github.com/")
         && !job.git_repo.contains('@')
     {
         let basic = BASE64.encode(format!("x-access-token:{gh_tok}"));
-        git.arg("-c").arg(format!(
-            "http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"
-        ));
+        git.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("AUTHORIZATION: basic {basic}"),
+            );
     }
 
-    let clone_out = tokio::time::timeout(
-        Duration::from_secs(120),
-        git.args([
+    let git_child = git
+        .args([
             "clone",
             "--depth",
             "1",
@@ -1449,11 +1610,14 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
             &job.git_repo,
         ])
         .arg(&repo_dir)
-        .output(),
-    )
-    .await
-    .map_err(|_| "Git clone timed out after 120s".to_string())?
-    .map_err(|e| format!("Failed to run git clone: {e}"))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run git clone: {e}"))?;
+    let clone_out = tokio::time::timeout(Duration::from_secs(120), git_child.wait_with_output())
+        .await
+        .map_err(|_| "Git clone timed out after 120s".to_string())?
+        .map_err(|e| format!("Failed to run git clone: {e}"))?;
 
     if !clone_out.status.success() {
         let stderr = String::from_utf8_lossy(&clone_out.stderr);
@@ -1491,7 +1655,8 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
         ])
         .current_dir(&repo_dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = build
         .spawn()
@@ -1518,35 +1683,72 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
     }
     drop(line_tx);
 
-    while let Some(line) = line_rx.recv().await {
-        emit(&line);
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("docker buildx wait error: {e}"))?;
+    let status = tokio::time::timeout(Duration::from_secs(1200), async {
+        while let Some(line) = line_rx.recv().await {
+            emit(&line);
+        }
+        child.wait().await
+    })
+    .await
+    .map_err(|_| "Docker build timed out on Build Machine after 20 minutes".to_string())?
+    .map_err(|e| format!("docker buildx wait error: {e}"))?;
     if !status.success() {
         return Err("Docker build failed on Build Machine (see logs)".to_string());
     }
 
-    // Export and gzip-compress the built runtime image.
+    // Export and gzip-compress the built runtime image, verifying BOTH exit statuses.
     let tar_gz_path = work_dir.join("image.tar.gz");
     emit("[worker] packaging & compressing built image...");
-    let save_status = tokio::time::timeout(
-        Duration::from_secs(180),
-        Command::new("sh")
-            .args(["-c", r#"docker save -- "$1" | gzip -1 > "$2""#, "_"])
-            .arg(&job.image_tag)
-            .arg(&tar_gz_path)
-            .status(),
-    )
-    .await
-    .map_err(|_| "Timed out exporting built Docker image".to_string())?
-    .map_err(|e| format!("Failed to export built Docker image: {e}"))?;
+    let out_file = std::fs::File::create(&tar_gz_path)
+        .map_err(|e| format!("Failed creating image archive file: {e}"))?;
+    let mut save_child = Command::new("docker")
+        .args(["save", "--", &job.image_tag])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to start docker save: {e}"))?;
+    let mut save_stdout = save_child
+        .stdout
+        .take()
+        .ok_or_else(|| "docker save stdout unavailable".to_string())?;
+    let mut gzip_child = Command::new("gzip")
+        .arg("-1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to start gzip: {e}"))?;
+    let mut gzip_stdin = gzip_child
+        .stdin
+        .take()
+        .ok_or_else(|| "gzip stdin unavailable".to_string())?;
 
-    if !save_status.success() {
-        return Err("Failed to export built Docker image via docker save".to_string());
+    let pipe_res = tokio::time::timeout(Duration::from_secs(180), async {
+        let copy_res = tokio::io::copy(&mut save_stdout, &mut gzip_stdin).await;
+        drop(gzip_stdin);
+        let (save_res, gzip_res) =
+            tokio::join!(save_child.wait_with_output(), gzip_child.wait_with_output());
+        (copy_res, save_res, gzip_res)
+    })
+    .await
+    .map_err(|_| "Timed out exporting built Docker image".to_string())?;
+
+    let (copy_res, save_res, gzip_res) = pipe_res;
+    copy_res.map_err(|e| format!("Failed piping docker save to gzip: {e}"))?;
+    let save_out = save_res.map_err(|e| format!("Failed waiting for docker save: {e}"))?;
+    let gzip_out = gzip_res.map_err(|e| format!("Failed waiting for gzip: {e}"))?;
+    if !save_out.status.success() {
+        let stderr = String::from_utf8_lossy(&save_out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Failed to export built Docker image via docker save".to_string()
+        } else {
+            format!("docker save failed: {stderr}")
+        });
+    }
+    if !gzip_out.status.success() {
+        return Err("Failed compressing built Docker image with gzip".to_string());
     }
 
     let total_bytes = tokio::fs::metadata(&tar_gz_path)

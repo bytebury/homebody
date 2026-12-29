@@ -418,14 +418,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "create_service",
-            "description": "Create a Docker, Git, or local-folder service in an environment.",
+            "description": "Create a Docker image or Git repository service in an environment.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_id": { "type": "integer" },
                     "environment_id": { "type": "integer" },
                     "name": { "type": "string" },
-                    "source_kind": { "type": "string", "enum": ["docker_image", "git_repo", "local_folder"] },
+                    "source_kind": { "type": "string", "enum": ["docker_image", "git_repo"] },
                     "image": { "type": "string" },
                     "git_repo": { "type": "string" },
                     "git_branch": { "type": "string" },
@@ -1471,8 +1471,8 @@ async fn tool_apply_template(
 }
 
 async fn tool_list_pending_templates(state: &SharedState, user: &User) -> Value {
-    if let Err(e) = require_admin(user) {
-        return tool_err(e);
+    if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
+        return tool_err(e.to_string());
     }
     let pending = match ProjectTemplate::list_pending(state.db.as_ref()).await {
         Ok(list) => list,
@@ -1512,8 +1512,8 @@ async fn tool_review_template(
     user: &User,
     args: &Value,
 ) -> Value {
-    if let Err(e) = require_admin(user) {
-        return tool_err(e);
+    if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
+        return tool_err(e.to_string());
     }
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
@@ -1720,7 +1720,12 @@ async fn tool_create_service(
         .unwrap_or("docker_image")
     {
         "git_repo" | "git" => ServiceSourceKind::Git,
-        _ => ServiceSourceKind::Image,
+        "docker_image" | "image" => ServiceSourceKind::Image,
+        other => {
+            return tool_err(format!(
+                "Invalid source_kind '{other}'. Use `docker_image` or `git_repo`."
+            ));
+        }
     };
     let image = args.get("image").and_then(Value::as_str).unwrap_or("");
     let git_repo = args.get("git_repo").and_then(Value::as_str).unwrap_or("");
@@ -2319,6 +2324,11 @@ async fn tool_submit_plugin(
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
     }
+    if !connect::is_relay_enabled()
+        && let Err(e) = crate::infra::api::ensure_local_host_admin(user)
+    {
+        return tool_err(e.to_string());
+    }
     let manifest_toml = match arg_str(args, "manifest_toml") {
         Ok(m) => m,
         Err(e) => return tool_err(e),
@@ -2327,11 +2337,20 @@ async fn tool_submit_plugin(
     let logo_svg = args.get("logo_svg").and_then(Value::as_str);
     let logo_url = args.get("logo_url").and_then(Value::as_str);
 
-    // MCP-generated plugins ALWAYS enter the admin approval bucket (`pending`)
-    // so an admin can audit & approve before publishing to the catalog.
+    // On homebody.cloud, community MCP submissions enter the admin approval
+    // bucket; on a self-hosted server, the local admin's own submission is
+    // immediately usable.
+    let require_approval = connect::is_relay_enabled();
     match state
         .orchestrator
-        .submit_plugin_for_review(user, manifest_toml, source_url, logo_svg, logo_url, true)
+        .submit_plugin_for_review(
+            user,
+            manifest_toml,
+            source_url,
+            logo_svg,
+            logo_url,
+            require_approval,
+        )
         .await
     {
         Ok((plugin, logo)) => {
@@ -2353,8 +2372,8 @@ async fn tool_submit_plugin(
 }
 
 async fn tool_list_pending_plugins(state: &SharedState, user: &User) -> Value {
-    if let Err(e) = require_admin(user) {
-        return tool_err(e);
+    if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
+        return tool_err(e.to_string());
     }
     let pending = match Plugin::list_pending(state.db.as_ref()).await {
         Ok(p) => p,
@@ -2389,8 +2408,8 @@ async fn tool_review_plugin(
     user: &User,
     args: &Value,
 ) -> Value {
-    if let Err(e) = require_admin(user) {
-        return tool_err(e);
+    if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
+        return tool_err(e.to_string());
     }
     let slug = match arg_str(args, "slug") {
         Ok(s) => s,

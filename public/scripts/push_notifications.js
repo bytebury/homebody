@@ -137,8 +137,7 @@
 
       if (existing && toggleBtn.dataset.subscribed === "true") {
         const endpoint = existing.endpoint;
-        await existing.unsubscribe();
-        await fetch("/settings/push/subscribe", {
+        const delRes = await fetch("/settings/push/subscribe", {
           method: "DELETE",
           headers: {
             "Content-Type": "application/json",
@@ -146,7 +145,18 @@
           },
           body: JSON.stringify({ endpoint }),
         });
+        if (!delRes.ok) {
+          const errText = (await delRes.text().catch(() => "")).trim();
+          throw new Error(errText || "Server rejected unsubscribe (" + delRes.status + ")");
+        }
+        await existing.unsubscribe();
         window.location.reload();
+        return;
+      }
+
+      if (!vapidKey) {
+        setHint("Push notifications are not configured on this server (missing VAPID key).");
+        toggleBtn.disabled = false;
         return;
       }
 
@@ -204,20 +214,21 @@
           "X-CSRF-Token": csrfToken(),
         },
       });
-      const data = await res.json();
-      if (res.ok) {
-        setHint(
-          "Test push sent: " +
-            data.delivered +
-            " delivered, " +
-            data.failed +
-            " failed" +
-            (data.pruned > 0 ? ", " + data.pruned + " stale removed" : "") +
-            "."
-        );
-      } else {
-        setHint("Test push failed (" + res.status + ").");
+      if (!res.ok) {
+        const errText = (await res.text().catch(() => "")).trim();
+        setHint(errText || "Test push failed (" + res.status + ").");
+        return;
       }
+      const data = await res.json();
+      setHint(
+        "Test push sent: " +
+          data.delivered +
+          " delivered, " +
+          data.failed +
+          " failed" +
+          (data.pruned > 0 ? ", " + data.pruned + " stale removed" : "") +
+          "."
+      );
     } catch (err) {
       setHint("Could not send test push: " + (err && err.message ? err.message : String(err)));
     } finally {

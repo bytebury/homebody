@@ -539,20 +539,26 @@ async fn dispatch_command(
                 str_field(&data, "internal_host"),
                 val_str(&data["internal_port"])
             );
-            if !str_field(&data, "public_domain").is_empty() {
-                println!("Domain:     https://{}", str_field(&data, "public_domain"));
+            let domain = str_field(&data, "public_domain");
+            if !domain.is_empty() {
+                if domain.starts_with("http://") || domain.starts_with("https://") {
+                    println!("Domain:     {domain}");
+                } else {
+                    println!("Domain:     https://{domain}");
+                }
             }
-            if let Some(keys) = data["env_var_keys"].as_array() {
-                let list: Vec<&str> = keys.iter().filter_map(Value::as_str).collect();
-                println!(
-                    "Env keys:   {}",
-                    if list.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        list.join(", ")
-                    }
-                );
-            }
+            let env_keys: Vec<&str> = data["env_var_keys"]
+                .as_array()
+                .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            println!(
+                "Env keys:   {}",
+                if env_keys.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    env_keys.join(", ")
+                }
+            );
             if let Some(deps) = data["recent_deployments"].as_array()
                 && !deps.is_empty()
             {
@@ -959,18 +965,25 @@ async fn dispatch_command(
                     .call_tool("get_service", json!({ "service_id": service_id }))
                     .await?;
                 if json_out {
+                    let keys_val = if data["env_var_keys"].is_array() {
+                        data["env_var_keys"].clone()
+                    } else {
+                        json!([])
+                    };
                     print_json(&json!({
                         "service_id": service_id,
-                        "env_var_keys": data["env_var_keys"],
+                        "env_var_keys": keys_val,
                     }));
-                } else if let Some(keys) = data["env_var_keys"].as_array() {
+                } else {
+                    let keys: Vec<&str> = data["env_var_keys"]
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
                     if keys.is_empty() {
                         println!("No environment variables configured.");
                     } else {
                         for k in keys {
-                            if let Some(s) = k.as_str() {
-                                println!("{s}");
-                            }
+                            println!("{k}");
                         }
                     }
                 }
@@ -1060,27 +1073,18 @@ async fn dispatch_command(
                 gz,
                 output,
             } => {
-                let dump = client.dump_database(service_id, gz).await?;
-                match output.as_deref() {
-                    Some("-") => {
-                        let mut stdout = io::stdout().lock();
-                        stdout
-                            .write_all(&dump.bytes)
-                            .map_err(|e| format!("Failed writing dump to stdout: {e}"))?;
-                    }
-                    other => {
-                        let target = other.unwrap_or(&dump.filename);
-                        std::fs::write(target, &dump.bytes)
-                            .map_err(|e| format!("Failed writing {target}: {e}"))?;
-                        if json_out {
-                            print_json(&json!({
-                                "file": target,
-                                "bytes": dump.bytes.len(),
-                                "gzip": gz,
-                            }));
-                        } else {
-                            println!("Saved {} ({} bytes)", target, dump.bytes.len());
-                        }
+                let dump = client
+                    .dump_database_to(service_id, gz, output.as_deref())
+                    .await?;
+                if output.as_deref() != Some("-") {
+                    if json_out {
+                        print_json(&json!({
+                            "file": dump.target,
+                            "bytes": dump.bytes,
+                            "gzip": gz,
+                        }));
+                    } else {
+                        println!("Saved {} ({} bytes)", dump.target, dump.bytes);
                     }
                 }
                 Ok(())
@@ -1102,12 +1106,20 @@ async fn dispatch_command(
                 .map(|arr| {
                     arr.iter()
                         .map(|b| {
+                            let size = {
+                                let s = str_field(b, "size");
+                                if s.is_empty() {
+                                    str_field(b, "size_label")
+                                } else {
+                                    s
+                                }
+                            };
                             vec![
                                 val_str(&b["id"]),
                                 str_field(b, "service_name").to_string(),
                                 str_field(b, "status").to_string(),
                                 str_field(b, "engine").to_string(),
-                                str_field(b, "size_label").to_string(),
+                                size.to_string(),
                                 str_field(b, "trigger").to_string(),
                                 str_field(b, "created_at").to_string(),
                             ]
@@ -1137,11 +1149,19 @@ async fn dispatch_command(
             if json_out {
                 print_json(&data);
             } else {
+                let size = {
+                    let s = str_field(&data, "size");
+                    if s.is_empty() {
+                        str_field(&data, "size_label")
+                    } else {
+                        s
+                    }
+                };
                 println!(
                     "Captured backup #{} ({}, {}): {}",
                     val_str(&data["id"]),
                     str_field(&data, "engine"),
-                    str_field(&data, "size_label"),
+                    size,
                     str_field(&data, "summary")
                 );
             }
@@ -1201,7 +1221,9 @@ async fn dispatch_command(
                 print_json(&data);
             } else if let Some(md) = data.as_str() {
                 println!("{md}");
-            } else if let Some(results) = data["results"].as_array() {
+            } else if let Some(results) = data["results"].as_array()
+                && !results.is_empty()
+            {
                 for r in results {
                     println!(
                         "{} ({}) [{}]",
@@ -1211,6 +1233,8 @@ async fn dispatch_command(
                     );
                     println!("  {}\n", str_field(r, "excerpt"));
                 }
+            } else {
+                println!("No matching documentation pages found.");
             }
             Ok(())
         }

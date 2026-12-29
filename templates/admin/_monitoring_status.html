@@ -8,10 +8,10 @@
           {% if status.has_critical() %}Needs attention{% else if !status.is_healthy() %}Running, with warnings{% else %}All systems normal{% endif %}
         </h2>
       </div>
-      <span class="text-xs text-zinc-400">Checked {{ now.format("%H:%M:%S UTC") }}</span>
+      <span class="text-xs text-zinc-400">Checked <time data-utc="{{ now }}"></time></span>
     </div>
     {% if !status.issues.is_empty() %}
-    <ul class="mt-3 space-y-2 border-t border-white/10 pt-3">
+    <ul class="mt-3 space-y-2 border-t border-zinc-800 pt-3">
       {% for issue in status.issues %}
       <li class="flex items-baseline gap-2.5 text-sm text-zinc-200">
         {% if issue.is_critical() %}<span class="badge-danger">Critical</span>{% else %}<span class="badge-warning">Warning</span>{% endif %}
@@ -26,7 +26,7 @@
     <div class="card card-body kpi">
       <p class="text-xs text-zinc-400">Uptime</p>
       <p class="text-2xl font-semibold">{{ status.uptime() }}</p>
-      <p class="text-xs text-zinc-400" title="{{ status.version }}">Since {{ status.started_at.format("%b %-d, %H:%M UTC") }} · build <code>{{ status.short_version() }}</code></p>
+      <p class="text-xs text-zinc-400" title="{{ status.version }}">Since <time data-utc="{{ status.started_at }}"></time> · build <code>{{ status.short_version() }}</code></p>
     </div>
     <div class="card card-body kpi">
       <p class="text-xs text-zinc-400">Requests since start</p>
@@ -65,7 +65,7 @@
       <p class="text-2xl font-semibold {% if status.scheduler_is_stale() %}text-rose-400{% endif %}">
         {% if scheduler.running %}Running{% else %}{{ status.scheduler_ago() }} ago{% endif %}
       </p>
-      <p class="text-xs text-zinc-400">Last tick {{ scheduler.last_run_at.format("%b %-d, %H:%M UTC") }}</p>
+      <p class="text-xs text-zinc-400">Last tick <time data-utc="{{ scheduler.last_run_at }}"></time></p>
       {% else %}
       <p class="text-2xl font-semibold">Never</p>
       <p class="text-xs text-zinc-400">The daily jobs haven't run against this database.</p>
@@ -125,7 +125,7 @@
           <tbody>
             {% for r in status.requests.recent_errors %}
             <tr>
-              <td class="whitespace-nowrap text-xs text-zinc-400">{{ r.at.format("%b %-d %H:%M:%S") }}</td>
+              <td class="whitespace-nowrap text-xs text-zinc-400"><time data-utc="{{ r.at }}"></time></td>
               <td><code class="break-all">{{ r.method }} {{ r.path }}</code></td>
               <td class="text-right"><span class="badge-danger">{{ r.status }}</span></td>
             </tr>
@@ -146,7 +146,7 @@
           <tbody>
             {% for r in status.requests.recent_slow %}
             <tr>
-              <td class="whitespace-nowrap text-xs text-zinc-400">{{ r.at.format("%b %-d %H:%M:%S") }}</td>
+              <td class="whitespace-nowrap text-xs text-zinc-400"><time data-utc="{{ r.at }}"></time></td>
               <td><code class="break-all">{{ r.method }} {{ r.path }}</code> <span class="text-xs text-zinc-400">{{ r.status }}</span></td>
               <td class="whitespace-nowrap text-right">{{ self.int(r.millis) }} ms</td>
             </tr>
@@ -192,7 +192,7 @@
         </p>
         {% if let Some(description) = m.latest_description %}
         <p class="text-xs text-zinc-400">
-          Latest: <code>{% if let Some(v) = m.latest_version %}{{ v }}{% endif %}</code> {{ description }}{% if let Some(at) = m.latest_installed_at %}, applied {{ at.format("%b %-d, %Y") }}{% endif %}
+          Latest: <code>{% if let Some(v) = m.latest_version %}{{ v }}{% endif %}</code> {{ description }}{% if let Some(at) = m.latest_installed_at %}, applied <time data-utc="{{ at }}" data-format="date"></time>{% endif %}
         </p>
         {% endif %}
         {% else %}

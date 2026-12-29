@@ -70,13 +70,13 @@
       {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
       <h2 class="mt-4 text-base font-medium text-zinc-100">No teams yet</h2>
       <p class="mt-2 max-w-md text-sm text-zinc-400">
-        {% if can_create_teams %}
+        {% if can_create_teams && !cloud_synced %}
           Create a team to collaborate on projects, manage member roles, and keep shared apps organized.
         {% else %}
           When a teammate invites your email to a team, it will appear right here.
         {% endif %}
       </p>
-      {% if can_create_teams %}
+      {% if can_create_teams && !cloud_synced %}
         <button type="button" hx-get="/teams/new" hx-target="#modal" class="btn-primary mt-5">
           + Create Team
         </button>

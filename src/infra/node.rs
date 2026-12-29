@@ -1241,11 +1241,30 @@ fi
         NodeAction::StartCloudflareTunnel => {
             let token = input.tunnel_token.unwrap_or_default().trim().to_string();
             let protocol = cloudflared_protocol().to_string();
+            // Write token to a mode-0600 temp env-file removed immediately after
+            // `docker run` so `TUNNEL_TOKEN` is never recorded in sudo audit logs
+            // or `/proc/<pid>/cmdline`.
+            let env_file = std::env::temp_dir().join(format!("hb-cf-{}.env", uuid::Uuid::new_v4()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut f) = opts.open(&env_file) {
+                use std::io::Write;
+                let _ = writeln!(f, "TUNNEL_TOKEN={token}");
+            }
+            let env_path = env_file.to_string_lossy().to_string();
             (
                 "bash",
                 vec![
                     "-c".to_string(),
                     r#"set -euo pipefail
+ENV_FILE="$1"
+PROTOCOL="$2"
+trap 'rm -f "$ENV_FILE"' EXIT
 docker rm -f homebody-cloudflared >/dev/null 2>&1 || true
 docker run -d \
   --name homebody-cloudflared \
@@ -1253,12 +1272,12 @@ docker run -d \
   --oom-score-adj -500 \
   --security-opt no-new-privileges:true \
   --network host \
-  -e "TUNNEL_TOKEN=$1" \
-  cloudflare/cloudflared:latest tunnel --no-autoupdate --protocol "$2" --metrics 127.0.0.1:20241 --grace-period 30s run
+  --env-file "$ENV_FILE" \
+  cloudflare/cloudflared:latest tunnel --no-autoupdate --protocol "$PROTOCOL" --metrics 127.0.0.1:20241 --grace-period 30s run
 "#
                     .to_string(),
                     "--".to_string(),
-                    token,
+                    env_path,
                     protocol,
                 ],
             )
@@ -1524,6 +1543,13 @@ pub async fn cloudflared_needs_config_upgrade() -> bool {
     !args.contains("\"--protocol\"") || !args.contains("\"127.0.0.1:20241\"")
 }
 
+static LOCAL_METRICS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("failed to build local metrics HTTP client")
+});
+
 /// Queries `cloudflared`'s loopback `/ready` endpoint (`127.0.0.1:20241/ready`)
 /// on bare-metal hosts to verify active Cloudflare edge HA connections.
 /// Returns `None` inside Docker containers (where host loopback isn't directly
@@ -1532,11 +1558,7 @@ pub async fn cloudflared_ready_connections() -> Option<u32> {
     if is_container_mode() {
         return None;
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-    let resp = client
+    let resp = LOCAL_METRICS_CLIENT
         .get("http://127.0.0.1:20241/ready")
         .send()
         .await
@@ -1553,38 +1575,40 @@ async fn try_docker_start_cloudflared(token: &str) -> Option<ActionOutcome> {
         .output()
         .await;
     let protocol = cloudflared_protocol();
-    let output = tokio::time::timeout(
-        Duration::from_secs(120),
-        Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--name",
-                "homebody-cloudflared",
-                "--restart",
-                "unless-stopped",
-                "--oom-score-adj",
-                "-500",
-                "--security-opt",
-                "no-new-privileges:true",
-                "--network",
-                "host",
-                "-e",
-                &format!("TUNNEL_TOKEN={token}"),
-                "cloudflare/cloudflared:latest",
-                "tunnel",
-                "--no-autoupdate",
-                "--protocol",
-                protocol,
-                "--metrics",
-                "127.0.0.1:20241",
-                "--grace-period",
-                "30s",
-                "run",
-            ])
-            .output(),
-    )
-    .await;
+    let child = Command::new("docker")
+        .env("TUNNEL_TOKEN", token)
+        .args([
+            "run",
+            "-d",
+            "--name",
+            "homebody-cloudflared",
+            "--restart",
+            "unless-stopped",
+            "--oom-score-adj",
+            "-500",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--network",
+            "host",
+            "-e",
+            "TUNNEL_TOKEN",
+            "cloudflare/cloudflared:latest",
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            protocol,
+            "--metrics",
+            "127.0.0.1:20241",
+            "--grace-period",
+            "30s",
+            "run",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await;
 
     match output {
         Ok(Ok(out)) if out.status.success() => Some(ActionOutcome::Succeeded(
@@ -1623,38 +1647,45 @@ pub async fn start_custom_cloudflared(token: &str) -> ActionOutcome {
         .output()
         .await;
     let protocol = cloudflared_protocol();
-    let output = tokio::time::timeout(
-        Duration::from_secs(120),
-        Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--name",
-                "homebody-cloudflared-custom",
-                "--restart",
-                "unless-stopped",
-                "--oom-score-adj",
-                "-500",
-                "--security-opt",
-                "no-new-privileges:true",
-                "--network",
-                "host",
-                "-e",
-                &format!("TUNNEL_TOKEN={trimmed}"),
-                "cloudflare/cloudflared:latest",
-                "tunnel",
-                "--no-autoupdate",
-                "--protocol",
-                protocol,
-                "--metrics",
-                "127.0.0.1:20242",
-                "--grace-period",
-                "30s",
-                "run",
-            ])
-            .output(),
-    )
-    .await;
+    let child = match Command::new("docker")
+        .env("TUNNEL_TOKEN", trimmed)
+        .args([
+            "run",
+            "-d",
+            "--name",
+            "homebody-cloudflared-custom",
+            "--restart",
+            "unless-stopped",
+            "--oom-score-adj",
+            "-500",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--network",
+            "host",
+            "-e",
+            "TUNNEL_TOKEN",
+            "cloudflare/cloudflared:latest",
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            protocol,
+            "--metrics",
+            "127.0.0.1:20242",
+            "--grace-period",
+            "30s",
+            "run",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ActionOutcome::Failed(format!("Failed to invoke docker: {e}"));
+        }
+    };
+    let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await;
 
     match output {
         Ok(Ok(out)) if out.status.success() => ActionOutcome::Succeeded(

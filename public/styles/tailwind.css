@@ -936,7 +936,7 @@
         border-radius: 3px;
         border: 1.5px solid var(--hb-bg);
         background-color: var(--hb-accent);
-        color: #fffdf9;
+        color: var(--hb-accent-fg);
         font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 9px;
         font-weight: 700;
@@ -1771,6 +1771,10 @@
         border: 1px solid var(--hb-border-hi);
         box-shadow: var(--hb-shadow-sm);
     }
+    .tooltip.measure {
+        top: 0;
+        left: 0;
+    }
     .tooltip.show {
         @apply opacity-100;
     }
@@ -1904,6 +1908,12 @@
     }
 
     /* Pixel disclosure carets on collapsible <details> bars (excluding dropdown menus) */
+    details:not(.menu) > summary {
+        list-style: none;
+    }
+    details:not(.menu) > summary::-webkit-details-marker {
+        display: none;
+    }
     details:not(.menu) > summary::before {
         content: "";
         display: inline-block;
@@ -2107,7 +2117,7 @@
 
     /* Profile avatar picker */
     .avatar-picker {
-        @apply relative inline-block h-18 w-18 shrink-0 cursor-pointer rounded-full transition-shadow;
+        @apply relative inline-block h-18 w-18 shrink-0 cursor-pointer rounded-md transition-shadow;
     }
     .avatar-picker-img {
         @apply h-18 w-18 rounded-md object-cover transition-opacity;
@@ -2119,15 +2129,15 @@
         image-rendering: crisp-edges;
     }
     .avatar-picker-overlay {
-        @apply pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/55 opacity-0 transition-opacity group-hover:opacity-100;
+        @apply pointer-events-none absolute inset-0 flex items-center justify-center rounded-md bg-black/55 opacity-0 transition-opacity group-hover:opacity-100;
     }
     .avatar-picker-badge {
-        @apply pointer-events-none absolute -bottom-0.5 -right-0.5 flex h-7 w-7 items-center justify-center rounded-full transition-colors;
+        @apply pointer-events-none absolute -bottom-1 -right-1 flex h-7 w-7 items-center justify-center rounded-md transition-colors;
         background-color: var(--hb-accent);
         color: var(--hb-accent-fg);
     }
     .avatar-picker-spinner {
-        @apply pointer-events-none absolute inset-0 hidden items-center justify-center rounded-full bg-black/55;
+        @apply pointer-events-none absolute inset-0 hidden items-center justify-center rounded-md bg-black/55;
     }
     .avatar-picker-spinner::after {
         content: "";
@@ -2376,6 +2386,7 @@
 :root .bg-zinc-900,
 :root .bg-zinc-900\/50,
 :root .bg-zinc-900\/60,
+:root .bg-zinc-900\/70,
 :root .bg-zinc-900\/80 {
     background-color: var(--hb-surface);
 }
@@ -2435,7 +2446,8 @@
     border-color: var(--hb-accent);
 }
 :root .shadow-\[2px_2px_0_\#34d399\],
-:root .shadow-\[3px_3px_0_\#34d399\] {
+:root .shadow-\[3px_3px_0_\#34d399\],
+:root .shadow-\[2px_2px_0_\#f59e0b\] {
     box-shadow: 2px 2px 0 var(--hb-btn-shadow);
 }
 :root .accent-emerald-400 {
@@ -2473,8 +2485,17 @@
 [data-theme="light"] .hover\:text-zinc-200:hover,
 [data-theme="light"] .hover\:text-zinc-300:hover,
 [data-theme="light"] .hover\:text-zinc-400:hover,
-[data-theme="light"] .hover\:text-white:hover {
+[data-theme="light"] .hover\:text-white:hover,
+[data-theme="light"] .group:hover .group-hover\:text-zinc-50 {
     color: var(--hb-text);
+}
+[data-theme="light"] .hover\:text-emerald-200:hover,
+[data-theme="light"] .hover\:text-emerald-300:hover,
+[data-theme="light"] .group:hover .group-hover\:text-emerald-400 {
+    color: var(--hb-success);
+}
+[data-theme="light"] .hover\:text-rose-300:hover {
+    color: var(--hb-danger);
 }
 [data-theme="light"] .hover\:bg-zinc-900:hover,
 [data-theme="light"] .hover\:bg-zinc-900\/40:hover,
@@ -2614,10 +2635,4 @@
 .uptime-bar-empty {
     background-color: var(--hb-surface-2, #1c1c24);
     border: 1px solid var(--hb-border);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-    @view-transition {
-        navigation: auto;
-    }
 }

@@ -3029,6 +3029,7 @@ async fn download_service_backup_handler(
                 "application/octet-stream".to_string(),
             ),
             (axum::http::header::CONTENT_DISPOSITION, disposition),
+            (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
         ],
         bytes,
     ))
@@ -4273,10 +4274,12 @@ async fn publish_custom_domain(
                         Some(format!(
                             "Domain '{hostname}' is already attached to another service."
                         ))
-                    } else if connect::load_client(state.db.as_ref())
-                        .await?
-                        .and_then(|hc| cloudflare::hostname_from_url(&hc.dashboard_url))
+                    } else if cloudflare::hostname_from_url(&cf.dashboard_url)
                         .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
+                        || connect::load_client(state.db.as_ref())
+                            .await?
+                            .and_then(|hc| cloudflare::hostname_from_url(&hc.dashboard_url))
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
                     {
                         Some(format!(
                             "Domain '{hostname}' is reserved for the Homebody dashboard."

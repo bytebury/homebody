@@ -1170,7 +1170,8 @@ async fn run_remote_buildkit_build(
             &context,
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
@@ -1200,16 +1201,19 @@ async fn run_remote_buildkit_build(
     }
     drop(line_tx);
 
-    while let Some(line) = line_rx.recv().await {
-        full_logs.push_str(&line);
-        full_logs.push('\n');
-        send_log(log_tx, &line);
-    }
-
-    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
-        .await
-        .map_err(|_| "Timed out waiting for remote builder process".to_string())?
-        .map_err(|e| format!("Remote builder process failed: {e}"))?;
+    let status = tokio::time::timeout(Duration::from_secs(1200), async {
+        while let Some(line) = line_rx.recv().await {
+            if full_logs.len() < 256 * 1024 {
+                full_logs.push_str(&line);
+                full_logs.push('\n');
+            }
+            send_log(log_tx, &line);
+        }
+        child.wait().await
+    })
+    .await
+    .map_err(|_| "Remote BuildKit build timed out after 20 minutes".to_string())?
+    .map_err(|e| format!("Remote builder process failed: {e}"))?;
 
     if !status.success() {
         return Err("Remote BuildKit build failed (see build logs)".to_string());
@@ -1230,8 +1234,9 @@ fn extract_github_error_message(body: &str) -> String {
         return msg.trim().to_string();
     }
     let clean = body.trim();
-    if clean.len() > 200 {
-        format!("{}...", &clean[..200])
+    if clean.chars().count() > 200 {
+        let truncated: String = clean.chars().take(200).collect();
+        format!("{truncated}...")
     } else if clean.is_empty() {
         "unexpected GitHub API response".to_string()
     } else {

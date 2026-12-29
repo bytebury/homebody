@@ -891,6 +891,13 @@ async fn publish_dashboard_domain(
         .map(|z| z.name.clone())
         .unwrap_or_default();
     let hostname = cloudflare::build_hostname(&form.subdomain, &zone_name)?;
+    if let Some(owner_svc_id) =
+        crate::domain::service::Service::find_domain_owner(state.db.as_ref(), &hostname).await?
+    {
+        return Err(AppError::BadRequest(format!(
+            "`{hostname}` is already published by service #{owner_svc_id}. Remove it from that service or pick another subdomain."
+        )));
+    }
     let local_target = format!("http://127.0.0.1:{}", node::configured_port());
     let https_url =
         cloudflare::publish_hostname(&cf, form.zone_id.trim(), &hostname, &local_target).await?;

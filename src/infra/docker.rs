@@ -311,7 +311,7 @@ impl DockerDriver {
             );
 
             let mut git_cmd = Command::new("git");
-            git_cmd.env("GIT_TERMINAL_PROMPT", "0");
+            git_cmd.env("GIT_TERMINAL_PROMPT", "0").kill_on_drop(true);
 
             if repo.starts_with("https://github.com/")
                 && !repo.contains('@')
@@ -320,13 +320,17 @@ impl DockerDriver {
                 use base64::Engine;
                 let basic = base64::engine::general_purpose::STANDARD
                     .encode(format!("x-access-token:{token}"));
-                git_cmd.arg("-c").arg(format!(
-                    "http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"
-                ));
+                git_cmd
+                    .env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+                    .env(
+                        "GIT_CONFIG_VALUE_0",
+                        format!("AUTHORIZATION: basic {basic}"),
+                    );
                 emit(logs, log_tx, "[git] using authenticated GitHub credentials");
             }
 
-            let clone_fut = git_cmd
+            let clone_child = git_cmd
                 .args([
                     "clone",
                     "--depth",
@@ -338,21 +342,35 @@ impl DockerDriver {
                     repo,
                 ])
                 .arg(build_dir.path())
-                .output();
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
 
-            let clone_out = match tokio::time::timeout(GIT_CLONE_TIMEOUT, clone_fut).await {
-                Ok(Ok(out)) => out,
-                Ok(Err(err)) => {
+            let clone_out = match clone_child {
+                Ok(child) => {
+                    match tokio::time::timeout(GIT_CLONE_TIMEOUT, child.wait_with_output()).await {
+                        Ok(Ok(out)) => out,
+                        Ok(Err(err)) => {
+                            emit(
+                                logs,
+                                log_tx,
+                                &format!("[git] failed to invoke git CLI: {err}"),
+                            );
+                            return Err("Git CLI unavailable on host".to_string());
+                        }
+                        Err(_) => {
+                            emit(logs, log_tx, "[git] clone timed out after 90s");
+                            return Err("Git clone timed out".to_string());
+                        }
+                    }
+                }
+                Err(err) => {
                     emit(
                         logs,
                         log_tx,
                         &format!("[git] failed to invoke git CLI: {err}"),
                     );
                     return Err("Git CLI unavailable on host".to_string());
-                }
-                Err(_) => {
-                    emit(logs, log_tx, "[git] clone timed out after 90s");
-                    return Err("Git clone timed out".to_string());
                 }
             };
 
@@ -502,19 +520,24 @@ impl DockerDriver {
         }
         drop(line_tx);
 
-        let mut build_lines = Vec::new();
+        let max_kept_lines = MAX_BUILD_LOG_LINES * 4;
+        let mut build_ring = std::collections::VecDeque::with_capacity(max_kept_lines.min(2048));
         let status_res = tokio::time::timeout(DOCKER_BUILD_TIMEOUT, async {
             while let Some(line) = line_rx.recv().await {
                 if !line.trim().is_empty() {
                     if let Some(tx) = log_tx {
                         let _ = tx.send(format!("{line}\n"));
                     }
-                    build_lines.push(line);
+                    if build_ring.len() == max_kept_lines {
+                        build_ring.pop_front();
+                    }
+                    build_ring.push_back(line);
                 }
             }
             child.wait().await
         })
         .await;
+        let build_lines: Vec<String> = build_ring.into_iter().collect();
 
         let tail = tail_lines(&build_lines.join("\n"), MAX_BUILD_LOG_LINES);
         if !tail.is_empty() {
@@ -706,20 +729,37 @@ impl DockerDriver {
                     let _ = docker_login_ghcr(&token).await;
                 }
                 emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
-                let pull = tokio::time::timeout(
-                    Duration::from_secs(180),
-                    Self::command().args(["pull", "--", img]).output(),
-                )
-                .await;
-                if let Ok(Ok(out)) = pull
-                    && !out.status.success()
+                let pull_child = Self::command()
+                    .args(["pull", "--", img])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn();
+                let pull = match pull_child {
+                    Ok(child) => {
+                        tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+                            .await
+                    }
+                    Err(e) => Ok(Err(e)),
+                };
+                let pull_error = match pull {
+                    Ok(Ok(out)) if out.status.success() => None,
+                    Ok(Ok(out)) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        Some(
+                            stderr
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("failed to pull image")
+                                .to_string(),
+                        )
+                    }
+                    Ok(Err(e)) => Some(format!("failed to invoke docker pull: {e}")),
+                    Err(_) => Some("timed out pulling image after 180s".to_string()),
+                };
+                if let Some(first) = pull_error
                     && !Self::image_exists_locally(img).await
                 {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let first = stderr
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("failed to pull image");
                     emit(
                         &mut logs,
                         &log_tx,
@@ -920,8 +960,10 @@ impl DockerDriver {
             }
         }
 
+        // Pass values via process environment (`-e KEY` + `Command::env`) so
+        // service secrets never appear in `/proc/<pid>/cmdline`.
         for (k, v) in &spec.env_vars {
-            run.arg("-e").arg(format!("{k}={v}"));
+            run.arg("-e").arg(k).env(k, v);
         }
 
         run.arg("--").arg(&image_to_run);
@@ -940,7 +982,23 @@ impl DockerDriver {
             ),
         );
 
-        match run.output().await {
+        let run_child = run
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+        let run_res = match run_child {
+            Ok(child) => tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "docker run timed out after 120s",
+                    ))
+                }),
+            Err(e) => Err(e),
+        };
+        match run_res {
             Ok(out) if out.status.success() => {
                 let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let short_id = id.chars().take(12).collect::<String>();
@@ -1714,6 +1772,45 @@ pub fn validate_git_branch(branch: &str) -> std::result::Result<(), String> {
 pub fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), String> {
     if repo.is_empty() || repo.starts_with('-') || repo.chars().any(char::is_whitespace) {
         return Err("Invalid Git repository URL or path.".to_string());
+    }
+    if repo.starts_with("https://") || repo.starts_with("http://") {
+        let parsed =
+            url::Url::parse(repo).map_err(|_| "Invalid Git repository URL.".to_string())?;
+        if let Some(host) = parsed.host() {
+            match host {
+                url::Host::Ipv4(ip) => {
+                    if !crate::infra::plugins::hooks::is_public_ip(std::net::IpAddr::V4(ip)) {
+                        return Err(
+                            "Git repository URL cannot target a private, loopback, or metadata IP address."
+                                .to_string(),
+                        );
+                    }
+                }
+                url::Host::Ipv6(ip) => {
+                    if !crate::infra::plugins::hooks::is_public_ip(std::net::IpAddr::V6(ip)) {
+                        return Err(
+                            "Git repository URL cannot target a private, loopback, or metadata IP address."
+                                .to_string(),
+                        );
+                    }
+                }
+                url::Host::Domain(domain) => {
+                    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                    if lower.is_empty()
+                        || lower == "localhost"
+                        || lower.ends_with(".localhost")
+                        || lower.ends_with(".local")
+                        || lower.ends_with(".internal")
+                        || lower.ends_with(".arpa")
+                    {
+                        return Err(
+                            "Git repository URL cannot target local or internal hostnames."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
     }
     let is_remote =
         repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@");

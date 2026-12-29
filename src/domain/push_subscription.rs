@@ -78,9 +78,12 @@ impl PushSubscription {
         let auth = auth.trim();
         let device_label: String = device_label.trim().chars().take(80).collect();
 
-        if !endpoint.starts_with("https://") || endpoint.len() > 2048 {
+        if endpoint.is_empty()
+            || endpoint.len() > 2048
+            || crate::infra::plugins::hooks::validate_webhook_url(endpoint).is_err()
+        {
             return Err(AppError::BadRequest(
-                "Push endpoint must be a valid HTTPS URL.".to_string(),
+                "Push endpoint must be a valid public HTTPS URL.".to_string(),
             ));
         }
         if p256dh.is_empty() || auth.is_empty() {

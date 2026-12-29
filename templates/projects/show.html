@@ -777,9 +777,7 @@
     {% endif %}
   {% endif %}
 </div>
-{% if active_tab == "plugins" %}
-  <script src="{{ shared.asset("/assets/scripts/plugin_search.js") }}" defer></script>
-{% endif %}
+<script src="{{ shared.asset("/assets/scripts/plugin_search.js") }}" defer></script>
 {% if active_tab == "canvas" %}
   <script src="{{ shared.asset("/assets/scripts/canvas_links.js") }}" defer></script>
 {% endif %}

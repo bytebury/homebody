@@ -36,17 +36,6 @@ struct VapidKeys {
 }
 
 static VAPID: OnceLock<VapidKeys> = OnceLock::new();
-static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
-fn http_client() -> &'static reqwest::Client {
-    HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent("homebody-webpush/0.1")
-            .build()
-            .expect("failed to build Web Push HTTP client")
-    })
-}
 
 fn vapid_subject() -> String {
     env::var("VAPID_SUBJECT")
@@ -290,11 +279,14 @@ async fn send_single(
     plaintext: &[u8],
     urgency: &str,
 ) -> Result<SendOutcome> {
+    crate::infra::plugins::hooks::validate_webhook_url(&sub.endpoint)?;
     let auth_header = build_vapid_authorization(keys, &sub.endpoint)?;
     let encrypted_body = encrypt_aes128gcm(plaintext, &sub.p256dh, &sub.auth)?;
 
-    let response = http_client()
+    let response = crate::infra::plugins::hooks::public_http_client()
         .post(&sub.endpoint)
+        .timeout(Duration::from_secs(10))
+        .header("User-Agent", "homebody-webpush/0.1")
         .header("Authorization", auth_header)
         .header("Content-Encoding", "aes128gcm")
         .header("Content-Type", "application/octet-stream")

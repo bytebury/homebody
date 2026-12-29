@@ -95,8 +95,9 @@ impl OrchestratorUseCases {
         }
 
         let slug = Slug::from_name(name)?;
+        let mut tx = self.db.begin().await?;
         let project = Project::create(
-            self.db.as_ref(),
+            &mut *tx,
             &CreateProject {
                 user_id: user.id,
                 name: name.to_string(),
@@ -111,10 +112,11 @@ impl OrchestratorUseCases {
         )
         .await?;
 
-        crate::infra::app_proxy::set_project_cdn_caching(project.id, project.cdn_caching);
-
         let prod_slug = Slug::parse("production")?;
-        Environment::create(self.db.as_ref(), project.id, "Production", &prod_slug, true).await?;
+        Environment::create(&mut *tx, project.id, "Production", &prod_slug, true).await?;
+        tx.commit().await?;
+
+        crate::infra::app_proxy::set_project_cdn_caching(project.id, project.cdn_caching);
 
         info!(
             project_id = project.id,
@@ -1720,16 +1722,28 @@ impl OrchestratorUseCases {
             ));
         }
 
-        // Create the in-progress deployment record & flip service status immediately
-        // so the UI disables Deploy and streams live build logs right away.
-        Service::update_runtime_state(
-            self.db.as_ref(),
+        // Atomically claim the in-progress deploy lock so overlapping deploys
+        // (double-click, webhook + manual, concurrent MCP calls) cannot race on
+        // the same container slot.
+        let claimed = sqlx::query_scalar!(
+            r#"
+            UPDATE services
+               SET status = 'deploying',
+                   updated_at = NOW()
+             WHERE id = $1
+               AND status NOT IN ('building', 'deploying')
+            RETURNING id
+            "#,
             service.id,
-            ServiceStatus::Deploying,
-            &service.runtime_id,
-            false,
         )
+        .fetch_optional(self.db.as_ref())
         .await?;
+        if claimed.is_none() {
+            return Err(AppError::Conflict(
+                "This service is already deploying. Wait for the current build to finish."
+                    .to_string(),
+            ));
+        }
 
         let initial_summary = if prebuilt_image_override.is_some() {
             "Pulling prebuilt image from Homebody Builds..."
@@ -2154,7 +2168,9 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
-        } else if !is_builds && !is_backups && !is_status_page {
+        } else if is_status_page {
+            crate::domain::status_page::StatusPage::invalidate_cache(service.id);
+        } else if !is_builds && !is_backups {
             crate::infra::app_proxy::remove_route(&service.public_domain);
             if let Ok(extra_domains) = Service::list_domains(self.db.as_ref(), service.id).await {
                 for dom in extra_domains {
@@ -2527,6 +2543,8 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+        } else if service.is_status_page_plugin() {
+            crate::domain::status_page::StatusPage::invalidate_cache(service.id);
         }
         info!(
             project_id = project.id,
@@ -2562,6 +2580,8 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+        } else if service.is_status_page_plugin() {
+            crate::domain::status_page::StatusPage::invalidate_cache(service.id);
         }
         info!(
             project_id = project.id,
@@ -3054,6 +3074,21 @@ impl OrchestratorUseCases {
         require_approval: bool,
     ) -> Result<(Plugin, crate::infra::plugins::pixel_logo::LogoResolution)> {
         let manifest = PluginManifest::parse(manifest_toml)?;
+        if require_approval {
+            let pending_count = sqlx::query_scalar!(
+                "SELECT COUNT(*) FROM plugins WHERE owner_user_id = $1 AND approval_status = 'pending'",
+                user.id
+            )
+            .fetch_one(self.db.as_ref())
+            .await?
+            .unwrap_or(0);
+            if pending_count >= 10 {
+                return Err(AppError::BadRequest(
+                    "You already have 10 plugins waiting for review. Wait for review before submitting another."
+                        .to_string(),
+                ));
+            }
+        }
         let slug = Slug::parse(&manifest.plugin.slug)?;
         let runtime_image = manifest.runtime.as_ref().map(|r| r.image.as_str());
 

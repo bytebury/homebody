@@ -1082,7 +1082,7 @@
       {% if let Some(cf) = cloudflare %}
         <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/custom-domain" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
           <p class="text-xs leading-relaxed text-zinc-400">
-            Creates the proxied DNS record and Cloudflare Tunnel route automatically &mdash; leave subdomain blank (or <code class="text-zinc-200">@</code>) for your root apex domain (e.g. <code class="text-emerald-300">https://{{ cf.default_zone_name }}</code>).
+            Creates the proxied DNS record and Cloudflare Tunnel route automatically. Leave subdomain blank (or <code class="text-zinc-200">@</code>) for your root apex domain (e.g. <code class="text-emerald-300">https://{{ cf.default_zone_name }}</code>).
           </p>
           <div class="grid gap-2 sm:grid-cols-12">
             <label class="block sm:col-span-5">
@@ -1116,7 +1116,7 @@
       {% else %}
         <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/connect" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
           <p class="text-xs leading-relaxed text-zinc-400">
-            Attach your own domain (like <code class="text-zinc-200">yourdomain.com</code> or <code class="text-zinc-200">api.yourdomain.com</code>) in 1 click using Cloudflare&rsquo;s free plan &mdash; Homebody configures DNS, SSL, and a dedicated tunnel automatically without touching <code class="text-zinc-200">*.{{ connect_domain }}</code>.
+            Attach your own domain (like <code class="text-zinc-200">yourdomain.com</code> or <code class="text-zinc-200">api.yourdomain.com</code>) in 1 click using Cloudflare&rsquo;s free plan: Homebody configures DNS, SSL, and a dedicated tunnel automatically without touching <code class="text-zinc-200">*.{{ connect_domain }}</code>.
           </p>
           <div class="flex flex-wrap items-center gap-2">
             <a
@@ -1161,7 +1161,7 @@
       {% if connect_client.is_some() %}
         <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain" hx-target="#modal" hx-swap="innerHTML" class="space-y-3">
           <p class="text-xs text-zinc-400">
-            Instant HTTPS URL on <code class="text-emerald-300">*.{{ connect_domain }}</code> &mdash; zero Cloudflare account or DNS setup required.
+            Instant HTTPS URL on <code class="text-emerald-300">*.{{ connect_domain }}</code> (zero Cloudflare account or DNS setup required).
           </p>
           <label class="block">
             <span class="label">Subdomain</span>

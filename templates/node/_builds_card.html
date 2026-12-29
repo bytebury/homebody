@@ -20,7 +20,7 @@
 
         {% if b.ready %}
           <p class="text-xs leading-relaxed text-zinc-300">
-            You&rsquo;re all set &mdash; hit <strong class="text-zinc-100">Deploy</strong> on any GitHub app and Homebody will build it off-box
+            You&rsquo;re all set: hit <strong class="text-zinc-100">Deploy</strong> on any GitHub app and Homebody will build it off-box
             {% if b.online_workers > 0 %}
               (using your paired Build Machine{% if b.github.authenticated && b.github.has_workflow_scope %}, with GitHub Cloud as backup{% endif %})
             {% else if b.config.backend.as_str() == "github_actions" %}
@@ -97,7 +97,7 @@
           {% endif %}
         </div>
         <p class="mt-0.5 text-[11px] text-zinc-500">
-          Use your desktop PC, Mac, or a bigger VPS to build apps fast &mdash; 1 command, zero open ports.
+          Use your desktop PC, Mac, or a bigger VPS to build apps fast: 1 command, zero open ports.
         </p>
       </div>
     </div>
@@ -246,7 +246,7 @@
             </label>
             <label class="block space-y-1">
               <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-                Registry Token {% if b.has_registry_token %}(saved &mdash; leave blank to keep){% else %}(optional){% endif %}
+                Registry Token {% if b.has_registry_token %}(saved, leave blank to keep){% else %}(optional){% endif %}
               </span>
               <input
                 type="password"

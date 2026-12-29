@@ -9,22 +9,33 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct HomebodyClient {
     http: Client,
+    stream_http: Client,
     creds: Credentials,
 }
 
-pub struct DumpDownload {
-    pub filename: String,
-    pub bytes: Vec<u8>,
+pub struct DumpStreamResult {
+    pub target: String,
+    pub bytes: u64,
 }
 
 impl HomebodyClient {
     pub fn new(creds: Credentials) -> Result<Self, String> {
+        let ua = format!("homebody-cli/{}", env!("CARGO_PKG_VERSION"));
         let http = Client::builder()
             .timeout(Duration::from_secs(120))
-            .user_agent(format!("homebody-cli/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(&ua)
             .build()
             .map_err(|e| format!("Failed initializing HTTP client: {e}"))?;
-        Ok(Self { http, creds })
+        let stream_http = Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .user_agent(&ua)
+            .build()
+            .map_err(|e| format!("Failed initializing streaming HTTP client: {e}"))?;
+        Ok(Self {
+            http,
+            stream_http,
+            creds,
+        })
     }
 
     pub fn base_url(&self) -> &str {
@@ -141,14 +152,21 @@ impl HomebodyClient {
         }
     }
 
-    pub async fn dump_database(&self, service_id: i32, gzip: bool) -> Result<DumpDownload, String> {
+    pub async fn dump_database_to(
+        &self,
+        service_id: i32,
+        gzip: bool,
+        output: Option<&str>,
+    ) -> Result<DumpStreamResult, String> {
+        use std::io::Write;
+
         let fmt = if gzip { "gz" } else { "sql" };
         let url = format!(
             "{}/api/cli/services/{service_id}/database/dump?format={fmt}",
             self.creds.url
         );
-        let resp = self
-            .http
+        let mut resp = self
+            .stream_http
             .get(&url)
             .header(AUTHORIZATION, format!("Bearer {}", self.creds.token))
             .send()
@@ -165,20 +183,48 @@ impl HomebodyClient {
             ));
         }
 
-        let filename = resp
+        let default_filename = resp
             .headers()
             .get(CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_filename_from_disposition)
             .unwrap_or_else(|| format!("service-{service_id}.{fmt}"));
 
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Failed reading dump stream: {e}"))?
-            .to_vec();
-
-        Ok(DumpDownload { filename, bytes })
+        let mut total_bytes: u64 = 0;
+        if output == Some("-") {
+            let mut stdout = std::io::stdout().lock();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("Failed reading dump stream: {e}"))?
+            {
+                stdout
+                    .write_all(&chunk)
+                    .map_err(|e| format!("Failed writing dump to stdout: {e}"))?;
+                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+            }
+            Ok(DumpStreamResult {
+                target: "-".to_string(),
+                bytes: total_bytes,
+            })
+        } else {
+            let target = output.unwrap_or(&default_filename).to_string();
+            let mut file = std::fs::File::create(&target)
+                .map_err(|e| format!("Failed creating {target}: {e}"))?;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("Failed reading dump stream: {e}"))?
+            {
+                file.write_all(&chunk)
+                    .map_err(|e| format!("Failed writing {target}: {e}"))?;
+                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+            }
+            Ok(DumpStreamResult {
+                target,
+                bytes: total_bytes,
+            })
+        }
     }
 }
 
@@ -187,8 +233,18 @@ fn parse_filename_from_disposition(header: &str) -> Option<String> {
     let start = header.find(marker)? + marker.len();
     let rest = &header[start..];
     let end = rest.find('"')?;
-    let name = rest[..end].trim();
-    (!name.is_empty()).then(|| name.to_string())
+    let raw = rest[..end].trim();
+    if raw.is_empty()
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw == "."
+        || raw == ".."
+    {
+        return None;
+    }
+    let basename = std::path::Path::new(raw).file_name()?.to_str()?;
+    (!basename.is_empty() && basename == raw).then(|| basename.to_string())
 }
 
 #[cfg(test)]
@@ -202,5 +258,17 @@ mod tests {
             Some("app-db-20261228.sql.gz".to_string())
         );
         assert_eq!(parse_filename_from_disposition("inline"), None);
+        assert_eq!(
+            parse_filename_from_disposition("attachment; filename=\"../../.bashrc\""),
+            None
+        );
+        assert_eq!(
+            parse_filename_from_disposition("attachment; filename=\"dir/file.sql\""),
+            None
+        );
+        assert_eq!(
+            parse_filename_from_disposition("attachment; filename=\"..\\evil.sql\""),
+            None
+        );
     }
 }

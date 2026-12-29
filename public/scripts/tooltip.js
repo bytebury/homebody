@@ -1,4 +1,5 @@
 // Delegated from `document`, so elements HTMX swaps in need no rebinding.
+const tooltipEl = document.getElementById("tooltip");
 let activeTooltip = null;
 
 document.addEventListener("mouseover", function (event) {
@@ -23,7 +24,7 @@ document.addEventListener("focusin", function (event) {
 });
 
 document.addEventListener("focusout", function (event) {
-    if (event.target === activeTooltip) {
+    if (activeTooltip && !activeTooltip.contains(event.relatedTarget)) {
         hideTooltip();
     }
 });
@@ -38,6 +39,9 @@ document.addEventListener("keydown", function (event) {
 document.body.addEventListener("htmx:afterSwap", hideTooltip);
 
 function showTooltip(target) {
+    if (!tooltipEl) {
+        return;
+    }
     const isMobile = window.matchMedia("(max-width: 748px)").matches;
     const suppressOnMobile = target.hasAttribute("data-tooltip-no-mobile") ||
         target.matches("details.menu > summary");
@@ -52,30 +56,36 @@ function showTooltip(target) {
     activeTooltip = target;
     // Screen readers read the tooltip as the element's description.
     activeTooltip.setAttribute("aria-describedby", "tooltip");
-    tooltip.textContent = activeTooltip.dataset.tooltip;
+    tooltipEl.textContent = activeTooltip.dataset.tooltip;
 
-    tooltip.classList.add("measure");
-    const tooltipRect = tooltip.getBoundingClientRect();
-    tooltip.classList.remove("measure");
+    tooltipEl.classList.add("measure");
+    const tooltipRect = tooltipEl.getBoundingClientRect();
+    tooltipEl.classList.remove("measure");
 
     const rect = activeTooltip.getBoundingClientRect();
     const margin = 8;
-    const finalTop = rect.bottom + window.scrollY + 4;
-    // Centred under the element, but kept `margin` px inside the window.
+    const fitsBelow = rect.bottom + 4 + tooltipRect.height + margin <= window.innerHeight;
+    const finalTop = fitsBelow
+        ? rect.bottom + window.scrollY + 4
+        : Math.max(margin, rect.top + window.scrollY - tooltipRect.height - 4);
+    // Centred under (or above) the element, kept `margin` px inside the window.
     const centred = rect.left + rect.width / 2 - tooltipRect.width / 2;
     const widest = window.innerWidth - tooltipRect.width - margin;
     const finalLeft = window.scrollX + Math.max(margin, Math.min(centred, widest));
 
-    tooltip.style.top = `${finalTop}px`;
-    tooltip.style.left = `${finalLeft}px`;
+    tooltipEl.style.top = `${finalTop}px`;
+    tooltipEl.style.left = `${finalLeft}px`;
 
-    tooltip.setAttribute("role", "tooltip");
-    tooltip.classList.add("show");
+    tooltipEl.setAttribute("role", "tooltip");
+    tooltipEl.classList.add("show");
 }
 
 function hideTooltip() {
-    tooltip.classList.remove("show");
-    tooltip.removeAttribute("role");
+    if (!tooltipEl) {
+        return;
+    }
+    tooltipEl.classList.remove("show");
+    tooltipEl.removeAttribute("role");
     activeTooltip?.removeAttribute("aria-describedby");
     activeTooltip = null;
 }

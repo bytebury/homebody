@@ -1,5 +1,28 @@
 // Delegated UI interactions that avoid inline event handlers and HTMX eval.
 
+function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.className = "sr-only";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+            const ok = document.execCommand("copy");
+            document.body.removeChild(ta);
+            if (ok) resolve();
+            else reject(new Error("copy failed"));
+        } catch (err) {
+            document.body.removeChild(ta);
+            reject(err);
+        }
+    });
+}
+
 // One-click copy buttons (`data-copy-text="..."`) for CLI / installer snippets.
 document.addEventListener("click", function (event) {
     const btn = event.target.closest("[data-copy-text]");
@@ -7,17 +30,18 @@ document.addEventListener("click", function (event) {
         return;
     }
     const text = btn.getAttribute("data-copy-text") || "";
-    if (!text || !navigator.clipboard) {
+    if (!text) {
         return;
     }
-    navigator.clipboard.writeText(text).then(function () {
-        const original = btn.dataset.originalLabel || btn.textContent;
+    copyTextToClipboard(text).then(function () {
+        const labelEl = btn.querySelector("span") || btn;
+        const original = btn.dataset.originalLabel || labelEl.textContent;
         btn.dataset.originalLabel = original;
-        btn.textContent = "Copied!";
+        labelEl.textContent = "Copied!";
         clearTimeout(Number(btn.dataset.copyTimer || 0));
         btn.dataset.copyTimer = String(
             setTimeout(function () {
-                btn.textContent = original;
+                labelEl.textContent = original;
             }, 1800)
         );
     }).catch(function () {});
@@ -157,7 +181,13 @@ function startSelfUpdateWatchers() {
             });
     };
 
-    setInterval(poll, 2000);
+    const timer = setInterval(function () {
+        if (!el.isConnected) {
+            clearInterval(timer);
+            return;
+        }
+        poll();
+    }, 2000);
 }
 
 document.addEventListener("DOMContentLoaded", startSelfUpdateWatchers);

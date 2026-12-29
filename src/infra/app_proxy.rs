@@ -149,16 +149,28 @@ pub fn evict_service(service_id: PrimaryKey) {
         .remove(&service_id);
 }
 
-/// Evicts cached project-level proxy settings and routes when a project is deleted.
+/// Evicts cached project-level proxy settings, routes, and all per-service
+/// proxy state belonging to `project_id` when a project is deleted.
 pub fn evict_project(project_id: PrimaryKey) {
     PROJECT_CDN_CACHING
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&project_id);
-    ROUTES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, target| target.project_id != project_id);
+    let mut service_ids = Vec::new();
+    {
+        let mut routes = ROUTES.write().unwrap_or_else(|e| e.into_inner());
+        routes.retain(|_, target| {
+            if target.project_id == project_id {
+                service_ids.push(target.service_id);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for sid in service_ids {
+        evict_service(sid);
+    }
 }
 
 /// True if `host` routes to a local Homebody serverless service that is
@@ -541,16 +553,23 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
 /// Outermost Axum middleware: transparently proxies requests whose `Host`
 /// matches a published Homebody service and records real user latency & traffic.
 pub async fn middleware(request: Request, next: Next) -> Response {
-    if has_valid_loop_guard(request.headers()) {
-        return next.run(request).await;
-    }
-
     let Some(host) = extract_request_host(request.headers()) else {
         return next.run(request).await;
     };
     let Some(target) = lookup_target(&host) else {
         return next.run(request).await;
     };
+
+    // Never fall through to Homebody's control plane on a matched proxy host:
+    // untrusted upstream containers see `X-Homebody-Proxy`, so a real loop
+    // must fail closed with 508 Loop Detected instead of exposing the dashboard.
+    if has_valid_loop_guard(request.headers()) {
+        return (
+            StatusCode::LOOP_DETECTED,
+            "Proxy loop detected for this service domain.",
+        )
+            .into_response();
+    }
 
     forward_request(request, host, target).await
 }

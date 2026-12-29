@@ -44,6 +44,10 @@ fn rotate_opt_non_empty(ring: &KeyRing, stored: Option<&str>) -> Result<Option<S
 
 pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> Result<usize> {
     let mut tx = db.begin().await?;
+    // Serialize concurrent multi-replica startups during key rotation to prevent deadlocks.
+    sqlx::query!("SELECT pg_advisory_xact_lock(7421903118541209)")
+        .execute(&mut *tx)
+        .await?;
     let mut updated = 0usize;
     let rotating = ring.has_previous_key();
 

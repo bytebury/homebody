@@ -202,7 +202,7 @@ pub async fn inspect_database(
         {
             match kind {
                 DatabaseKind::Postgres => {
-                    let offset = page * PAGE_SIZE;
+                    let offset = page.min(100_000).saturating_mul(PAGE_SIZE);
                     let quoted = quote_pg_table(&info.schema, &info.name);
                     let display_sql = format!("SELECT * FROM {quoted} LIMIT {PAGE_SIZE}");
                     let exec_sql = format!(
@@ -219,7 +219,7 @@ pub async fn inspect_database(
                     result = Some(qr);
                 }
                 DatabaseKind::Sqlite => {
-                    let offset = page * PAGE_SIZE;
+                    let offset = page.min(100_000).saturating_mul(PAGE_SIZE);
                     let quoted = quote_ident(&info.name);
                     let display_sql = format!("SELECT * FROM {quoted} LIMIT {PAGE_SIZE}");
                     let exec_sql = format!(

@@ -49,7 +49,10 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/unlink", post(api_unlink_node))
         .route("/api/connect/node", delete(api_disconnect_node))
         .route("/connect", get(connect_dashboard))
-        .route("/connect/nodes/{id}/open", get(open_node_sso))
+        .route(
+            "/connect/nodes/{id}/open",
+            get(open_node_sso_page).post(open_node_sso_submit),
+        )
         .route("/connect/nodes/{id}/rename", post(rename_node_from_web))
         .route("/connect/nodes/{id}/team", post(update_node_team))
         .route("/connect/nodes/{id}/unlink", post(unlink_node_from_web))
@@ -464,6 +467,7 @@ struct ConnectApproveTemplate {
     relay_enabled: bool,
     domain: String,
     code_input: String,
+    sign_in_href: String,
     challenge: Option<PendingChallengeInfo>,
     approved_node: Option<ConnectNodeSummary>,
     error: Option<String>,
@@ -477,6 +481,12 @@ async fn approve_page(
     let relay_enabled = connect::is_relay_enabled();
     let domain = connect::relay_domain();
     let code_input = connect::normalize_user_code(&query.code);
+    let next_path = if code_input.is_empty() {
+        "/connect/approve".to_string()
+    } else {
+        format!("/connect/approve?code={code_input}")
+    };
+    let sign_in_href = sign_in_redirect_with_next(&next_path);
     // Do not disclose node metadata or confirm challenge validity to
     // unauthenticated callers (prevents connect-code probing/enumeration).
     let challenge = if user.is_some() && relay_enabled && !code_input.is_empty() {
@@ -503,6 +513,7 @@ async fn approve_page(
         relay_enabled,
         domain,
         code_input,
+        sign_in_href,
         challenge,
         approved_node: None,
         error,
@@ -545,6 +556,7 @@ async fn approve_submit(
             relay_enabled,
             domain,
             code_input,
+            sign_in_href: "/sign-in".to_string(),
             challenge: None,
             approved_node: Some(node),
             error: None,
@@ -563,6 +575,7 @@ async fn approve_submit(
                 relay_enabled,
                 domain,
                 code_input,
+                sign_in_href: "/sign-in".to_string(),
                 challenge,
                 approved_node: None,
                 error: Some(err.to_string()),
@@ -740,7 +753,28 @@ async fn claim_submit(
     }
 }
 
-async fn open_node_sso(
+#[derive(Template, WebTemplate)]
+#[template(path = "connect/open.html")]
+struct ConnectOpenTemplate {
+    shared: SharedContext,
+    node_id: PrimaryKey,
+    node_name: String,
+    target_display: String,
+    local_host: String,
+    local_port: String,
+}
+
+#[derive(Deserialize, Default)]
+struct OpenNodeForm {
+    #[serde(default)]
+    local_host: String,
+    #[serde(default)]
+    local_port: String,
+}
+
+/// Renders an explicit confirmation step before minting a single-use Admin SSO
+/// token so cross-site `GET` navigations can never silently exfiltrate tokens.
+async fn open_node_sso_page(
     MaybeCurrentUser(user): MaybeCurrentUser,
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
@@ -757,8 +791,59 @@ async fn open_node_sso(
         let target = sign_in_redirect_with_next(&next_path);
         return Ok(redirect!(&target, &headers));
     };
+
+    let node = connect::relay_find_node_by_id(state.db.as_ref(), id).await?;
+    if !connect::relay_user_can_access_node(state.db.as_ref(), &user, &node).await? {
+        return Err(AppError::Forbidden(
+            "Only the linked owner or a member of its shared team can open this home server via homebody.cloud."
+                .into(),
+        ));
+    }
+
+    let valid_local = local_return.filter(|t| i32::from(t.port) == node.local_port);
+    let (local_host, local_port, target_display) = match valid_local {
+        Some(t) => (
+            t.host.to_string(),
+            t.port.to_string(),
+            format!("http://{}:{}", t.host, t.port),
+        ),
+        None => (
+            String::new(),
+            String::new(),
+            format!("https://{}", node.dashboard_hostname),
+        ),
+    };
+
+    Ok(ConnectOpenTemplate {
+        shared: SharedContext::new(&state)
+            .await
+            .with_user(Some(user))
+            .with_canonical_path(format!("/connect/nodes/{id}/open"))
+            .with_meta(PageMeta::private("Confirm Home Server Sign-In")),
+        node_id: node.id,
+        node_name: node.name,
+        target_display,
+        local_host,
+        local_port,
+    }
+    .into_response())
+}
+
+/// CSRF-protected POST that mints a single-use 60-second SSO token and redirects
+/// the browser to the verified home server.
+async fn open_node_sso_submit(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    form: std::result::Result<axum::Form<OpenNodeForm>, axum::extract::rejection::FormRejection>,
+) -> Result<impl IntoResponse> {
+    let local_return = form.ok().and_then(|axum::Form(f)| {
+        let port = f.local_port.trim().parse::<u16>().ok();
+        connect::LocalReturnTarget::parse(Some(&f.local_host), port)
+    });
     let url = connect::relay_create_sso_handoff(state.db.as_ref(), &user, id, local_return).await?;
-    Ok(axum::response::Redirect::temporary(&url).into_response())
+    Ok(redirect!(&url, &headers))
 }
 
 #[derive(Deserialize)]

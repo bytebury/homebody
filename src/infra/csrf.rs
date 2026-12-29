@@ -252,7 +252,9 @@ fn matches_allowed_origin(candidate: &str, headers: &HeaderMap) -> bool {
     // sets X-Forwarded-Host differently from internal Host.
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
         let proto = headers
-            .get("x-forwarded-proto")
+            .get_all("x-forwarded-proto")
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next_back())
             .map(|p| p.trim().to_ascii_lowercase())

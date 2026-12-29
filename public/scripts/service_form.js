@@ -279,6 +279,7 @@
   function wireAll() {
     document.querySelectorAll("[data-new-service-form]").forEach(wireServiceForm);
     document.querySelectorAll("[data-source-editor]").forEach(wireFolderBrowserScope);
+    document.querySelectorAll("[data-github-picker-slot]").forEach(wireFolderBrowserScope);
     document.querySelectorAll("[data-inspect-tabs-root]").forEach(wireInspectTabs);
   }
 

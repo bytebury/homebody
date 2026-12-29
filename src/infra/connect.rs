@@ -736,13 +736,26 @@ async fn cf_upsert_cname(
         None,
     )
     .await?;
-    let existing_id = existing
+    let existing_rec = existing
         .get("result")
         .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.first());
+    let existing_id = existing_rec
         .and_then(|r| r.get("id"))
         .and_then(|v| v.as_str())
         .map(String::from);
+
+    if let Some(rec) = existing_rec {
+        let rec_type = rec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let rec_content = rec.get("content").and_then(|v| v.as_str()).unwrap_or("");
+        if !rec_type.eq_ignore_ascii_case("CNAME")
+            || !rec_content.eq_ignore_ascii_case(&cname_target)
+        {
+            return Err(AppError::BadRequest(format!(
+                "Hostname `{hostname}` is already claimed by another tunnel or DNS record."
+            )));
+        }
+    }
 
     let payload = json!({
         "type": "CNAME",
@@ -1102,7 +1115,7 @@ pub async fn relay_approve_challenge(
     let token_hash = sha256_hex(&node_token);
     let token_encrypted = encryption::encrypt(&node_token)?;
 
-    let row = sqlx::query_as!(
+    let row = match sqlx::query_as!(
         ConnectNodeRow,
         r#"
         INSERT INTO connect_nodes (
@@ -1124,7 +1137,23 @@ pub async fn relay_approve_challenge(
         challenge.local_port,
     )
     .fetch_one(db)
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = cf_delete_cname(&client, cf, &dashboard_hostname, &tunnel_id).await;
+            let del_path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}", cf.account_id);
+            let _ = cf_request(
+                &client,
+                &cf.api_token,
+                reqwest::Method::DELETE,
+                &del_path,
+                None,
+            )
+            .await;
+            return Err(err.into());
+        }
+    };
 
     let updated = sqlx::query!(
         r#"
@@ -1272,7 +1301,7 @@ pub async fn relay_register_anonymous_node(
     let node_token = random_token("hbn_");
     let token_hash = sha256_hex(&node_token);
 
-    let row = sqlx::query_as!(
+    let row = match sqlx::query_as!(
         ConnectNodeRow,
         r#"
         INSERT INTO connect_nodes (
@@ -1293,7 +1322,23 @@ pub async fn relay_register_anonymous_node(
         port,
     )
     .fetch_one(db)
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = cf_delete_cname(&client, cf, &dashboard_hostname, &tunnel_id).await;
+            let del_path = format!("/accounts/{}/cfd_tunnel/{tunnel_id}", cf.account_id);
+            let _ = cf_request(
+                &client,
+                &cf.api_token,
+                reqwest::Method::DELETE,
+                &del_path,
+                None,
+            )
+            .await;
+            return Err(err.into());
+        }
+    };
 
     info!(
         node_id = row.id,
@@ -1620,19 +1665,26 @@ pub async fn relay_rename_node_details(
 
 pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<ConnectNodeSummary>> {
     let email_hash = encryption::email_hash(&user.email);
-    let rows = sqlx::query_as!(
-        ConnectNodeRow,
+    let rows = sqlx::query!(
         r#"
-        SELECT DISTINCT
+        SELECT
             n.id, n.user_id, n.team_id, n.slug, n.name, n.tunnel_id, n.tunnel_name,
-            n.dashboard_hostname, n.routes_json, n.local_port, n.last_seen_at, n.created_at
+            n.dashboard_hostname, n.routes_json, n.local_port, n.last_seen_at, n.created_at,
+            t.name AS "team_name?",
+            t.owner_user_id AS "team_owner_user_id?",
+            BOOL_OR(
+                (m.user_id = $1 OR m.email_hash = $2)
+                AND LOWER(m.role) IN ('owner', 'admin')
+            ) AS "is_team_manager"
         FROM connect_nodes n
         LEFT JOIN teams t ON t.id = n.team_id
-        LEFT JOIN team_members m ON m.team_id = n.team_id
+        LEFT JOIN team_members m
+               ON m.team_id = n.team_id
+              AND (m.user_id = $1 OR m.email_hash = $2)
         WHERE n.user_id = $1
            OR t.owner_user_id = $1
-           OR m.user_id = $1
-           OR m.email_hash = $2
+           OR m.id IS NOT NULL
+        GROUP BY n.id, t.name, t.owner_user_id
         ORDER BY n.created_at DESC
         "#,
         user.id,
@@ -1642,20 +1694,27 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
     .await?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let team = match row.team_id {
-            Some(tid) => Team::find_by_id(db, tid).await.ok(),
-            None => None,
+    for r in rows {
+        let is_owner = r.user_id == Some(user.id);
+        let can_manage = is_owner
+            || user.is_admin()
+            || r.team_owner_user_id == Some(user.id)
+            || r.is_team_manager.unwrap_or(false);
+        let node = ConnectNodeRow {
+            id: r.id,
+            user_id: r.user_id,
+            team_id: r.team_id,
+            slug: r.slug,
+            name: r.name,
+            tunnel_id: r.tunnel_id,
+            tunnel_name: r.tunnel_name,
+            dashboard_hostname: r.dashboard_hostname,
+            routes_json: r.routes_json,
+            local_port: r.local_port,
+            last_seen_at: r.last_seen_at,
+            created_at: r.created_at,
         };
-        let is_owner = row.user_id == Some(user.id);
-        let can_manage = if is_owner || user.is_admin() {
-            true
-        } else if let Some(ref t) = team {
-            Team::can_manage(db, t, user).await.unwrap_or(false)
-        } else {
-            false
-        };
-        out.push(row.summary_for(is_owner, can_manage, team.map(|t| t.name)));
+        out.push(node.summary_for(is_owner, can_manage, r.team_name));
     }
     Ok(out)
 }
@@ -1791,15 +1850,24 @@ pub async fn relay_complete_node_claim(
     code: &str,
 ) -> Result<ConnectNodeSummary> {
     let norm = normalize_user_code(code);
+    let mut tx = db.begin().await?;
+
+    // Serialize concurrent claims by the same user so the linked-node quota
+    // cannot be bypassed by parallel requests.
+    let _ = sqlx::query_scalar!("SELECT id FROM users WHERE id = $1 FOR UPDATE", user.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
     let claim = sqlx::query!(
         r#"
         SELECT id, node_id
         FROM connect_node_claims
         WHERE claim_code = $1 AND consumed = FALSE AND expires_at > NOW()
+        FOR UPDATE
         "#,
         norm
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| {
         AppError::BadRequest(
@@ -1808,13 +1876,20 @@ pub async fn relay_complete_node_claim(
         )
     })?;
 
-    let node = relay_find_node_by_id(db, claim.node_id).await?;
-    if node.user_id != Some(user.id) {
+    let node_owner: Option<PrimaryKey> = sqlx::query_scalar!(
+        "SELECT user_id FROM connect_nodes WHERE id = $1 FOR UPDATE",
+        claim.node_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connect node not found.".into()))?;
+
+    if node_owner != Some(user.id) {
         let existing_count = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM connect_nodes WHERE user_id = $1",
             user.id
         )
-        .fetch_one(db)
+        .fetch_one(&mut *tx)
         .await?
         .unwrap_or(0);
         let quota = max_nodes_for_user(user);
@@ -1829,7 +1904,7 @@ pub async fn relay_complete_node_claim(
         "UPDATE connect_node_claims SET consumed = TRUE WHERE id = $1 AND consumed = FALSE",
         claim.id
     )
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     if consumed.rows_affected() == 0 {
         return Err(AppError::BadRequest(
@@ -1851,10 +1926,12 @@ pub async fn relay_complete_node_claim(
             dashboard_hostname, routes_json, local_port, last_seen_at, created_at
         "#,
         user.id,
-        node.id,
+        claim.node_id,
     )
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     info!(
         user_id = user.id,
@@ -1951,6 +2028,11 @@ pub async fn relay_create_sso_handoff(
     .await?;
 
     if let Some(target) = local_return {
+        if i32::from(target.port) != node.local_port {
+            return Err(AppError::BadRequest(
+                "Local return port does not match this home server's registered port.".into(),
+            ));
+        }
         return Ok(format!(
             "http://{}:{}/auth/cloud-sso?token={}",
             target.host, target.port, raw_token

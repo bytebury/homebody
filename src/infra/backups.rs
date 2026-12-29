@@ -510,6 +510,77 @@ pub async fn load_config(db: &DbPool) -> Result<BackupsConfig> {
     Ok(serde_json::from_str::<BackupsConfig>(&decrypted).unwrap_or_default())
 }
 
+fn validate_s3_endpoint(raw: &str) -> Result<()> {
+    let parsed = url::Url::parse(raw).map_err(|_| {
+        AppError::BadRequest("Enter a valid S3 / Cloudflare R2 endpoint URL (https://...).".into())
+    })?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(AppError::BadRequest(
+            "S3 endpoint must use https:// (or http:// for a local LAN MinIO server).".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::BadRequest(
+            "S3 endpoint URL must not contain embedded credentials.".into(),
+        ));
+    }
+    let Some(host) = parsed.host() else {
+        return Err(AppError::BadRequest(
+            "S3 endpoint URL must include a host.".into(),
+        ));
+    };
+    match host {
+        url::Host::Ipv4(ip) => {
+            if ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
+                return Err(AppError::BadRequest(
+                    "S3 endpoint cannot target link-local or cloud metadata IP addresses.".into(),
+                ));
+            }
+            if scheme == "http" && !(ip.is_private() || ip.is_loopback()) {
+                return Err(AppError::BadRequest(
+                    "Remote S3 endpoints must use https:// (http:// is only allowed for loopback/LAN MinIO)."
+                        .into(),
+                ));
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            let seg0 = ip.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            if is_link_local || ip.is_unspecified() || ip.is_multicast() {
+                return Err(AppError::BadRequest(
+                    "S3 endpoint cannot target link-local or cloud metadata IP addresses.".into(),
+                ));
+            }
+            if scheme == "http" && !(ip.is_loopback() || is_ula) {
+                return Err(AppError::BadRequest(
+                    "Remote S3 endpoints must use https:// (http:// is only allowed for loopback/LAN MinIO)."
+                        .into(),
+                ));
+            }
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            let is_local_domain = lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".lan");
+            if lower.is_empty() || lower == "metadata.google.internal" {
+                return Err(AppError::BadRequest("Invalid S3 endpoint hostname.".into()));
+            }
+            if scheme == "http" && !is_local_domain {
+                return Err(AppError::BadRequest(
+                    "Remote S3 endpoints must use https:// (http:// is only allowed for local LAN MinIO)."
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn save_config(db: &DbPool, req: UpdateBackupsConfig) -> Result<BackupsConfig> {
     let existing = load_config(db).await?;
 
@@ -528,11 +599,7 @@ pub async fn save_config(db: &DbPool, req: UpdateBackupsConfig) -> Result<Backup
     };
 
     if req.backend == BackupStorageBackend::S3 {
-        if s3_endpoint.is_empty() || !s3_endpoint.starts_with("http") {
-            return Err(AppError::BadRequest(
-                "Enter a valid S3 / Cloudflare R2 endpoint URL (https://...).".into(),
-            ));
-        }
+        validate_s3_endpoint(&s3_endpoint)?;
         if s3_bucket.is_empty() {
             return Err(AppError::BadRequest("Enter a bucket name.".into()));
         }
@@ -1171,6 +1238,7 @@ async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| AppError::Internal(format!("Failed to invoke pg_restore: {e}")))?;
 
@@ -1180,18 +1248,34 @@ async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8])
             .await
             .map_err(|e| AppError::Internal(format!("Failed writing dump to pg_restore: {e}")))?;
     }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| AppError::Internal(format!("pg_restore failed: {e}")))?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("pg_restore timed out after 5 minutes.".into()))?
+    .map_err(|e| AppError::Internal(format!("pg_restore failed: {e}")))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        // pg_restore can exit 1 with benign warnings when --clean drops objects that don't exist yet.
-        if stderr.contains("FATAL:") || stderr.contains("could not connect") {
+        // pg_restore exits 1 for benign `--clean --if-exists` notices on fresh
+        // databases, so surface every real error line while skipping benign drops.
+        let real_errors: Vec<&str> = stderr
+            .lines()
+            .filter(|l| {
+                let lower = l.to_ascii_lowercase();
+                (lower.contains("fatal:")
+                    || lower.contains("could not connect")
+                    || lower.contains("pg_restore: error:")
+                    || lower.contains("error:"))
+                    && !lower.contains("does not exist")
+            })
+            .take(5)
+            .collect();
+        if !real_errors.is_empty() {
             return Err(AppError::Internal(format!(
                 "pg_restore failed: {}",
-                stderr.trim()
+                real_errors.join(" | ")
             )));
         }
     }
@@ -1338,6 +1422,7 @@ async fn restore_redis(container: &str, rdb_bytes: &[u8]) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| AppError::Internal(format!("Failed writing Redis dump.rdb: {e}")))?;
 
@@ -1347,10 +1432,13 @@ async fn restore_redis(container: &str, rdb_bytes: &[u8]) -> Result<()> {
             .await
             .map_err(|e| AppError::Internal(format!("Failed streaming dump.rdb: {e}")))?;
     }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| AppError::Internal(format!("Redis restore failed: {e}")))?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("Redis restore timed out after 2 minutes.".into()))?
+    .map_err(|e| AppError::Internal(format!("Redis restore failed: {e}")))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(AppError::Internal(format!(
@@ -1358,11 +1446,37 @@ async fn restore_redis(container: &str, rdb_bytes: &[u8]) -> Result<()> {
             stderr.trim()
         )));
     }
-    // Restart Redis so it reloads dump.rdb cleanly into memory.
-    let _ = Command::new("docker")
-        .args(["restart", container])
+    // Use `SHUTDOWN NOSAVE` (falling back to SIGKILL) + `docker start` instead of
+    // `docker restart` (SIGTERM -> `SHUTDOWN SAVE`), which would flush Redis's old
+    // in-memory dataset back over `/data/dump.rdb` right before exiting.
+    let nosave = Command::new("docker")
+        .args([
+            "exec",
+            container,
+            "sh",
+            "-c",
+            r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning SHUTDOWN NOSAVE"#,
+        ])
         .output()
         .await;
+    if !matches!(nosave, Ok(ref o) if o.status.success()) {
+        let _ = Command::new("docker")
+            .args(["kill", "-s", "SIGKILL", container])
+            .output()
+            .await;
+    }
+    let start_out = Command::new("docker")
+        .args(["start", container])
+        .output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed starting Redis after restore: {e}")))?;
+    if !start_out.status.success() {
+        let stderr = String::from_utf8_lossy(&start_out.stderr);
+        return Err(AppError::Internal(format!(
+            "Failed starting Redis after restore: {}",
+            stderr.trim()
+        )));
+    }
     Ok(())
 }
 
@@ -1515,10 +1629,9 @@ async fn read_decrypted_backup(
                     resp.status()
                 )));
             }
-            resp.bytes()
+            crate::infra::plugins::hooks::read_response_capped(resp, MAX_BACKUP_BYTES + 1024 * 1024)
                 .await
                 .map_err(|e| AppError::Internal(format!("Failed reading S3 body: {e}")))?
-                .to_vec()
         }
     };
 
