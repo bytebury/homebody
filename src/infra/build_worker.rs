@@ -37,6 +37,46 @@ const MAX_JOB_LOGS_BYTES: usize = 256 * 1024;
 const WORKER_BUILD_MAX_WAIT: Duration = Duration::from_secs(25 * 60);
 const WORKER_CLAIM_WAIT: Duration = Duration::from_secs(60);
 const WORKER_ACTIVE_STALE_SECS: i64 = 120;
+const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB cap against gzip bombs
+const MAX_TAR_ENTRIES: usize = 50_000;
+
+static JOB_ARTIFACT_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PrimaryKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn job_artifact_lock(job_id: PrimaryKey) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut map = JOB_ARTIFACT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    }
+    map.entry(job_id)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn evict_job_artifact_lock(job_id: PrimaryKey) {
+    let mut map = JOB_ARTIFACT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = map.get(&job_id)
+        && std::sync::Arc::strong_count(lock) <= 1
+    {
+        map.remove(&job_id);
+    }
+}
+
+/// Removes stale `/tmp/homebody-build-artifacts-<old-pid>` directories left
+/// behind by previous server processes that crashed mid-upload.
+pub fn cleanup_stale_artifact_dirs() {
+    let current_name = format!("homebody-build-artifacts-{}", std::process::id());
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("homebody-build-artifacts-") && name != current_name {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildWorkerInfo {
@@ -449,6 +489,9 @@ pub async fn write_job_artifact_chunk(
         ));
     }
 
+    let job_lock = job_artifact_lock(job_id);
+    let _job_guard = job_lock.lock().await;
+
     let job_dir = artifact_job_dir(job_id);
     if part == 0 {
         let _ = tokio::fs::remove_dir_all(&job_dir).await;
@@ -482,7 +525,7 @@ pub async fn write_job_artifact_chunk(
         ));
     }
 
-    let tmp_part = job_dir.join(format!("part-{part:06}.tmp"));
+    let tmp_part = job_dir.join(format!("part-{part:06}-{}.tmp", uuid::Uuid::new_v4()));
     let mut open_opts = tokio::fs::OpenOptions::new();
     open_opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
@@ -553,53 +596,322 @@ async fn mark_job_failed(
     .await;
 }
 
-async fn extract_tar_member_bounded(
-    archive_path: &Path,
-    member: &str,
-) -> std::result::Result<Option<Vec<u8>>, String> {
-    let mut child = Command::new("tar")
-        .args(["-xOzf"])
-        .arg(archive_path)
-        .arg("--")
-        .arg(member)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("Failed inspecting build archive with tar: {e}"))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed reading tar stdout while inspecting build archive.".to_string())?;
-
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let mut buf = Vec::new();
-        let mut limited = stdout.take((MAX_MANIFEST_JSON_BYTES + 1) as u64);
-        limited
-            .read_to_end(&mut buf)
-            .await
-            .map_err(|e| format!("Failed reading {member} from build archive: {e}"))?;
-        drop(limited);
-        if buf.len() > MAX_MANIFEST_JSON_BYTES {
-            let _ = child.kill().await;
+fn normalize_tar_path(raw: &str) -> std::result::Result<String, String> {
+    if raw.contains('\0') {
+        return Err("Build archive contains a NUL byte in a tar entry path.".to_string());
+    }
+    if raw.starts_with('/') {
+        return Err(format!(
+            "Build archive contains forbidden absolute path '{raw}'."
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
             return Err(format!(
-                "Build archive {member} exceeds {} KiB limit.",
-                MAX_MANIFEST_JSON_BYTES / 1024
+                "Build archive contains path traversal entry '{raw}'."
             ));
         }
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("Failed waiting for tar inspection: {e}"))?;
-        if status.success() && !buf.is_empty() {
-            Ok(Some(buf))
-        } else {
-            Ok(None)
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+fn parse_tar_size(field: &[u8]) -> std::result::Result<u64, String> {
+    if field.is_empty() {
+        return Ok(0);
+    }
+    // GNU/PAX base-256 binary encoding when high bit is set.
+    if (field[0] & 0x80) != 0 {
+        let mut val = u64::from(field[0] & 0x7f);
+        for &b in &field[1..] {
+            val = val
+                .checked_shl(8)
+                .and_then(|v| v.checked_add(u64::from(b)))
+                .ok_or_else(|| "Build archive tar entry size overflow.".to_string())?;
         }
-    })
-    .await
-    .map_err(|_| format!("Timed out inspecting {member} in build archive."))?
+        return Ok(val);
+    }
+    let s = std::str::from_utf8(field)
+        .map_err(|_| "Build archive tar entry has invalid UTF-8 size.".to_string())?
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8)
+        .map_err(|_| format!("Build archive tar entry has invalid octal size '{s}'."))
+}
+
+fn parse_tar_cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn parse_pax_headers(data: &[u8]) -> (Option<String>, Option<u64>) {
+    let mut path = None;
+    let mut size = None;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let Some(sp) = rest.iter().position(|&b| b == b' ') else {
+            break;
+        };
+        let Ok(len_str) = std::str::from_utf8(&rest[..sp]) else {
+            break;
+        };
+        let Ok(rec_len) = len_str.parse::<usize>() else {
+            break;
+        };
+        if rec_len <= sp + 1 || rec_len > rest.len() {
+            break;
+        }
+        let kv = &rest[sp + 1..rec_len];
+        let kv = kv.strip_suffix(b"\n").unwrap_or(kv);
+        if let Some(eq) = kv.iter().position(|&b| b == b'=') {
+            let key = &kv[..eq];
+            let val = &kv[eq + 1..];
+            if key == b"path" {
+                path = Some(String::from_utf8_lossy(val).into_owned());
+            } else if key == b"size"
+                && let Ok(s) = std::str::from_utf8(val)
+                && let Ok(n) = s.parse::<u64>()
+            {
+                size = Some(n);
+            }
+        }
+        rest = &rest[rec_len..];
+    }
+    (path, size)
+}
+
+async fn read_exact_or_eof<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> std::result::Result<bool, String> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader
+            .read(&mut buf[filled..])
+            .await
+            .map_err(|e| format!("Failed reading decompressed build archive: {e}"))?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(false);
+            }
+            return Err("Build archive ended unexpectedly mid-block.".to_string());
+        }
+        filled += n;
+    }
+    Ok(true)
+}
+
+async fn skip_exact_bytes<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    mut remaining: u64,
+    total_decompressed: &mut u64,
+) -> std::result::Result<(), String> {
+    let mut discard = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(discard.len() as u64) as usize;
+        let n = reader
+            .read(&mut discard[..to_read])
+            .await
+            .map_err(|e| format!("Failed skipping tar entry payload: {e}"))?;
+        if n == 0 {
+            return Err("Build archive truncated inside tar entry payload.".to_string());
+        }
+        remaining -= n as u64;
+        *total_decompressed = total_decompressed.saturating_add(n as u64);
+        if *total_decompressed > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            return Err("Decompressed build archive exceeds 4 GiB safety limit.".to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn read_exact_payload<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    size: u64,
+    max_allowed: usize,
+    total_decompressed: &mut u64,
+) -> std::result::Result<Vec<u8>, String> {
+    if size > max_allowed as u64 {
+        return Err(format!(
+            "Build archive metadata entry exceeds {} KiB limit.",
+            max_allowed / 1024
+        ));
+    }
+    let mut buf = vec![0u8; size as usize];
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader
+            .read(&mut buf[filled..])
+            .await
+            .map_err(|e| format!("Failed reading tar metadata entry: {e}"))?;
+        if n == 0 {
+            return Err("Build archive truncated inside metadata entry.".to_string());
+        }
+        filled += n;
+        *total_decompressed = total_decompressed.saturating_add(n as u64);
+        if *total_decompressed > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            return Err("Decompressed build archive exceeds 4 GiB safety limit.".to_string());
+        }
+    }
+    let pad = (512 - (size % 512)) % 512;
+    if pad > 0 {
+        skip_exact_bytes(reader, pad, total_decompressed).await?;
+    }
+    Ok(buf)
+}
+
+async fn audit_tar_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    expected_tag: &str,
+) -> std::result::Result<(), String> {
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut index_bytes: Option<Vec<u8>> = None;
+    let mut next_long_name: Option<String> = None;
+    let mut next_pax_path: Option<String> = None;
+    let mut next_pax_size: Option<u64> = None;
+    let mut total_decompressed: u64 = 0;
+    let mut entry_count: usize = 0;
+    let mut header = [0u8; 512];
+
+    while read_exact_or_eof(reader, &mut header).await? {
+        total_decompressed = total_decompressed.saturating_add(512);
+        if total_decompressed > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            return Err("Decompressed build archive exceeds 4 GiB safety limit.".to_string());
+        }
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        entry_count += 1;
+        if entry_count > MAX_TAR_ENTRIES {
+            return Err("Build archive exceeds maximum tar entry count.".to_string());
+        }
+
+        let typeflag = header[156];
+        let raw_size = parse_tar_size(&header[124..136])?;
+        let size = next_pax_size.take().unwrap_or(raw_size);
+
+        match typeflag {
+            b'L' => {
+                let data =
+                    read_exact_payload(reader, size, 16 * 1024, &mut total_decompressed).await?;
+                next_long_name = Some(parse_tar_cstr(&data));
+                continue;
+            }
+            b'K' => {
+                let padded = size.div_ceil(512).saturating_mul(512);
+                skip_exact_bytes(reader, padded, &mut total_decompressed).await?;
+                continue;
+            }
+            b'x' => {
+                let data =
+                    read_exact_payload(reader, size, 64 * 1024, &mut total_decompressed).await?;
+                let (p, s) = parse_pax_headers(&data);
+                if p.is_some() {
+                    next_pax_path = p;
+                }
+                if s.is_some() {
+                    next_pax_size = s;
+                }
+                continue;
+            }
+            b'g' => {
+                let padded = size.div_ceil(512).saturating_mul(512);
+                skip_exact_bytes(reader, padded, &mut total_decompressed).await?;
+                continue;
+            }
+            b'3' | b'4' | b'6' => {
+                return Err("Build archive contains forbidden device or FIFO entry.".to_string());
+            }
+            _ => {}
+        }
+
+        let raw_path = if let Some(p) = next_pax_path.take() {
+            next_long_name = None;
+            p
+        } else if let Some(p) = next_long_name.take() {
+            p
+        } else {
+            let name = parse_tar_cstr(&header[0..100]);
+            let prefix = parse_tar_cstr(&header[345..500]);
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        let norm_path = normalize_tar_path(&raw_path)?;
+        if norm_path.is_empty() {
+            let padded = size.div_ceil(512).saturating_mul(512);
+            skip_exact_bytes(reader, padded, &mut total_decompressed).await?;
+            continue;
+        }
+
+        // Reject legacy Docker `repositories` fallback file so `docker load`
+        // can only ever consult the verified `manifest.json` / `index.json`.
+        if norm_path == "repositories" {
+            return Err("Build archive contains forbidden legacy 'repositories' file.".to_string());
+        }
+
+        let is_dir = typeflag == b'5';
+        let is_regular = typeflag == b'0' || typeflag == 0;
+        if !is_dir && !seen_paths.insert(norm_path.clone()) {
+            return Err(format!(
+                "Build archive contains duplicate normalized entry '{norm_path}'."
+            ));
+        }
+
+        if matches!(typeflag, b'1' | b'2') {
+            let linkname = parse_tar_cstr(&header[157..257]);
+            let _ = normalize_tar_path(&linkname)?;
+        }
+
+        if norm_path == "manifest.json" {
+            if !is_regular {
+                return Err("Build archive manifest.json must be a regular file.".to_string());
+            }
+            let bytes = read_exact_payload(
+                reader,
+                size,
+                MAX_MANIFEST_JSON_BYTES,
+                &mut total_decompressed,
+            )
+            .await?;
+            manifest_bytes = Some(bytes);
+        } else if norm_path == "index.json" {
+            if !is_regular {
+                return Err("Build archive index.json must be a regular file.".to_string());
+            }
+            let bytes = read_exact_payload(
+                reader,
+                size,
+                MAX_MANIFEST_JSON_BYTES,
+                &mut total_decompressed,
+            )
+            .await?;
+            index_bytes = Some(bytes);
+        } else {
+            let padded = size.div_ceil(512).saturating_mul(512);
+            skip_exact_bytes(reader, padded, &mut total_decompressed).await?;
+        }
+    }
+
+    let manifest = manifest_bytes.ok_or_else(|| {
+        "Uploaded image archive is missing manifest.json or is not a valid .tar.gz archive."
+            .to_string()
+    })?;
+    validate_manifest_json_bytes(&manifest, expected_tag)?;
+    if let Some(index) = index_bytes {
+        validate_oci_index_json_bytes(&index, expected_tag)?;
+    }
+    Ok(())
 }
 
 fn validate_manifest_json_bytes(
@@ -685,20 +997,41 @@ async fn verify_archive_manifest_tags(
     archive_path: &Path,
     expected_tag: &str,
 ) -> std::result::Result<(), String> {
-    let manifest_bytes = extract_tar_member_bounded(archive_path, "manifest.json")
-        .await?
-        .ok_or_else(|| {
-            "Uploaded image archive is missing manifest.json or is not a valid .tar.gz archive."
-                .to_string()
-        })?;
-    validate_manifest_json_bytes(&manifest_bytes, expected_tag)?;
+    // Stream through `gzip -dc` and inspect EVERY tar entry header in-process
+    // with strict path normalization so `./manifest.json`, `.//index.json`,
+    // duplicate entries, or legacy `repositories` files can never bypass checks.
+    let mut child = Command::new("gzip")
+        .args(["-dc", "--"])
+        .arg(archive_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed decompressing build archive for inspection: {e}"))?;
 
-    for index_member in ["index.json", "./index.json"] {
-        if let Some(index_bytes) = extract_tar_member_bounded(archive_path, index_member).await? {
-            validate_oci_index_json_bytes(&index_bytes, expected_tag)?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed reading gzip stdout while inspecting build archive.".to_string())?;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let audit_res = audit_tar_stream(&mut stdout, expected_tag).await;
+        drop(stdout);
+        if audit_res.is_err() {
+            let _ = child.kill().await;
         }
-    }
-    Ok(())
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed waiting for gzip inspection: {e}"))?;
+        audit_res?;
+        if !status.success() {
+            return Err("Uploaded build archive failed gzip integrity check.".to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Timed out inspecting uploaded build archive.".to_string())?
 }
 
 pub async fn complete_job(
@@ -714,8 +1047,50 @@ pub async fn complete_job(
     )
     .execute(db)
     .await;
+
+    let job_lock = job_artifact_lock(job_id);
+    let _job_guard = job_lock.lock().await;
+    let job_dir = artifact_job_dir(job_id);
+
+    if !succeeded {
+        let err_clean: String = error_message.trim().chars().take(500).collect();
+        let updated = sqlx::query_scalar!(
+            r#"
+            UPDATE homebody_build_jobs
+               SET status = 'failed',
+                   error_message = $3,
+                   github_token_encrypted = '',
+                   updated_at = NOW()
+             WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')
+            RETURNING id
+            "#,
+            job_id,
+            worker_id,
+            err_clean,
+        )
+        .fetch_optional(db)
+        .await?;
+        if updated.is_none() {
+            return Err(AppError::Forbidden(
+                "Build job not found or not owned by this worker.".into(),
+            ));
+        }
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        drop(_job_guard);
+        evict_job_artifact_lock(job_id);
+        return Ok(());
+    }
+
+    // Atomically transition from ('building', 'uploading') -> 'loading' so
+    // concurrent `complete_job` calls can never race on `image.tar.gz`.
     let row = sqlx::query!(
-        "SELECT id, image_tag FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
+        r#"
+        UPDATE homebody_build_jobs
+           SET status = 'loading',
+               updated_at = NOW()
+         WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')
+        RETURNING id, image_tag
+        "#,
         job_id,
         worker_id
     )
@@ -726,37 +1101,6 @@ pub async fn complete_job(
             "Build job not found or not owned by this worker.".into(),
         ));
     };
-
-    let job_dir = artifact_job_dir(job_id);
-
-    if !succeeded {
-        let _ = tokio::fs::remove_dir_all(&job_dir).await;
-        let err_clean: String = error_message.trim().chars().take(500).collect();
-        sqlx::query!(
-            r#"
-            UPDATE homebody_build_jobs
-               SET status = 'failed',
-                   error_message = $3,
-                   github_token_encrypted = '',
-                   updated_at = NOW()
-             WHERE id = $1 AND worker_id = $2
-            "#,
-            job_id,
-            worker_id,
-            err_clean,
-        )
-        .execute(db)
-        .await?;
-        return Ok(());
-    }
-
-    sqlx::query!(
-        "UPDATE homebody_build_jobs SET status = 'loading', updated_at = NOW() WHERE id = $1 AND worker_id = $2",
-        job_id,
-        worker_id
-    )
-    .execute(db)
-    .await?;
 
     // Reassemble chunks in deterministic numeric part order inside the private 0700 dir.
     let artifact_path = job_dir.join("image.tar.gz");
@@ -848,11 +1192,13 @@ pub async fn complete_job(
                 .cloned()
                 .collect();
             if !unexpected.is_empty() || !loaded_tags.iter().any(|t| t == &job.image_tag) {
-                for bad in &unexpected {
-                    let _ = Command::new("docker")
-                        .args(["rmi", "-f", "--", bad])
-                        .output()
-                        .await;
+                if !unexpected.is_empty() {
+                    warn!(
+                        job_id,
+                        expected_tag = %job.image_tag,
+                        unexpected_tags = ?unexpected,
+                        "docker load reported unexpected tags after pre-load verification"
+                    );
                 }
                 let err = format!(
                     "Uploaded image archive did not match expected tag '{}' (loaded: {}).",
@@ -1786,7 +2132,8 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
     let repo_dir = work_dir.join("src");
     emit(&format!(
         "[worker] cloning {} (branch '{}')...",
-        job.git_repo, job.git_branch
+        crate::infra::docker::scrub_git_url(&job.git_repo),
+        job.git_branch
     ));
 
     crate::infra::docker::validate_git_source(&job.git_repo, &job.git_branch)?;
@@ -1829,7 +2176,8 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
 
     if !clone_out.status.success() {
         let stderr = String::from_utf8_lossy(&clone_out.stderr);
-        emit(&format!("[worker] git clone failed:\n{}", stderr.trim()));
+        let safe_stderr = crate::infra::docker::scrub_git_output(stderr.trim());
+        emit(&format!("[worker] git clone failed:\n{safe_stderr}"));
         return Err("Git clone failed on Build Machine".to_string());
     }
 
@@ -2152,5 +2500,13 @@ mod tests {
 
         let rogue_oci = r#"{"manifests":[{"annotations":{"io.containerd.image.name":"docker.io/library/postgres:18-alpine"}}]}"#;
         assert!(validate_oci_index_json_bytes(rogue_oci.as_bytes(), expected).is_err());
+
+        assert_eq!(
+            normalize_tar_path("./manifest.json").unwrap(),
+            "manifest.json"
+        );
+        assert_eq!(normalize_tar_path(".//index.json").unwrap(), "index.json");
+        assert!(normalize_tar_path("../etc/passwd").is_err());
+        assert!(normalize_tar_path("/etc/passwd").is_err());
     }
 }

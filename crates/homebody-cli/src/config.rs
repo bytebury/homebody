@@ -42,12 +42,18 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Server URL cannot be empty.".to_string());
     }
+    let is_local_host = trimmed == "localhost"
+        || trimmed.starts_with("localhost:")
+        || trimmed.starts_with("localhost/")
+        || trimmed == "127.0.0.1"
+        || trimmed.starts_with("127.0.0.1:")
+        || trimmed.starts_with("127.0.0.1/")
+        || trimmed == "[::1]"
+        || trimmed.starts_with("[::1]:")
+        || trimmed.starts_with("[::1]/");
     let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
-    } else if trimmed.starts_with("localhost")
-        || trimmed.starts_with("127.0.0.1")
-        || trimmed.starts_with("[::1]")
-    {
+    } else if is_local_host {
         format!("http://{trimmed}")
     } else {
         format!("https://{trimmed}")
@@ -73,21 +79,40 @@ pub fn load_credentials() -> Result<Option<Credentials>, String> {
 }
 
 pub fn save_credentials(creds: &Credentials) -> Result<PathBuf, String> {
+    use std::io::Write;
     let path = credentials_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Failed securing {}: {e}", parent.display()))?;
+        }
     }
     let json = serde_json::to_string_pretty(creds)
         .map_err(|e| format!("Failed serializing credentials: {e}"))?;
-    fs::write(&path, format!("{json}\n"))
-        .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
 
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts
+        .open(&path)
+        .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        // Enforce 0600 even if an older credentials file pre-existed with looser permissions.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed securing {}: {e}", path.display()))?;
     }
+    file.write_all(format!("{json}\n").as_bytes())
+        .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
 
     Ok(path)
 }
@@ -148,6 +173,10 @@ mod tests {
         assert_eq!(
             normalize_server_url("my-box.homebody.nexus/mcp/").unwrap(),
             "https://my-box.homebody.nexus"
+        );
+        assert_eq!(
+            normalize_server_url("localhost-staging.example.com").unwrap(),
+            "https://localhost-staging.example.com"
         );
         assert_eq!(
             normalize_server_url("https://homebody.cloud/").unwrap(),

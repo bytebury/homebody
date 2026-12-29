@@ -1613,22 +1613,40 @@ impl Service {
         Ok(())
     }
 
-    /// Clears `public_domain` on any service pointing at a disconnected zone
-    /// (e.g. `https://*.homebody.nexus`) so stale links aren't left behind.
-    pub async fn clear_domains_for_zone<'e, E>(exec: E, zone_domain: &str) -> Result<u64>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
+    /// Clears `public_domain` AND matching `service_domains` rows pointing at a
+    /// disconnected zone (e.g. `https://*.homebody.nexus`) so stale links aren't
+    /// left behind or re-hydrated into `app_proxy` on restart.
+    pub async fn clear_domains_for_zone(db: &sqlx::PgPool, zone_domain: &str) -> Result<u64> {
         let clean = zone_domain.trim().trim_matches('.').to_ascii_lowercase();
         if clean.is_empty() {
             return Ok(0);
         }
-        let pattern = format!("https://%.{clean}");
-        let res = sqlx::query!(
-            "UPDATE services SET public_domain = '' WHERE LOWER(public_domain) LIKE $1",
-            pattern
+        let url_pattern = format!("https://%.{clean}");
+        let host_pattern = format!("%.{}", clean);
+        let _ = sqlx::query!(
+            "DELETE FROM service_domains WHERE LOWER(hostname) LIKE $1 OR LOWER(url) LIKE $2",
+            host_pattern,
+            url_pattern,
         )
-        .execute(exec)
+        .execute(db)
+        .await?;
+
+        let res = sqlx::query!(
+            r#"
+            UPDATE services s
+               SET public_domain = COALESCE(
+                   (SELECT sd.url FROM service_domains sd
+                     WHERE sd.service_id = s.id
+                     ORDER BY sd.id ASC
+                     LIMIT 1),
+                   ''
+               ),
+                   updated_at = NOW()
+             WHERE LOWER(s.public_domain) LIKE $1
+            "#,
+            url_pattern,
+        )
+        .execute(db)
         .await?;
         Ok(res.rows_affected())
     }

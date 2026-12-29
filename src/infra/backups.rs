@@ -950,14 +950,30 @@ pub async fn download_backup_bytes(
     Ok((backup.download_filename(), raw))
 }
 
+/// Marks any `service_backups` rows stuck in `'running'` from a previous server
+/// crash as `'failed'` so the backup history stays accurate.
+pub async fn recover_interrupted_backups(db: &DbPool) {
+    let _ = sqlx::query!(
+        r#"
+        UPDATE service_backups
+           SET status = 'failed',
+               summary = 'Backup interrupted by server restart',
+               completed_at = NOW()
+         WHERE status = 'running'
+        "#
+    )
+    .execute(db)
+    .await;
+}
+
 /// Removes a backup's encrypted blob from storage and deletes its DB record.
+/// Propagates storage deletion errors (other than missing/404 blobs) so blobs
+/// are not silently orphaned when S3/disk removal fails.
 pub async fn delete_backup(db: &DbPool, backup: &ServiceBackup) -> Result<()> {
     let cfg = load_config(db).await.unwrap_or_default();
     if !backup.storage_key.is_empty() {
         let backend = BackupStorageBackend::parse(&backup.storage_backend);
-        if let Err(err) = delete_stored_backup(&cfg, backend, &backup.storage_key).await {
-            warn!(backup_id = backup.id, %err, "failed to delete backup blob from storage");
-        }
+        delete_stored_backup(&cfg, backend, &backup.storage_key).await?;
     }
     sqlx::query!("DELETE FROM service_backups WHERE id = $1", backup.id)
         .execute(db)
@@ -1117,12 +1133,13 @@ pub async fn test_s3_connection(cfg: &BackupsConfig) -> Result<String> {
             "Fill in Endpoint, Bucket, Access Key ID, and Secret Access Key first.".into(),
         ));
     }
+    validate_s3_endpoint(&cfg.s3_endpoint)?;
     let url = format!(
         "{}/{}",
         cfg.s3_endpoint.trim_end_matches('/'),
         cfg.s3_bucket.trim_matches('/')
     );
-    let client = crate::infra::plugins::hooks::trusted_http_client();
+    let client = s3_http_client(&url)?;
     let resp = send_signed_s3_request(client, cfg, "HEAD", &url, &[]).await?;
     if resp.status().is_success() {
         Ok(format!(
@@ -1179,6 +1196,173 @@ async fn resolve_running_container(
     )))
 }
 
+const BACKUP_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Runs `docker <args...>` capturing stdout up to `max_bytes` while concurrently
+/// draining stderr, with `kill_on_drop(true)` and an explicit timeout so large
+/// dumps cannot OOM small hosts or leak orphan `docker exec` processes.
+async fn run_docker_capture_capped(
+    args: &[&str],
+    max_bytes: usize,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed to invoke {label}: {e}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Internal(format!("{label} stdout unavailable")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| AppError::Internal(format!("{label} stderr unavailable")))?;
+
+    let run_fut = async {
+        let out_fut = async {
+            let mut buf = Vec::new();
+            let mut limited = stdout.take((max_bytes + 1) as u64);
+            limited.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let err_fut = async {
+            let mut buf = Vec::new();
+            let mut limited = stderr.take(64 * 1024);
+            let _ = limited.read_to_end(&mut buf).await;
+            buf
+        };
+        let (out_res, err_bytes) = tokio::join!(out_fut, err_fut);
+        let out_bytes = out_res?;
+        if out_bytes.len() > max_bytes {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(std::io::Error::other(format!(
+                "Backup output exceeds {} maximum limit.",
+                format_bytes(max_bytes as u64)
+            )));
+        }
+        let status = child.wait().await?;
+        Ok((status, out_bytes, err_bytes))
+    };
+
+    let (status, out_bytes, err_bytes) = tokio::time::timeout(timeout, run_fut)
+        .await
+        .map_err(|_| AppError::Internal(format!("{label} timed out.")))?
+        .map_err(|e| AppError::Internal(format!("{label} failed: {e}")))?;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err_bytes);
+        return Err(AppError::Internal(format!(
+            "{label} failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(out_bytes)
+}
+
+/// Runs `docker <args...>` streaming `input` to stdin CONCURRENTLY with
+/// `child.wait_with_output()` inside a timeout with `kill_on_drop(true)` so
+/// verbose stderr output can never deadlock the pipe.
+async fn run_docker_stdin_with_timeout(
+    args: &[&str],
+    input: &[u8],
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<std::process::Output> {
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed to invoke {label}: {e}")))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| AppError::Internal(format!("{label} stdin unavailable")))?;
+
+    let (write_res, wait_res) = tokio::time::timeout(timeout, async {
+        let write_fut = async {
+            let res = stdin.write_all(input).await;
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+            res
+        };
+        tokio::join!(write_fut, child.wait_with_output())
+    })
+    .await
+    .map_err(|_| AppError::Internal(format!("{label} timed out.")))?;
+
+    let out = wait_res.map_err(|e| AppError::Internal(format!("{label} failed: {e}")))?;
+    if let Err(write_err) = write_res
+        && out.status.success()
+    {
+        return Err(AppError::Internal(format!(
+            "Failed streaming data to {label}: {write_err}"
+        )));
+    }
+    Ok(out)
+}
+
+/// Evaluates `pg_restore` output: accepts exit 0, or exit 1 ONLY when
+/// `pg_restore` completed with `"errors ignored on restore"` and emitted no
+/// fatal, connection, or non-drop error lines.
+pub(crate) fn classify_pg_restore_result(
+    out: &std::process::Output,
+) -> std::result::Result<(), String> {
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr_lower = stderr.to_ascii_lowercase();
+    let real_errors: Vec<&str> = stderr
+        .lines()
+        .filter(|l| {
+            let lower = l.to_ascii_lowercase();
+            if lower.contains("fatal:")
+                || lower.contains("could not connect")
+                || lower.contains("connection refused")
+            {
+                return true;
+            }
+            (lower.contains("pg_restore: error:") || lower.contains("error:"))
+                && !lower.contains("does not exist")
+        })
+        .take(5)
+        .collect();
+    let completed_with_ignored = stderr_lower.contains("errors ignored on restore");
+    if !real_errors.is_empty() || !completed_with_ignored {
+        let detail = if !real_errors.is_empty() {
+            real_errors.join(" | ")
+        } else {
+            let tail: Vec<&str> = stderr
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .rev()
+                .take(5)
+                .collect();
+            if tail.is_empty() {
+                format!("exit status {}", out.status)
+            } else {
+                tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            }
+        };
+        return Err(detail);
+    }
+    Ok(())
+}
+
 async fn dump_postgres(
     container: &str,
     service: &Service,
@@ -1200,8 +1384,8 @@ async fn dump_postgres(
         "[homebody:backups] running pg_dump --format=custom (user={pg_user}, db={pg_db})"
     ));
 
-    let out = Command::new("docker")
-        .args([
+    run_docker_capture_capped(
+        &[
             "exec",
             container,
             "sh",
@@ -1210,19 +1394,12 @@ async fn dump_postgres(
             "--",
             pg_user,
             pg_db,
-        ])
-        .output()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to invoke docker exec pg_dump: {e}")))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(AppError::Internal(format!(
-            "pg_dump failed: {}",
-            stderr.trim()
-        )));
-    }
-    Ok(out.stdout)
+        ],
+        MAX_BACKUP_BYTES,
+        BACKUP_EXEC_TIMEOUT,
+        "pg_dump",
+    )
+    .await
 }
 
 async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8]) -> Result<()> {
@@ -1239,8 +1416,8 @@ async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8])
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(pg_user);
 
-    let mut child = Command::new("docker")
-        .args([
+    let out = run_docker_stdin_with_timeout(
+        &[
             "exec",
             "-i",
             container,
@@ -1250,72 +1427,15 @@ async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8])
             "--",
             pg_user,
             pg_db,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("Failed to invoke pg_restore: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(dump_bytes)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed writing dump to pg_restore: {e}")))?;
-    }
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        child.wait_with_output(),
+        ],
+        dump_bytes,
+        BACKUP_EXEC_TIMEOUT,
+        "pg_restore",
     )
-    .await
-    .map_err(|_| AppError::Internal("pg_restore timed out after 5 minutes.".into()))?
-    .map_err(|e| AppError::Internal(format!("pg_restore failed: {e}")))?;
+    .await?;
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr_lower = stderr.to_ascii_lowercase();
-        // pg_restore exits 1 for benign `--clean --if-exists` notices on fresh
-        // databases, ending with "errors ignored on restore". Fatal/connection
-        // errors are NEVER filtered even if they contain "does not exist"
-        // (e.g. `FATAL: database "..." does not exist`).
-        let real_errors: Vec<&str> = stderr
-            .lines()
-            .filter(|l| {
-                let lower = l.to_ascii_lowercase();
-                if lower.contains("fatal:")
-                    || lower.contains("could not connect")
-                    || lower.contains("connection refused")
-                {
-                    return true;
-                }
-                (lower.contains("pg_restore: error:") || lower.contains("error:"))
-                    && !lower.contains("does not exist")
-            })
-            .take(5)
-            .collect();
-        let completed_with_ignored = stderr_lower.contains("errors ignored on restore");
-        if !real_errors.is_empty() || !completed_with_ignored {
-            let detail = if !real_errors.is_empty() {
-                real_errors.join(" | ")
-            } else {
-                let tail: Vec<&str> = stderr
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .rev()
-                    .take(5)
-                    .collect();
-                if tail.is_empty() {
-                    format!("exit status {}", out.status)
-                } else {
-                    tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-                }
-            };
-            return Err(AppError::Internal(format!("pg_restore failed: {detail}")));
-        }
-    }
-    Ok(())
+    classify_pg_restore_result(&out)
+        .map_err(|detail| AppError::Internal(format!("pg_restore failed: {detail}")))
 }
 
 async fn dump_sqlite(
@@ -1342,27 +1462,20 @@ fi
 if command -v sqlite3 >/dev/null 2>&1; then
   TMP="/tmp/.hb-sqlite-backup-$$.db"
   trap 'rm -f "$TMP"' EXIT
-  sqlite3 "$DB" ".timeout 10000" ".backup '$TMP'"
+  sqlite3 -cmd ".timeout 10000" "$DB" ".backup '$TMP'"
   cat "$TMP"
 else
   cat "$DB"
 fi
 "#;
 
-    let out = Command::new("docker")
-        .args(["exec", container, "sh", "-c", script, "--", db_path])
-        .output()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to invoke SQLite backup: {e}")))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(AppError::Internal(format!(
-            "SQLite backup failed: {}",
-            stderr.trim()
-        )));
-    }
-    Ok(out.stdout)
+    run_docker_capture_capped(
+        &["exec", container, "sh", "-c", script, "--", db_path],
+        MAX_BACKUP_BYTES,
+        BACKUP_EXEC_TIMEOUT,
+        "SQLite backup",
+    )
+    .await
 }
 
 async fn restore_sqlite(container: &str, service: &Service, db_bytes: &[u8]) -> Result<()> {
@@ -1378,29 +1491,19 @@ async fn restore_sqlite(container: &str, service: &Service, db_bytes: &[u8]) -> 
 set -e
 DB="$1"
 TMP="${DB}.hb-restore"
+trap 'rm -f "$TMP"' EXIT
 cat > "$TMP"
-rm -f "${DB}-wal" "${DB}-shm"
-mv "$TMP" "$DB"
+rm -f "${DB}-wal" "${DB}-shm" "${DB}-journal"
+mv -f "$TMP" "$DB"
 "#;
 
-    let mut child = Command::new("docker")
-        .args(["exec", "-i", container, "sh", "-c", script, "--", db_path])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("Failed to invoke SQLite restore: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(db_bytes)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed writing SQLite snapshot: {e}")))?;
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| AppError::Internal(format!("SQLite restore failed: {e}")))?;
+    let out = run_docker_stdin_with_timeout(
+        &["exec", "-i", container, "sh", "-c", script, "--", db_path],
+        db_bytes,
+        BACKUP_EXEC_TIMEOUT,
+        "SQLite restore",
+    )
+    .await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(AppError::Internal(format!(
@@ -1418,17 +1521,22 @@ async fn dump_redis(
 ) -> Result<Vec<u8>> {
     logs.push("[homebody:backups] triggering Redis SAVE and capturing /data/dump.rdb".into());
 
-    let save_out = Command::new("docker")
-        .args([
-            "exec",
-            container,
-            "sh",
-            "-c",
-            r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" exec redis-cli --no-auth-warning SAVE"#,
-        ])
-        .output()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to run redis-cli SAVE: {e}")))?;
+    let save_out = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        Command::new("docker")
+            .args([
+                "exec",
+                container,
+                "sh",
+                "-c",
+                r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" exec redis-cli --no-auth-warning SAVE"#,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("redis-cli SAVE timed out after 2 minutes.".into()))?
+    .map_err(|e| AppError::Internal(format!("Failed to run redis-cli SAVE: {e}")))?;
     if !save_out.status.success() {
         let stderr = String::from_utf8_lossy(&save_out.stderr);
         return Err(AppError::Internal(format!(
@@ -1437,150 +1545,182 @@ async fn dump_redis(
         )));
     }
 
-    let out = Command::new("docker")
-        .args(["exec", container, "cat", "/data/dump.rdb"])
-        .output()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed reading Redis dump.rdb: {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(AppError::Internal(format!(
-            "Failed reading /data/dump.rdb: {}",
-            stderr.trim()
-        )));
-    }
-    Ok(out.stdout)
+    run_docker_capture_capped(
+        &["exec", container, "cat", "/data/dump.rdb"],
+        MAX_BACKUP_BYTES,
+        BACKUP_EXEC_TIMEOUT,
+        "Redis dump.rdb capture",
+    )
+    .await
 }
 
 async fn restore_redis(container: &str, rdb_bytes: &[u8]) -> Result<()> {
-    // Stage into a sibling temp file first so a mid-stream error or timeout
-    // never truncates or corrupts the live `/data/dump.rdb`.
-    let mut child = Command::new("docker")
-        .args([
+    // Stage into a sibling temp file first with concurrent draining so a
+    // mid-stream error or timeout never truncates or corrupts live data.
+    let stage_out = run_docker_stdin_with_timeout(
+        &[
             "exec",
             "-i",
             container,
             "sh",
             "-c",
             "cat > /data/dump.rdb.hb-restore",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("Failed writing Redis dump.rdb: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(e) = stdin.write_all(rdb_bytes).await
-    {
-        let _ = Command::new("docker")
-            .args(["exec", container, "rm", "-f", "/data/dump.rdb.hb-restore"])
-            .output()
-            .await;
-        return Err(AppError::Internal(format!(
-            "Failed streaming dump.rdb: {e}"
-        )));
-    }
-    let out = match tokio::time::timeout(
+        ],
+        rdb_bytes,
         std::time::Duration::from_secs(120),
-        child.wait_with_output(),
+        "Redis dump.rdb staging",
     )
-    .await
-    {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => {
+    .await;
+    let stage_out = match stage_out {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
             let _ = Command::new("docker")
                 .args(["exec", container, "rm", "-f", "/data/dump.rdb.hb-restore"])
+                .kill_on_drop(true)
                 .output()
                 .await;
-            return Err(AppError::Internal(format!("Redis restore failed: {e}")));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(AppError::Internal(format!(
+                "Redis restore failed: {}",
+                stderr.trim()
+            )));
         }
-        Err(_) => {
+        Err(err) => {
             let _ = Command::new("docker")
                 .args(["exec", container, "rm", "-f", "/data/dump.rdb.hb-restore"])
+                .kill_on_drop(true)
                 .output()
                 .await;
-            return Err(AppError::Internal(
-                "Redis restore timed out after 2 minutes.".into(),
-            ));
+            return Err(err);
         }
     };
-    if !out.status.success() {
-        let _ = Command::new("docker")
-            .args(["exec", container, "rm", "-f", "/data/dump.rdb.hb-restore"])
-            .output()
-            .await;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(AppError::Internal(format!(
-            "Redis restore failed: {}",
-            stderr.trim()
-        )));
-    }
-    let mv_out = Command::new("docker")
-        .args([
-            "exec",
-            container,
-            "mv",
-            "-f",
-            "/data/dump.rdb.hb-restore",
-            "/data/dump.rdb",
-        ])
-        .output()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed moving staged Redis dump.rdb: {e}")))?;
-    if !mv_out.status.success() {
-        let stderr = String::from_utf8_lossy(&mv_out.stderr);
-        return Err(AppError::Internal(format!(
-            "Failed moving staged Redis dump.rdb: {}",
-            stderr.trim()
-        )));
-    }
-    // Use `SHUTDOWN NOSAVE` (falling back to SIGKILL) + `docker start` instead of
-    // `docker restart` (SIGTERM -> `SHUTDOWN SAVE`), which would flush Redis's old
-    // in-memory dataset back over `/data/dump.rdb` right before exiting.
-    let nosave = Command::new("docker")
-        .args([
-            "exec",
-            container,
-            "sh",
-            "-c",
-            r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning SHUTDOWN NOSAVE"#,
-        ])
+    let _ = stage_out;
+
+    // Temporarily disable Docker's `--restart unless-stopped` policy so
+    // `SHUTDOWN NOSAVE` / `SIGKILL` does not trigger an async auto-restart
+    // racing with our `docker start`. Always restore the policy afterward.
+    let _ = Command::new("docker")
+        .args(["update", "--restart=no", container])
+        .kill_on_drop(true)
         .output()
         .await;
-    if !matches!(nosave, Ok(ref o) if o.status.success()) {
-        let _ = Command::new("docker")
-            .args(["kill", "-s", "SIGKILL", container])
-            .output()
-            .await;
-    }
-    let start_out = Command::new("docker")
-        .args(["start", container])
-        .output()
+
+    let swap_and_restart: Result<()> = async {
+        // Atomically install the restored RDB AND seed Redis 7 MP-AOF
+        // (`appendonlydir/appendonly.aof.manifest` + RDB base file) or legacy
+        // single-file `appendonly.aof` so `--appendonly yes` boots cleanly
+        // with the restored snapshot instead of replaying stale AOF data.
+        let swap_script = r#"
+set -eu
+mv -f /data/dump.rdb.hb-restore /data/dump.rdb
+if [ -d /data/appendonlydir ]; then
+  rm -rf /data/appendonlydir.hb-restore /data/appendonlydir.hb-old
+  mkdir -p /data/appendonlydir.hb-restore
+  cp /data/dump.rdb /data/appendonlydir.hb-restore/appendonly.aof.1.base.rdb
+  : > /data/appendonlydir.hb-restore/appendonly.aof.1.incr.aof
+  printf 'file appendonly.aof.1.base.rdb seq 1 type b\nfile appendonly.aof.1.incr.aof seq 1 type i\n' > /data/appendonlydir.hb-restore/appendonly.aof.manifest
+  mv /data/appendonlydir /data/appendonlydir.hb-old
+  mv /data/appendonlydir.hb-restore /data/appendonlydir
+  rm -rf /data/appendonlydir.hb-old
+elif [ -f /data/appendonly.aof ]; then
+  cp /data/dump.rdb /data/appendonly.aof
+fi
+"#;
+        let mv_out = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            Command::new("docker")
+                .args(["exec", container, "sh", "-c", swap_script])
+                .kill_on_drop(true)
+                .output(),
+        )
         .await
+        .map_err(|_| AppError::Internal("Redis restore swap timed out.".into()))?
+        .map_err(|e| AppError::Internal(format!("Failed swapping Redis snapshot files: {e}")))?;
+        if !mv_out.status.success() {
+            let stderr = String::from_utf8_lossy(&mv_out.stderr);
+            return Err(AppError::Internal(format!(
+                "Failed swapping Redis snapshot files: {}",
+                stderr.trim()
+            )));
+        }
+
+        // Disable live AOF appending for the split second before `SHUTDOWN NOSAVE`
+        // so Redis never flushes old in-memory state back onto the swapped files.
+        let nosave = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            Command::new("docker")
+                .args([
+                    "exec",
+                    container,
+                    "sh",
+                    "-c",
+                    r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning CONFIG SET appendonly no >/dev/null 2>&1 || true; REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning SHUTDOWN NOSAVE"#,
+                ])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        if !matches!(nosave, Ok(Ok(ref o)) if o.status.success()) {
+            let _ = Command::new("docker")
+                .args(["kill", "-s", "SIGKILL", container])
+                .kill_on_drop(true)
+                .output()
+                .await;
+        }
+        // Wait for the container to fully stop before starting it cleanly.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            Command::new("docker")
+                .args(["wait", container])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        let start_out = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            Command::new("docker")
+                .args(["start", container])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| AppError::Internal("Starting Redis after restore timed out.".into()))?
         .map_err(|e| AppError::Internal(format!("Failed starting Redis after restore: {e}")))?;
-    if !start_out.status.success() {
-        let stderr = String::from_utf8_lossy(&start_out.stderr);
-        return Err(AppError::Internal(format!(
-            "Failed starting Redis after restore: {}",
-            stderr.trim()
-        )));
+        if !start_out.status.success() {
+            let stderr = String::from_utf8_lossy(&start_out.stderr);
+            return Err(AppError::Internal(format!(
+                "Failed starting Redis after restore: {}",
+                stderr.trim()
+            )));
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    let _ = Command::new("docker")
+        .args(["update", "--restart=unless-stopped", container])
+        .kill_on_drop(true)
+        .output()
+        .await;
+    swap_and_restart
 }
 
 async fn dump_volume(container: &str, logs: &mut Vec<String>) -> Result<Vec<u8>> {
-    let inspect = Command::new("docker")
-        .args([
-            "inspect",
-            "--format",
-            r#"{{range .Mounts}}{{if eq .Type "volume"}}{{.Destination}}{{"\n"}}{{end}}{{end}}"#,
-            container,
-        ])
-        .output()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to inspect container mounts: {e}")))?;
+    let inspect = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Command::new("docker")
+            .args([
+                "inspect",
+                "--format",
+                r#"{{range .Mounts}}{{if eq .Type "volume"}}{{.Destination}}{{"\n"}}{{end}}{{end}}"#,
+                container,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("Inspecting container mounts timed out.".into()))?
+    .map_err(|e| AppError::Internal(format!("Failed to inspect container mounts: {e}")))?;
 
     let mut targets: Vec<String> = String::from_utf8_lossy(&inspect.stdout)
         .lines()
@@ -1589,12 +1729,18 @@ async fn dump_volume(container: &str, logs: &mut Vec<String>) -> Result<Vec<u8>>
         .map(|s| s.trim_start_matches('/').to_string())
         .collect();
     if targets.is_empty() {
-        let has_data = Command::new("docker")
-            .args(["exec", container, "test", "-d", "/data"])
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let has_data = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Command::new("docker")
+                .args(["exec", container, "test", "-d", "/data"])
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|s| s.success())
+        .unwrap_or(false);
         if !has_data {
             return Err(AppError::BadRequest(
                 "No persistent Docker volumes or /data directory found on this container (stateless app). Detach stateless web services from Backups and attach your database service instead.".into(),
@@ -1607,45 +1753,27 @@ async fn dump_volume(container: &str, logs: &mut Vec<String>) -> Result<Vec<u8>>
         targets.join(", ")
     ));
 
-    let mut cmd = Command::new("docker");
-    cmd.args(["exec", container, "tar", "-czf", "-", "-C", "/"]);
+    let mut args: Vec<&str> = vec!["exec", container, "tar", "-czf", "-", "-C", "/"];
     for t in &targets {
-        cmd.arg(t);
+        args.push(t.as_str());
     }
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to archive volume: {e}")))?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(AppError::Internal(format!(
-            "Volume archive failed: {}",
-            stderr.trim()
-        )));
-    }
-    Ok(out.stdout)
+    run_docker_capture_capped(
+        &args,
+        MAX_BACKUP_BYTES,
+        BACKUP_EXEC_TIMEOUT,
+        "Volume archive",
+    )
+    .await
 }
 
 async fn restore_volume(container: &str, tar_gz_bytes: &[u8]) -> Result<()> {
-    let mut child = Command::new("docker")
-        .args(["exec", "-i", container, "tar", "-xzf", "-", "-C", "/"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("Failed to restore volume archive: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(tar_gz_bytes)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed streaming volume archive: {e}")))?;
-    }
-    let out = child
-        .wait_with_output()
-        .await
-        .map_err(|e| AppError::Internal(format!("Volume restore failed: {e}")))?;
+    let out = run_docker_stdin_with_timeout(
+        &["exec", "-i", container, "tar", "-xzf", "-", "-C", "/"],
+        tar_gz_bytes,
+        BACKUP_EXEC_TIMEOUT,
+        "Volume restore",
+    )
+    .await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(AppError::Internal(format!(
@@ -1659,6 +1787,109 @@ async fn restore_volume(container: &str, tar_gz_bytes: &[u8]) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Storage backends: Local Encrypted Disk + Pure-Rust S3 / R2 SigV4
 // ---------------------------------------------------------------------------
+
+struct S3SafeDnsResolver {
+    allow_public_http: bool,
+}
+
+fn is_forbidden_s3_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
+            } else {
+                let seg0 = v6.segments()[0];
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                is_link_local || v6.is_unspecified() || v6.is_multicast()
+            }
+        }
+    }
+}
+
+fn is_local_or_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_private() || v4.is_loopback()
+            } else {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                v6.is_loopback() || is_ula
+            }
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for S3SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allow_public_http = self.allow_public_http;
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "S3 endpoint hostname did not resolve to any address",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if is_forbidden_s3_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "S3 endpoint resolved to a blocked link-local or metadata IP address",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if !allow_public_http && !is_local_or_private_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Plain http:// S3 endpoints may only resolve to loopback or private LAN addresses",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+static S3_HTTPS_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(120))
+        .dns_resolver(std::sync::Arc::new(S3SafeDnsResolver {
+            allow_public_http: true,
+        }))
+        .build()
+        .expect("build S3 HTTPS client")
+});
+
+static S3_LAN_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(120))
+        .dns_resolver(std::sync::Arc::new(S3SafeDnsResolver {
+            allow_public_http: false,
+        }))
+        .build()
+        .expect("build S3 LAN HTTP client")
+});
+
+fn s3_http_client(url: &str) -> Result<&'static reqwest::Client> {
+    if url.starts_with("https://") {
+        Ok(&S3_HTTPS_CLIENT)
+    } else if url.starts_with("http://") {
+        Ok(&S3_LAN_HTTP_CLIENT)
+    } else {
+        Err(AppError::BadRequest(
+            "S3 endpoint must use https:// or local http://.".into(),
+        ))
+    }
+}
 
 async fn write_encrypted_backup(cfg: &BackupsConfig, key: &str, data: &[u8]) -> Result<()> {
     match cfg.backend {
@@ -1675,8 +1906,9 @@ async fn write_encrypted_backup(cfg: &BackupsConfig, key: &str, data: &[u8]) -> 
             Ok(())
         }
         BackupStorageBackend::S3 => {
+            validate_s3_endpoint(&cfg.s3_endpoint)?;
             let url = s3_object_url(cfg, key);
-            let client = crate::infra::plugins::hooks::trusted_http_client();
+            let client = s3_http_client(&url)?;
             let resp = send_signed_s3_request(client, cfg, "PUT", &url, data).await?;
             if !resp.status().is_success() {
                 let status = resp.status();
@@ -1710,8 +1942,9 @@ async fn read_decrypted_backup(
                         .into(),
                 ));
             }
+            validate_s3_endpoint(&cfg.s3_endpoint)?;
             let url = s3_object_url(cfg, key);
-            let client = crate::infra::plugins::hooks::trusted_http_client();
+            let client = s3_http_client(&url)?;
             let resp = send_signed_s3_request(client, cfg, "GET", &url, &[]).await?;
             if !resp.status().is_success() {
                 return Err(AppError::NotFound(format!(
@@ -1736,18 +1969,28 @@ async fn delete_stored_backup(
     match backend {
         BackupStorageBackend::Local => {
             let path = safe_local_path(key)?;
-            if path.exists() {
-                let _ = tokio::fs::remove_file(&path).await;
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(AppError::Internal(format!(
+                    "Failed deleting local backup file: {e}"
+                ))),
             }
-            Ok(())
         }
         BackupStorageBackend::S3 => {
             if !cfg.s3_configured() {
                 return Ok(());
             }
+            validate_s3_endpoint(&cfg.s3_endpoint)?;
             let url = s3_object_url(cfg, key);
-            let client = crate::infra::plugins::hooks::trusted_http_client();
-            let _ = send_signed_s3_request(client, cfg, "DELETE", &url, &[]).await?;
+            let client = s3_http_client(&url)?;
+            let resp = send_signed_s3_request(client, cfg, "DELETE", &url, &[]).await?;
+            if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
+                return Err(AppError::Internal(format!(
+                    "Failed deleting backup object from S3 (HTTP {})",
+                    resp.status()
+                )));
+            }
             Ok(())
         }
     }

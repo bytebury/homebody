@@ -228,37 +228,53 @@ fn has_proxy_forwarding_headers(headers: &HeaderMap) -> bool {
     false
 }
 
-/// True for loopback peers AND private Docker bridge / LAN peers (when Homebody
-/// runs inside a container behind `127.0.0.1:4480->8080/tcp`, the TCP peer seen
-/// inside the container is the Docker bridge gateway such as `172.17.0.1`).
-/// Combined with `!has_proxy_forwarding_headers` and a strict `localhost` Host
-/// check, this allows Docker-hosted localhost sign-in while still blocking
-/// remote or Cloudflare-Tunneled spoofing.
-fn is_local_or_docker_peer_for_mode(ip: IpAddr, container_mode: bool) -> bool {
-    if ip.is_loopback() {
+fn detect_container_default_gateway() -> Option<IpAddr> {
+    let raw = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3
+            && cols[1] == "00000000"
+            && let Ok(hex_le) = u32::from_str_radix(cols[2], 16)
+            && hex_le != 0
+        {
+            let bytes = hex_le.to_le_bytes();
+            return Some(IpAddr::V4(std::net::Ipv4Addr::from(bytes)));
+        }
+    }
+    None
+}
+
+fn container_default_gateway() -> Option<IpAddr> {
+    static GATEWAY: std::sync::LazyLock<Option<IpAddr>> =
+        std::sync::LazyLock::new(detect_container_default_gateway);
+    *GATEWAY
+}
+
+/// True for loopback peers AND, when running inside Docker (`HOMEBODY_CONTAINER=1`),
+/// the container's own default bridge gateway IP (e.g. `172.17.0.1` forwarding
+/// `127.0.0.1:4480->8080/tcp`). Sibling app containers on attached `homebody-*`
+/// bridge networks are NOT trusted as localhost.
+fn is_local_or_docker_peer_for_mode(
+    ip: IpAddr,
+    container_mode: bool,
+    docker_gateway: Option<IpAddr>,
+) -> bool {
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        other => other,
+    };
+    if canonical.is_loopback() {
         return true;
     }
-    if let IpAddr::V6(v6) = ip
-        && let Some(v4) = v6.to_ipv4_mapped()
-        && v4.is_loopback()
-    {
-        return true;
-    }
-    // Only trust private Docker bridge peers when Homebody itself runs inside
-    // Docker (`HOMEBODY_CONTAINER=1`); bare-metal hosts require true loopback.
     if !container_mode {
         return false;
     }
-    match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                v4.is_private() || v4.is_link_local()
-            } else {
-                (v6.segments()[0] & 0xfe00) == 0xfc00
-            }
-        }
+    if let Some(gw) = docker_gateway {
+        return canonical == gw;
     }
+    // Fallback when `/proc/net/route` is unavailable: only trust `.1` private
+    // bridge gateway addresses, never arbitrary sibling container IPs.
+    matches!(canonical, IpAddr::V4(v4) if v4.is_private() && v4.octets()[3] == 1)
 }
 
 /// Whether the request is eligible for the localhost development sign-in
@@ -297,15 +313,22 @@ fn extract_local_return_params(
     headers: &HeaderMap,
     peer: SocketAddr,
 ) -> Option<(&'static str, u16)> {
-    extract_local_return_params_for_mode(headers, peer, crate::infra::node::is_container_mode())
+    let container_mode = crate::infra::node::is_container_mode();
+    let gw = if container_mode {
+        container_default_gateway()
+    } else {
+        None
+    };
+    extract_local_return_params_for_mode(headers, peer, container_mode, gw)
 }
 
 fn extract_local_return_params_for_mode(
     headers: &HeaderMap,
     peer: SocketAddr,
     container_mode: bool,
+    docker_gateway: Option<IpAddr>,
 ) -> Option<(&'static str, u16)> {
-    if !is_local_or_docker_peer_for_mode(peer.ip(), container_mode)
+    if !is_local_or_docker_peer_for_mode(peer.ip(), container_mode, docker_gateway)
         || has_proxy_forwarding_headers(headers)
     {
         return None;
@@ -1273,24 +1296,38 @@ mod tests {
             extract_local_return_params(&headers(&[("host", "127.0.0.1:8080")]), local_peer),
             Some(("127.0.0.1", 8080))
         );
+        let docker_gw = Some(docker_bridge_peer.ip());
+        let sibling_container_peer =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 18, 0, 5)), 51234);
         // Bare-metal hosts reject non-loopback LAN/Docker peers even with a localhost Host header
         assert_eq!(
             extract_local_return_params_for_mode(
                 &headers(&[("host", "localhost:4480")]),
                 docker_bridge_peer,
                 false,
+                docker_gw,
             ),
             None
         );
-        // Inside Docker (`HOMEBODY_CONTAINER=1`), bridge peer forwarding 127.0.0.1:4480->8080/tcp
-        // is allowed when no proxy headers are present
+        // Inside Docker (`HOMEBODY_CONTAINER=1`), bridge gateway forwarding 127.0.0.1:4480->8080/tcp
+        // is allowed when no proxy headers are present, while sibling app containers are rejected.
         assert_eq!(
             extract_local_return_params_for_mode(
                 &headers(&[("host", "localhost:4480")]),
                 docker_bridge_peer,
                 true,
+                docker_gw,
             ),
             Some(("localhost", 4480))
+        );
+        assert_eq!(
+            extract_local_return_params_for_mode(
+                &headers(&[("host", "localhost:4480")]),
+                sibling_container_peer,
+                true,
+                docker_gw,
+            ),
+            None
         );
         // Cloudflare Tunnel inside Docker is still rejected via proxy headers
         assert_eq!(
@@ -1301,6 +1338,7 @@ mod tests {
                 ]),
                 docker_bridge_peer,
                 true,
+                docker_gw,
             ),
             None
         );
@@ -1312,6 +1350,7 @@ mod tests {
                 ]),
                 docker_bridge_peer,
                 true,
+                docker_gw,
             ),
             None
         );

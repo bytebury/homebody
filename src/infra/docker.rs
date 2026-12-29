@@ -16,6 +16,7 @@ pub struct DeploySpec {
     pub cdn_caching: bool,
     pub replicas: i32,
     pub env_vars: BTreeMap<String, String>,
+    pub volumes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +219,32 @@ impl DockerDriver {
 
     fn network_name(spec: &DeploySpec) -> String {
         format!("homebody-{}-{}", spec.project_slug, spec.environment_slug)
+    }
+
+    fn volume_name(spec: &DeploySpec, idx: usize) -> String {
+        let raw = format!(
+            "hb-vol-{}-{}-{}-{}",
+            spec.project_slug, spec.environment_slug, spec.service_slug, idx
+        );
+        let mut clean: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        if clean.len() > 63 {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(raw.as_bytes());
+            let hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+            clean.truncate(54);
+            clean.push('-');
+            clean.push_str(&hash);
+        }
+        clean
     }
 
     fn latest_image_tag(spec: &DeploySpec) -> String {
@@ -895,6 +922,14 @@ impl DockerDriver {
             .args(["rm", "-f", &container])
             .output()
             .await;
+        // For non-blue/green services (`expose_loopback == false`, e.g. plugins
+        // and databases), `container == base_container == active_existing`, so
+        // the `docker rm -f` above has already removed the previous container.
+        let preserve_existing = blue_green && active_existing.is_some();
+        // When doing a blue/green swap over a live container, defer attaching
+        // the shared `<slug>.homebody.internal` DNS alias until the new slot
+        // passes readiness so sibling services never hit an unready container.
+        let defer_internal_alias = preserve_existing;
 
         // Security-first container defaults:
         // - NEVER publish on 0.0.0.0 (zero public internet or LAN exposure)
@@ -913,8 +948,14 @@ impl DockerDriver {
             &container,
             "--network",
             &network,
-            "--network-alias",
-            &format!("{}.homebody.internal", spec.service_slug),
+        ]);
+        if !defer_internal_alias {
+            run.args([
+                "--network-alias",
+                &format!("{}.homebody.internal", spec.service_slug),
+            ]);
+        }
+        run.args([
             "--label",
             "managed-by=homebody",
             "--label",
@@ -924,6 +965,31 @@ impl DockerDriver {
             "--label",
             &format!("homebody.service={}", spec.service_slug),
         ]);
+
+        // Mount persistent named Docker volumes for stateful plugins/databases
+        // so redeploys, env updates, and auto-upgrades never lose stored data.
+        for (idx, mount) in spec.volumes.iter().enumerate() {
+            let mount = mount.trim();
+            if !mount.starts_with('/')
+                || mount.contains("..")
+                || mount.contains(':')
+                || mount.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!("[docker] skipping invalid volume mount path '{mount}'"),
+                );
+                continue;
+            }
+            let vol_name = Self::volume_name(spec, idx);
+            emit(
+                &mut logs,
+                &log_tx,
+                &format!("[docker] mounting persistent volume '{vol_name}' -> '{mount}'"),
+            );
+            run.arg("-v").arg(format!("{vol_name}:{mount}"));
+        }
 
         let effective_port = if spec.expose_loopback && !spec.env_vars.contains_key("PORT") {
             match Self::detect_exposed_port(&image_to_run, spec.internal_port).await {
@@ -973,9 +1039,18 @@ impl DockerDriver {
         fn is_host_sensitive_env_key(key: &str) -> bool {
             let u = key.to_ascii_uppercase();
             u.starts_with("DOCKER_")
+                || u.starts_with("BUILDX_")
                 || u.starts_with("LD_")
                 || u.starts_with("XDG_")
                 || u.starts_with("SSL_")
+                || u.starts_with("OPENSSL_")
+                || u.starts_with("SSH_")
+                || u.starts_with("CURL_")
+                || u.starts_with("GIT_")
+                || u.starts_with("MALLOC_")
+                || u.starts_with("PYTHON")
+                || u.starts_with("PERL")
+                || u.starts_with("RUBY")
                 || u.starts_with("GO")
                 || matches!(
                     u.as_str(),
@@ -984,6 +1059,18 @@ impl DockerDriver {
                         | "TMPDIR"
                         | "USER"
                         | "SHELL"
+                        | "ENV"
+                        | "BASH_ENV"
+                        | "IFS"
+                        | "CDPATH"
+                        | "NODE_OPTIONS"
+                        | "GCONV_PATH"
+                        | "GLIBC_TUNABLES"
+                        | "HOSTALIASES"
+                        | "LOCPATH"
+                        | "NLSPATH"
+                        | "RES_OPTIONS"
+                        | "TZDIR"
                         | "HTTP_PROXY"
                         | "HTTPS_PROXY"
                         | "NO_PROXY"
@@ -1015,7 +1102,29 @@ impl DockerDriver {
             let guard = TempEnvFile(env_path.clone());
             let mut wrote_any = false;
             for (k, v) in &spec.env_vars {
-                if !v.contains(['\n', '\r', '\0']) {
+                if !is_valid_env_key(k) {
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary: format!("Invalid environment variable name '{k}'."),
+                        logs,
+                        access_url: None,
+                        retiring_runtime_id: None,
+                        preserve_existing_on_failure: preserve_existing,
+                    });
+                }
+                if v.contains('\0') {
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary: format!("Environment variable '{k}' cannot contain NUL bytes."),
+                        logs,
+                        access_url: None,
+                        retiring_runtime_id: None,
+                        preserve_existing_on_failure: preserve_existing,
+                    });
+                }
+                if !v.contains(['\n', '\r']) {
                     use std::io::Write;
                     writeln!(file, "{k}={v}").map_err(|e| {
                         AppError::Internal(format!("Failed writing temp env-file: {e}"))
@@ -1033,7 +1142,7 @@ impl DockerDriver {
                         logs,
                         access_url: None,
                         retiring_runtime_id: None,
-                        preserve_existing_on_failure: active_existing.is_some(),
+                        preserve_existing_on_failure: preserve_existing,
                     });
                 }
             }
@@ -1046,7 +1155,19 @@ impl DockerDriver {
 
         run.arg("--").arg(&image_to_run);
         if !spec.start_command.trim().is_empty() {
-            for part in spec.start_command.split_whitespace() {
+            // Self-heal legacy built-in Redis installs that stored the literal
+            // `{{REDIS_PASSWORD}}` placeholder in `start_command` by reading
+            // `$REDIS_PASSWORD` from the container environment instead.
+            let cmd_args = if spec.start_command.contains("{{REDIS_PASSWORD}}") {
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    r#"if [ -n "${REDIS_PASSWORD:-}" ]; then exec redis-server --appendonly yes --requirepass "$REDIS_PASSWORD"; else exec redis-server --appendonly yes; fi"#.to_string(),
+                ]
+            } else {
+                split_command_args(&spec.start_command)
+            };
+            for part in cmd_args {
                 run.arg(part);
             }
         }
@@ -1087,7 +1208,7 @@ impl DockerDriver {
                     &format!("[docker] container running: {short_id}"),
                 );
 
-                let access_url = if spec.expose_loopback {
+                let mut access_url = if spec.expose_loopback {
                     let url = Self::resolve_loopback_url(&container, effective_port).await;
                     if let Some(ref u) = url {
                         emit(
@@ -1145,7 +1266,7 @@ impl DockerDriver {
                         return Ok(DeployOutcome {
                             succeeded: false,
                             runtime_ref: String::new(),
-                            summary: if active_existing.is_some() {
+                            summary: if preserve_existing {
                                 format!(
                                     "Health check failed ({reason}) — kept previous container live"
                                 )
@@ -1155,8 +1276,27 @@ impl DockerDriver {
                             logs,
                             access_url: None,
                             retiring_runtime_id: None,
-                            preserve_existing_on_failure: active_existing.is_some(),
+                            preserve_existing_on_failure: preserve_existing,
                         });
+                    }
+                    if defer_internal_alias {
+                        let alias = format!("{}.homebody.internal", spec.service_slug);
+                        let _ = Self::command()
+                            .args(["network", "disconnect", &network, &container])
+                            .output()
+                            .await;
+                        let _ = Self::command()
+                            .args([
+                                "network", "connect", "--alias", &alias, &network, &container,
+                            ])
+                            .output()
+                            .await;
+                        if spec.expose_loopback
+                            && let Some(refreshed) =
+                                Self::resolve_loopback_url(&container, effective_port).await
+                        {
+                            access_url = Some(refreshed);
+                        }
                     }
                     emit(
                         &mut logs,
@@ -1201,7 +1341,7 @@ impl DockerDriver {
                     logs,
                     access_url: None,
                     retiring_runtime_id: None,
-                    preserve_existing_on_failure: active_existing.is_some(),
+                    preserve_existing_on_failure: preserve_existing,
                 })
             }
             Err(err) => {
@@ -1217,7 +1357,7 @@ impl DockerDriver {
                     logs,
                     access_url: None,
                     retiring_runtime_id: None,
-                    preserve_existing_on_failure: active_existing.is_some(),
+                    preserve_existing_on_failure: preserve_existing,
                 })
             }
         }
@@ -1631,7 +1771,8 @@ async fn docker_login_ghcr(token: &str) -> bool {
     cmd.args(["login", "ghcr.io", "-u", "homebody", "--password-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
@@ -1932,8 +2073,105 @@ async fn resolve_github_token(
     None
 }
 
+/// Validates an environment variable key (`[A-Za-z_][A-Za-z0-9_]*`, <= 128 chars).
+pub fn is_valid_env_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// Joins argv tokens into a single-line command string with POSIX single-quoting
+/// only when an argument contains whitespace, quotes, or shell metacharacters.
+pub fn join_command_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=')
+                })
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Quote-aware POSIX tokenizer for `services.start_command` (supports `'...'`,
+/// `"..."`, and backslash escapes so `sh -c "..."` commands pass intact).
+pub fn split_command_args(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\' | '$' | '`' | '\n')
+                {
+                    current.push(chars.next().unwrap_or(c));
+                } else {
+                    current.push(c);
+                }
+            } else {
+                current.push(c);
+            }
+        } else {
+            match c {
+                '\'' => {
+                    in_single = true;
+                    has_token = true;
+                }
+                '"' => {
+                    in_double = true;
+                    has_token = true;
+                }
+                '\\' => {
+                    has_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if has_token {
+                        args.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                }
+                _ => {
+                    has_token = true;
+                    current.push(c);
+                }
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
 /// Removes embedded `user:token@` credentials from Git URLs before logging.
-fn scrub_git_url(url: &str) -> String {
+pub(crate) fn scrub_git_url(url: &str) -> String {
     if let Ok(mut parsed) = url::Url::parse(url)
         && (!parsed.username().is_empty() || parsed.password().is_some())
     {
@@ -1944,13 +2182,21 @@ fn scrub_git_url(url: &str) -> String {
     url.to_string()
 }
 
-fn scrub_git_output(raw: &str) -> String {
+/// Scrubs credentials from any `http://` or `https://` URLs embedded inside
+/// command output (including single-quoted git stderr like `'https://tok@...'`).
+pub(crate) fn scrub_git_output(raw: &str) -> String {
     raw.lines()
         .map(|line| {
             line.split_whitespace()
                 .map(|tok| {
-                    if tok.starts_with("https://") || tok.starts_with("http://") {
-                        scrub_git_url(tok.trim_matches('\''))
+                    let scheme_pos = tok.find("https://").or_else(|| tok.find("http://"));
+                    if let Some(start) = scheme_pos {
+                        let prefix = &tok[..start];
+                        let rest = &tok[start..];
+                        let trimmed =
+                            rest.trim_end_matches(&['\'', '"', ')', ']', '>', ',', ';'][..]);
+                        let suffix = &rest[trimmed.len()..];
+                        format!("{prefix}{}{suffix}", scrub_git_url(trimmed))
                     } else {
                         tok.to_string()
                     }
@@ -2398,5 +2644,25 @@ mod tests {
         )
         .unwrap();
         assert!(nocache_decoded.contains("CDN-Cache-Control \"no-store\""));
+    }
+
+    #[test]
+    fn roundtrips_quoted_commands_and_scrubs_quoted_git_credentials() {
+        let redis_cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            r#"if [ -n "${REDIS_PASSWORD:-}" ]; then exec redis-server --appendonly yes --requirepass "$REDIS_PASSWORD"; else exec redis-server --appendonly yes; fi"#.to_string(),
+        ];
+        let joined = join_command_args(&redis_cmd);
+        assert_eq!(split_command_args(&joined), redis_cmd);
+
+        assert!(is_valid_env_key("DATABASE_URL"));
+        assert!(!is_valid_env_key("BAD\nKEY"));
+        assert!(!is_valid_env_key("1INVALID"));
+
+        let stderr = "fatal: repository 'https://x-access-token:ghp_supersecret@github.com/org/repo.git/' not found";
+        let scrubbed = scrub_git_output(stderr);
+        assert!(!scrubbed.contains("ghp_supersecret"));
+        assert!(scrubbed.contains("https://github.com/org/repo.git/"));
     }
 }

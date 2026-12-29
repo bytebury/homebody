@@ -529,13 +529,29 @@ enum ExtractedHost {
     Ambiguous,
 }
 
+fn strip_host_port(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &trimmed[..=end + 1];
+        }
+        return trimmed;
+    }
+    trimmed.split(':').next().unwrap_or(trimmed)
+}
+
 /// Extracts the target hostname from HTTP/1.1 `Host`, HTTP/2 `:authority`
 /// (`request.uri().host()`), or rightmost `X-Forwarded-Host`. Returns
-/// `Ambiguous` if both `Host` and `:authority` are present and disagree.
+/// `Ambiguous` if duplicate `Host` headers are sent or if `Host` and
+/// `:authority` are both present and disagree.
 fn extract_request_host(request: &Request) -> ExtractedHost {
     let headers = request.headers();
-    let header_host = headers
-        .get(header::HOST)
+    let mut host_iter = headers.get_all(header::HOST).iter();
+    let first_host = host_iter.next();
+    if host_iter.next().is_some() {
+        return ExtractedHost::Ambiguous;
+    }
+    let header_host = first_host
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -547,8 +563,8 @@ fn extract_request_host(request: &Request) -> ExtractedHost {
 
     let primary = match (header_host, authority_host) {
         (Some(h), Some(a)) => {
-            let hn = h.trim_end_matches('.').split(':').next().unwrap_or(h);
-            let an = a.trim_end_matches('.');
+            let hn = strip_host_port(h).trim_end_matches('.');
+            let an = strip_host_port(a).trim_end_matches('.');
             if !hn.eq_ignore_ascii_case(an) {
                 return ExtractedHost::Ambiguous;
             }
@@ -585,6 +601,28 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+fn connection_nominated_headers(headers: &HeaderMap) -> Vec<String> {
+    let mut nominated = Vec::new();
+    for val in headers.get_all(header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() && !nominated.contains(&t) {
+                    nominated.push(t);
+                }
+            }
+        }
+    }
+    nominated
+}
+
+fn is_nominated_hop_by_hop(name: &HeaderName, nominated: &[String]) -> bool {
+    is_hop_by_hop(name)
+        || nominated
+            .iter()
+            .any(|n| name.as_str().eq_ignore_ascii_case(n))
 }
 
 /// Outermost Axum middleware: transparently proxies requests whose `Host` or
@@ -670,14 +708,74 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok());
     let is_chunked = parts.headers.contains_key(header::TRANSFER_ENCODING);
-    let can_buffer_for_retry =
-        !is_chunked && content_len.is_none_or(|len| len <= MAX_RETRY_BUFFER_BYTES);
+    let body_bearing_method = matches!(
+        req_method,
+        reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
+    );
+    // HTTP/2 requests often omit both `Content-Length` and `Transfer-Encoding`;
+    // stream body-bearing methods without a known small Content-Length so >1 MiB
+    // uploads do not hit `413 Payload Too Large` on the retry buffer.
+    let can_buffer_for_retry = !is_chunked
+        && match content_len {
+            Some(len) => len <= MAX_RETRY_BUFFER_BYTES,
+            None => !body_bearing_method,
+        };
+
+    let peer_ip = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let peer_is_trusted_proxy =
+        peer_ip.is_some_and(crate::infra::api::extract::real_ip::is_trusted_proxy_peer);
+    let client_ip = peer_ip
+        .map(|ip| crate::infra::api::extract::real_ip::resolve_client_ip(ip, &parts.headers));
+    let forwarded_proto = if peer_is_trusted_proxy {
+        parts
+            .headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next_back())
+            .map(str::trim)
+            .filter(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"))
+            .unwrap_or("https")
+            .to_ascii_lowercase()
+    } else {
+        "https".to_string()
+    };
+    let forwarded_for = client_ip.map(|ip| {
+        let ip_str = ip.to_string();
+        if peer_is_trusted_proxy {
+            let existing: Vec<&str> = parts
+                .headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !existing.is_empty() {
+                let joined = existing.join(", ");
+                let last_hop = joined.rsplit(',').next().map(str::trim).unwrap_or("");
+                if last_hop == ip_str {
+                    return joined;
+                }
+                return format!("{joined}, {ip_str}");
+            }
+        }
+        ip_str
+    });
+    let req_nominated_hop = connection_nominated_headers(&parts.headers);
 
     let build_base_request = |force_close: bool| {
         let mut req_builder = PROXY_CLIENT.request(req_method.clone(), &upstream_uri);
         for (name, value) in &parts.headers {
-            if is_hop_by_hop(name)
+            if is_nominated_hop_by_hop(name, &req_nominated_hop)
+                || name == header::HOST
                 || name.as_str().eq_ignore_ascii_case(LOOP_GUARD_HEADER)
+                || name.as_str().eq_ignore_ascii_case("x-forwarded-host")
+                || name.as_str().eq_ignore_ascii_case("x-forwarded-proto")
+                || name.as_str().eq_ignore_ascii_case("x-forwarded-for")
+                || name.as_str().eq_ignore_ascii_case("x-real-ip")
                 || (can_buffer_for_retry && name == header::CONTENT_LENGTH)
             {
                 continue;
@@ -685,10 +783,15 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
             req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
         req_builder = req_builder
+            .header(header::HOST, &host)
             .header(LOOP_GUARD_HEADER, LOOP_GUARD_TOKEN.as_str())
-            .header("x-forwarded-host", &host);
-        if !parts.headers.contains_key("x-forwarded-proto") {
-            req_builder = req_builder.header("x-forwarded-proto", "https");
+            .header("x-forwarded-host", &host)
+            .header("x-forwarded-proto", &forwarded_proto);
+        if let Some(ip) = client_ip {
+            req_builder = req_builder.header("x-real-ip", ip.to_string());
+        }
+        if let Some(ref xff) = forwarded_for {
+            req_builder = req_builder.header("x-forwarded-for", xff.as_str());
         }
         if force_close {
             req_builder = req_builder.header(header::CONNECTION, "close");
@@ -812,9 +915,10 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
 
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
     let cdn_caching = is_project_cdn_caching_enabled(target.project_id);
+    let resp_nominated_hop = connection_nominated_headers(upstream_resp.headers());
     let mut builder = Response::builder().status(status);
     for (name, value) in upstream_resp.headers() {
-        if is_hop_by_hop(name) {
+        if is_nominated_hop_by_hop(name, &resp_nominated_hop) {
             continue;
         }
         if !cdn_caching
@@ -1227,6 +1331,7 @@ pub async fn sleep_idle_serverless_services(db: &PgPool) {
             Duration::from_secs(18),
             Command::new("docker")
                 .args(["stop", "-t", "10", r.runtime_id.trim()])
+                .kill_on_drop(true)
                 .output(),
         )
         .await;
@@ -1234,18 +1339,24 @@ pub async fn sleep_idle_serverless_services(db: &PgPool) {
         if let Ok(Ok(out)) = stop_res
             && out.status.success()
         {
-            mark_service_sleeping(r.id);
-            let _ = sqlx::query!(
-                "UPDATE services SET status = 'sleeping', updated_at = NOW() WHERE id = $1",
-                r.id
+            // Only mark sleeping if the service is still Running on the exact
+            // same container (prevents overwriting a concurrent deploy).
+            if let Ok(res) = sqlx::query!(
+                "UPDATE services SET status = 'sleeping', updated_at = NOW() WHERE id = $1 AND status = 'running' AND runtime_id = $2",
+                r.id,
+                r.runtime_id,
             )
             .execute(db)
-            .await;
-            info!(
-                service_id = r.id,
-                idle_timeout_minutes = timeout_mins,
-                "put idle serverless service to sleep"
-            );
+            .await
+                && res.rows_affected() == 1
+            {
+                mark_service_sleeping(r.id);
+                info!(
+                    service_id = r.id,
+                    idle_timeout_minutes = timeout_mins,
+                    "put idle serverless service to sleep"
+                );
+            }
         }
     }
 }
@@ -1395,7 +1506,14 @@ async fn reconcile_published_service_ports(db: &PgPool) {
           JOIN projects p ON p.id = s.project_id
           JOIN environments e ON e.id = s.environment_id
          WHERE s.status = 'running'
-           AND s.public_domain LIKE 'https://%'
+           AND (
+               s.public_domain LIKE 'https://%'
+               OR EXISTS (
+                   SELECT 1 FROM service_domains sd
+                    WHERE sd.service_id = s.id
+                      AND sd.url LIKE 'https://%'
+               )
+           )
         "#
     )
     .fetch_all(db)
@@ -1647,5 +1765,27 @@ mod tests {
             extract_request_host(&req_xfh),
             ExtractedHost::Matched("real.homebody.nexus".to_string())
         );
+
+        let req_dup_host = axum::http::Request::builder()
+            .uri("/path")
+            .header(header::HOST, "a.homebody.nexus")
+            .header(header::HOST, "b.homebody.nexus")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_host(&req_dup_host),
+            ExtractedHost::Ambiguous
+        );
+
+        let mut conn_headers = HeaderMap::new();
+        conn_headers.insert(
+            header::CONNECTION,
+            "keep-alive, x-custom-hop".parse().unwrap(),
+        );
+        let nominated = connection_nominated_headers(&conn_headers);
+        assert!(is_nominated_hop_by_hop(
+            &HeaderName::from_static("x-custom-hop"),
+            &nominated
+        ));
     }
 }

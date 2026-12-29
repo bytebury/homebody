@@ -382,12 +382,20 @@ async fn probe_tcp_or_container(db: &DbPool, service: &Service) -> ProbeOutcome 
     }
 
     let container_id = service.runtime_id.trim();
-    if container_id.is_empty() || container_id.starts_with("builtin:") {
+    if container_id.starts_with("builtin:") {
         return ProbeOutcome {
             state: "operational",
             status_code: None,
             latency_ms: None,
             error: String::new(),
+        };
+    }
+    if container_id.is_empty() {
+        return ProbeOutcome {
+            state: "down",
+            status_code: None,
+            latency_ms: None,
+            error: "Service container is not running".into(),
         };
     }
 
@@ -396,6 +404,7 @@ async fn probe_tcp_or_container(db: &DbPool, service: &Service) -> ProbeOutcome 
         Duration::from_secs(4),
         Command::new("docker")
             .args(["inspect", "--format", "{{.State.Running}}", container_id])
+            .kill_on_drop(true)
             .output(),
     )
     .await;

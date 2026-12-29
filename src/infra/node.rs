@@ -436,6 +436,7 @@ const NODE_POSTURE_TTL: Duration = Duration::from_secs(15);
 pub async fn invalidate_node_cache() {
     *NODE_POSTURE_CACHE.lock().await = None;
     *HOST_TELEMETRY_CACHE.lock().await = None;
+    *STATIC_DOCKER_HOST_INFO.lock().await = None;
 }
 
 /// Runs fast, non-blocking read-only checks against the local host (coalesced
@@ -746,7 +747,7 @@ async fn inspect_cloudflared() -> CloudflaredStatus {
 }
 
 async fn run_cmd(program: &str, args: &[&str]) -> Option<(bool, String)> {
-    let fut = Command::new(program).args(args).output();
+    let fut = Command::new(program).args(args).kill_on_drop(true).output();
     match tokio::time::timeout(CMD_TIMEOUT, fut).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1752,6 +1753,7 @@ async fn run_elevated(
     cmd.args(args);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -2717,8 +2719,8 @@ static HOST_TELEMETRY_CACHE: LazyLock<
 const HOST_TELEMETRY_TTL: Duration = Duration::from_secs(5);
 
 type StaticDockerHostTuple = (String, String, String, String, u32, u64);
-static STATIC_DOCKER_HOST_INFO: LazyLock<tokio::sync::OnceCell<Option<StaticDockerHostTuple>>> =
-    LazyLock::new(tokio::sync::OnceCell::new);
+static STATIC_DOCKER_HOST_INFO: LazyLock<tokio::sync::Mutex<Option<StaticDockerHostTuple>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
 type RootDiskTuple = (u64, u64, u64, u8);
 type RootDiskCacheEntry = (std::time::Instant, Option<RootDiskTuple>);
 static ROOT_DISK_CACHE: LazyLock<tokio::sync::Mutex<Option<RootDiskCacheEntry>>> =
@@ -2844,48 +2846,52 @@ fn pct_u8(used: u64, total: u64) -> u8 {
 }
 
 async fn inspect_docker_host_info() -> Option<(String, String, String, String, u32, u64)> {
-    STATIC_DOCKER_HOST_INFO
-        .get_or_init(|| async {
-            let (ok, out) = run_cmd(
-                "docker",
-                &[
-                    "info",
-                    "--format",
-                    "{{.Name}}|{{.OperatingSystem}}|{{.KernelVersion}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}",
-                ],
-            )
-            .await?;
-            if !ok || out.is_empty() {
-                return None;
-            }
-            let parts: Vec<&str> = out.split('|').collect();
-            if parts.len() < 6 {
-                return None;
-            }
-            let hostname = parts[0].trim().to_string();
-            let os_name = parts[1].trim().to_string();
-            let kernel = parts[2].trim().to_string();
-            let arch = parts[3].trim().to_string();
-            let ncpu = parts[4].trim().parse::<u32>().unwrap_or(0);
-            let mem_total = parts[5].trim().parse::<u64>().unwrap_or(0);
-            if os_name.is_empty() {
-                return None;
-            }
-            Some((
-                if hostname.is_empty() {
-                    read_local_hostname()
-                } else {
-                    hostname
-                },
-                os_name,
-                kernel,
-                arch,
-                ncpu,
-                mem_total,
-            ))
-        })
-        .await
-        .clone()
+    {
+        let cached = STATIC_DOCKER_HOST_INFO.lock().await;
+        if let Some(ref info) = *cached {
+            return Some(info.clone());
+        }
+    }
+
+    let (ok, out) = run_cmd(
+        "docker",
+        &[
+            "info",
+            "--format",
+            "{{.Name}}|{{.OperatingSystem}}|{{.KernelVersion}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}",
+        ],
+    )
+    .await?;
+    if !ok || out.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = out.split('|').collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let hostname = parts[0].trim().to_string();
+    let os_name = parts[1].trim().to_string();
+    let kernel = parts[2].trim().to_string();
+    let arch = parts[3].trim().to_string();
+    let ncpu = parts[4].trim().parse::<u32>().unwrap_or(0);
+    let mem_total = parts[5].trim().parse::<u64>().unwrap_or(0);
+    if os_name.is_empty() {
+        return None;
+    }
+    let info = (
+        if hostname.is_empty() {
+            read_local_hostname()
+        } else {
+            hostname
+        },
+        os_name,
+        kernel,
+        arch,
+        ncpu,
+        mem_total,
+    );
+    *STATIC_DOCKER_HOST_INFO.lock().await = Some(info.clone());
+    Some(info)
 }
 
 fn read_local_hostname() -> String {

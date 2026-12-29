@@ -224,6 +224,29 @@ pub struct PushDeliveryReport {
     pub failed: usize,
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+fn clamp_push_message(message: &PushMessage) -> PushMessage {
+    // Keep serialized JSON well under RFC 8188 single-record `rs = 4096`
+    // (leaving headroom for JSON escaping + 0x02 delimiter + 16-byte GCM tag).
+    PushMessage {
+        title: truncate_utf8_bytes(&message.title, 256),
+        body: truncate_utf8_bytes(&message.body, 1500),
+        url: truncate_utf8_bytes(&message.url, 512),
+        tag: truncate_utf8_bytes(&message.tag, 128),
+        urgency: message.urgency,
+    }
+}
+
 /// Sends a Web Push notification to every subscribed device for `user_id` and
 /// automatically prunes subscriptions that return `404` or `410`.
 pub async fn send_to_user(
@@ -240,7 +263,8 @@ pub async fn send_to_user(
         return Ok(report);
     }
 
-    let payload_json = serde_json::to_vec(message)
+    let clamped = clamp_push_message(message);
+    let payload_json = serde_json::to_vec(&clamped)
         .map_err(|e| AppError::Internal(format!("Failed to serialize push payload: {e}")))?;
     let keys = vapid_keys();
 

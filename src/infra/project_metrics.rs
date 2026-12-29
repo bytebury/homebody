@@ -1182,7 +1182,10 @@ async fn fetch_host_disk_stats() -> Option<HostDiskStats> {
 async fn run_host_disk_df() -> Option<HostDiskStats> {
     let out = tokio::time::timeout(
         Duration::from_secs(2),
-        Command::new("df").args(["-k", "/"]).output(),
+        Command::new("df")
+            .args(["-k", "/"])
+            .kill_on_drop(true)
+            .output(),
     )
     .await
     .ok()?

@@ -1116,8 +1116,26 @@ async fn run_remote_buildkit_build(
     crate::infra::docker::validate_git_source(spec.git_repo.trim(), branch)?;
 
     // Determine build context: either local folder or remote git URL.
+    // If the git URL embeds credentials, strip them from the argv context and
+    // pass the secret via BuildKit's `--secret id=GIT_AUTH_TOKEN` env mechanism
+    // so credentials never appear in `/proc/<pid>/cmdline` or build logs.
+    let mut git_auth_secret: Option<String> = None;
     let context = if spec.git_repo.starts_with('/') && Path::new(&spec.git_repo).is_dir() {
         spec.git_repo.clone()
+    } else if let Ok(mut parsed) = url::Url::parse(spec.git_repo.trim()) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let token = parsed
+                .password()
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| parsed.username())
+                .to_string();
+            if !token.is_empty() {
+                git_auth_secret = Some(token);
+            }
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        format!("{parsed}#{branch}")
     } else {
         format!("{}#{branch}", spec.git_repo.trim())
     };
@@ -1137,7 +1155,8 @@ async fn run_remote_buildkit_build(
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         if let Ok(mut child) = login.spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 use tokio::io::AsyncWriteExt;
@@ -1155,20 +1174,24 @@ async fn run_remote_buildkit_build(
     send_log(log_tx, &start_line);
 
     let mut cmd = Command::new("docker");
-    cmd.env("DOCKER_HOST", endpoint)
-        .args([
-            "buildx",
-            "build",
-            "--platform",
-            platform,
-            "--push",
-            "-t",
-            &image,
-            "-t",
-            &latest,
-            "--progress=plain",
-            &context,
-        ])
+    cmd.env("DOCKER_HOST", endpoint).args([
+        "buildx",
+        "build",
+        "--platform",
+        platform,
+        "--push",
+        "-t",
+        &image,
+        "-t",
+        &latest,
+        "--progress=plain",
+    ]);
+    if let Some(ref secret) = git_auth_secret {
+        cmd.args(["--secret", "id=GIT_AUTH_TOKEN,env=HB_GIT_AUTH_TOKEN"])
+            .env("HB_GIT_AUTH_TOKEN", secret);
+    }
+    cmd.arg("--")
+        .arg(&context)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -1203,11 +1226,12 @@ async fn run_remote_buildkit_build(
 
     let status = tokio::time::timeout(Duration::from_secs(1200), async {
         while let Some(line) = line_rx.recv().await {
+            let safe_line = crate::infra::docker::scrub_git_output(&line);
             if full_logs.len() < 256 * 1024 {
-                full_logs.push_str(&line);
+                full_logs.push_str(&safe_line);
                 full_logs.push('\n');
             }
-            send_log(log_tx, &line);
+            send_log(log_tx, &safe_line);
         }
         child.wait().await
     })

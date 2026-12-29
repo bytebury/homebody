@@ -1356,9 +1356,23 @@ pub async fn relay_register_anonymous_node(
     })
 }
 
+static RELAY_NODE_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PrimaryKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn relay_node_lock(node_id: PrimaryKey) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut map = RELAY_NODE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    }
+    map.entry(node_id)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Live-renames a connected node's `*.homebody.nexus` dashboard subdomain
 /// without restarting `cloudflared` (creates new CNAME, pushes remote tunnel
-/// ingress keeping all app routes, deletes old CNAME).
+/// ingress keeping all app routes, updates Postgres, then deletes old CNAME).
 pub async fn relay_rename_node(
     db: &PgPool,
     node: &ConnectNodeRow,
@@ -1368,11 +1382,22 @@ pub async fn relay_rename_node(
     let new_slug = validate_single_level_label(desired_subdomain)?;
     let new_hostname = format!("{new_slug}.{}", cf.domain);
 
-    if new_hostname.eq_ignore_ascii_case(&node.dashboard_hostname) {
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
+
+    let fresh = sqlx::query!(
+        "SELECT slug, dashboard_hostname, routes_json, local_port, tunnel_id FROM connect_nodes WHERE id = $1",
+        node.id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))?;
+
+    if new_hostname.eq_ignore_ascii_case(&fresh.dashboard_hostname) {
         return Ok(RelayRenameResponse {
-            node_slug: node.slug.clone(),
+            node_slug: fresh.slug,
             domain: cf.domain.clone(),
-            dashboard_url: format!("https://{}", node.dashboard_hostname),
+            dashboard_url: format!("https://{}", fresh.dashboard_hostname),
         });
     }
 
@@ -1382,26 +1407,26 @@ pub async fn relay_rename_node(
         )));
     }
 
-    let routes = node.routes();
+    let routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
     let client = http_client()?;
-    cf_upsert_cname(&client, cf, &new_hostname, &node.tunnel_id).await?;
+    cf_upsert_cname(&client, cf, &new_hostname, &fresh.tunnel_id).await?;
     if let Err(err) = cf_push_node_ingress(
         &client,
         cf,
-        &node.tunnel_id,
+        &fresh.tunnel_id,
         &new_hostname,
-        node.local_port,
+        fresh.local_port,
         &routes,
     )
     .await
     {
-        let _ = cf_delete_cname(&client, cf, &new_hostname, &node.tunnel_id).await;
+        let _ = cf_delete_cname(&client, cf, &new_hostname, &fresh.tunnel_id).await;
         return Err(err);
     }
 
-    let _ = cf_delete_cname(&client, cf, &node.dashboard_hostname, &node.tunnel_id).await;
-
-    sqlx::query!(
+    // Commit Postgres BEFORE deleting the old CNAME so a DB error cannot leave
+    // the live node without its existing DNS record.
+    if let Err(err) = sqlx::query!(
         r#"
         UPDATE connect_nodes
         SET slug = $1,
@@ -1415,11 +1440,26 @@ pub async fn relay_rename_node(
         node.id,
     )
     .execute(db)
-    .await?;
+    .await
+    {
+        let _ = cf_push_node_ingress(
+            &client,
+            cf,
+            &fresh.tunnel_id,
+            &fresh.dashboard_hostname,
+            fresh.local_port,
+            &routes,
+        )
+        .await;
+        let _ = cf_delete_cname(&client, cf, &new_hostname, &fresh.tunnel_id).await;
+        return Err(err.into());
+    }
+
+    let _ = cf_delete_cname(&client, cf, &fresh.dashboard_hostname, &fresh.tunnel_id).await;
 
     info!(
         node_id = node.id,
-        old = %node.dashboard_hostname,
+        old = %fresh.dashboard_hostname,
         new = %new_hostname,
         "renamed Homebody Connect node subdomain"
     );
@@ -2126,7 +2166,18 @@ pub async fn relay_upsert_node_route(
     let label = validate_single_level_label(subdomain)?;
     let hostname = format!("{label}.{}", cf.domain);
 
-    if hostname.eq_ignore_ascii_case(&node.dashboard_hostname) {
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
+
+    let fresh = sqlx::query!(
+        "SELECT dashboard_hostname, routes_json, local_port, tunnel_id FROM connect_nodes WHERE id = $1",
+        node.id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))?;
+
+    if hostname.eq_ignore_ascii_case(&fresh.dashboard_hostname) {
         return Err(AppError::BadRequest(format!(
             "`{hostname}` is already reserved for your Homebody dashboard."
         )));
@@ -2137,7 +2188,7 @@ pub async fn relay_upsert_node_route(
         )));
     }
 
-    let mut routes = node.routes();
+    let mut routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
     let existing = routes
         .iter_mut()
         .find(|r| r.hostname.eq_ignore_ascii_case(&hostname));
@@ -2159,13 +2210,13 @@ pub async fn relay_upsert_node_route(
     cf_push_node_ingress(
         &client,
         cf,
-        &node.tunnel_id,
-        &node.dashboard_hostname,
-        node.local_port,
+        &fresh.tunnel_id,
+        &fresh.dashboard_hostname,
+        fresh.local_port,
         &routes,
     )
     .await?;
-    cf_upsert_cname(&client, cf, &hostname, &node.tunnel_id).await?;
+    cf_upsert_cname(&client, cf, &hostname, &fresh.tunnel_id).await?;
 
     let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
     sqlx::query!(
@@ -2191,7 +2242,20 @@ pub async fn relay_sync_node_route(
     if !cloudflare::is_valid_loopback_target(local_target) {
         return Ok(false);
     }
-    let mut routes = node.routes();
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
+
+    let Some(fresh) = sqlx::query!(
+        "SELECT dashboard_hostname, routes_json, local_port, tunnel_id FROM connect_nodes WHERE id = $1",
+        node.id
+    )
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(false);
+    };
+
+    let mut routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
     let Some(route) = routes
         .iter_mut()
         .find(|r| r.hostname.eq_ignore_ascii_case(hostname))
@@ -2205,9 +2269,9 @@ pub async fn relay_sync_node_route(
     cf_push_node_ingress(
         &client,
         cf,
-        &node.tunnel_id,
-        &node.dashboard_hostname,
-        node.local_port,
+        &fresh.tunnel_id,
+        &fresh.dashboard_hostname,
+        fresh.local_port,
         &routes,
     )
     .await?;
@@ -2228,7 +2292,20 @@ pub async fn relay_remove_node_route(
     node: &ConnectNodeRow,
     hostname: &str,
 ) -> Result<()> {
-    let mut routes = node.routes();
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
+
+    let Some(fresh) = sqlx::query!(
+        "SELECT dashboard_hostname, routes_json, local_port, tunnel_id FROM connect_nodes WHERE id = $1",
+        node.id
+    )
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(());
+    };
+
+    let mut routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
     let before = routes.len();
     routes.retain(|r| !r.hostname.eq_ignore_ascii_case(hostname));
     if routes.len() == before {
@@ -2240,13 +2317,13 @@ pub async fn relay_remove_node_route(
     cf_push_node_ingress(
         &client,
         cf,
-        &node.tunnel_id,
-        &node.dashboard_hostname,
-        node.local_port,
+        &fresh.tunnel_id,
+        &fresh.dashboard_hostname,
+        fresh.local_port,
         &routes,
     )
     .await?;
-    let _ = cf_delete_cname(&client, cf, hostname, &node.tunnel_id).await;
+    let _ = cf_delete_cname(&client, cf, hostname, &fresh.tunnel_id).await;
 
     let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
     sqlx::query!(
@@ -2536,6 +2613,7 @@ pub async fn instant_client_connect(
     .await?;
 
     let _ = cancel_pending(db).await;
+    crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
 
     let tunnel_warning = match node::execute_action(
         NodeAction::StartCloudflareTunnel,
@@ -2729,6 +2807,7 @@ pub async fn poll_client_connect(db: &PgPool) -> Result<ClientPollOutcome> {
             .await?;
 
             cancel_pending(db).await?;
+            crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
 
             let tunnel_warning = match node::execute_action(
                 NodeAction::StartCloudflareTunnel,
@@ -3145,6 +3224,7 @@ pub async fn disconnect_client(db: &PgPool) -> Result<()> {
         let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
         crate::infra::app_proxy::clear_zone(&config.domain);
     }
+    crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
     Ok(())
 }
 

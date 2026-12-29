@@ -1046,9 +1046,15 @@
                   {{ dom.provider_badge() }}
                 </span>
               </div>
-              <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove" hx-target="#modal" hx-swap="innerHTML">
+              <form
+                hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove"
+                hx-target="#modal"
+                hx-swap="innerHTML"
+                hx-confirm="Remove {{ dom.url }} from tunnel &amp; DNS?"
+                hx-disabled-elt="find button"
+              >
                 <input type="hidden" name="hostname" value="{{ dom.hostname }}" />
-                <button type="submit" class="btn-danger py-1 px-2.5 text-[11px]" hx-confirm="Remove {{ dom.url }} from tunnel &amp; DNS?">
+                <button type="submit" class="btn-danger py-1 px-2.5 text-[11px]">
                   Remove
                 </button>
               </form>
@@ -1068,8 +1074,14 @@
         {% if let Some(cf) = cloudflare %}
           <div class="flex items-center gap-2">
             <span class="badge-success">Cloudflare &middot; {{ cf.zones.len() }} domain(s)</span>
-            <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/disconnect" hx-target="#modal" hx-swap="innerHTML">
-              <button type="submit" class="btn-link text-[10px] text-zinc-500 hover:text-rose-300" hx-confirm="Disconnect your Cloudflare account?">
+            <form
+              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/cloudflare/disconnect"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+              hx-confirm="Disconnect your Cloudflare account?"
+              hx-disabled-elt="find button"
+            >
+              <button type="submit" class="btn-link text-[10px] text-zinc-500 hover:text-rose-300">
                 Disconnect
               </button>
             </form>

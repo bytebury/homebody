@@ -302,6 +302,12 @@ async fn run_server() {
 
     let db = Arc::new(Database::init().await);
     let state = Arc::new(AppState::new(db).await);
+    homebody_server::infra::build_worker::cleanup_stale_artifact_dirs();
+    homebody_server::infra::backups::recover_interrupted_backups(state.db.as_ref()).await;
+    homebody_server::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(
+        state.db.as_ref(),
+    )
+    .await;
     scheduler::start(state.clone());
     app_proxy::start_tunnel_watchdog(state.db.clone());
     connect::spawn_edge_error_worker_sync();

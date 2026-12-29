@@ -633,7 +633,8 @@ async fn poll_node_connect(
                 .await
                 .into_response())
         }
-        Ok(ClientPollOutcome::Pending(_)) | Ok(ClientPollOutcome::None) => {
+        Ok(ClientPollOutcome::Pending(_)) => Ok(axum::http::StatusCode::NO_CONTENT.into_response()),
+        Ok(ClientPollOutcome::None) => {
             Ok(build_connect_card(&state, true, None).await.into_response())
         }
         Ok(ClientPollOutcome::Expired) => Ok(build_connect_card(

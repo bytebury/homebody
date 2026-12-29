@@ -58,6 +58,8 @@ function showTooltip(target) {
     activeTooltip.setAttribute("aria-describedby", "tooltip");
     tooltipEl.textContent = activeTooltip.dataset.tooltip;
 
+    tooltipEl.style.top = "";
+    tooltipEl.style.left = "";
     tooltipEl.classList.add("measure");
     const tooltipRect = tooltipEl.getBoundingClientRect();
     tooltipEl.classList.remove("measure");
@@ -85,6 +87,8 @@ function hideTooltip() {
         return;
     }
     tooltipEl.classList.remove("show");
+    tooltipEl.style.top = "";
+    tooltipEl.style.left = "";
     tooltipEl.removeAttribute("role");
     activeTooltip?.removeAttribute("aria-describedby");
     activeTooltip = null;

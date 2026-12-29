@@ -159,11 +159,15 @@
             rows="4"
             class="input font-mono text-xs"
             required
-          >CREATE TABLE items (
+          >{% if db.kind.as_str() == "sqlite" %}CREATE TABLE items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);{% else %}CREATE TABLE items (
   id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);</textarea>
+);{% endif %}</textarea>
           <div class="flex justify-end">
             <button type="submit" class="btn-mint px-3 py-1 text-xs">Create Table</button>
           </div>

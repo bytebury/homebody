@@ -529,10 +529,24 @@ async fn dispatch_command(
                 val_str(&data["id"]),
                 str_field(&data, "status")
             );
+            let source_detail = {
+                let img = str_field(&data, "image");
+                if !img.is_empty() {
+                    img.to_string()
+                } else {
+                    let repo = str_field(&data, "git_repo");
+                    let branch = str_field(&data, "git_branch");
+                    if !repo.is_empty() && !branch.is_empty() {
+                        format!("{repo}@{branch}")
+                    } else {
+                        repo.to_string()
+                    }
+                }
+            };
             println!(
                 "Source:     {} ({})",
                 str_field(&data, "source_kind"),
-                str_field(&data, "image")
+                source_detail
             );
             println!(
                 "Internal:   {}:{}",

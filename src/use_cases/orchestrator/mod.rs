@@ -272,6 +272,26 @@ impl OrchestratorUseCases {
         let clean_branch = head_branch.trim();
         crate::infra::docker::validate_git_branch(clean_branch).map_err(AppError::BadRequest)?;
 
+        // Serialize concurrent `opened` + `synchronize` webhook deliveries for
+        // the same `(project_id, pr_number)` so we never double-create or double-clone.
+        type PrLockMap =
+            std::collections::HashMap<(PrimaryKey, u64), std::sync::Arc<tokio::sync::Mutex<()>>>;
+        static PR_WEBHOOK_LOCKS: std::sync::LazyLock<std::sync::Mutex<PrLockMap>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let pr_lock = {
+            let mut map = PR_WEBHOOK_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() > 256 {
+                map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+            }
+            map.entry((project.id, pr_number))
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _pr_guard = pr_lock.lock().await;
+
+        let all_envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+        let existing_env = all_envs.iter().find(|e| e.slug == env_slug).cloned();
+
         let base_env = project
             .pr_base_environment_id
             .and_then(|bid| all_envs.iter().find(|e| e.id == bid && !e.is_pr_preview()))
@@ -320,15 +340,17 @@ impl OrchestratorUseCases {
                 for svc in cloned.iter().filter(|s| {
                     !s.is_native_builtin_plugin() && s.source_kind != ServiceSourceKind::Git
                 }) {
-                    let _ = self.deploy_service(&owner, svc.id).await;
-                    deployed += 1;
+                    if self.deploy_service(&owner, svc.id).await.is_ok() {
+                        deployed += 1;
+                    }
                 }
                 for svc in cloned.iter().filter(|s| {
                     s.source_kind == ServiceSourceKind::Git
                         && git_repo_matches(&s.git_repo, repo_urls)
                 }) {
-                    let _ = self.deploy_service(&owner, svc.id).await;
-                    deployed += 1;
+                    if self.deploy_service(&owner, svc.id).await.is_ok() {
+                        deployed += 1;
+                    }
                 }
             }
         } else {
@@ -347,8 +369,9 @@ impl OrchestratorUseCases {
                     svc.internal_port,
                 )
                 .await;
-                let _ = self.deploy_service(&owner, svc.id).await;
-                deployed += 1;
+                if self.deploy_service(&owner, svc.id).await.is_ok() {
+                    deployed += 1;
+                }
             }
         }
 
@@ -1299,9 +1322,20 @@ impl OrchestratorUseCases {
         .into_iter()
         .collect();
         let (display_name, slug) = dedupe_service_name_and_slug(base_name, &existing_slugs)?;
+        for (k, v) in config_overrides {
+            if v.contains('\0') {
+                return Err(AppError::BadRequest(format!(
+                    "Plugin config value for '{k}' cannot contain NUL bytes."
+                )));
+            }
+        }
         let env_vars = manifest.render_initial_env(slug.as_str(), config_overrides);
         let (image, port, start_command) = match &manifest.runtime {
-            Some(rt) => (rt.image.clone(), rt.internal_port, rt.command.join(" ")),
+            Some(rt) => (
+                rt.image.clone(),
+                rt.internal_port,
+                crate::infra::docker::join_command_args(&rt.command),
+            ),
             None => (String::new(), 8080, String::new()),
         };
 
@@ -1767,6 +1801,11 @@ impl OrchestratorUseCases {
         tx.commit().await?;
 
         let expose_loopback = service.source_kind != ServiceSourceKind::Plugin;
+        let volumes = plugin_manifest
+            .as_ref()
+            .and_then(|m| m.runtime.as_ref())
+            .map(|rt| rt.volumes.clone())
+            .unwrap_or_default();
         let mut spec = DeploySpec {
             project_slug: project.slug.to_string(),
             environment_slug: env.slug.to_string(),
@@ -1782,6 +1821,7 @@ impl OrchestratorUseCases {
             cdn_caching: project.cdn_caching,
             replicas: service.replicas,
             env_vars: resolved_env.resolved,
+            volumes,
         };
 
         let db = self.db.clone();
@@ -1908,7 +1948,8 @@ impl OrchestratorUseCases {
                     logs: String::new(),
                     access_url: None,
                     retiring_runtime_id: None,
-                    preserve_existing_on_failure: !service.runtime_id.is_empty(),
+                    preserve_existing_on_failure: service.status == ServiceStatus::Running
+                        && !service.runtime_id.is_empty(),
                 })
             } else {
                 docker.deploy_with_logs(&spec, Some(log_tx.clone())).await
@@ -1974,6 +2015,32 @@ impl OrchestratorUseCases {
             drop(log_tx);
             let _ = flusher.await;
 
+            // Re-read the live service row so we respect mid-deploy stops/deletes
+            // and never re-register stale domains or resurrect a stopped service.
+            let latest_service = Service::find_by_id(db.as_ref(), service.id).await.ok();
+            let stopped_mid_deploy = match &latest_service {
+                None => true,
+                Some(curr) => {
+                    curr.scheduled_delete_at.is_some() || curr.status == ServiceStatus::Stopped
+                }
+            };
+
+            if stopped_mid_deploy {
+                if succeeded && !runtime_ref.is_empty() {
+                    let _ = docker.stop(&runtime_ref).await;
+                }
+                let _ = Deployment::finish(
+                    db.as_ref(),
+                    deployment_id,
+                    DeploymentStatus::Failed,
+                    "Cancelled because service was stopped or deleted during deploy",
+                    &full_logs,
+                    "",
+                )
+                .await;
+                return;
+            }
+
             let deploy_status = if succeeded {
                 DeploymentStatus::Succeeded
             } else {
@@ -2017,16 +2084,20 @@ impl OrchestratorUseCases {
             }
             if succeeded && let Some(ref url) = access_url {
                 let _ = Service::update_local_url(db.as_ref(), service.id, url).await;
+                let fresh_public_domain = latest_service
+                    .as_ref()
+                    .map(|s| s.public_domain.as_str())
+                    .unwrap_or(service.public_domain.as_str());
                 let mut domain_urls: Vec<String> = Service::list_domains(db.as_ref(), service.id)
                     .await
                     .unwrap_or_default()
                     .into_iter()
                     .map(|d| d.url)
                     .collect();
-                if service.public_domain.starts_with("https://")
-                    && !domain_urls.contains(&service.public_domain)
+                if fresh_public_domain.starts_with("https://")
+                    && !domain_urls.iter().any(|u| u == fresh_public_domain)
                 {
-                    domain_urls.push(service.public_domain.clone());
+                    domain_urls.push(fresh_public_domain.to_string());
                 }
                 if !domain_urls.is_empty() {
                     let telemetry_active =
@@ -2230,13 +2301,19 @@ impl OrchestratorUseCases {
         }
 
         let new_slug = Slug::from_name(trimmed)?;
-        let siblings =
-            Service::list_for_environment(self.db.as_ref(), service.environment_id).await?;
-        if new_slug != service.slug
-            && siblings
-                .iter()
-                .any(|s| s.id != service.id && s.slug == new_slug)
-        {
+        // Check ALL rows in the environment (including soft-deleted services in
+        // trash) because Postgres enforces `UNIQUE(environment_id, slug)`.
+        let slug_taken = new_slug != service.slug
+            && sqlx::query_scalar!(
+                "SELECT EXISTS(SELECT 1 FROM services WHERE environment_id = $1 AND id <> $2 AND slug = $3)",
+                service.environment_id,
+                service.id,
+                new_slug.as_str(),
+            )
+            .fetch_one(self.db.as_ref())
+            .await?
+            .unwrap_or(false);
+        if slug_taken {
             return Err(AppError::BadRequest(format!(
                 "Another service in this environment already uses '{}'.",
                 new_slug
@@ -2280,6 +2357,8 @@ impl OrchestratorUseCases {
             }
 
             // Automatically rewrite `${{old_slug.VAR}}` references on sibling services so links never break.
+            let siblings =
+                Service::list_for_environment(self.db.as_ref(), service.environment_id).await?;
             let old_prefix = format!("${{{{{old_slug}.");
             let new_prefix = format!("${{{{{new_slug}.");
             for mut sib in siblings {
@@ -3339,6 +3418,12 @@ impl OrchestratorUseCases {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
         Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        if service.status.is_in_progress() {
+            return Err(AppError::Conflict(
+                "This service is already deploying. Wait for the current build to finish before upgrading."
+                    .to_string(),
+            ));
+        }
 
         let plugin_id = service.plugin_id.ok_or_else(|| {
             AppError::BadRequest("This service is not backed by a plugin.".to_string())
@@ -3347,7 +3432,11 @@ impl OrchestratorUseCases {
         let manifest = plugin.parsed_manifest()?;
 
         let (image, port, start_command) = match &manifest.runtime {
-            Some(rt) => (rt.image.clone(), rt.internal_port, rt.command.join(" ")),
+            Some(rt) => (
+                rt.image.clone(),
+                rt.internal_port,
+                crate::infra::docker::join_command_args(&rt.command),
+            ),
             None => (
                 service.image.clone(),
                 service.internal_port,
