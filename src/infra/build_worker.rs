@@ -36,6 +36,7 @@ const MAX_ARTIFACT_BYTES: u64 = 1500 * 1024 * 1024;
 const MAX_JOB_LOGS_BYTES: usize = 256 * 1024;
 const WORKER_BUILD_MAX_WAIT: Duration = Duration::from_secs(25 * 60);
 const WORKER_CLAIM_WAIT: Duration = Duration::from_secs(60);
+const WORKER_ACTIVE_STALE_SECS: i64 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildWorkerInfo {
@@ -186,7 +187,7 @@ pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
                      FROM homebody_build_jobs j
                     WHERE j.worker_id = w.id
                       AND j.status IN ('building', 'uploading', 'loading')
-                      AND j.updated_at > NOW() - INTERVAL '10 minutes'
+                      AND j.updated_at > NOW() - INTERVAL '90 seconds'
                ) AS "is_busy!"
           FROM homebody_build_workers w
          ORDER BY w.last_seen_at DESC NULLS LAST, w.id DESC
@@ -664,6 +665,8 @@ pub async fn run_paired_worker_build(
     );
 
     let started = tokio::time::Instant::now();
+    let mut queued_without_busy_since: Option<tokio::time::Instant> = None;
+    let mut logged_waiting_for_busy = false;
     let mut streamed_bytes: usize = 0;
     let mut last_status = "queued".to_string();
 
@@ -672,7 +675,7 @@ pub async fn run_paired_worker_build(
 
         let row = sqlx::query!(
             r#"
-            SELECT j.status, j.logs, j.error_message, w.name as "worker_name?"
+            SELECT j.status, j.logs, j.error_message, j.updated_at, w.name as "worker_name?"
               FROM homebody_build_jobs j
               LEFT JOIN homebody_build_workers w ON w.id = j.worker_id
              WHERE j.id = $1
@@ -730,15 +733,56 @@ pub async fn run_paired_worker_build(
                 };
                 return Err(msg);
             }
-            "queued" if started.elapsed() > WORKER_CLAIM_WAIT => {
+            "queued" => {
+                // If a Build Machine is actively compiling another job, wait patiently
+                // in the queue instead of failing after 60s.
+                let any_busy = list_workers(db).await.iter().any(|w| w.is_busy);
+                if any_busy {
+                    queued_without_busy_since = None;
+                    if !logged_waiting_for_busy {
+                        emit(
+                            full_logs,
+                            "[homebody:builds] waiting in queue while Build Machine finishes another build...",
+                        );
+                        logged_waiting_for_busy = true;
+                    }
+                } else {
+                    let idle_since =
+                        *queued_without_busy_since.get_or_insert_with(tokio::time::Instant::now);
+                    if idle_since.elapsed() > WORKER_CLAIM_WAIT {
+                        let _ = sqlx::query!(
+                            "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'No online Build Machine picked up the job within 60s', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
+                            job_id
+                        )
+                        .execute(db)
+                        .await;
+                        return Err(
+                            "Paired Build Machine did not respond within 60s. Check that it is powered on and still pointed at this server's URL (re-pair on /node if you renamed your subdomain)."
+                                .to_string(),
+                        );
+                    }
+                }
+                if started.elapsed() > WORKER_BUILD_MAX_WAIT {
+                    let _ = sqlx::query!(
+                        "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
+                        job_id
+                    )
+                    .execute(db)
+                    .await;
+                    return Err("Paired Build Machine build timed out after 25m.".to_string());
+                }
+            }
+            "building" | "uploading"
+                if (Utc::now() - r.updated_at).num_seconds() > WORKER_ACTIVE_STALE_SECS =>
+            {
                 let _ = sqlx::query!(
-                    "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'No online Build Machine picked up the job within 60s', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
+                    "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Lost connection to Build Machine mid-build', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
                     job_id
                 )
                 .execute(db)
                 .await;
                 return Err(
-                    "Paired Build Machine did not respond within 60s — check that it is powered on."
+                    "Lost connection to Build Machine mid-build (no heartbeat for 2m). Check that it is online and pointed at this server's current URL."
                         .to_string(),
                 );
             }

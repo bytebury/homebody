@@ -52,7 +52,7 @@
       </div>
     </div>
 
-    {% if is_admin && b.config.backend.as_str() == "github_actions" && (!b.github.authenticated || !b.github.has_workflow_scope) %}
+    {% if is_admin && b.online_workers == 0 && b.config.backend.as_str() == "github_actions" && (!b.github.authenticated || !b.github.has_workflow_scope) %}
       <div class="flex shrink-0 flex-wrap items-center gap-2">
         <button
           type="button"
