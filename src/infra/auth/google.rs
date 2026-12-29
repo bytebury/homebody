@@ -3,11 +3,13 @@
 //! `/auth/google` answers 404.
 
 use crate::domain::user::{AuthProvider, CreateUser, Role};
-use crate::infra::auth::oauth_state::OAuthState;
+use crate::infra::auth::oauth_state::{OAuthState, OAuthTokenResponse, new_pkce_s256};
 use crate::prelude::*;
-use oauth2::basic::BasicClient;
-use oauth2::*;
 use std::sync::LazyLock;
+use url::Url;
+
+const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_URL: &str = "https://www.googleapis.com/oauth2/v3/token";
 
 #[derive(Deserialize)]
 struct GoogleUser {
@@ -21,7 +23,11 @@ struct GoogleUser {
     family_name: Option<String>,
 }
 
-type Client = BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointSet, EndpointSet>;
+struct GoogleConfig {
+    client_id: String,
+    client_secret: String,
+    redirect_uri: String,
+}
 
 /// Whether Google sign-in is set up. Every page asks (for the button), so the
 /// environment is read once.
@@ -30,7 +36,7 @@ pub fn is_configured() -> bool {
         let set = |name: &str| env::var(name).is_ok_and(|v| !v.trim().is_empty());
         set("GOOGLE_CLIENT_ID")
             && set("GOOGLE_CLIENT_SECRET")
-            && env::var("GOOGLE_CALLBACK_URL").is_ok_and(|url| RedirectUrl::new(url).is_ok())
+            && env::var("GOOGLE_CALLBACK_URL").is_ok_and(|u| Url::parse(u.trim()).is_ok())
     });
     *CONFIGURED
 }
@@ -45,37 +51,17 @@ pub fn ensure_configured() -> Result<()> {
     }
 }
 
-/// Built once. Only used after `ensure_configured`, which checked the
-/// callback URL parses.
-fn client() -> &'static Client {
-    static CLIENT: LazyLock<Client> = LazyLock::new(|| {
-        let url = |u: &str| u.to_string();
-        BasicClient::new(ClientId::new(
-            env::var("GOOGLE_CLIENT_ID").unwrap_or_default(),
-        ))
-        .set_client_secret(ClientSecret::new(
-            env::var("GOOGLE_CLIENT_SECRET").unwrap_or_default(),
-        ))
-        .set_auth_uri(
-            AuthUrl::new(url("https://accounts.google.com/o/oauth2/v2/auth")).expect("auth URL"),
-        )
-        .set_token_uri(
-            TokenUrl::new(url("https://www.googleapis.com/oauth2/v3/token")).expect("token URL"),
-        )
-        .set_redirect_uri(
-            RedirectUrl::new(env::var("GOOGLE_CALLBACK_URL").unwrap_or_default())
-                .expect("GOOGLE_CALLBACK_URL"),
-        )
-        .set_revocation_url(
-            RevocationUrl::new(url("https://oauth2.googleapis.com/revoke"))
-                .expect("revocation URL"),
-        )
+fn config() -> &'static GoogleConfig {
+    static CONFIG: LazyLock<GoogleConfig> = LazyLock::new(|| GoogleConfig {
+        client_id: env::var("GOOGLE_CLIENT_ID").unwrap_or_default(),
+        client_secret: env::var("GOOGLE_CLIENT_SECRET").unwrap_or_default(),
+        redirect_uri: env::var("GOOGLE_CALLBACK_URL").unwrap_or_default(),
     });
-    &CLIENT
+    &CONFIG
 }
 
-/// Shared by the token exchange and the profile fetch. Redirects are off, as
-/// the oauth2 crate requires to avoid SSRF.
+/// Shared by the token exchange and the profile fetch. Redirects are disabled
+/// to avoid SSRF on OAuth token exchanges.
 fn http() -> &'static reqwest::Client {
     static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
@@ -92,32 +78,61 @@ fn http() -> &'static reqwest::Client {
 /// (prod) is the redirect_uri for every env; the state is what lets the proxy
 /// decide where to forward the code.
 pub fn auth_url(target: &str, nonce: &str) -> Result<(String, String)> {
+    let cfg = config();
     let state = OAuthState::sign(target.to_string(), nonce.to_string())?;
-    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-    let (url, _) = client()
-        .authorize_url(|| CsrfToken::new(state))
-        .set_pkce_challenge(pkce_challenge)
-        .add_scope(Scope::new(
-            "https://www.googleapis.com/auth/userinfo.email".to_string(),
-        ))
-        .add_scope(Scope::new(
-            "https://www.googleapis.com/auth/userinfo.profile".to_string(),
-        ))
-        .url();
-    Ok((url.to_string(), pkce_verifier.secret().to_string()))
+    let (pkce_challenge, pkce_verifier) = new_pkce_s256();
+    let url = Url::parse_with_params(
+        GOOGLE_AUTH_URL,
+        [
+            ("response_type", "code"),
+            ("client_id", cfg.client_id.as_str()),
+            ("redirect_uri", cfg.redirect_uri.as_str()),
+            (
+                "scope",
+                "https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
+            ),
+            ("state", state.as_str()),
+            ("code_challenge", pkce_challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ],
+    )
+    .map_err(|e| AppError::Internal(format!("Invalid Google auth URL: {e}")))?;
+    Ok((url.to_string(), pkce_verifier))
 }
 
 /// Trades the callback's `code` and PKCE `verifier` for the Google profile.
 pub async fn exchange_code(code: &str, verifier: &str) -> Result<CreateUser> {
-    let token = client()
-        .exchange_code(AuthorizationCode::new(code.to_string()))
-        .set_pkce_verifier(PkceCodeVerifier::new(verifier.to_string()))
-        .request_async(http())
+    let cfg = config();
+    let token: OAuthTokenResponse = http()
+        .post(GOOGLE_TOKEN_URL)
+        .header("Accept", "application/json")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", cfg.redirect_uri.as_str()),
+            ("client_id", cfg.client_id.as_str()),
+            ("client_secret", cfg.client_secret.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .map_err(|e| {
+            AppError::Internal(format!("Google token exchange failed: {}", e.without_url()))
+        })?
+        .error_for_status()
+        .map_err(|e| {
+            AppError::Internal(format!(
+                "Google token exchange rejected: {}",
+                e.without_url()
+            ))
+        })?
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("Google token response invalid: {e}")))?;
+
     let google_user = http()
         .get("https://www.googleapis.com/oauth2/v3/userinfo")
-        .bearer_auth(token.access_token().secret())
+        .bearer_auth(&token.access_token)
         .send()
         .await?
         .error_for_status()?

@@ -1,7 +1,23 @@
 use crate::infra::db::SharedDatabase;
 use crate::prelude::*;
-use num_format::{Locale, ToFormattedString};
 use sqlx::AssertSqlSafe;
+
+/// Formats a signed integer with English thousands commas (e.g. `2689` -> `"2,689"`).
+pub fn format_commas(n: i64) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 #[derive(Deserialize)]
 pub struct PagingInfo {
@@ -56,7 +72,7 @@ pub struct Paginated<T> {
 impl<T> Paginated<T> {
     /// Human-readable total with thousands separators (e.g. `"2,689"`).
     pub fn total_formatted(&self) -> String {
-        self.total.to_formatted_string(&Locale::en)
+        format_commas(self.total)
     }
 
     /// Total number of pages, ceiling-divided. Returns at least 1 even when
@@ -163,5 +179,14 @@ mod tests {
         assert_eq!(without_order_by("WHERE a = $1 ORDER BY b"), "WHERE a = $1 ");
         assert_eq!(without_order_by("where a = $1 order by b"), "where a = $1 ");
         assert_eq!(without_order_by("WHERE a = $1"), "WHERE a = $1");
+    }
+
+    #[test]
+    fn formats_integers_with_thousands_commas() {
+        assert_eq!(format_commas(0), "0");
+        assert_eq!(format_commas(999), "999");
+        assert_eq!(format_commas(1_000), "1,000");
+        assert_eq!(format_commas(1_234_567), "1,234,567");
+        assert_eq!(format_commas(-42_000), "-42,000");
     }
 }

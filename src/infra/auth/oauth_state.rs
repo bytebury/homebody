@@ -1,6 +1,24 @@
 use crate::infra::auth::jwt::Jwt;
 use crate::prelude::*;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngExt;
+use sha2::{Digest, Sha256};
 use url::Url;
+
+/// Generates an RFC 7636 PKCE `(code_challenge, code_verifier)` pair using S256.
+pub fn new_pkce_s256() -> (String, String) {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    let verifier = URL_SAFE_NO_PAD.encode(bytes);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    (challenge, verifier)
+}
+
+#[derive(Deserialize)]
+pub struct OAuthTokenResponse {
+    pub access_token: String,
+}
 
 /// Signed payload smuggled through the OAuth `state=` parameter so the prod
 /// host can act as a proxy for preview-env redirect URIs. HMAC-signed with

@@ -2,34 +2,47 @@ use crate::infra::db::DbPool;
 use crate::infra::encryption;
 use crate::prelude::*;
 use base64::Engine;
-use jsonwebtoken::*;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, Mac};
 use rand::RngExt;
+use sha2::Sha256;
 use std::sync::OnceLock;
 
 pub mod user_claims;
 
 pub use user_claims::{SESSION_DAYS, UserClaims};
 
+type HmacSha256 = Hmac<Sha256>;
+
+/// Base64url-encoded `{"typ":"JWT","alg":"HS256"}` header (wire-compatible with
+/// existing `jsonwebtoken` HS256 session cookies).
+const HS256_HEADER_B64: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9";
+const EXP_LEEWAY_SECS: i64 = 60;
+
+#[derive(Debug)]
+pub struct TokenData<T> {
+    pub claims: T,
+}
+
+#[derive(Deserialize)]
+struct JwtHeader {
+    alg: String,
+}
+
+#[derive(Deserialize)]
+struct ExpClaim {
+    exp: i64,
+}
+
 pub struct Jwt {}
 
 struct JwtKeys {
     secret: String,
-    encoding: EncodingKey,
-    decoding: DecodingKey,
-    validation: Validation,
 }
 
 impl JwtKeys {
     fn new(secret: String) -> Self {
-        let encoding = EncodingKey::from_secret(secret.as_bytes());
-        let decoding = DecodingKey::from_secret(secret.as_bytes());
-        let validation = Validation::new(Algorithm::HS256);
-        Self {
-            secret,
-            encoding,
-            decoding,
-            validation,
-        }
+        Self { secret }
     }
 }
 
@@ -86,14 +99,67 @@ impl Jwt {
     }
 
     pub fn generate<T: Serialize>(claims: &T) -> Result<String> {
-        encode(&Header::new(Algorithm::HS256), claims, &keys().encoding)
-            .map_err(|e| AppError::Internal(format!("Unable to generate JWT: {}", e)))
+        let payload_json = serde_json::to_vec(claims)
+            .map_err(|e| AppError::Internal(format!("Unable to generate JWT: {e}")))?;
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
+        let signing_input = format!("{HS256_HEADER_B64}.{payload_b64}");
+
+        let mut mac = HmacSha256::new_from_slice(keys().secret.as_bytes())
+            .map_err(|e| AppError::Internal(format!("Unable to generate JWT: {e}")))?;
+        mac.update(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        Ok(format!("{signing_input}.{sig_b64}"))
     }
 
     pub fn verify<T: DeserializeOwned>(token: &str) -> Result<TokenData<T>> {
-        let k = keys();
-        decode::<T>(token, &k.decoding, &k.validation)
-            .map_err(|e| AppError::Internal(format!("Unable to authenticate user: {}", e)))
+        let mut parts = token.split('.');
+        let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(AppError::Internal(
+                "Unable to authenticate user: malformed token".into(),
+            ));
+        };
+
+        let header_bytes = URL_SAFE_NO_PAD.decode(header_b64).map_err(|_| {
+            AppError::Internal("Unable to authenticate user: invalid header".into())
+        })?;
+        let header: JwtHeader = serde_json::from_slice(&header_bytes).map_err(|_| {
+            AppError::Internal("Unable to authenticate user: invalid header".into())
+        })?;
+        if header.alg != "HS256" {
+            return Err(AppError::Internal(
+                "Unable to authenticate user: unsupported algorithm".into(),
+            ));
+        }
+
+        let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).map_err(|_| {
+            AppError::Internal("Unable to authenticate user: invalid signature".into())
+        })?;
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let mut mac = HmacSha256::new_from_slice(keys().secret.as_bytes())
+            .map_err(|e| AppError::Internal(format!("Unable to authenticate user: {e}")))?;
+        mac.update(signing_input.as_bytes());
+        mac.verify_slice(&sig_bytes).map_err(|_| {
+            AppError::Internal("Unable to authenticate user: signature mismatch".into())
+        })?;
+
+        let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).map_err(|_| {
+            AppError::Internal("Unable to authenticate user: invalid payload".into())
+        })?;
+        let exp_claim: ExpClaim = serde_json::from_slice(&payload_bytes).map_err(|_| {
+            AppError::Internal("Unable to authenticate user: missing exp claim".into())
+        })?;
+        let now = Utc::now().timestamp();
+        if exp_claim.exp.saturating_add(EXP_LEEWAY_SECS) < now {
+            return Err(AppError::Internal(
+                "Unable to authenticate user: token expired".into(),
+            ));
+        }
+
+        let claims: T = serde_json::from_slice(&payload_bytes)
+            .map_err(|e| AppError::Internal(format!("Unable to authenticate user: {e}")))?;
+        Ok(TokenData { claims })
     }
 
     /// Encrypts any legacy plaintext `jwt_secret` in `app_secrets` and, when
@@ -196,7 +262,13 @@ fn check_secret(secret: &str) -> std::result::Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::check_secret;
+    use super::*;
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    struct TestClaims {
+        sub: String,
+        exp: usize,
+    }
 
     #[test]
     fn rejects_missing_short_and_placeholder_secrets() {
@@ -204,6 +276,44 @@ mod tests {
         assert!(check_secret("CHANGE_ME_IN_PROD").is_err());
         assert!(check_secret("too-short").is_err());
         assert!(check_secret(&"a".repeat(32)).is_ok());
+    }
+
+    #[test]
+    fn hs256_roundtrips_and_rejects_tampered_expired_or_wrong_alg_tokens() {
+        let future_exp = (Utc::now().timestamp() + 3600) as usize;
+        let claims = TestClaims {
+            sub: "user@example.com".into(),
+            exp: future_exp,
+        };
+        let token = Jwt::generate(&claims).expect("generate hs256 jwt");
+        assert!(token.starts_with(HS256_HEADER_B64));
+        let verified = Jwt::verify::<TestClaims>(&token).expect("verify valid jwt");
+        assert_eq!(verified.claims, claims);
+
+        // Tampered payload fails HMAC check.
+        let mut parts: Vec<&str> = token.split('.').collect();
+        let tampered_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&TestClaims {
+                sub: "admin@example.com".into(),
+                exp: future_exp,
+            })
+            .unwrap(),
+        );
+        parts[1] = &tampered_payload;
+        assert!(Jwt::verify::<TestClaims>(&parts.join(".")).is_err());
+
+        // Expired token beyond 60s leeway fails.
+        let expired = Jwt::generate(&TestClaims {
+            sub: "old@example.com".into(),
+            exp: (Utc::now().timestamp() - 120) as usize,
+        })
+        .unwrap();
+        assert!(Jwt::verify::<TestClaims>(&expired).is_err());
+
+        // alg=none fails even if signature matches or is empty.
+        let none_header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"none"}"#);
+        let payload_part = token.split('.').nth(1).unwrap();
+        assert!(Jwt::verify::<TestClaims>(&format!("{none_header}.{payload_part}.")).is_err());
     }
 }
 

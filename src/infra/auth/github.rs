@@ -7,11 +7,13 @@
 //! when not explicitly provided.
 
 use crate::domain::user::{AuthProvider, CreateUser, Role};
-use crate::infra::auth::oauth_state::OAuthState;
+use crate::infra::auth::oauth_state::{OAuthState, OAuthTokenResponse, new_pkce_s256};
 use crate::prelude::*;
-use oauth2::basic::BasicClient;
-use oauth2::*;
 use std::sync::LazyLock;
+use url::Url;
+
+const GITHUB_AUTH_URL: &str = "https://github.com/login/oauth/authorize";
+const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 
 #[derive(Deserialize)]
 struct GithubUser {
@@ -28,7 +30,11 @@ struct GithubEmail {
     verified: bool,
 }
 
-type Client = BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+struct GithubConfig {
+    client_id: String,
+    client_secret: String,
+    redirect_uri: String,
+}
 
 fn configured_callback_url() -> Option<String> {
     if let Ok(explicit) = env::var("GITHUB_CALLBACK_URL") {
@@ -51,7 +57,7 @@ pub fn is_configured() -> bool {
         let set = |name: &str| env::var(name).is_ok_and(|v| !v.trim().is_empty());
         set("GITHUB_CLIENT_ID")
             && set("GITHUB_CLIENT_SECRET")
-            && configured_callback_url().is_some_and(|url| RedirectUrl::new(url).is_ok())
+            && configured_callback_url().is_some_and(|u| Url::parse(u.trim()).is_ok())
     });
     *CONFIGURED
 }
@@ -66,29 +72,17 @@ pub fn ensure_configured() -> Result<()> {
     }
 }
 
-fn client() -> &'static Client {
-    static CLIENT: LazyLock<Client> = LazyLock::new(|| {
-        let callback = configured_callback_url().expect("GITHUB_CALLBACK_URL or APP_ORIGIN");
-        BasicClient::new(ClientId::new(
-            env::var("GITHUB_CLIENT_ID").unwrap_or_default(),
-        ))
-        .set_client_secret(ClientSecret::new(
-            env::var("GITHUB_CLIENT_SECRET").unwrap_or_default(),
-        ))
-        .set_auth_uri(
-            AuthUrl::new("https://github.com/login/oauth/authorize".to_string()).expect("auth URL"),
-        )
-        .set_token_uri(
-            TokenUrl::new("https://github.com/login/oauth/access_token".to_string())
-                .expect("token URL"),
-        )
-        .set_redirect_uri(RedirectUrl::new(callback).expect("valid GitHub callback URL"))
+fn config() -> &'static GithubConfig {
+    static CONFIG: LazyLock<GithubConfig> = LazyLock::new(|| GithubConfig {
+        client_id: env::var("GITHUB_CLIENT_ID").unwrap_or_default(),
+        client_secret: env::var("GITHUB_CLIENT_SECRET").unwrap_or_default(),
+        redirect_uri: configured_callback_url().expect("GITHUB_CALLBACK_URL or APP_ORIGIN"),
     });
-    &CLIENT
+    &CONFIG
 }
 
 /// Shared by token exchange and GitHub API calls. Redirects are disabled to
-/// prevent SSRF, matching `oauth2` crate requirements.
+/// prevent SSRF on OAuth token exchanges.
 fn http() -> &'static reqwest::Client {
     static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
@@ -103,28 +97,57 @@ fn http() -> &'static reqwest::Client {
 
 /// Builds the GitHub authorize URL and PKCE verifier with a signed `state`.
 pub fn auth_url(target: &str, nonce: &str) -> Result<(String, String)> {
+    let cfg = config();
     let state = OAuthState::sign(target.to_string(), nonce.to_string())?;
-    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-    let (url, _) = client()
-        .authorize_url(|| CsrfToken::new(state))
-        .set_pkce_challenge(pkce_challenge)
-        .add_scope(Scope::new("read:user".to_string()))
-        .add_scope(Scope::new("user:email".to_string()))
-        .url();
-    Ok((url.to_string(), pkce_verifier.secret().to_string()))
+    let (pkce_challenge, pkce_verifier) = new_pkce_s256();
+    let url = Url::parse_with_params(
+        GITHUB_AUTH_URL,
+        [
+            ("response_type", "code"),
+            ("client_id", cfg.client_id.as_str()),
+            ("redirect_uri", cfg.redirect_uri.as_str()),
+            ("scope", "read:user user:email"),
+            ("state", state.as_str()),
+            ("code_challenge", pkce_challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ],
+    )
+    .map_err(|e| AppError::Internal(format!("Invalid GitHub auth URL: {e}")))?;
+    Ok((url.to_string(), pkce_verifier))
 }
 
 /// Exchanges the callback `code` + PKCE `verifier` for the user's GitHub
 /// profile and verified primary email address.
 pub async fn exchange_code(code: &str, verifier: &str) -> Result<CreateUser> {
-    let token = client()
-        .exchange_code(AuthorizationCode::new(code.to_string()))
-        .set_pkce_verifier(PkceCodeVerifier::new(verifier.to_string()))
-        .request_async(http())
+    let cfg = config();
+    let token: OAuthTokenResponse = http()
+        .post(GITHUB_TOKEN_URL)
+        .header("Accept", "application/json")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", cfg.redirect_uri.as_str()),
+            ("client_id", cfg.client_id.as_str()),
+            ("client_secret", cfg.client_secret.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
         .await
-        .map_err(|e| AppError::Internal(format!("GitHub token exchange failed: {e}")))?;
+        .map_err(|e| {
+            AppError::Internal(format!("GitHub token exchange failed: {}", e.without_url()))
+        })?
+        .error_for_status()
+        .map_err(|e| {
+            AppError::Internal(format!(
+                "GitHub token exchange rejected: {}",
+                e.without_url()
+            ))
+        })?
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("GitHub token response invalid: {e}")))?;
 
-    let access_token = token.access_token().secret();
+    let access_token = token.access_token.as_str();
 
     let gh_user = http()
         .get("https://api.github.com/user")
