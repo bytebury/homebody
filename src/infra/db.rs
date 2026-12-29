@@ -34,10 +34,11 @@ impl Database {
 
         tracing::info!("PostgreSQL connected successfully.");
 
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .expect("Failed to run migrations");
+        let mut migrator = sqlx::migrate!("./migrations");
+        // Allow rolling back to a previous binary without crash-looping on
+        // newer additive migrations already recorded in `_sqlx_migrations`.
+        migrator.set_ignore_missing(true);
+        migrator.run(&pool).await.expect("Failed to run migrations");
 
         tracing::info!("Database migrations have finished successfully.");
 

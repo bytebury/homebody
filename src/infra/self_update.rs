@@ -304,9 +304,69 @@ pub async fn trigger_self_update() -> Result<UpdateStatus> {
     .await;
 
     // 3. Launch detached one-shot helper container using the newly pulled image
-    //    (which bundles docker + docker-compose) to recreate ONLY the homebody service.
+    //    (which bundles docker + docker-compose) to recreate ONLY the homebody service,
+    //    with automatic rollback to the previous working image if the new container
+    //    panics or crash-loops during startup.
     let mount_dir = format!("{}:{}:ro", meta.working_dir, meta.working_dir);
-    let updater_cmd = r#"sleep 2 && docker compose -p "$1" --env-file "$2" -f "$3" up -d --no-deps --force-recreate "$4""#;
+    let updater_cmd = r#"set -u
+PROJECT="$1"
+ENV_FILE="$2"
+COMPOSE_FILE="$3"
+SERVICE="$4"
+IMAGE="$5"
+ROLLBACK_TAG="homebody-rollback:prev"
+
+sleep 2
+
+OLD_CID="$(docker compose -p "$PROJECT" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" ps -q "$SERVICE" 2>/dev/null | head -n1)"
+OLD_IMG=""
+if [ -n "$OLD_CID" ]; then
+  OLD_IMG="$(docker inspect -f '{{.Image}}' "$OLD_CID" 2>/dev/null || true)"
+  if [ -n "$OLD_IMG" ]; then
+    docker tag "$OLD_IMG" "$ROLLBACK_TAG" >/dev/null 2>&1 || true
+  fi
+fi
+
+if ! docker compose -p "$PROJECT" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --no-deps --force-recreate "$SERVICE"; then
+  if [ -n "$OLD_IMG" ]; then
+    docker tag "$ROLLBACK_TAG" "$IMAGE" >/dev/null 2>&1 || true
+    docker compose -p "$PROJECT" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --no-deps --force-recreate "$SERVICE" >/dev/null 2>&1 || true
+  fi
+  exit 1
+fi
+
+# Verify the newly recreated container stays healthy for 16s with zero restarts.
+# If it panics (e.g. migration/config error), automatically roll back to the
+# previous working image so the server never stays stranded offline.
+CRASHED=0
+for _ in 1 2 3 4 5 6 7 8; do
+  sleep 2
+  NEW_CID="$(docker compose -p "$PROJECT" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" ps -q "$SERVICE" 2>/dev/null | head -n1)"
+  if [ -z "$NEW_CID" ]; then
+    CRASHED=1
+    break
+  fi
+  STATE="$(docker inspect -f '{{.State.Status}}|{{.State.Restarting}}|{{.RestartCount}}' "$NEW_CID" 2>/dev/null || echo 'dead|false|1')"
+  STATUS="${STATE%%|*}"
+  REST="${STATE#*|}"
+  RESTARTING="${REST%%|*}"
+  RESTARTS="${REST#*|}"
+  if [ "$STATUS" != "running" ] || [ "$RESTARTING" = "true" ] || [ "${RESTARTS:-0}" != "0" ]; then
+    CRASHED=1
+    break
+  fi
+done
+
+if [ "$CRASHED" = "1" ] && [ -n "$OLD_IMG" ]; then
+  echo "[homebody-updater] New image crashed during startup; rolling back to previous working image..." >&2
+  docker tag "$ROLLBACK_TAG" "$IMAGE" >/dev/null 2>&1 || true
+  docker compose -p "$PROJECT" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --no-deps --force-recreate "$SERVICE" >/dev/null 2>&1 || true
+  docker rmi "$ROLLBACK_TAG" >/dev/null 2>&1 || true
+  exit 1
+fi
+
+docker rmi "$ROLLBACK_TAG" >/dev/null 2>&1 || true
+"#;
     let run_out = tokio::time::timeout(
         Duration::from_secs(15),
         Command::new("docker")
@@ -332,6 +392,7 @@ pub async fn trigger_self_update() -> Result<UpdateStatus> {
                 &meta.env_file,
                 &meta.config_file,
                 &meta.service,
+                &meta.image,
             ])
             .output(),
     )
