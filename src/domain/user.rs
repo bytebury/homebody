@@ -702,17 +702,6 @@ impl User {
         Ok(exists)
     }
 
-    pub async fn destroy<'e, E>(exec: E, id: PrimaryKey) -> Result<()>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(id)
-            .execute(exec)
-            .await?;
-        Ok(())
-    }
-
     /// Stores `customer_id` only if the user doesn't already have one,
     /// returning whether this call won the write.
     pub async fn set_stripe_customer_id<'e, E>(
@@ -957,19 +946,6 @@ impl User {
         .fetch_one(exec)
         .await?;
         encryption::decrypt(&previous)
-    }
-
-    /// The accounts showing `image_url` as their photo, for when an uploaded
-    /// photo is deleted.
-    pub async fn ids_with_image_url<'e, E>(exec: E, image_url: &str) -> Result<Vec<PrimaryKey>>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let hash = encryption::image_url_hash(image_url);
-        let ids = sqlx::query_scalar!("SELECT id FROM users WHERE image_url_hash = $1", hash)
-            .fetch_all(exec)
-            .await?;
-        Ok(ids)
     }
 
     /// The image id of a photo the user uploaded, if their photo is one.

@@ -1,8 +1,8 @@
 //! The daily jobs. The app runs them itself: once at startup, then every
 //! hour. Each job works from the date and from what it has already done, so
 //! running more often than daily changes nothing, and running at startup
-//! catches up a service that has been asleep (Railway's sleeping services
-//! start fresh on the next request).
+//! catches up a service that has been asleep (serverless containers start fresh
+//! on the next request).
 
 use crate::SharedState;
 use crate::infra::db::DbPool;

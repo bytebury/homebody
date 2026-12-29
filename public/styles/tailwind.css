@@ -69,7 +69,6 @@
     --hb-amber-soft: #241c11;
     --hb-amber-border: #59431f;
     --hb-danger: #d96b6b;
-    --hb-danger-fg: #ffd8d8;
     --hb-danger-soft: #261414;
     --hb-danger-border: #5c2828;
     --hb-info: #7ca8c9;
@@ -89,7 +88,6 @@
     --hb-buddy-body: #f5ede3;
     --hb-buddy-body-dim: #cbbba8;
     --hb-buddy-visor: #12100e;
-    --hb-buddy-eye: #f5ede3;
     --hb-buddy-shadow: #2c2620;
     color-scheme: dark;
 }
@@ -125,7 +123,6 @@
     --hb-amber-soft: #f7edd9;
     --hb-amber-border: #dfc28a;
     --hb-danger: #b53a3a;
-    --hb-danger-fg: #7f1d1d;
     --hb-danger-soft: #f8e4e4;
     --hb-danger-border: #dfb0b0;
     --hb-info: #2d628c;
@@ -145,7 +142,6 @@
     --hb-buddy-body: #2c2520;
     --hb-buddy-body-dim: #574c43;
     --hb-buddy-visor: #f7f3eb;
-    --hb-buddy-eye: #1c1917;
     --hb-buddy-shadow: #d4c8b6;
     color-scheme: light;
 }
@@ -285,49 +281,11 @@
         45%, 70% { transform: translateY(-1px); }
     }
 
-    /* Animated Server Buddy sprite */
-    .buddy-svg {
-        display: inline-block;
-        flex-shrink: 0;
-        overflow: visible;
-    }
-    .buddy-body {
-        animation: buddy-bob 2.8s steps(1, end) infinite;
-    }
-    .buddy-foot-l {
-        animation: buddy-step-l 2.8s steps(1, end) infinite;
-    }
-    .buddy-foot-r {
-        animation: buddy-step-r 2.8s steps(1, end) infinite;
-    }
+    /* Mascot shadow */
     .buddy-shadow {
         transform-box: fill-box;
         transform-origin: center;
         animation: buddy-shadow-scale 2.8s steps(1, end) infinite;
-    }
-    .buddy-eyes {
-        animation: buddy-look 4.2s steps(1, end) infinite;
-    }
-    .buddy-eye {
-        animation: buddy-blink 3.1s steps(1, end) infinite;
-    }
-    .buddy-smile {
-        animation: buddy-smile-flash 2.8s steps(1, end) infinite;
-    }
-    .buddy-antenna {
-        animation: buddy-antenna-wag 1.4s steps(1, end) infinite;
-    }
-    .buddy-ping-1 {
-        animation: buddy-ping-inner 2.2s steps(1, end) infinite;
-    }
-    .buddy-ping-2 {
-        animation: buddy-ping-outer 2.2s steps(1, end) infinite;
-    }
-    .buddy-led-a {
-        animation: buddy-io-a 0.9s steps(1, end) infinite;
-    }
-    .buddy-led-b {
-        animation: buddy-io-b 1.3s steps(1, end) infinite;
     }
 
     /* Hero Morph Cycle: Steaming Coffee -> Cozy Home -> Fluffy Cloud -> Beating Heart -> Secured Lock */
@@ -335,11 +293,6 @@
         display: inline-block;
         flex-shrink: 0;
         overflow: visible;
-    }
-    .hero-wave-arm {
-        transform-box: fill-box;
-        transform-origin: left bottom;
-        animation: hero-wave 1.1s steps(1, end) infinite;
     }
     .hero-buddy-form {
         animation: hero-show-buddy 18s steps(1, end) infinite;
@@ -397,10 +350,6 @@
     .buddy-stage-lock:hover .hero-lock-form {
         animation: none;
         opacity: 1;
-    }
-    @keyframes hero-wave {
-        0%, 49%   { transform: translate(0, 0); }
-        50%, 100% { transform: translate(0, -1px); }
     }
     @keyframes hero-cloud-bob {
         0%, 49%   { transform: translateY(0); }
@@ -644,101 +593,40 @@
         85%, 100% { transform: translateY(3px); opacity: 0; }
     }
 
-    a:hover .buddy-body,
-    .buddy-stage:hover .buddy-body {
-        animation: buddy-excited 0.45s steps(1, end) infinite;
+    /* Animated Homebody Fleet pixel rocket squadron */
+    .fleet-rkt-lead {
+        animation: fleet-rocket-lead 1.4s steps(2, end) infinite;
     }
-    a:hover .buddy-foot-l,
-    a:hover .buddy-foot-r,
-    .buddy-stage:hover .buddy-foot-l,
-    .buddy-stage:hover .buddy-foot-r {
-        animation: buddy-excited 0.45s steps(1, end) infinite;
+    .fleet-rkt-wing {
+        animation: fleet-rocket-wing 1.4s steps(2, end) infinite;
     }
-    a:hover .buddy-smile,
-    .buddy-stage:hover .buddy-smile {
-        opacity: 1;
-        animation: none;
+    .fleet-rkt-flame {
+        animation: fleet-flame-flicker 0.45s steps(2, end) infinite;
+    }
+    .fleet-rkt-star {
+        animation: fleet-star-drift 1.6s steps(4, end) infinite;
+    }
+    @keyframes fleet-rocket-lead {
+        0%, 100% { transform: translateY(0); }
+        50%      { transform: translateY(-1px); }
+    }
+    @keyframes fleet-rocket-wing {
+        0%, 100% { transform: translateY(-1px); }
+        50%      { transform: translateY(0); }
+    }
+    @keyframes fleet-flame-flicker {
+        0%, 100% { opacity: 1; transform: translateY(0); }
+        50%      { opacity: 0.55; transform: translateY(1px); }
+    }
+    @keyframes fleet-star-drift {
+        0%   { transform: translateY(0); opacity: 0.9; }
+        100% { transform: translateY(3px); opacity: 0.2; }
     }
 
-    @keyframes buddy-bob {
-        0%, 100% { transform: translateY(0); }
-        14%, 24% { transform: translateY(-1px); }
-        34%, 44% { transform: translateY(0); }
-        52%, 62% { transform: translateY(-1px); }
-        70%      { transform: translateY(0); }
-        76%, 84% { transform: translateY(-2px); }
-        88%      { transform: translateY(-1px); }
-        92%      { transform: translateY(0); }
-    }
-    @keyframes buddy-step-l {
-        0%, 100% { transform: translateY(0); }
-        14%, 24% { transform: translateY(-1px); }
-        34%, 70% { transform: translateY(0); }
-        76%, 84% { transform: translateY(-2px); }
-        88%      { transform: translateY(-1px); }
-        92%      { transform: translateY(0); }
-    }
-    @keyframes buddy-step-r {
-        0%, 44%  { transform: translateY(0); }
-        52%, 62% { transform: translateY(-1px); }
-        70%      { transform: translateY(0); }
-        76%, 84% { transform: translateY(-2px); }
-        88%      { transform: translateY(-1px); }
-        92%, 100% { transform: translateY(0); }
-    }
     @keyframes buddy-shadow-scale {
         0%, 70%, 92%, 100% { transform: scaleX(1); opacity: 0.9; }
         76%, 84%           { transform: scaleX(0.65); opacity: 0.45; }
         88%                { transform: scaleX(0.85); opacity: 0.65; }
-    }
-    @keyframes buddy-look {
-        0%, 18%   { transform: translate(0, 0); }
-        20%, 38%  { transform: translate(1px, 0); }
-        40%, 52%  { transform: translate(0, 0); }
-        54%, 72%  { transform: translate(-1px, 0); }
-        74%, 84%  { transform: translate(0, -1px); }
-        86%, 100% { transform: translate(0, 0); }
-    }
-    @keyframes buddy-blink {
-        0%, 44%, 49%, 86%, 91%, 94%, 100% { opacity: 1; }
-        45%, 48%, 87%, 90%, 92%, 93%      { opacity: 0; }
-    }
-    @keyframes buddy-smile-flash {
-        0%, 73%, 91%, 100% { opacity: 0; }
-        75%, 89%           { opacity: 1; }
-    }
-    @keyframes buddy-antenna-wag {
-        0%, 49%  { transform: translateX(0); opacity: 1; }
-        50%, 74% { transform: translateX(-1px); opacity: 0.75; }
-        75%, 100% { transform: translateX(0); opacity: 1; }
-    }
-    @keyframes buddy-ping-inner {
-        0%, 58%, 88%, 100% { opacity: 0; }
-        60%, 76%           { opacity: 1; }
-        78%, 86%           { opacity: 0.35; }
-    }
-    @keyframes buddy-ping-outer {
-        0%, 68%, 94%, 100% { opacity: 0; }
-        70%, 84%           { opacity: 1; }
-        86%, 92%           { opacity: 0.3; }
-    }
-    @keyframes buddy-io-a {
-        0%, 24%   { opacity: 1; }
-        25%, 49%  { opacity: 0.2; }
-        50%, 64%  { opacity: 1; }
-        65%, 79%  { opacity: 0.2; }
-        80%, 100% { opacity: 1; }
-    }
-    @keyframes buddy-io-b {
-        0%, 35%   { opacity: 0.2; }
-        36%, 55%  { opacity: 1; }
-        56%, 72%  { opacity: 0.25; }
-        73%, 90%  { opacity: 1; }
-        91%, 100% { opacity: 0.2; }
-    }
-    @keyframes buddy-excited {
-        0%, 100% { transform: translateY(0); }
-        40%, 65% { transform: translateY(-2px); }
     }
 
     .skip-link {
@@ -807,11 +695,11 @@
         opacity: 0;
         pointer-events: none;
     }
-    .led-running, .led-healthy, .led-connected, .led-succeeded {
+    .led-running {
         background-color: var(--hb-success);
         box-shadow: 0 0 0 2px var(--hb-success-soft), 0 0 7px color-mix(in srgb, var(--hb-success) 55%, transparent);
     }
-    .led-running::after, .led-healthy::after, .led-connected::after, .led-succeeded::after {
+    .led-running::after {
         border: 1.5px solid var(--hb-success);
         animation: led-ripple 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
     }
@@ -824,20 +712,20 @@
         background-color: var(--hb-sleep);
         animation: led-sleep-halo 3.8s ease-in-out infinite;
     }
-    .led-building, .led-deploying, .led-pending, .led-queued, .led-degraded {
+    .led-building, .led-deploying {
         background-color: var(--hb-amber);
         box-shadow: 0 0 0 2px var(--hb-amber-soft), 0 0 8px color-mix(in srgb, var(--hb-amber) 55%, transparent);
         animation: status-pulse 1.2s ease-in-out infinite;
     }
-    .led-building::after, .led-deploying::after, .led-pending::after, .led-queued::after, .led-degraded::after {
+    .led-building::after, .led-deploying::after {
         border: 1.5px solid var(--hb-amber);
         animation: led-ripple 1.3s cubic-bezier(0.22, 1, 0.36, 1) infinite;
     }
-    .led-failed, .led-error, .led-unhealthy {
+    .led-failed {
         background-color: var(--hb-danger);
         box-shadow: 0 0 0 2.5px var(--hb-danger-soft), 0 0 8px color-mix(in srgb, var(--hb-danger) 55%, transparent);
     }
-    .led-stopped, .led-idle, .led-unconfigured {
+    .led-stopped {
         background-color: var(--hb-text-dim);
     }
 
@@ -919,10 +807,6 @@
         color: var(--hb-text-muted);
     }
     .navbar-link:hover {
-        background-color: var(--hb-surface-2);
-        color: var(--hb-text);
-    }
-    .navbar-link-active {
         background-color: var(--hb-surface-2);
         color: var(--hb-text);
     }
@@ -1283,7 +1167,6 @@
     button { --spinner-color: var(--hb-text); }
     .btn-primary  { --spinner-color: var(--hb-accent-fg); }
     .btn-mint     { --spinner-color: var(--hb-success); }
-    .btn-purple   { --spinner-color: #ffffff; }
     .btn-danger   { --spinner-color: var(--hb-danger); }
     .btn-secondary { --spinner-color: var(--hb-text); }
     .btn-ghost    { --spinner-color: var(--hb-text-muted); }
@@ -2239,13 +2122,6 @@
         stroke-dasharray: 4 4;
         fill: none;
         animation: canvas-flow 1.8s linear infinite;
-    }
-    .demo-wire-sage {
-        stroke: var(--hb-success);
-        stroke-width: 1.5;
-        stroke-dasharray: 4 4;
-        fill: none;
-        animation: canvas-flow 2.2s linear infinite;
     }
 
     /* Demo 1: Database Viewer animated row highlight & live backup stamp */

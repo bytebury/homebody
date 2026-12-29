@@ -22,7 +22,7 @@
           <div class="flex flex-wrap items-center gap-2">
             {% call users_ui::role_badge(user.role) %}{% endcall %}
             {% if user.verified %}
-              <span class="badge-success verified-badge" data-tooltip="Signs in with {% if user.signs_in_with_email() %}an emailed code{% else %}Google{% endif %}">verified</span>
+              <span class="badge-success verified-badge" data-tooltip="Signs in with {% if user.signs_in_with_email() %}an emailed code{% else %}{{ user.auth_provider.display_name() }}{% endif %}">verified</span>
             {% else %}
               <span class="badge-warning unverified-badge" data-tooltip="Hasn't entered the code we emailed yet">unverified</span>
             {% endif %}
@@ -91,7 +91,7 @@
           <dt class="text-zinc-400">User ID</dt>
           <dd class="font-mono text-xs">{{ user.id }}</dd>
           <dt class="text-zinc-400">Signs in with</dt>
-          <dd>{% if user.signs_in_with_email() %}Emailed code{% else %}Google{% endif %}</dd>
+          <dd>{% if user.signs_in_with_email() %}Emailed code{% else %}{{ user.auth_provider.display_name() }}{% endif %}</dd>
           <dt class="text-zinc-400">Plan ends</dt>
           <dd>{% if let Some(plan_expiry_date) = user.plan_expiry_date %}<time datetime="{{ plan_expiry_date }}">{{ plan_expiry_date.format("%B %-d, %Y") }}</time>{% else if user.stripe_customer_id.is_some() %}Billed through Stripe{% else %}No end date{% endif %}</dd>
           <dt class="text-zinc-400">Location</dt>

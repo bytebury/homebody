@@ -373,28 +373,6 @@ impl Blog {
         Ok(blog)
     }
 
-    /// Returns the commit SHA of the most recently published release that
-    /// recorded one, so the next release automatically diffs from it.
-    pub async fn latest_commit_sha<'e, E>(exec: E) -> Result<Option<String>>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let sha = sqlx::query_scalar!(
-            r#"
-            SELECT commit_sha
-            FROM release_notes
-            WHERE commit_sha <> ''
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            "#
-        )
-        .fetch_optional(exec)
-        .await?;
-        Ok(sha
-            .map(|s| sanitize_commit_sha(&s))
-            .filter(|s| !s.is_empty()))
-    }
-
     pub async fn create<'e, E>(
         exec: E,
         user_id: PrimaryKey,

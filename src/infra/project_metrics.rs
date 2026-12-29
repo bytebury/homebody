@@ -310,10 +310,6 @@ impl HostDiskStats {
     pub fn avail_human(&self) -> String {
         format_bytes(self.avail_bytes)
     }
-
-    pub fn bar_width(&self) -> u32 {
-        (self.used_pct.clamp(0.0, 100.0).round() as u32).min(100)
-    }
 }
 
 #[derive(Debug, Clone)]

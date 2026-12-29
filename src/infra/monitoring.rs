@@ -5,8 +5,7 @@
 //!
 //! - **Recent logs.** [`init_tracing`] installs the usual stdout formatter
 //!   plus a layer that keeps the last [`LOG_CAPACITY`] events at INFO and
-//!   above in a ring buffer, so admins can read them without the Railway
-//!   console.
+//!   above in a ring buffer, so admins can read them right in the dashboard.
 //! - **Request stats.** The [`track_requests`] middleware counts responses by
 //!   status class, buckets them per minute for the last hour, and remembers
 //!   the latest server errors and slow requests (method + path only; query

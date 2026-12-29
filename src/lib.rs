@@ -7,7 +7,7 @@ use crate::domain::user_note::UserNote;
 use crate::domain::value_objects::admin_emails::AdminEmails;
 use crate::infra::assets::AssetManifest;
 use crate::infra::auth::jwt::Jwt;
-use crate::infra::bytebury::{self, Bibby};
+use crate::infra::bytebury;
 use crate::infra::db::SharedDatabase;
 use crate::infra::encryption::Encryption;
 use crate::infra::images::Images;
@@ -34,7 +34,6 @@ pub use error::AppError;
 
 pub struct AppState {
     pub db: SharedDatabase,
-    pub bytebury: Bibby,
     pub app_name: String,
     pub seo: SeoConfig,
     pub web_app: WebAppConfig,
@@ -86,7 +85,7 @@ impl AppState {
         let app_name = seo::app_name_from_env();
         let seo = SeoConfig::from_env(&app_name);
         let web_app = WebAppConfig::from_env(&app_name);
-        let images = Images::new(db.clone(), bytebury.clone());
+        let images = Images::new(db.clone(), bytebury);
         Self {
             blog_use_cases: BlogUseCases::new(db.clone(), images.clone()),
             orchestrator: OrchestratorUseCases::new(db.clone()),
@@ -96,7 +95,6 @@ impl AppState {
                 images.clone(),
             ),
             images,
-            bytebury,
             app_name,
             seo,
             web_app,

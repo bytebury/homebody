@@ -6,7 +6,7 @@
 //! supply `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` via environment variables.
 
 use crate::domain::push_subscription::PushSubscription;
-use crate::infra::db::{DbPool, SharedDatabase};
+use crate::infra::db::DbPool;
 use crate::infra::encryption;
 use crate::prelude::*;
 use aes_gcm::aead::{Aead, KeyInit};
@@ -203,16 +203,6 @@ impl PushMessage {
             urgency: "high",
         }
     }
-}
-
-/// Fires a Web Push notification to all subscribed devices for `user_id` in the
-/// background without blocking the HTTP request.
-pub fn notify_user_background(db: SharedDatabase, user_id: PrimaryKey, message: PushMessage) {
-    tokio::spawn(async move {
-        if let Err(err) = send_to_user(db.as_ref(), user_id, &message).await {
-            tracing::warn!(user_id, error = %err, "background web push delivery failed");
-        }
-    });
 }
 
 #[derive(Debug, Default)]

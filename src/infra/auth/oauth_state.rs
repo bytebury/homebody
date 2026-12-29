@@ -47,7 +47,7 @@ impl OAuthState {
 
 /// Whether `target` is an origin this env is willing to relay auth codes to.
 /// Configured via `OAUTH_ALLOWED_TARGETS` — comma-separated list of origins or
-/// hosts. A rule may contain a single `*` anywhere (e.g. `*.up.railway.app`).
+/// hosts. A rule may contain a single `*` anywhere (e.g. `*.homebody.nexus`).
 pub fn is_allowed_target(target: &str) -> bool {
     let Ok(allowed) = env::var("OAUTH_ALLOWED_TARGETS") else {
         return false;
@@ -80,7 +80,7 @@ fn target_matches(target: &str, allowed: &str) -> bool {
 
 /// The `host[:port]` of `target` when it is a bare https origin. Anything
 /// carrying credentials, a path, a query or a fragment is refused, so
-/// `https://evil.com#.up.railway.app` can't pass for a Railway host.
+/// `https://evil.com#.homebody.nexus` can't pass for a trusted host.
 fn origin_host(target: &str) -> Option<String> {
     let url = Url::parse(target).ok()?;
     let bare = url.scheme() == "https"
@@ -103,19 +103,31 @@ fn origin_host(target: &str) -> Option<String> {
 mod tests {
     use super::target_matches;
 
-    const RULES: &str = "app.example.com, *.up.railway.app";
+    const RULES: &str = "app.example.com, *.preview.example.com";
 
     #[test]
     fn allows_listed_origins_and_wildcard_hosts() {
         assert!(target_matches("https://app.example.com", RULES));
-        assert!(target_matches("https://bibby-pr-1.up.railway.app/", RULES));
+        assert!(target_matches(
+            "https://app-pr-1.preview.example.com/",
+            RULES
+        ));
     }
 
     #[test]
     fn refuses_anything_that_is_not_a_bare_https_origin() {
-        assert!(!target_matches("https://evil.com#.up.railway.app", RULES));
-        assert!(!target_matches("https://evil.com/.up.railway.app", RULES));
-        assert!(!target_matches("https://evil.com?.up.railway.app", RULES));
+        assert!(!target_matches(
+            "https://evil.com#.preview.example.com",
+            RULES
+        ));
+        assert!(!target_matches(
+            "https://evil.com/.preview.example.com",
+            RULES
+        ));
+        assert!(!target_matches(
+            "https://evil.com?.preview.example.com",
+            RULES
+        ));
         assert!(!target_matches("https://app.example.com@evil.com", RULES));
         assert!(!target_matches("http://app.example.com", RULES));
         assert!(!target_matches("https://evil.com", RULES));

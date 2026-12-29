@@ -2263,6 +2263,15 @@ pub async fn relay_sync_node_route(
     else {
         return Ok(false);
     };
+    if route.local_target == local_target {
+        let _ = sqlx::query!(
+            "UPDATE connect_nodes SET last_seen_at = NOW() WHERE id = $1",
+            node.id,
+        )
+        .execute(db)
+        .await;
+        return Ok(true);
+    }
     route.local_target = local_target.to_string();
 
     let cf = relay_cloudflare().await?;

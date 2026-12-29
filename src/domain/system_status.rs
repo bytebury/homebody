@@ -193,9 +193,10 @@ const CONFIG: &[(&str, &str, bool)] = &[
         false,
     ),
     ("GOOGLE_CLIENT_ID", "Google sign-in (optional)", false),
-    ("GITHUB_CLIENT_ID", "GitHub sign-in (optional)", false),
     ("GOOGLE_CLIENT_SECRET", "Google sign-in (optional)", false),
     ("GOOGLE_CALLBACK_URL", "Google sign-in (optional)", false),
+    ("GITHUB_CLIENT_ID", "GitHub sign-in (optional)", false),
+    ("GITHUB_CLIENT_SECRET", "GitHub sign-in (optional)", false),
     ("STRIPE_SECRET_KEY", "Billing (optional)", false),
     ("STRIPE_WEBHOOK_SECRET", "Stripe webhooks (optional)", false),
     (
@@ -545,12 +546,10 @@ impl SystemStatus {
     }
 }
 
-/// The commit this build came from: `GIT_HASH` at build time, else the one
-/// Railway sets at runtime, else the crate version.
+/// The commit this build came from: `GIT_HASH` at build time, else the crate version.
 fn build_version() -> String {
     option_env!("GIT_HASH")
         .map(str::to_string)
-        .or_else(|| std::env::var("RAILWAY_GIT_COMMIT_SHA").ok())
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }

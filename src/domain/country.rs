@@ -14,25 +14,6 @@ pub struct Country {
 }
 
 impl Country {
-    pub async fn create<'e, E>(exec: E, request: &CountryForm) -> Result<Country>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let country = sqlx::query_as!(
-            Country,
-            r#"
-            INSERT INTO countries (name, code)
-            VALUES ($1, LOWER($2))
-            RETURNING *
-            "#,
-            request.name,
-            request.code,
-        )
-        .fetch_one(exec)
-        .await?;
-        Ok(country)
-    }
-
     pub async fn find_or_create<'e, E>(exec: E, request: &CountryForm) -> Result<Country>
     where
         E: Executor<'e, Database = sqlx::Postgres>,

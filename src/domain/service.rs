@@ -1138,44 +1138,6 @@ impl Service {
         row.map(ServiceRow::decrypt).transpose()
     }
 
-    /// Finds the built-in Status Page plugin service in an environment (if installed).
-    pub async fn find_status_page_for_environment<'e, E>(
-        exec: E,
-        environment_id: PrimaryKey,
-    ) -> Result<Option<Self>>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let row = sqlx::query_as!(
-            ServiceRow,
-            r#"
-            SELECT s.id, s.project_id, s.environment_id, s.plugin_id,
-                   s.plugin_version,
-                   s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
-                   s.name, s.slug as "slug: Slug",
-                   s.source_kind as "source_kind: ServiceSourceKind",
-                   s.image, s.git_repo, s.git_branch, s.start_command,
-                   s.internal_port, s.public_domain, s.local_url, s.replicas,
-                   s.status as "status: ServiceStatus",
-                   s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
-                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
-                   s.serverless, s.idle_timeout_minutes,
-                   s.created_at, s.updated_at
-              FROM services s
-              JOIN plugins p ON p.id = s.plugin_id
-             WHERE s.environment_id = $1
-               AND p.slug = 'status-page'
-               AND s.scheduled_delete_at IS NULL
-             ORDER BY s.id ASC
-             LIMIT 1
-            "#,
-            environment_id
-        )
-        .fetch_optional(exec)
-        .await?;
-        row.map(ServiceRow::decrypt).transpose()
-    }
-
     /// True if `service_id` is explicitly attached to an active (`running`)
     /// Homebody Backups plugin in `environment_id`.
     pub async fn is_service_backups_attached<'e, E>(
@@ -1261,19 +1223,6 @@ impl Service {
             }
         }
         Ok(out)
-    }
-
-    pub async fn count_for_project<'e, E>(exec: E, project_id: PrimaryKey) -> Result<i64>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let row = sqlx::query_scalar!(
-            r#"SELECT COUNT(*) as "count!" FROM services WHERE project_id = $1 AND scheduled_delete_at IS NULL"#,
-            project_id
-        )
-        .fetch_one(exec)
-        .await?;
-        Ok(row)
     }
 
     /// Lightweight summary of all active services across `project_ids` (skips
@@ -2084,7 +2033,12 @@ fn format_deletion_countdown(due_at: DateTime<Utc>, now: DateTime<Utc>) -> Strin
 }
 
 pub fn is_valid_env_key(k: &str) -> bool {
-    !k.is_empty() && k.len() <= 128 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    !k.is_empty()
+        && k.len() <= 128
+        && k.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 #[cfg(test)]
