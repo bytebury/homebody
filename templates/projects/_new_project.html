@@ -6,6 +6,26 @@
   </div>
 
   <form hx-post="/projects" hx-encoding="multipart/form-data" hx-swap="none" class="space-y-4">
+    {% if !templates.is_empty() %}
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="label">Start from Template (optional)</span>
+          <a href="/templates" class="font-mono text-[11px] text-emerald-400 hover:underline">Browse Gallery &rarr;</a>
+        </div>
+        <select name="template_slug" class="input font-mono text-xs">
+          <option value="">Blank project (start empty)</option>
+          {% for tpl in &templates %}
+            <option value="{{ tpl.slug }}">
+              {{ tpl.name }} ({{ tpl.service_count() }} svc{% if tpl.is_official() %}, official{% else %}, community{% endif %})
+            </option>
+          {% endfor %}
+        </select>
+        <p class="text-[11px] leading-relaxed text-zinc-400">
+          Pick a template to pre-wire Postgres, caches, backups, status monitors, or custom plugins into Production.
+        </p>
+      </div>
+    {% endif %}
+
     <div class="space-y-2">
       <span class="label">Project Logo</span>
       <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Project logo">

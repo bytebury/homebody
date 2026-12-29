@@ -2,6 +2,9 @@ use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::Plugin;
 use crate::domain::project::{LogoChoice, PROJECT_LOGOS, Project, UpdateProject};
+use crate::domain::project_template::{
+    ProjectTemplate, TEMPLATE_CATEGORIES, TemplateManifest, TemplateMetadata,
+};
 use crate::domain::service::{ActiveEnvLink, PluginUpdateNotice, Service, SiblingVarGroup};
 use crate::domain::team::Team;
 use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
@@ -62,6 +65,10 @@ pub fn routes() -> Router<SharedState> {
         .route(
             "/projects/{id}/settings",
             get(project_settings_modal).post(update_project_settings),
+        )
+        .route(
+            "/projects/{id}/save-template",
+            get(save_template_modal).post(save_project_as_template),
         )
         .route(
             "/projects/{id}/webhook/rotate",
@@ -316,16 +323,21 @@ async fn list_projects(
 struct NewProjectModal {
     teams: Vec<Team>,
     logos: &'static [LogoChoice],
+    templates: Vec<ProjectTemplate>,
 }
 
 async fn new_project_modal(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
-    let teams = Team::list_for_user(state.db.as_ref(), &user).await?;
+    let (teams, templates) = tokio::try_join!(
+        Team::list_for_user(state.db.as_ref(), &user),
+        ProjectTemplate::list_approved(state.db.as_ref()),
+    )?;
     Ok(NewProjectModal {
         teams,
         logos: &PROJECT_LOGOS,
+        templates,
     })
 }
 
@@ -339,6 +351,7 @@ async fn create_project(
     let mut description = String::new();
     let mut logo = String::new();
     let mut team_id_raw = String::new();
+    let mut template_slug = String::new();
     let mut logo_bytes: Option<Vec<u8>> = None;
 
     while let Some(field) = multipart
@@ -372,6 +385,7 @@ async fn create_project(
                 "description" => description = text,
                 "logo" => logo = text,
                 "team_id" => team_id_raw = text,
+                "template_slug" => template_slug = text,
                 _ => {}
             }
         }
@@ -382,10 +396,19 @@ async fn create_project(
     }
 
     let team_id = team_id_raw.trim().parse::<PrimaryKey>().ok();
-    let project = state
-        .orchestrator
-        .create_project_with_options(&user, &name, &description, &logo, team_id)
-        .await?;
+    let template_slug = template_slug.trim();
+    let project = if !template_slug.is_empty() {
+        let (project, _count) = state
+            .orchestrator
+            .create_project_from_template(&user, template_slug, &name, &description, &logo, team_id)
+            .await?;
+        project
+    } else {
+        state
+            .orchestrator
+            .create_project_with_options(&user, &name, &description, &logo, team_id)
+            .await?
+    };
 
     if let Some(bytes) = logo_bytes {
         Project::save_custom_logo(state.db.as_ref(), project.id, &bytes).await?;
@@ -478,6 +501,7 @@ async fn delete_project_logo(
 struct ProjectSettingsModal {
     project: Project,
     teams: Vec<Team>,
+    environments: Vec<Environment>,
     logos: &'static [LogoChoice],
     can_create_teams: bool,
     webhook_url: String,
@@ -545,8 +569,15 @@ async fn render_project_settings_modal(
     headers: &HeaderMap,
 ) -> Result<ProjectSettingsModal> {
     let db = state.db.as_ref();
-    let teams = Team::list_for_user(db, user).await?;
-    let webhook_secret = Project::ensure_webhook_secret(db, &project).await?;
+    let (teams, all_envs, webhook_secret) = tokio::try_join!(
+        Team::list_for_user(db, user),
+        Environment::list_for_project(db, project.id),
+        Project::ensure_webhook_secret(db, &project),
+    )?;
+    let environments: Vec<Environment> = all_envs
+        .into_iter()
+        .filter(|e| !e.is_pr_preview())
+        .collect();
     let webhook_url = resolve_project_webhook_url(db, project.id, headers).await;
     let webhook_sync = source_picker::sync_project_github_webhooks(
         db,
@@ -559,6 +590,7 @@ async fn render_project_settings_modal(
     Ok(ProjectSettingsModal {
         project,
         teams,
+        environments,
         logos: &PROJECT_LOGOS,
         can_create_teams: user.can_create_teams(),
         webhook_url,
@@ -592,6 +624,8 @@ struct UpdateProjectSettingsForm {
     #[serde(default)]
     pr_environments: Option<String>,
     #[serde(default)]
+    pr_base_environment_id: String,
+    #[serde(default)]
     cdn_caching: Option<String>,
 }
 
@@ -612,6 +646,11 @@ async fn update_project_settings(
     ValidatedForm(form): ValidatedForm<UpdateProjectSettingsForm>,
 ) -> Result<impl IntoResponse> {
     let team_id = form.team_id.trim().parse::<PrimaryKey>().ok();
+    let pr_base_environment_id = form
+        .pr_base_environment_id
+        .trim()
+        .parse::<PrimaryKey>()
+        .ok();
     state
         .orchestrator
         .update_project(
@@ -624,6 +663,7 @@ async fn update_project_settings(
                 team_id,
                 auto_deploy: form.auto_deploy.is_some(),
                 pr_environments: form.pr_environments.is_some(),
+                pr_base_environment_id,
                 cdn_caching: form.cdn_caching.is_some(),
             },
         )
@@ -1398,6 +1438,7 @@ async fn import_service_database(
 #[template(path = "projects/_new_environment.html")]
 struct NewEnvironmentModal {
     project: Project,
+    environments: Vec<Environment>,
 }
 
 async fn new_environment_modal(
@@ -1405,14 +1446,25 @@ async fn new_environment_modal(
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
 ) -> Result<impl IntoResponse> {
-    let project = Project::find_by_id(state.db.as_ref(), id).await?;
-    user.ensure_can_write(&project)?;
-    Ok(NewEnvironmentModal { project })
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, id).await?;
+    Project::ensure_user_can_write(db, &user, &project).await?;
+    let environments: Vec<Environment> = Environment::list_for_project(db, project.id)
+        .await?
+        .into_iter()
+        .filter(|e| !e.is_pr_preview())
+        .collect();
+    Ok(NewEnvironmentModal {
+        project,
+        environments,
+    })
 }
 
 #[derive(Deserialize)]
 struct CreateEnvironmentForm {
     name: String,
+    #[serde(default)]
+    base_environment_id: String,
 }
 
 impl Validate for CreateEnvironmentForm {
@@ -1431,11 +1483,142 @@ async fn create_environment(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<CreateEnvironmentForm>,
 ) -> Result<impl IntoResponse> {
+    let base_environment_id = form.base_environment_id.trim().parse::<PrimaryKey>().ok();
     let env = state
         .orchestrator
-        .create_environment(&user, id, &form.name)
+        .create_environment(&user, id, &form.name, base_environment_id)
         .await?;
     let url = format!("/projects/{}?env={}", id, env.id);
+    Ok(redirect!(&url, &headers))
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_save_template.html")]
+struct SaveTemplateModal {
+    project: Project,
+    environment: Environment,
+    suggested_slug: String,
+    suggested_author: String,
+    exportable_count: usize,
+    categories: &'static [(&'static str, &'static str)],
+    logos: &'static [LogoChoice],
+}
+
+async fn save_template_modal(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    Query(query): Query<ProjectQuery>,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, id).await?;
+    Project::ensure_user_can_read(db, &user, &project).await?;
+    let envs = Environment::list_for_project(db, project.id).await?;
+    let environment = query
+        .env
+        .and_then(|eid| envs.iter().find(|e| e.id == eid).cloned())
+        .or_else(|| envs.into_iter().next())
+        .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?;
+    let services = Service::list_for_environment(db, environment.id).await?;
+    let exportable_count = services
+        .iter()
+        .filter(|s| {
+            !s.is_scheduled_for_deletion()
+                && (s.plugin_id.is_some()
+                    || s.is_native_builtin_plugin()
+                    || (s.source_kind == ServiceSourceKind::Git
+                        && s.git_repo.starts_with("https://"))
+                    || (s.source_kind != ServiceSourceKind::Git && !s.image.trim().is_empty()))
+        })
+        .count();
+    let suggested_slug = format!("{}-template", project.slug.as_str());
+    let suggested_author = if user.full_name.trim().is_empty() {
+        "community".to_string()
+    } else {
+        user.full_name.trim().to_string()
+    };
+    Ok(SaveTemplateModal {
+        project,
+        environment,
+        suggested_slug,
+        suggested_author,
+        exportable_count,
+        categories: TEMPLATE_CATEGORIES,
+        logos: &PROJECT_LOGOS,
+    })
+}
+
+#[derive(Deserialize)]
+struct SaveTemplateForm {
+    environment_id: PrimaryKey,
+    slug: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    logo: String,
+    #[serde(default)]
+    author: String,
+}
+
+impl Validate for SaveTemplateForm {
+    fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(AppError::BadRequest("Template name is required.".into()));
+        }
+        crate::domain::value_objects::slug::Slug::parse(&self.slug)?;
+        Ok(())
+    }
+}
+
+async fn save_project_as_template(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<SaveTemplateForm>,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, id).await?;
+    Project::ensure_user_can_read(db, &user, &project).await?;
+    let env = Environment::find_by_id(db, form.environment_id).await?;
+    if env.project_id != project.id {
+        return Err(AppError::Forbidden(
+            "Environment does not belong to this project.".into(),
+        ));
+    }
+
+    let (services, plugins) = tokio::try_join!(
+        Service::list_for_environment(db, env.id),
+        Plugin::list_all(db),
+    )?;
+    let plugins_by_id: std::collections::HashMap<PrimaryKey, Plugin> =
+        plugins.into_iter().map(|p| (p.id, p)).collect();
+    let author = if form.author.trim().is_empty() {
+        "community"
+    } else {
+        form.author.trim()
+    };
+
+    let manifest_toml = TemplateManifest::export_from_environment(
+        TemplateMetadata {
+            slug: form.slug,
+            name: form.name,
+            version: "1.0.0".to_string(),
+            author: author.to_string(),
+            description: form.description,
+            category: form.category,
+            logo: form.logo,
+        },
+        &services,
+        &plugins_by_id,
+    )?;
+
+    let auto_approve = !connect::is_relay_enabled();
+    let template = ProjectTemplate::submit(db, &manifest_toml, user.id, auto_approve).await?;
+    let url = format!("/templates/{}", template.slug);
     Ok(redirect!(&url, &headers))
 }
 

@@ -106,6 +106,10 @@
         <button type="button" hx-get="{{ new_env_url }}" hx-target="#modal" class="btn-ghost text-xs">
           + Environment
         </button>
+        {% let save_tpl_url = format!("/projects/{}/save-template?env={}", self.project.id, self.active_env.id) %}
+        <button type="button" hx-get="{{ save_tpl_url }}" hx-target="#modal" class="btn-ghost text-xs">
+          Save as Template
+        </button>
         {% if !active_env.is_production && environments.len() > 1 %}
           {% let delete_env_url = format!("/projects/{}/environments/{}", self.project.id, self.active_env.id) %}
           {% let delete_env_confirm = format!("Delete '{}' and tear down all of its services, domains, and network?", self.active_env.name) %}
@@ -561,6 +565,25 @@
                     />
                   </label>
 
+                  {% if !s.environments.is_empty() %}
+                    <label class="block space-y-1.5 p-3.5">
+                      <div class="text-xs font-medium text-zinc-100">PR Preview Base Environment</div>
+                      <p class="text-[11px] leading-relaxed text-zinc-400">
+                        Choose which environment new PR previews clone services, plugins, and variables from.
+                      </p>
+                      <select name="pr_base_environment_id" class="input font-mono text-xs">
+                        <option value="" {% if project.pr_base_environment_id.is_none() %}selected{% endif %}>
+                          Production (default)
+                        </option>
+                        {% for env in &s.environments %}
+                          <option value="{{ env.id }}" {% if project.has_pr_base_env(env.id) %}selected{% endif %}>
+                            {{ env.name }}{% if env.is_production && env.name != "Production" %} (Production){% endif %}
+                          </option>
+                        {% endfor %}
+                      </select>
+                    </label>
+                  {% endif %}
+
                   <label class="flex cursor-pointer items-center justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
                     <div class="min-w-0 space-y-0.5">
                       <div class="text-xs font-medium text-zinc-100">CDN &amp; Edge Caching</div>
@@ -674,6 +697,26 @@
                 </div>
               </div>
             </details>
+          </div>
+        </section>
+
+        {# Export as Reusable Template #}
+        <section class="card">
+          <div class="card-header">
+            <h2 class="card-title">Reusable Project Template</h2>
+            <a href="/templates" class="font-mono text-[11px] text-emerald-400 hover:underline">Browse Templates &rarr;</a>
+          </div>
+          <div class="card-body flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="space-y-0.5">
+              <div class="text-xs font-medium text-zinc-100">Save {{ active_env.name }} as a Template</div>
+              <p class="text-xs text-zinc-400">
+                Package this environment's databases, plugins, monitors, and container setup into a reusable <code class="text-zinc-200">homebody-template.toml</code> blueprint. Secret values are blanked automatically.
+              </p>
+            </div>
+            {% let settings_save_tpl_url = format!("/projects/{}/save-template?env={}", self.project.id, self.active_env.id) %}
+            <button type="button" hx-get="{{ settings_save_tpl_url }}" hx-target="#modal" class="btn-secondary shrink-0">
+              Save as Template
+            </button>
           </div>
         </section>
 

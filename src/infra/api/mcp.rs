@@ -14,6 +14,7 @@ use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::Plugin;
 use crate::domain::project::Project;
+use crate::domain::project_template::ProjectTemplate;
 use crate::domain::service::Service;
 use crate::domain::status_page::{StatusIncident, StatusPage};
 use crate::domain::user::User;
@@ -330,12 +331,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "create_environment",
-            "description": "Create a new environment in a project.",
+            "description": "Create a new environment in a project, optionally cloning services, plugins, and env vars from base_environment_id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_id": { "type": "integer" },
-                    "name": { "type": "string" }
+                    "name": { "type": "string" },
+                    "base_environment_id": { "type": "integer", "description": "Optional environment ID in the same project to clone from." }
                 },
                 "required": ["project_id", "name"],
                 "additionalProperties": false
@@ -564,6 +566,49 @@ fn tool_definitions() -> Value {
                     "notes": { "type": "string" }
                 },
                 "required": ["slug", "action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "list_templates",
+            "description": "List approved official and community project templates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "category": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "create_project_from_template",
+            "description": "Create a new project pre-wired from an approved project template slug.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "template_slug": { "type": "string" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "logo": { "type": "string" },
+                    "team_id": { "type": "integer" }
+                },
+                "required": ["template_slug", "name"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "submit_template",
+            "description": "Submit a homebody-template.toml project blueprint (goes to admin review on homebody.cloud, auto-approved on self-hosted).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest_toml": { "type": "string", "description": "Valid homebody-template.toml manifest." }
+                },
+                "required": ["manifest_toml"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false }
@@ -818,6 +863,11 @@ async fn dispatch_tool(
         "submit_plugin" => tool_submit_plugin(state, token, user, args).await,
         "list_pending_plugins" => tool_list_pending_plugins(state, user).await,
         "review_plugin" => tool_review_plugin(state, token, user, args).await,
+        "list_templates" => tool_list_templates(state, args).await,
+        "create_project_from_template" => {
+            tool_create_project_from_template(state, token, user, args).await
+        }
+        "submit_template" => tool_submit_template(state, token, user, args).await,
         "list_releases" => tool_list_releases(state, args).await,
         "get_release" => tool_get_release(state, args).await,
         "draft_release_from_github" => tool_draft_release_from_github(state, user, args).await,
@@ -969,9 +1019,13 @@ async fn tool_create_environment(
         Ok(s) => s,
         Err(e) => return tool_err(e),
     };
+    let base_environment_id = args
+        .get("base_environment_id")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
     match state
         .orchestrator
-        .create_environment(user, project_id, name)
+        .create_environment(user, project_id, name, base_environment_id)
         .await
     {
         Ok(env) => tool_ok(json!({
@@ -979,6 +1033,148 @@ async fn tool_create_environment(
             "project_id": env.project_id,
             "name": env.name,
             "slug": env.slug.as_str(),
+            "cloned_from_environment_id": base_environment_id,
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_list_templates(state: &SharedState, args: &Value) -> Value {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let category = args
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut templates = match ProjectTemplate::list_approved(state.db.as_ref()).await {
+        Ok(list) => list,
+        Err(e) => return tool_err(e.to_string()),
+    };
+
+    if !category.is_empty() {
+        templates.retain(|t| t.category == category);
+    }
+    if !query.is_empty() {
+        templates.retain(|t| {
+            format!(
+                "{} {} {} {} {} {}",
+                t.name,
+                t.slug,
+                t.category,
+                t.author,
+                t.description,
+                t.service_badges().join(" ")
+            )
+            .to_ascii_lowercase()
+            .contains(&query)
+        });
+    }
+
+    let items: Vec<Value> = templates
+        .into_iter()
+        .map(|t| {
+            let services = t.service_badges();
+            json!({
+                "slug": t.slug.as_str(),
+                "name": t.name,
+                "description": t.description,
+                "category": t.category,
+                "source_kind": t.source_kind,
+                "author": t.author,
+                "version": t.version,
+                "services": services,
+                "use_count": t.use_count,
+            })
+        })
+        .collect();
+    tool_ok(json!({ "templates": items, "count": items.len() }))
+}
+
+async fn tool_create_project_from_template(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    if let Err(e) = crate::infra::api::ensure_local_host_admin(user) {
+        return tool_err(e.to_string());
+    }
+    let template_slug = match arg_str(args, "template_slug") {
+        Ok(s) => s,
+        Err(e) => return tool_err(e),
+    };
+    let name = match arg_str(args, "name") {
+        Ok(s) => s,
+        Err(e) => return tool_err(e),
+    };
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let logo = args.get("logo").and_then(Value::as_str).unwrap_or("");
+    let team_id = args
+        .get("team_id")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
+
+    match state
+        .orchestrator
+        .create_project_from_template(user, template_slug, name, description, logo, team_id)
+        .await
+    {
+        Ok((project, services_created)) => {
+            let default_env_id = Environment::list_for_project(state.db.as_ref(), project.id)
+                .await
+                .ok()
+                .and_then(|envs| envs.first().map(|e| e.id));
+            tool_ok(json!({
+                "id": project.id,
+                "name": project.name,
+                "slug": project.slug.as_str(),
+                "default_environment_id": default_env_id,
+                "services_created": services_created,
+            }))
+        }
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_submit_template(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    if !connect::is_relay_enabled()
+        && let Err(e) = crate::infra::api::ensure_local_host_admin(user)
+    {
+        return tool_err(e.to_string());
+    }
+    let manifest_toml = match arg_str(args, "manifest_toml") {
+        Ok(s) => s,
+        Err(e) => return tool_err(e),
+    };
+    let auto_approve = !connect::is_relay_enabled();
+    match ProjectTemplate::submit(state.db.as_ref(), manifest_toml, user.id, auto_approve).await {
+        Ok(tpl) => tool_ok(json!({
+            "slug": tpl.slug.as_str(),
+            "name": tpl.name,
+            "approval_status": tpl.approval_status,
+            "service_count": tpl.service_count(),
+            "url": format!("/templates/{}", tpl.slug),
         })),
         Err(e) => tool_err(e.to_string()),
     }
@@ -2515,11 +2711,17 @@ mod tests {
     fn mcp_tool_catalog_has_expected_tools_and_resources() {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
-        assert_eq!(arr.len(), 31);
+        assert_eq!(arr.len(), 34);
         assert!(arr.iter().any(|t| t["name"] == "list_self_hosts"));
         assert!(arr.iter().any(|t| t["name"] == "get_status_page"));
         assert!(arr.iter().any(|t| t["name"] == "manage_status_incident"));
         assert!(arr.iter().any(|t| t["name"] == "draft_release_from_github"));
+        assert!(arr.iter().any(|t| t["name"] == "list_templates"));
+        assert!(
+            arr.iter()
+                .any(|t| t["name"] == "create_project_from_template")
+        );
+        assert!(arr.iter().any(|t| t["name"] == "submit_template"));
         let resources = resource_definitions();
         assert!(resources.as_array().unwrap().len() > docs::all_pages().len());
     }

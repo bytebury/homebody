@@ -63,7 +63,7 @@ curl -sS https://your-server.homebody.nexus/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'
 ```
 
-## Available MCP Tools (31 Tools)
+## Available MCP Tools (34 Tools)
 
 ### Projects, Environments & Services
 
@@ -72,7 +72,7 @@ curl -sS https://your-server.homebody.nexus/mcp \
 | `list_projects` | Read | List all projects you own or collaborate on via teams |
 | `get_project` | Read | Inspect a project's environments, services, domains, and status |
 | `create_project` | Write | Create a new project (with default `production` environment) |
-| `create_environment` | Write | Create a new environment inside a project |
+| `create_environment` | Write | Create a new environment inside a project, optionally cloning services and plugins from `base_environment_id` |
 | `create_service` | Write | Add a new Git or Docker image service to an environment |
 | `get_service` | Read | Get full details and recent deployments for a service |
 | `get_service_logs` | Read | Fetch timestamped runtime container logs or latest build logs |
@@ -106,6 +106,14 @@ When `submit_plugin` runs:
 1. **Duplicate check first**: Homebody rejects submissions that duplicate an existing plugin's slug, name, or base container image repository, and tells the caller exactly why.
 2. **Mandatory pixelated logo**: If `logo_svg` is provided and already crisp pixel art, it is sanitized and kept. If a raster `logo_url` or non-pixel logo is supplied, Homebody automatically pixelates it into a 16x16 SVG. If no logo is provided, Homebody generates a contextual 16x16 pixel-art logo from the plugin's category and metadata.
 3. **Approval bucket**: Every MCP plugin submission lands in the **Admin Approval Bucket** on `/plugins` (hidden from the public catalog until an admin audits and approves it).
+
+### Project Templates
+
+| Tool | Scope | Description |
+| --- | --- | --- |
+| `list_templates` | Read | Browse approved official and community `homebody-template.toml` project blueprints |
+| `create_project_from_template` | Write | Create a new project pre-wired from an approved template slug |
+| `submit_template` | Write | Submit a new `homebody-template.toml` blueprint (queued for admin approval on `homebody.cloud`, auto-approved locally on self-hosted nodes) |
 
 ### Releases & GitHub Contributor Credits
 

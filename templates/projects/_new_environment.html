@@ -10,6 +10,21 @@
       <input name="name" type="text" maxlength="40" placeholder="Staging" class="input mt-1.5" required />
     </label>
 
+    <label class="block">
+      <span class="label">Base Environment</span>
+      <select name="base_environment_id" class="input mt-1.5 font-mono text-xs">
+        <option value="">Empty environment (start from scratch)</option>
+        {% for env in &environments %}
+          <option value="{{ env.id }}" {% if env.is_production %}selected{% endif %}>
+            Clone from {{ env.name }}{% if env.is_production && env.name != "Production" %} (Production){% endif %}
+          </option>
+        {% endfor %}
+      </select>
+      <p class="mt-1.5 text-[11px] leading-relaxed text-zinc-400">
+        Cloning copies services, plugins, environment variables, and monitor attachments into an isolated Docker network without touching the source environment's public domains.
+      </p>
+    </label>
+
     <div class="flex justify-end gap-2 pt-2">
       <button type="button" data-close-modal class="btn-ghost">Cancel</button>
       <button type="submit" class="btn-primary">Create Environment</button>

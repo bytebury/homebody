@@ -1,0 +1,84 @@
+{% import "_macros/logos.html" as logos_macro %}
+<div class="space-y-5">
+  <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
+    <div class="min-w-0">
+      <h2 class="text-base font-semibold text-zinc-100">Save as Project Template</h2>
+      <p class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+        Exporting {{ project.name }} / {{ environment.name }} ({{ exportable_count }} exportable services)
+      </p>
+    </div>
+    <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
+  </div>
+
+  {% if exportable_count == 0 %}
+    <div class="border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs leading-relaxed text-amber-200">
+      This environment has no exportable plugins, Docker images, or public HTTPS Git repositories yet. Local folder services are skipped when exporting shareable templates.
+    </div>
+    <div class="flex justify-end">
+      <button type="button" data-close-modal class="btn-secondary">Close</button>
+    </div>
+  {% else %}
+    <p class="text-xs leading-relaxed text-zinc-400">
+      Saves your plugins, Docker images, public HTTPS Git repos, and native monitor attachments as a reusable <code class="text-zinc-200">homebody-template.toml</code>. Secret environment values are blanked automatically while <code class="text-emerald-400">${{ "{{" }} ... }}</code> references are kept intact.
+    </p>
+
+    <form hx-post="/projects/{{ project.id }}/save-template" hx-swap="none" class="space-y-4">
+      <input type="hidden" name="environment_id" value="{{ environment.id }}" />
+
+      <div class="grid gap-3 sm:grid-cols-2">
+        <label class="block">
+          <span class="label">Template Name</span>
+          <input name="name" type="text" maxlength="80" value="{{ project.name }} Starter" class="input mt-1.5" required />
+        </label>
+        <label class="block">
+          <span class="label">Slug</span>
+          <input name="slug" type="text" maxlength="64" value="{{ suggested_slug }}" class="input mt-1.5 font-mono text-xs" required />
+        </label>
+      </div>
+
+      <div class="grid gap-3 sm:grid-cols-2">
+        <label class="block">
+          <span class="label">Category</span>
+          <select name="category" class="input mt-1.5 font-mono text-xs">
+            {% for cat in categories %}
+              <option value="{{ cat.0 }}">{{ cat.1 }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="block">
+          <span class="label">Author</span>
+          <input name="author" type="text" maxlength="64" value="{{ suggested_author }}" class="input mt-1.5" />
+        </label>
+      </div>
+
+      <label class="block">
+        <span class="label">Description</span>
+        <textarea name="description" rows="2" maxlength="400" placeholder="Postgres, backups, status page, and custom plugin stack." class="input mt-1.5">{{ project.description }}</textarea>
+      </label>
+
+      <div class="space-y-2">
+        <span class="label">Template Icon</span>
+        <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Template icon">
+          {% for choice in logos %}
+            <label class="radio-tile">
+              <input
+                type="radio"
+                name="logo"
+                value="{{ choice.slug }}"
+                class="sr-only"
+                {% if project.logo == choice.slug || (project.is_custom_logo() && choice.slug == "rocket") %}checked{% endif %}
+              />
+              {% call logos_macro::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
+              <span class="radio-tile-label font-mono text-[10px]">{{ choice.label }}</span>
+            </label>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="flex justify-end gap-2 pt-2">
+        <button type="button" data-close-modal class="btn-ghost">Cancel</button>
+        <button type="submit" class="btn-primary">Save Template</button>
+      </div>
+    </form>
+  {% endif %}
+</div>

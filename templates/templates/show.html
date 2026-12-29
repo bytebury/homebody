@@ -1,0 +1,201 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/buttons.html" as ui %}
+{% import "_macros/logos.html" as logos %}
+
+{% block content %}
+<div class="space-y-6">
+  <div class="page-header">
+    <div class="flex items-start gap-4">
+      <div class="mt-1 flex h-12 w-12 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
+        {% call logos::project_logo(template.logo.as_str(), "h-8 w-8") %}{% endcall %}
+      </div>
+      <div class="min-w-0">
+        <div class="flex items-center gap-2 font-mono text-xs text-zinc-500">
+          <a href="/templates" class="hover:text-zinc-200">templates</a>
+          <span>/</span>
+          <span class="truncate">{{ template.slug }}</span>
+        </div>
+        <div class="mt-1 flex flex-wrap items-center gap-2.5">
+          <h1 class="page-title">{{ template.name }}</h1>
+          {% if template.is_pending() %}
+            <span class="badge-warning">pending approval</span>
+          {% else if !template.is_approved() %}
+            <span class="badge-danger">rejected</span>
+          {% else if template.is_official() %}
+            <span class="badge-success">official</span>
+          {% else %}
+            <span class="badge-neutral">community</span>
+          {% endif %}
+          <span class="badge-neutral">v{{ template.version }}</span>
+          <span class="badge-neutral">{{ template.category_label() }}</span>
+        </div>
+        <p class="page-subtitle">by {{ template.author }} &middot; {{ manifest.services.len() }} services &middot; {{ template.use_count }} uses</p>
+      </div>
+    </div>
+
+    {% if can_delete %}
+      <div class="flex flex-wrap items-center gap-2">
+        {% let delete_url = format!("/templates/{}", self.template.slug) %}
+        {% call ui::spinner_button("delete", delete_url.as_str(), "Delete", "btn-danger", "Delete this community template?") %}{% endcall %}
+      </div>
+    {% endif %}
+  </div>
+
+  {% if !template.is_approved() %}
+    <div class="rounded-md border {% if template.is_pending() %}border-amber-500/40 bg-amber-500/10{% else %}border-rose-500/40 bg-rose-500/10{% endif %} px-4 py-3">
+      <div class="flex flex-wrap items-center gap-2">
+        {% if template.is_pending() %}
+          <span class="badge-warning">Pending Admin Approval</span>
+        {% else %}
+          <span class="badge-danger">Rejected</span>
+        {% endif %}
+        <span class="font-mono text-xs text-zinc-300">Not listed in the public gallery until approved.</span>
+      </div>
+      {% if !template.rejection_reason.is_empty() %}
+        <p class="mt-2 font-mono text-xs text-zinc-300">Review note: {{ template.rejection_reason }}</p>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {% if can_review && !template.is_approved() %}
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Admin Review</h2>
+        <span class="font-mono text-[11px] text-zinc-500">Verify plugins, images, and public repo URLs before publishing</span>
+      </div>
+      <div class="card-body grid gap-3 sm:grid-cols-2">
+        <form method="post" action="/templates/{{ template.slug }}/approve" hx-post="/templates/{{ template.slug }}/approve" hx-swap="none" class="flex flex-col justify-end">
+          <button type="submit" class="btn-primary w-full">Approve &amp; Publish Template</button>
+        </form>
+        <form method="post" action="/templates/{{ template.slug }}/reject" hx-post="/templates/{{ template.slug }}/reject" hx-swap="none" class="space-y-2">
+          <input name="reason" type="text" placeholder="Rejection reason..." class="input text-xs" required />
+          <button type="submit" class="btn-danger w-full">Reject Template</button>
+        </form>
+      </div>
+    </div>
+  {% endif %}
+
+  <div class="grid gap-6 lg:grid-cols-12">
+    <div class="min-w-0 space-y-6 lg:col-span-8">
+      {% if !template.description.is_empty() %}
+        <div class="card card-body">
+          <p class="text-sm leading-relaxed text-zinc-300">{{ template.description }}</p>
+        </div>
+      {% endif %}
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Included Services &amp; Plugins</h2>
+          <span class="badge-success">{{ manifest.services.len() }} pre-wired</span>
+        </div>
+        <div class="divide-y divide-zinc-800/80">
+          {% for svc in &manifest.services %}
+            <div class="space-y-2 px-5 py-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex min-w-0 items-center gap-2">
+                  <span class="text-sm font-medium text-zinc-100">{{ svc.name }}</span>
+                  <span class="badge-neutral text-[10px]">{{ svc.kind_label() }}</span>
+                  {% if svc.serverless %}
+                    <span class="badge-neutral text-[10px]">serverless</span>
+                  {% endif %}
+                </div>
+                <span class="font-mono text-[11px] text-zinc-500">port {{ svc.internal_port }}</span>
+              </div>
+
+              <div class="terminal-box break-all px-3 py-1.5 text-xs text-emerald-400">
+                {{ svc.source_summary() }}
+              </div>
+
+              {% if !svc.attach_to.is_empty() %}
+                <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-zinc-400">
+                  <span>Auto-attaches to:</span>
+                  {% for target in &svc.attach_to %}
+                    <span class="badge-success text-[10px]">{{ target }}</span>
+                  {% endfor %}
+                </div>
+              {% endif %}
+
+              {% if !svc.env.is_empty() %}
+                <div class="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-500">
+                  <span>Env keys:</span>
+                  {% for (k, _v) in &svc.env %}
+                    <code class="border border-zinc-800 bg-[#0a0a0d] px-1.5 py-0.5 text-zinc-300">{{ k }}</code>
+                  {% endfor %}
+                </div>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="card min-w-0 overflow-hidden">
+        <div class="card-header">
+          <h2 class="card-title">homebody-template.toml</h2>
+          <div class="flex items-center gap-2">
+            <span class="badge-neutral">{{ template.source_kind }}</span>
+            <button
+              type="button"
+              data-copy-text="{{ template.manifest_toml }}"
+              class="btn-ghost px-2 py-0.5 text-[11px]"
+            >
+              Copy
+            </button>
+          </div>
+        </div>
+        <div class="card-body min-w-0">
+          <pre class="terminal-box max-h-96 max-w-full overflow-auto p-4 text-xs leading-relaxed"><code>{{ highlighted_manifest_html|safe }}</code></pre>
+        </div>
+      </div>
+    </div>
+
+    <div class="min-w-0 space-y-6 lg:col-span-4">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Use This Template</h2>
+        </div>
+        <div class="card-body space-y-4">
+          {% if shared.can_manage_local_host() %}
+            {% if !template.is_approved() %}
+              <p class="text-xs text-amber-400">This template must be approved before it can be deployed.</p>
+            {% else %}
+              <p class="text-xs leading-relaxed text-zinc-400">
+                Creates a new project with a Production environment and installs all <strong class="text-zinc-200">{{ manifest.services.len() }}</strong> services and monitor attachments automatically.
+              </p>
+              <form hx-post="/templates/{{ template.slug }}/use" hx-swap="none" class="space-y-4">
+                <label class="block">
+                  <span class="label">New Project Name</span>
+                  <input name="name" type="text" maxlength="80" placeholder="my-{{ template.slug }}" class="input mt-1.5" required />
+                </label>
+
+                <label class="block">
+                  <span class="label">Description (optional)</span>
+                  <textarea name="description" rows="2" placeholder="{{ template.description }}" class="input mt-1.5"></textarea>
+                </label>
+
+                {% if !teams.is_empty() %}
+                  <label class="block">
+                    <span class="label">Team (optional)</span>
+                    <select name="team_id" class="input mt-1.5 font-mono text-xs">
+                      <option value="">Personal (no team)</option>
+                      {% for team in &teams %}
+                        <option value="{{ team.id }}">{{ team.name }}</option>
+                      {% endfor %}
+                    </select>
+                  </label>
+                {% endif %}
+
+                <button type="submit" class="btn-primary w-full">Create Project from Template</button>
+              </form>
+            {% endif %}
+          {% else %}
+            <p class="text-xs leading-relaxed text-zinc-400">
+              Spin up <strong class="text-zinc-200">{{ template.name }}</strong> in one click from your own self-hosted Homebody server.
+            </p>
+            <a href="/connect" class="btn-primary w-full">Set Up Homebody In-House &rarr;</a>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

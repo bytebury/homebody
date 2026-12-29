@@ -13,6 +13,10 @@ pub struct Environment {
 }
 
 impl Environment {
+    pub fn is_pr_preview(&self) -> bool {
+        self.slug.as_str().starts_with("pr-")
+    }
+
     pub async fn list_for_project<'e, E>(exec: E, project_id: PrimaryKey) -> Result<Vec<Self>>
     where
         E: Executor<'e, Database = sqlx::Postgres>,

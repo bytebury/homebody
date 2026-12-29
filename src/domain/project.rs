@@ -121,6 +121,7 @@ pub struct Project {
     pub team_id: Option<PrimaryKey>,
     pub auto_deploy: bool,
     pub pr_environments: bool,
+    pub pr_base_environment_id: Option<PrimaryKey>,
     pub cdn_caching: bool,
     #[serde(skip_serializing)]
     pub webhook_secret: String,
@@ -149,6 +150,7 @@ pub struct UpdateProject {
     pub team_id: Option<PrimaryKey>,
     pub auto_deploy: bool,
     pub pr_environments: bool,
+    pub pr_base_environment_id: Option<PrimaryKey>,
     pub cdn_caching: bool,
 }
 
@@ -171,6 +173,10 @@ impl Project {
 
     pub fn has_team(&self, id: &PrimaryKey) -> bool {
         self.team_id == Some(*id)
+    }
+
+    pub fn has_pr_base_env(&self, id: &PrimaryKey) -> bool {
+        self.pr_base_environment_id == Some(*id)
     }
 
     pub fn generate_webhook_secret() -> String {
@@ -233,7 +239,7 @@ impl Project {
             SELECT id, user_id, name,
                    slug as "slug: Slug",
                    description, logo, team_id,
-                   auto_deploy, pr_environments, cdn_caching, webhook_secret,
+                   auto_deploy, pr_environments, pr_base_environment_id, cdn_caching, webhook_secret,
                    created_at, updated_at
               FROM projects
              WHERE id = $1
@@ -256,7 +262,7 @@ impl Project {
             SELECT id, user_id, name,
                    slug as "slug: Slug",
                    description, logo, team_id,
-                   auto_deploy, pr_environments, cdn_caching, webhook_secret,
+                   auto_deploy, pr_environments, pr_base_environment_id, cdn_caching, webhook_secret,
                    created_at, updated_at
               FROM projects
              WHERE user_id = $1
@@ -279,7 +285,7 @@ impl Project {
             SELECT id, user_id, name,
                    slug as "slug: Slug",
                    description, logo, team_id,
-                   auto_deploy, pr_environments, cdn_caching, webhook_secret,
+                   auto_deploy, pr_environments, pr_base_environment_id, cdn_caching, webhook_secret,
                    created_at, updated_at
               FROM projects
              WHERE team_id = $1
@@ -302,7 +308,7 @@ impl Project {
             SELECT id, user_id, name,
                    slug as "slug: Slug",
                    description, logo, team_id,
-                   auto_deploy, pr_environments, cdn_caching, webhook_secret,
+                   auto_deploy, pr_environments, pr_base_environment_id, cdn_caching, webhook_secret,
                    created_at, updated_at
               FROM projects
              ORDER BY updated_at DESC, id DESC
@@ -328,7 +334,7 @@ impl Project {
             SELECT DISTINCT p.id, p.user_id, p.name,
                    p.slug as "slug: Slug",
                    p.description, p.logo, p.team_id,
-                   p.auto_deploy, p.pr_environments, p.cdn_caching, p.webhook_secret,
+                   p.auto_deploy, p.pr_environments, p.pr_base_environment_id, p.cdn_caching, p.webhook_secret,
                    p.created_at, p.updated_at
               FROM projects p
               LEFT JOIN teams t ON t.id = p.team_id
@@ -403,7 +409,7 @@ impl Project {
             RETURNING id, user_id, name,
                       slug as "slug: Slug",
                       description, logo, team_id,
-                      auto_deploy, pr_environments, cdn_caching, webhook_secret,
+                      auto_deploy, pr_environments, pr_base_environment_id, cdn_caching, webhook_secret,
                       created_at, updated_at
             "#,
             req.user_id,
@@ -437,13 +443,14 @@ impl Project {
                    team_id = $4,
                    auto_deploy = $5,
                    pr_environments = $6,
-                   cdn_caching = $7,
+                   pr_base_environment_id = $7,
+                   cdn_caching = $8,
                    updated_at = NOW()
-             WHERE id = $8
+             WHERE id = $9
             RETURNING id, user_id, name,
                       slug as "slug: Slug",
                       description, logo, team_id,
-                      auto_deploy, pr_environments, cdn_caching, webhook_secret,
+                      auto_deploy, pr_environments, pr_base_environment_id, cdn_caching, webhook_secret,
                       created_at, updated_at
             "#,
             req.name,
@@ -452,6 +459,7 @@ impl Project {
             req.team_id,
             req.auto_deploy,
             req.pr_environments,
+            req.pr_base_environment_id,
             req.cdn_caching,
             id,
         )

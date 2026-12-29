@@ -89,6 +89,9 @@ pub async fn run_tick(state: &SharedState) {
                 warn!(%error, "plugin registry sync skipped");
             }
         }
+        if let Err(error) = state.orchestrator.sync_template_registry().await {
+            warn!(%error, "template registry sync skipped");
+        }
         crate::infra::releases_sync::warm_cache().await;
     }
 

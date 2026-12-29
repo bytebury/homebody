@@ -1,0 +1,27 @@
+<div class="space-y-5">
+  <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
+    <h2 class="text-base font-semibold text-zinc-100">Submit Project Template</h2>
+    <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
+  </div>
+
+  <p class="text-xs leading-relaxed text-zinc-400">
+    Paste a valid <code class="text-zinc-200">homebody-template.toml</code> combining plugins (<code class="text-emerald-400">postgres-18</code>, <code class="text-emerald-400">status-page</code>, <code class="text-emerald-400">telemetry</code>, <code class="text-emerald-400">homebody-backups</code>), Docker images, or public HTTPS Git repos.
+    {% if !will_auto_approve %}
+      Community submissions go to the admin review queue before appearing in the public gallery.
+    {% endif %}
+  </p>
+
+  <form hx-post="/templates" hx-swap="none" class="space-y-4">
+    <label class="block">
+      <span class="label">homebody-template.toml</span>
+      <textarea name="manifest_toml" rows="16" class="input mt-1.5 font-mono-dev text-xs" required>{{ sample_manifest }}</textarea>
+    </label>
+
+    <div class="flex justify-end gap-2 pt-2">
+      <button type="button" data-close-modal class="btn-ghost">Cancel</button>
+      <button type="submit" class="btn-primary">
+        {% if will_auto_approve %}Publish Template{% else %}Submit for Review{% endif %}
+      </button>
+    </div>
+  </form>
+</div>

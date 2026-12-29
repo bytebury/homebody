@@ -75,6 +75,9 @@ impl AppState {
         plugins::seed_builtin_plugins(db.as_ref())
             .await
             .expect("Failed to seed built-in Homebody plugins");
+        crate::domain::project_template::ProjectTemplate::seed_builtin_templates(db.as_ref())
+            .await
+            .expect("Failed to seed built-in Homebody project templates");
         let _ = Deployment::fail_interrupted_on_startup(db.as_ref()).await;
         let _ = Service::recover_interrupted_deploys(db.as_ref()).await;
         infra::source_picker::init_github_auth(db.as_ref()).await;

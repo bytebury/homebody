@@ -12,6 +12,7 @@ pub mod notification_event;
 pub mod one_time_passcode;
 pub mod plugin;
 pub mod project;
+pub mod project_template;
 pub mod push_subscription;
 pub mod region;
 pub mod service;
