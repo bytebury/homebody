@@ -87,7 +87,7 @@ impl SyncedReleaseEntry {
 
 struct CachedFeed {
     fetched_at: Instant,
-    releases: Vec<Blog>,
+    releases: std::sync::Arc<Vec<Blog>>,
 }
 
 static RELEASE_FEED_CACHE: LazyLock<RwLock<Option<CachedFeed>>> =
@@ -125,39 +125,40 @@ pub fn rewrite_relative_media_urls(raw: &str, base_origin: &str) -> String {
 /// to `https://homebody.cloud`), using the in-memory 5-minute cache when fresh.
 /// Returns an empty `Vec` only when the hub has no releases and no stale cache
 /// is available.
-pub async fn synced_releases() -> Vec<Blog> {
+pub async fn synced_releases() -> std::sync::Arc<Vec<Blog>> {
     if let Ok(guard) = RELEASE_FEED_CACHE.read()
         && let Some(cached) = guard.as_ref()
         && cached.fetched_at.elapsed() < CACHE_TTL
     {
-        return cached.releases.clone();
+        return std::sync::Arc::clone(&cached.releases);
     }
 
     match fetch_from_hub().await {
         Ok(releases) => {
+            let shared = std::sync::Arc::new(releases);
             if let Ok(mut guard) = RELEASE_FEED_CACHE.write() {
                 *guard = Some(CachedFeed {
                     fetched_at: Instant::now(),
-                    releases: releases.clone(),
+                    releases: std::sync::Arc::clone(&shared),
                 });
             }
-            releases
+            shared
         }
         Err(err) => {
             warn!(%err, "failed to sync releases from main site");
             if let Ok(guard) = RELEASE_FEED_CACHE.read()
                 && let Some(cached) = guard.as_ref()
             {
-                return cached.releases.clone();
+                return std::sync::Arc::clone(&cached.releases);
             }
-            Vec::new()
+            std::sync::Arc::new(Vec::new())
         }
     }
 }
 
 /// Looks up a single release by ID from the synced feed.
 pub async fn find_synced_release(id: PrimaryKey) -> Option<Blog> {
-    synced_releases().await.into_iter().find(|b| b.id == id)
+    synced_releases().await.iter().find(|b| b.id == id).cloned()
 }
 
 /// Warms the release feed cache in the background (called on startup and
@@ -184,14 +185,9 @@ pub fn paginate_slice(items: &[Blog], paging: &PagingInfo) -> Paginated<Blog> {
 async fn fetch_from_hub() -> Result<Vec<Blog>> {
     let base = connect::relay_url();
     let url = format!("{}/api/releases/feed", base.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .user_agent("homebody-releases-sync")
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
-
-    let resp = client
+    let resp = crate::infra::plugins::hooks::trusted_http_client()
         .get(&url)
+        .timeout(FETCH_TIMEOUT)
         .send()
         .await
         .map_err(|e| AppError::Internal(format!("Could not reach {url}: {e}")))?;

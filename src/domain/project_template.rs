@@ -17,6 +17,30 @@ use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MAX_TEMPLATE_SERVICES: usize = 15;
+pub const MAX_TEMPLATE_TOML_BYTES: usize = 64 * 1024;
+pub const MAX_TEMPLATE_ENV_VARS: usize = 50;
+pub const MAX_TEMPLATE_ENV_VALUE_LEN: usize = 1024;
+pub const MAX_TEMPLATE_START_COMMAND_LEN: usize = 512;
+pub const MAX_PENDING_TEMPLATES_PER_USER: i64 = 10;
+
+/// Non-secret environment variable keys whose literal values may be preserved
+/// when exporting an environment into a shareable template. All other literal
+/// values are blanked automatically to prevent leaking credentials.
+const SAFE_EXPORT_ENV_KEYS: &[&str] = &[
+    "PORT",
+    "HOST",
+    "BIND_ADDR",
+    "NODE_ENV",
+    "APP_ENV",
+    "RAILS_ENV",
+    "MIX_ENV",
+    "GIN_MODE",
+    "RUST_LOG",
+    "LOG_LEVEL",
+    "TZ",
+    "LANG",
+    "PYTHONUNBUFFERED",
+];
 
 pub const TEMPLATE_CATEGORIES: &[(&str, &str)] = &[
     ("fullstack", "Fullstack"),
@@ -142,6 +166,12 @@ impl TemplateServiceSpec {
 
 impl TemplateManifest {
     pub fn parse(raw_toml: &str) -> Result<Self> {
+        if raw_toml.len() > MAX_TEMPLATE_TOML_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "Template manifest is too large (max {} KiB).",
+                MAX_TEMPLATE_TOML_BYTES / 1024
+            )));
+        }
         let mut manifest: Self = toml::from_str(raw_toml)
             .map_err(|e| AppError::BadRequest(format!("Invalid template manifest TOML: {e}")))?;
         manifest.validate_and_normalize()?;
@@ -187,6 +217,7 @@ impl TemplateManifest {
         }
 
         let mut seen_names = HashSet::new();
+        let mut seen_slugs = HashSet::new();
         for svc in &mut self.services {
             svc.name = svc.name.trim().to_string();
             if svc.name.is_empty() || svc.name.chars().count() > 80 {
@@ -194,10 +225,16 @@ impl TemplateManifest {
                     "Each template service name must be between 1 and 80 characters.".into(),
                 ));
             }
+            let svc_slug = Slug::from_name(&svc.name).map_err(|_| {
+                AppError::BadRequest(format!(
+                    "Service name '{}' cannot produce a valid slug (use at least 2 letters or digits).",
+                    svc.name
+                ))
+            })?;
             let name_key = svc.name.to_ascii_lowercase();
-            if !seen_names.insert(name_key) {
+            if !seen_names.insert(name_key) || !seen_slugs.insert(svc_slug.to_string()) {
                 return Err(AppError::BadRequest(format!(
-                    "Duplicate service name '{}' in template manifest.",
+                    "Duplicate service name or slug '{}' in template manifest.",
                     svc.name
                 )));
             }
@@ -208,6 +245,18 @@ impl TemplateManifest {
             svc.git_branch = svc.git_branch.trim().to_string();
             if svc.git_branch.is_empty() {
                 svc.git_branch = "main".to_string();
+            }
+            svc.start_command = svc.start_command.trim().to_string();
+            if svc.start_command.len() > MAX_TEMPLATE_START_COMMAND_LEN
+                || svc
+                    .start_command
+                    .bytes()
+                    .any(|b| matches!(b, b'\r' | b'\n' | 0))
+            {
+                return Err(AppError::BadRequest(format!(
+                    "Service '{}' has an invalid start_command (max {} bytes, single line).",
+                    svc.name, MAX_TEMPLATE_START_COMMAND_LEN
+                )));
             }
 
             let source_count = usize::from(!svc.plugin.is_empty())
@@ -224,16 +273,21 @@ impl TemplateManifest {
                 let pslug = Slug::parse(&svc.plugin)?;
                 svc.plugin = pslug.to_string();
             }
-            if !svc.image.is_empty() && !is_safe_image_ref(&svc.image) {
-                return Err(AppError::BadRequest(format!(
-                    "Service '{}' has an invalid container image reference.",
-                    svc.name
-                )));
+            if !svc.image.is_empty() {
+                crate::infra::docker::validate_container_image(&svc.image).map_err(|msg| {
+                    AppError::BadRequest(format!("Service '{}' image invalid: {msg}", svc.name))
+                })?;
             }
             if !svc.git_repo.is_empty() {
                 hooks::validate_webhook_url(&svc.git_repo).map_err(|_| {
                     AppError::BadRequest(format!(
                         "Service '{}' git_repo must be a public https:// repository URL (private/local URLs and embedded credentials are blocked).",
+                        svc.name
+                    ))
+                })?;
+                crate::infra::docker::validate_git_branch(&svc.git_branch).map_err(|msg| {
+                    AppError::BadRequest(format!(
+                        "Service '{}' git_branch invalid: {msg}",
                         svc.name
                     ))
                 })?;
@@ -244,8 +298,15 @@ impl TemplateManifest {
                     svc.name
                 )));
             }
-            for k in svc.env.keys() {
+            if svc.env.len() > MAX_TEMPLATE_ENV_VARS {
+                return Err(AppError::BadRequest(format!(
+                    "Service '{}' exceeds maximum of {MAX_TEMPLATE_ENV_VARS} environment variables.",
+                    svc.name
+                )));
+            }
+            for (k, v) in &svc.env {
                 if k.trim().is_empty()
+                    || k.len() > 128
                     || !k
                         .trim()
                         .bytes()
@@ -256,14 +317,80 @@ impl TemplateManifest {
                         svc.name
                     )));
                 }
+                if v.len() > MAX_TEMPLATE_ENV_VALUE_LEN
+                    || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+                {
+                    return Err(AppError::BadRequest(format!(
+                        "Service '{}' env var '{k}' must be a single line of at most {MAX_TEMPLATE_ENV_VALUE_LEN} bytes.",
+                        svc.name
+                    )));
+                }
             }
         }
         Ok(())
     }
 
+    /// Returns `(service_name, env_key)` pairs for blanked secret/config keys
+    /// so the "Use This Template" form can prompt users to supply them.
+    pub fn blank_env_keys(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for svc in &self.services {
+            for (k, v) in &svc.env {
+                if v.trim().is_empty() {
+                    out.push((svc.name.clone(), k.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Lightweight quality & security warnings shown in the Admin Approval
+    /// Bucket and template review panel.
+    pub fn audit_warnings(&self, known_approved_plugins: &HashSet<String>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for svc in &self.services {
+            if !svc.plugin.is_empty() && !known_approved_plugins.contains(&svc.plugin) {
+                warnings.push(format!(
+                    "Service '{}' references unknown or unapproved plugin '{}'.",
+                    svc.name, svc.plugin
+                ));
+            }
+            if !svc.image.is_empty() {
+                warnings.push(format!(
+                    "Service '{}' pulls custom Docker image '{}'. Verify image trust before approving.",
+                    svc.name, svc.image
+                ));
+            }
+            if !svc.git_repo.is_empty() {
+                warnings.push(format!(
+                    "Service '{}' builds from Git repo '{}'. Verify repository contents.",
+                    svc.name, svc.git_repo
+                ));
+            }
+            if !svc.start_command.is_empty() {
+                warnings.push(format!(
+                    "Service '{}' specifies a custom start_command.",
+                    svc.name
+                ));
+            }
+            if !svc.plugin.is_empty()
+                && svc
+                    .env
+                    .iter()
+                    .any(|(k, v)| !v.is_empty() && is_sensitive_env_key(k))
+            {
+                warnings.push(format!(
+                    "Service '{}' sets non-empty sensitive env vars on a plugin service.",
+                    svc.name
+                ));
+            }
+        }
+        warnings
+    }
+
     /// Exports an existing environment's services and plugin attachments into a
     /// clean, shareable `homebody-template.toml`, automatically blanking out
-    /// secret env values so credentials are never leaked into templates.
+    /// literal secrets so credentials are never leaked into templates.
     pub fn export_from_environment(
         meta: TemplateMetadata,
         services: &[Service],
@@ -277,28 +404,24 @@ impl TemplateManifest {
             if svc.is_scheduled_for_deletion() {
                 continue;
             }
-            let plugin_slug = svc
-                .plugin_id
-                .and_then(|pid| plugins_by_id.get(&pid))
-                .map(|p| p.slug.to_string())
-                .unwrap_or_else(|| {
-                    if svc.is_telemetry_plugin() {
-                        "telemetry".to_string()
-                    } else if svc.is_builds_plugin() {
-                        "homebody-builds".to_string()
-                    } else if svc.is_backups_plugin() {
-                        "homebody-backups".to_string()
-                    } else if svc.is_status_page_plugin() {
-                        "status-page".to_string()
-                    } else {
-                        String::new()
-                    }
-                });
+            let plugin_obj = svc.plugin_id.and_then(|pid| plugins_by_id.get(&pid));
+            let plugin_slug = plugin_obj.map(|p| p.slug.to_string()).unwrap_or_else(|| {
+                if svc.is_telemetry_plugin() {
+                    "telemetry".to_string()
+                } else if svc.is_builds_plugin() {
+                    "homebody-builds".to_string()
+                } else if svc.is_backups_plugin() {
+                    "homebody-backups".to_string()
+                } else if svc.is_status_page_plugin() {
+                    "status-page".to_string()
+                } else {
+                    String::new()
+                }
+            });
 
             let (plugin, image, git_repo) = if !plugin_slug.is_empty() {
                 (plugin_slug, String::new(), String::new())
             } else if svc.source_kind == ServiceSourceKind::Git {
-                // Skip local filesystem paths when exporting a shareable template.
                 if !svc.git_repo.starts_with("https://") {
                     continue;
                 }
@@ -326,17 +449,40 @@ impl TemplateManifest {
                 Vec::new()
             };
 
-            let mut sanitized_env = BTreeMap::new();
-            for (k, v) in &svc.env_vars {
-                // Preserve sibling `${{ ... }}` references; blank out literal secrets.
-                if v.contains("${{") {
-                    sanitized_env.insert(k.clone(), v.clone());
-                } else if is_sensitive_env_key(k) {
-                    sanitized_env.insert(k.clone(), String::new());
-                } else {
-                    sanitized_env.insert(k.clone(), v.clone());
+            let mut plugin_managed_keys: HashSet<String> = HashSet::new();
+            if let Some(p) = plugin_obj
+                && let Ok(pm) = p.parsed_manifest()
+            {
+                if let Some(rt) = pm.runtime {
+                    plugin_managed_keys.extend(rt.default_env.keys().cloned());
+                }
+                for exp in pm.exports {
+                    plugin_managed_keys.insert(exp.key);
+                }
+                for cfg in pm.config {
+                    plugin_managed_keys.insert(cfg.key);
                 }
             }
+
+            let mut sanitized_env = BTreeMap::new();
+            for (k, v) in &svc.env_vars {
+                if !plugin.is_empty()
+                    && (plugin_managed_keys.contains(k) || is_sensitive_env_key(k))
+                {
+                    continue;
+                }
+                if is_pure_sibling_ref_expression(v) || is_safe_export_env_key(k) {
+                    sanitized_env.insert(k.clone(), v.clone());
+                } else {
+                    sanitized_env.insert(k.clone(), String::new());
+                }
+            }
+
+            let safe_start_cmd = if !plugin.is_empty() {
+                String::new()
+            } else {
+                redact_start_command_secrets(&svc.start_command)
+            };
 
             specs.push(TemplateServiceSpec {
                 name: svc.name.clone(),
@@ -348,7 +494,7 @@ impl TemplateManifest {
                 } else {
                     svc.git_branch.clone()
                 },
-                start_command: svc.start_command.clone(),
+                start_command: safe_start_cmd,
                 internal_port: svc.internal_port,
                 serverless: svc.serverless,
                 attach_to,
@@ -374,13 +520,76 @@ impl TemplateManifest {
     }
 }
 
-fn is_safe_image_ref(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 255
-        && !raw.starts_with('-')
-        && raw.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'.' | b'-' | b'_' | b'@')
-        })
+/// True only when the entire value is composed solely of `${{service.KEY}}`
+/// references (no embedded literal passwords or tokens mixed in).
+fn is_pure_sibling_ref_expression(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.contains("${{") {
+        return false;
+    }
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix("${{") else {
+            return false;
+        };
+        let Some(close_idx) = after_open.find("}}") else {
+            return false;
+        };
+        let inner = after_open[..close_idx].trim();
+        if inner.is_empty() || !inner.contains('.') {
+            return false;
+        }
+        rest = &after_open[close_idx + 2..];
+    }
+    true
+}
+
+fn is_safe_export_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    SAFE_EXPORT_ENV_KEYS.contains(&upper.as_str())
+}
+
+/// Redacts argument values following common CLI secret flags in `start_command`
+/// so exported templates never leak inline passwords/tokens.
+fn redact_start_command_secrets(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let secret_flags = [
+        "--requirepass",
+        "--password",
+        "--passwd",
+        "--token",
+        "--api-key",
+        "--apikey",
+        "--secret",
+        "--auth",
+        "-a",
+    ];
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for tok in trimmed.split_whitespace() {
+        if redact_next {
+            out.push("<REDACTED>".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if secret_flags.iter().any(|f| lower == *f) {
+            out.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((flag, _)) = tok.split_once('=')
+            && secret_flags.iter().any(|f| flag.eq_ignore_ascii_case(f))
+        {
+            out.push(format!("{flag}=<REDACTED>"));
+            continue;
+        }
+        out.push(tok.to_string());
+    }
+    out.join(" ")
 }
 
 pub fn is_sensitive_env_key(key: &str) -> bool {
@@ -390,16 +599,29 @@ pub fn is_sensitive_env_key(key: &str) -> bool {
         "TOKEN",
         "PASSWORD",
         "PASSWD",
+        "PASS",
         "API_KEY",
+        "APIKEY",
         "PRIVATE_KEY",
+        "ACCESS_KEY",
         "AUTH",
+        "BEARER",
         "CREDENTIAL",
         "ENCRYPTION",
         "SIGNING",
         "DATABASE_URL",
+        "POSTGRES_URL",
+        "MYSQL_URL",
+        "MONGODB_URI",
+        "AMQP_URL",
         "REDIS_URL",
+        "WEBHOOK",
         "DSN",
         "COOKIE",
+        "CERT",
+        "PEM",
+        "LICENSE",
+        "_KEY",
     ]
     .iter()
     .any(|needle| upper.contains(needle))
@@ -441,6 +663,15 @@ pub struct RegistryTemplateEntry {
     pub manifest_toml: String,
 }
 
+#[derive(Clone)]
+struct CachedTemplateSummary {
+    service_names: Vec<String>,
+}
+
+static TEMPLATE_SUMMARY_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<(PrimaryKey, i64), CachedTemplateSummary>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 impl ProjectTemplate {
     pub fn is_official(&self) -> bool {
         self.source_kind == "official"
@@ -462,16 +693,37 @@ impl ProjectTemplate {
         TemplateManifest::parse(&self.manifest_toml)
     }
 
+    fn cached_summary(&self) -> CachedTemplateSummary {
+        let key = (self.id, self.updated_at.timestamp_micros());
+        {
+            let guard = TEMPLATE_SUMMARY_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&key) {
+                return cached.clone();
+            }
+        }
+        let service_names = self
+            .parsed_manifest()
+            .map(|m| m.services.into_iter().map(|s| s.name).collect())
+            .unwrap_or_default();
+        let summary = CachedTemplateSummary { service_names };
+        let mut guard = TEMPLATE_SUMMARY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, summary.clone());
+        summary
+    }
+
     pub fn service_count(&self) -> usize {
-        self.parsed_manifest()
-            .map(|m| m.services.len())
-            .unwrap_or(0)
+        self.cached_summary().service_names.len()
     }
 
     pub fn service_badges(&self) -> Vec<String> {
-        self.parsed_manifest()
-            .map(|m| m.services.into_iter().map(|s| s.name).collect())
-            .unwrap_or_default()
+        self.cached_summary().service_names
     }
 
     pub fn to_registry_entry(&self) -> RegistryTemplateEntry {
@@ -552,7 +804,8 @@ impl ProjectTemplate {
             r#"
             SELECT slug, name, approval_status
               FROM project_templates
-             WHERE LOWER(slug) = $1 OR LOWER(name) = $2
+             WHERE approval_status != 'rejected'
+               AND (slug = $1 OR LOWER(name) = $2)
              LIMIT 1
             "#,
             clean_slug,
@@ -569,6 +822,16 @@ impl ProjectTemplate {
         }))
     }
 
+    pub async fn count_pending_by_user(db: &PgPool, user_id: PrimaryKey) -> Result<i64> {
+        let count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM project_templates WHERE submitted_by_user_id = $1 AND approval_status = 'pending'",
+            user_id
+        )
+        .fetch_one(db)
+        .await?;
+        Ok(count.unwrap_or(0))
+    }
+
     pub async fn submit(
         db: &PgPool,
         raw_toml: &str,
@@ -576,11 +839,26 @@ impl ProjectTemplate {
         auto_approve: bool,
     ) -> Result<Self> {
         let manifest = TemplateManifest::parse(raw_toml)?;
+        if !auto_approve
+            && Self::count_pending_by_user(db, submitted_by_user_id).await?
+                >= MAX_PENDING_TEMPLATES_PER_USER
+        {
+            return Err(AppError::BadRequest(format!(
+                "You already have {MAX_PENDING_TEMPLATES_PER_USER} templates waiting for review. Wait for review before submitting another."
+            )));
+        }
         if let Some(reason) =
             Self::find_duplicate(db, &manifest.template.slug, &manifest.template.name).await?
         {
             return Err(AppError::BadRequest(reason));
         }
+
+        sqlx::query!(
+            "DELETE FROM project_templates WHERE slug = $1 AND approval_status = 'rejected'",
+            manifest.template.slug
+        )
+        .execute(db)
+        .await?;
 
         let clean_toml = toml::to_string_pretty(&manifest)
             .map_err(|e| AppError::Internal(format!("Failed to format template TOML: {e}")))?;
@@ -617,6 +895,57 @@ impl ProjectTemplate {
         )
         .fetch_one(db)
         .await?;
+        Ok(row)
+    }
+
+    pub async fn update(db: &PgPool, slug: &str, raw_toml: &str) -> Result<Self> {
+        let parsed_slug = Slug::parse(slug)?;
+        let manifest = TemplateManifest::parse(raw_toml)?;
+        if manifest.template.slug != parsed_slug.as_str() {
+            return Err(AppError::BadRequest(format!(
+                "Template slug in TOML ('{}') must match '{}'.",
+                manifest.template.slug,
+                parsed_slug.as_str()
+            )));
+        }
+        let clean_toml = toml::to_string_pretty(&manifest)
+            .map_err(|e| AppError::Internal(format!("Failed to format template TOML: {e}")))?;
+
+        let row = sqlx::query_as!(
+            ProjectTemplate,
+            r#"
+            UPDATE project_templates
+               SET name = $2,
+                   description = $3,
+                   category = $4,
+                   logo = $5,
+                   version = $6,
+                   author = $7,
+                   manifest_toml = $8,
+                   updated_at = NOW()
+             WHERE slug = $1
+               AND source_kind = 'community'
+            RETURNING id, slug as "slug: Slug", name, description, category, logo,
+                      version, author, source_kind, approval_status, rejection_reason,
+                      submitted_by_user_id, approved_by_user_id, approved_at,
+                      manifest_toml, enabled, use_count, created_at, updated_at
+            "#,
+            parsed_slug.as_str(),
+            manifest.template.name,
+            manifest.template.description,
+            manifest.template.category,
+            manifest.template.logo,
+            manifest.template.version,
+            manifest.template.author,
+            clean_toml,
+        )
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(
+                "Community template not found (official templates are built-in).".into(),
+            )
+        })?;
         Ok(row)
     }
 
@@ -736,14 +1065,18 @@ impl ProjectTemplate {
     }
 
     /// Upserts approved community/official templates synced from `homebody.cloud`.
-    pub async fn upsert_from_registry(db: &PgPool, entry: &RegistryTemplateEntry) -> Result<()> {
+    /// Never overwrites locally owned templates (`submitted_by_user_id IS NOT NULL`)
+    /// and never lets a community entry overwrite an official built-in template.
+    /// Returns `true` only when a row was inserted or actually modified.
+    pub async fn upsert_from_registry(db: &PgPool, entry: &RegistryTemplateEntry) -> Result<bool> {
         let manifest = TemplateManifest::parse(&entry.manifest_toml)?;
         let source_kind = if entry.source_kind == "official" {
             "official"
         } else {
             "community"
         };
-        sqlx::query!(
+        let clean_toml = entry.manifest_toml.trim();
+        let res = sqlx::query!(
             r#"
             INSERT INTO project_templates (
                 slug, name, description, category, logo, version, author,
@@ -757,10 +1090,19 @@ impl ProjectTemplate {
                    logo = EXCLUDED.logo,
                    version = EXCLUDED.version,
                    author = EXCLUDED.author,
+                   source_kind = EXCLUDED.source_kind,
                    manifest_toml = EXCLUDED.manifest_toml,
                    approval_status = 'approved',
                    enabled = TRUE,
                    updated_at = NOW()
+             WHERE project_templates.submitted_by_user_id IS NULL
+               AND (project_templates.source_kind != 'official' OR EXCLUDED.source_kind = 'official')
+               AND (
+                   project_templates.manifest_toml IS DISTINCT FROM EXCLUDED.manifest_toml
+                   OR project_templates.version IS DISTINCT FROM EXCLUDED.version
+                   OR project_templates.name IS DISTINCT FROM EXCLUDED.name
+                   OR project_templates.description IS DISTINCT FROM EXCLUDED.description
+               )
             "#,
             manifest.template.slug,
             manifest.template.name,
@@ -770,11 +1112,11 @@ impl ProjectTemplate {
             manifest.template.version,
             manifest.template.author,
             source_kind,
-            entry.manifest_toml.trim(),
+            clean_toml,
         )
         .execute(db)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 }
 

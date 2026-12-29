@@ -50,27 +50,32 @@
           <div class="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5">
             <div class="flex min-w-0 items-center gap-3">
               <div class="flex h-10 w-10 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
-                {% call logos::project_logo(item.logo.as_str(), "h-6 w-6") %}{% endcall %}
+                {% call logos::project_logo(item.template.logo.as_str(), "h-6 w-6") %}{% endcall %}
               </div>
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-2">
-                  <a href="/templates/{{ item.slug }}" class="truncate text-sm font-medium text-zinc-100 hover:underline">
-                    {{ item.name }}
+                  <a href="/templates/{{ item.template.slug }}" class="truncate text-sm font-medium text-zinc-100 hover:underline">
+                    {{ item.template.name }}
                   </a>
-                  <span class="badge-neutral">v{{ item.version }}</span>
-                  <span class="badge-neutral">{{ item.service_count() }} svc</span>
+                  <span class="badge-neutral">v{{ item.template.version }}</span>
+                  <span class="badge-neutral">{{ item.template.service_count() }} svc</span>
+                  {% if !item.warnings.is_empty() %}
+                    <span class="badge-warning">{{ item.warnings.len() }} check(s)</span>
+                  {% else %}
+                    <span class="badge-success">plugins verified</span>
+                  {% endif %}
                 </div>
                 <p class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
-                  by {{ item.author }} &middot; {{ item.category_label() }}
+                  by {{ item.template.author }} &middot; {{ item.template.category_label() }}
                 </p>
               </div>
             </div>
             <div class="flex shrink-0 items-center gap-2">
-              <a href="/templates/{{ item.slug }}" class="btn-secondary">Inspect</a>
-              <form method="post" action="/templates/{{ item.slug }}/approve" hx-post="/templates/{{ item.slug }}/approve" hx-swap="none">
+              <a href="/templates/{{ item.template.slug }}" class="btn-secondary">Inspect</a>
+              <form method="post" action="/templates/{{ item.template.slug }}/approve" hx-post="/templates/{{ item.template.slug }}/approve" hx-swap="none">
                 <button type="submit" class="btn-primary">Approve</button>
               </form>
-              <form method="post" action="/templates/{{ item.slug }}/reject" hx-post="/templates/{{ item.slug }}/reject" hx-swap="none" hx-confirm="Reject {{ item.name }}?">
+              <form method="post" action="/templates/{{ item.template.slug }}/reject" hx-post="/templates/{{ item.template.slug }}/reject" hx-swap="none" hx-confirm="Reject {{ item.template.name }}?">
                 <input type="hidden" name="reason" value="Rejected during admin review." />
                 <button type="submit" class="btn-danger">Reject</button>
               </form>

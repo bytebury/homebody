@@ -32,6 +32,18 @@ Credentials are stored with `0600` permissions in `~/.config/homebody/credential
 | `homebody project <ID>` | Inspect a project's environments, services, domains, and status |
 | `homebody service <ID>` | Inspect a service's config, domains, env var keys, and recent deploys |
 | `homebody deploy <SERVICE_ID>` | Trigger a deploy or redeploy of a service |
+| `homebody stop <SERVICE_ID>` | Stop a running service container |
+| `homebody delete <SERVICE_ID> [--purge]` | Schedule 7-day deletion or purge a service immediately |
+| `homebody restore <SERVICE_ID>` | Restore a service scheduled for deletion |
+| `homebody envs create <PROJECT_ID> <NAME> [--from <ENV_ID>] [--blank-secrets]` | Create or clone an environment from an existing base environment |
+| `homebody envs deploy <PROJECT_ID> <ENV_ID>` | Deploy all stopped services in an environment (DBs/plugins first) |
+| `homebody envs delete <PROJECT_ID> <ENV_ID>` | Tear down and delete a non-production environment |
+| `homebody templates list [QUERY] [--category CAT]` | List official and community project templates |
+| `homebody templates use <SLUG> <NAME>` | Create a new project from an approved template |
+| `homebody templates apply <SLUG> <PROJECT_ID> <ENV_ID>` | Apply a template onto an existing environment |
+| `homebody templates submit <FILE>` | Submit a `homebody-template.toml` file |
+| `homebody status-page show <SERVICE_ID>` | Inspect monitors, 30-day uptime, latency, and active incidents |
+| `homebody status-page incident <SERVICE_ID> --action ...` | Create, update, resolve, or delete a Status Page incident |
 | `homebody logs <SERVICE_ID> [--build] [--limit N]` | Stream recent timestamped runtime logs or latest build logs |
 | `homebody env <SERVICE_ID> [--set K=V] [--unset K]` | View env keys or update/remove env vars (auto-redeploys if running) |
 | `homebody db query <SERVICE_ID> "<QUERY>"` | Run a SQL query or Redis command and print a formatted table |
@@ -39,6 +51,7 @@ Credentials are stored with `0600` permissions in `~/.config/homebody/credential
 | `homebody backups <SERVICE_ID>` | List encrypted backup snapshots |
 | `homebody backup <SERVICE_ID>` | Capture an immediate encrypted backup snapshot |
 | `homebody plugins [QUERY]` | Search official and community plugins in the Plugin Hub |
+| `homebody plugin-install <PROJECT_ID> <SLUG> [--env ID]` | Install an approved plugin into a project environment |
 | `homebody docs [QUERY] [--slug]` | Search or read Homebody documentation in the terminal |
 | `homebody mcp` | Run a local stdio MCP bridge forwarding JSON-RPC 2.0 to your server's `/mcp` |
 

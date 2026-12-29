@@ -140,7 +140,7 @@ struct CachedManifestSummary {
 }
 
 static MANIFEST_SUMMARY_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, CachedManifestSummary>>,
+    std::sync::Mutex<std::collections::HashMap<(PrimaryKey, i64), CachedManifestSummary>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 impl Plugin {
@@ -186,11 +186,12 @@ impl Plugin {
     }
 
     fn manifest_summary(&self) -> CachedManifestSummary {
+        let cache_key = (self.id, self.updated_at.timestamp_micros());
         {
             let guard = MANIFEST_SUMMARY_CACHE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = guard.get(&self.manifest_toml) {
+            if let Some(cached) = guard.get(&cache_key) {
                 return cached.clone();
             }
         }
@@ -219,8 +220,56 @@ impl Plugin {
         if guard.len() >= 256 {
             guard.clear();
         }
-        guard.insert(self.manifest_toml.clone(), summary.clone());
+        guard.insert(cache_key, summary.clone());
         summary
+    }
+
+    pub async fn find_by_ids<'e, E>(exec: E, ids: &[PrimaryKey]) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as!(
+            Plugin,
+            r#"
+            SELECT id, owner_user_id,
+                   slug as "slug: Slug",
+                   name, version, author, description,
+                   category as "category: PluginCategory",
+                   source_kind as "source_kind: PluginSourceKind",
+                   source_url, icon, manifest_toml,
+                   is_official, enabled, install_count,
+                   is_security_update, security_advisory,
+                   approval_status, review_notes, reviewed_by_user_id, reviewed_at,
+                   pixel_logo_svg,
+                   registry_updated_at,
+                   created_at, updated_at
+              FROM plugins
+             WHERE id = ANY($1)
+            "#,
+            ids
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn find_slugs_by_ids<'e, E>(
+        exec: E,
+        ids: &[PrimaryKey],
+    ) -> Result<std::collections::HashMap<PrimaryKey, String>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows = sqlx::query!("SELECT id, slug FROM plugins WHERE id = ANY($1)", ids)
+            .fetch_all(exec)
+            .await?;
+        Ok(rows.into_iter().map(|r| (r.id, r.slug)).collect())
     }
 
     pub fn hook_count(&self) -> usize {

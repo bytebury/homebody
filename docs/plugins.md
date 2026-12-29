@@ -17,8 +17,18 @@ Want to build and share your own? Read the full [Building Community Plugins](/do
 | `homebody-telemetry` | Homebody Telemetry | Built-in zero-container HTTP latency, status code, and RPS collector |
 | `homebody-builds` | Homebody Builds | Remote build offloading to a paired builder worker or registry |
 | `homebody-backups` | Homebody Backups | Built-in zero-container AES-256-GCM backup and restore engine |
+| `status-page` | Status Page & Uptime | Built-in zero-container uptime monitor and Hearth/Daylight public or private status page with SVG badges |
 
 You can install multiple instances of the same plugin in a single project (for example two separate Cron jobs or two PostgreSQL databases).
+
+## Status Page & Uptime (`status-page`)
+
+Drop **Status Page & Uptime** onto any project canvas for zero-container uptime monitoring:
+
+- **Application services only**: Automatically filters out databases and backing plugins so only eligible app services are monitored.
+- **Multi-path & custom URL checks**: Configure multiple health paths per service (for example `/`, `/api/health`, `/readyz`) plus external HTTPS endpoints (strictly SSRF-guarded).
+- **Sleep-safe & blip-resistant**: Serverless sleeping apps are reported as `Sleeping` without waking them up. Isolated single-check network blips are absorbed, requiring consecutive failures before marking a monitor down or sending `ServiceDown` alerts.
+- **Embeddable SVG badges**: Copy live Dark (Hearth) or Light (Daylight) SVG badges from `/status/{slug}/badge.svg` for READMEs and sites, and publish or resolve incidents from the inspector, MCP (`manage_status_incident`), or CLI (`homebody status-page`).
 
 ## Installing & Syncing Plugins
 

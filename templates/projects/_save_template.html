@@ -4,13 +4,13 @@
     <div class="min-w-0">
       <h2 class="text-base font-semibold text-zinc-100">Save as Project Template</h2>
       <p class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
-        Exporting {{ project.name }} / {{ environment.name }} ({{ exportable_count }} exportable services)
+        Exporting {{ project.name }} / {{ environment.name }} ({{ exportable_services.len() }} exportable services)
       </p>
     </div>
     <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
   </div>
 
-  {% if exportable_count == 0 %}
+  {% if exportable_services.is_empty() %}
     <div class="border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs leading-relaxed text-amber-200">
       This environment has no exportable plugins, Docker images, or public HTTPS Git repositories yet. Local folder services are skipped when exporting shareable templates.
     </div>
@@ -18,9 +18,25 @@
       <button type="button" data-close-modal class="btn-secondary">Close</button>
     </div>
   {% else %}
-    <p class="text-xs leading-relaxed text-zinc-400">
-      Saves your plugins, Docker images, public HTTPS Git repos, and native monitor attachments as a reusable <code class="text-zinc-200">homebody-template.toml</code>. Secret environment values are blanked automatically while <code class="text-emerald-400">${{ "{{" }} ... }}</code> references are kept intact.
-    </p>
+    <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3 text-xs">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Included:</span>
+        {% for name in &exportable_services %}
+          <span class="badge-success text-[10px]">{{ name }}</span>
+        {% endfor %}
+      </div>
+      {% if !skipped_services.is_empty() %}
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Skipped (local folder):</span>
+          {% for name in &skipped_services %}
+            <span class="badge-neutral text-[10px]">{{ name }}</span>
+          {% endfor %}
+        </div>
+      {% endif %}
+      <p class="text-[11px] leading-relaxed text-zinc-400">
+        Literal secrets are blanked automatically while pure <code class="text-emerald-400">${{ "{{" }} ... }}</code> references and safe runtime settings are preserved.
+      </p>
+    </div>
 
     <form hx-post="/projects/{{ project.id }}/save-template" hx-swap="none" class="space-y-4">
       <input type="hidden" name="environment_id" value="{{ environment.id }}" />

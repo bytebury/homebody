@@ -736,6 +736,7 @@ async fn run_github_actions_build(
     } else {
         spec.git_branch.trim()
     };
+    crate::infra::docker::validate_git_source(spec.git_repo.trim(), branch)?;
 
     let token = spec
         .env_vars
@@ -751,15 +752,11 @@ async fn run_github_actions_build(
             msg
         })?;
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("homebody-builds/0.1")
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+    let client = crate::infra::plugins::hooks::trusted_http_client();
 
     // Step 1: Ensure `.github/workflows/homebody-build.yml` exists in the repo.
     let installed_fresh = ensure_github_workflow(
-        &client, &token, &owner, &repo, branch, platform, full_logs, log_tx,
+        client, &token, &owner, &repo, branch, platform, full_logs, log_tx,
     )
     .await?;
 
@@ -1116,6 +1113,7 @@ async fn run_remote_buildkit_build(
     } else {
         spec.git_branch.trim()
     };
+    crate::infra::docker::validate_git_source(spec.git_repo.trim(), branch)?;
 
     // Determine build context: either local folder or remote git URL.
     let context = if spec.git_repo.starts_with('/') && Path::new(&spec.git_repo).is_dir() {

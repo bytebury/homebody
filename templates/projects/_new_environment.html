@@ -25,6 +25,23 @@
       </p>
     </label>
 
+    <div class="divide-y divide-zinc-800/80 rounded-md border border-zinc-800 bg-[#0d0d11]">
+      <label class="flex cursor-pointer items-center justify-between gap-4 p-3">
+        <div class="min-w-0">
+          <div class="text-xs font-medium text-zinc-100">Blank sensitive env vars on clone</div>
+          <p class="text-[11px] text-zinc-400">Clears literal API keys, tokens, and live secrets while preserving sibling references.</p>
+        </div>
+        <input type="checkbox" name="blank_secrets" value="true" class="toggle" />
+      </label>
+      <label class="flex cursor-pointer items-center justify-between gap-4 p-3">
+        <div class="min-w-0">
+          <div class="text-xs font-medium text-zinc-100">Auto-deploy cloned services</div>
+          <p class="text-[11px] text-zinc-400">Starts databases and backing plugins first, then app services.</p>
+        </div>
+        <input type="checkbox" name="auto_deploy" value="true" class="toggle" />
+      </label>
+    </div>
+
     <div class="flex justify-end gap-2 pt-2">
       <button type="button" data-close-modal class="btn-ghost">Cancel</button>
       <button type="submit" class="btn-primary">Create Environment</button>

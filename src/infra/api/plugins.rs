@@ -150,14 +150,23 @@ async fn list_plugins(
                 "Synced official registry: {updated} plugin update(s) fetched, {upgraded} service(s) auto-upgraded."
             )
         })
-    } else if let Some(slug) = query.approved.filter(|s| !s.trim().is_empty()) {
+    } else if let Some(slug) = query
+        .approved
+        .as_deref()
+        .and_then(|s| crate::domain::value_objects::slug::Slug::parse(s).ok())
+    {
         Some(format!("Approved and published plugin `{slug}`."))
-    } else if let Some(slug) = query.rejected.filter(|s| !s.trim().is_empty()) {
+    } else if let Some(slug) = query
+        .rejected
+        .as_deref()
+        .and_then(|s| crate::domain::value_objects::slug::Slug::parse(s).ok())
+    {
         Some(format!("Rejected plugin `{slug}`."))
     } else {
         query
             .submitted
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            .and_then(|s| crate::domain::value_objects::slug::Slug::parse(s).ok())
             .map(|slug| format!("Submitted plugin `{slug}` to the admin approval queue."))
     };
 

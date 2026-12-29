@@ -82,6 +82,10 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/projects/{id}/environments", post(create_environment))
         .route(
+            "/projects/{id}/environments/{env_id}/deploy",
+            post(deploy_environment_handler),
+        )
+        .route(
             "/projects/{id}/environments/{env_id}",
             axum::routing::delete(delete_environment),
         )
@@ -285,12 +289,19 @@ async fn list_projects(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
-    let teams = Team::list_for_user(state.db.as_ref(), &user).await?;
-    let raw_projects = Project::list_visible(state.db.as_ref(), &user).await?;
+    let (teams, raw_projects) = tokio::try_join!(
+        Team::list_for_user(state.db.as_ref(), &user),
+        Project::list_visible(state.db.as_ref(), &user),
+    )?;
+    let team_names: std::collections::HashMap<PrimaryKey, String> =
+        teams.into_iter().map(|t| (t.id, t.name)).collect();
     let project_ids: Vec<PrimaryKey> = raw_projects.iter().map(|p| p.id).collect();
     let summaries =
         Service::list_runtime_summaries_for_projects(state.db.as_ref(), &project_ids).await?;
-    let mut usage_map = project_metrics::collect_project_card_usages(&summaries).await;
+    let (mut usage_map, shared_base) = tokio::join!(
+        project_metrics::collect_project_card_usages(&summaries),
+        SharedContext::new(&state),
+    );
 
     let mut projects = Vec::with_capacity(raw_projects.len());
     for project in raw_projects {
@@ -298,8 +309,7 @@ async fn list_projects(
         let service_count = usage.total_services as i64;
         let team_name = project
             .team_id
-            .and_then(|tid| teams.iter().find(|t| t.id == tid))
-            .map(|t| t.name.clone());
+            .and_then(|tid| team_names.get(&tid).cloned());
         projects.push(ProjectCard {
             project,
             service_count,
@@ -309,8 +319,7 @@ async fn list_projects(
     }
 
     Ok(ProjectsIndexTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared_base
             .with_user(Some(user))
             .with_canonical_path("/projects")
             .with_meta(PageMeta::new().title("Projects").robots("noindex,nofollow")),
@@ -398,15 +407,32 @@ async fn create_project(
     let team_id = team_id_raw.trim().parse::<PrimaryKey>().ok();
     let template_slug = template_slug.trim();
     let project = if !template_slug.is_empty() {
+        let resolved_logo = if logo.trim() == "auto" {
+            ""
+        } else {
+            logo.trim()
+        };
         let (project, _count) = state
             .orchestrator
-            .create_project_from_template(&user, template_slug, &name, &description, &logo, team_id)
+            .create_project_from_template(
+                &user,
+                template_slug,
+                &name,
+                &description,
+                resolved_logo,
+                team_id,
+            )
             .await?;
         project
     } else {
+        let resolved_logo = if logo.trim() == "auto" || logo.trim().is_empty() {
+            "rocket"
+        } else {
+            logo.trim()
+        };
         state
             .orchestrator
-            .create_project_with_options(&user, &name, &description, &logo, team_id)
+            .create_project_with_options(&user, &name, &description, resolved_logo, team_id)
             .await?
     };
 
@@ -567,6 +593,7 @@ async fn render_project_settings_modal(
     user: &crate::domain::user::User,
     project: Project,
     headers: &HeaderMap,
+    live_sync_report: Option<ProjectWebhookSyncReport>,
 ) -> Result<ProjectSettingsModal> {
     let db = state.db.as_ref();
     let (teams, all_envs, webhook_secret) = tokio::try_join!(
@@ -579,14 +606,10 @@ async fn render_project_settings_modal(
         .filter(|e| !e.is_pr_preview())
         .collect();
     let webhook_url = resolve_project_webhook_url(db, project.id, headers).await;
-    let webhook_sync = source_picker::sync_project_github_webhooks(
-        db,
-        project.id,
-        &webhook_url,
-        &webhook_secret,
-        false,
-    )
-    .await;
+    let webhook_sync = match live_sync_report {
+        Some(report) => report,
+        None => source_picker::project_webhook_status_preview(db, project.id, &webhook_url).await,
+    };
     Ok(ProjectSettingsModal {
         project,
         teams,
@@ -607,7 +630,7 @@ async fn project_settings_modal(
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), id).await?;
     Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
-    render_project_settings_modal(&state, &user, project, &headers).await
+    render_project_settings_modal(&state, &user, project, &headers, None).await
 }
 
 #[derive(Deserialize)]
@@ -686,7 +709,7 @@ async fn rotate_project_webhook(
     Project::ensure_user_can_write(db, &user, &project).await?;
     let new_secret = Project::rotate_webhook_secret(db, project.id).await?;
     let webhook_url = resolve_project_webhook_url(db, project.id, &headers).await;
-    let _ = source_picker::sync_project_github_webhooks(
+    let report = source_picker::sync_project_github_webhooks(
         db,
         project.id,
         &webhook_url,
@@ -701,7 +724,7 @@ async fn rotate_project_webhook(
     {
         let refreshed = Project::find_by_id(db, project.id).await?;
         return Ok(
-            render_project_settings_modal(&state, &user, refreshed, &headers)
+            render_project_settings_modal(&state, &user, refreshed, &headers, Some(report))
                 .await?
                 .into_response(),
         );
@@ -720,7 +743,7 @@ async fn sync_project_webhook(
     Project::ensure_user_can_write(db, &user, &project).await?;
     let secret = Project::ensure_webhook_secret(db, &project).await?;
     let webhook_url = resolve_project_webhook_url(db, project.id, &headers).await;
-    let _ =
+    let report =
         source_picker::sync_project_github_webhooks(db, project.id, &webhook_url, &secret, true)
             .await;
     if headers
@@ -730,7 +753,7 @@ async fn sync_project_webhook(
     {
         let refreshed = Project::find_by_id(db, project.id).await?;
         return Ok(
-            render_project_settings_modal(&state, &user, refreshed, &headers)
+            render_project_settings_modal(&state, &user, refreshed, &headers, Some(report))
                 .await?
                 .into_response(),
         );
@@ -853,6 +876,36 @@ async fn github_webhook(
                     Json(json!({ "error": "Missing pull request number." })),
                 );
             }
+            // Block untrusted fork PRs from deploying with project secrets.
+            let base_repo_full = payload
+                .get("repository")
+                .and_then(|r| r.get("full_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let head_repo_full = payload
+                .get("pull_request")
+                .and_then(|p| p.get("head"))
+                .and_then(|h| h.get("repo"))
+                .and_then(|r| r.get("full_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let is_fork = payload
+                .get("pull_request")
+                .and_then(|p| p.get("head"))
+                .and_then(|h| h.get("repo"))
+                .and_then(|r| r.get("fork"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if action != "closed"
+                && (is_fork
+                    || (!base_repo_full.is_empty()
+                        && !head_repo_full.eq_ignore_ascii_case(base_repo_full)))
+            {
+                return (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "ignored": "fork_pull_request" })),
+                );
+            }
             let state_clone = state.clone();
             let project_clone = project.clone();
             tokio::spawn(async move {
@@ -907,12 +960,22 @@ struct ProjectShowTemplate {
     project_team: Option<Team>,
     environments: Vec<Environment>,
     active_env: Environment,
+    active_env_base_name: Option<String>,
+    effective_pr_base_env_id: Option<PrimaryKey>,
     active_tab: String,
+    can_write: bool,
     services: Vec<CanvasServiceCard>,
+    stopped_service_count: usize,
     scheduled_deletions: Vec<Service>,
     plugins: Vec<ProjectPluginOption>,
     any_deploying: bool,
     settings: Option<ProjectSettingsModal>,
+}
+
+impl ProjectShowTemplate {
+    fn is_pr_base_env(&self, id: &PrimaryKey) -> bool {
+        self.effective_pr_base_env_id == Some(*id)
+    }
 }
 
 async fn show_project(
@@ -922,14 +985,14 @@ async fn show_project(
     headers: HeaderMap,
     Query(query): Query<ProjectQuery>,
 ) -> Result<impl IntoResponse> {
-    let project = Project::find_by_id(state.db.as_ref(), id).await?;
-    Project::ensure_user_access(state.db.as_ref(), &user, &project).await?;
-    let project_team = match project.team_id {
-        Some(tid) => Team::find_by_id(state.db.as_ref(), tid).await.ok(),
-        None => None,
-    };
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, id).await?;
+    Project::ensure_user_access(db, &user, &project).await?;
+    let can_write = Project::ensure_user_can_write(db, &user, &project)
+        .await
+        .is_ok();
 
-    let active_tab = match query
+    let requested_tab = match query
         .tab
         .as_deref()
         .map(str::trim)
@@ -938,12 +1001,22 @@ async fn show_project(
     {
         Some("usage") => "usage",
         Some("plugins") => "plugins",
-        Some("settings") => "settings",
+        Some("settings") if can_write => "settings",
         _ => "canvas",
-    }
-    .to_string();
+    };
+    let active_tab = requested_tab.to_string();
 
-    let environments = Environment::list_for_project(state.db.as_ref(), project.id).await?;
+    let (project_team, environments, shared_base) = tokio::join!(
+        async {
+            match project.team_id {
+                Some(tid) => Team::find_by_id(db, tid).await.ok(),
+                None => None,
+            }
+        },
+        Environment::list_for_project(db, project.id),
+        SharedContext::new(&state),
+    );
+    let environments = environments?;
     let active_env = match query.env {
         Some(env_id) => environments
             .iter()
@@ -955,12 +1028,87 @@ async fn show_project(
             .cloned()
             .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?,
     };
+    let active_env_base_name = active_env
+        .base_environment_id
+        .and_then(|bid| environments.iter().find(|e| e.id == bid))
+        .map(|e| e.name.clone());
+    let effective_pr_base_env_id = if project.pr_environments {
+        project
+            .pr_base_environment_id
+            .filter(|bid| {
+                environments
+                    .iter()
+                    .any(|e| e.id == *bid && !e.is_pr_preview())
+            })
+            .or_else(|| environments.iter().find(|e| e.is_production).map(|e| e.id))
+    } else {
+        None
+    };
 
-    let raw_services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
-    let scheduled_deletions =
-        Service::list_scheduled_for_deletion(state.db.as_ref(), active_env.id).await?;
+    if active_tab == "settings" {
+        let settings = Some(
+            render_project_settings_modal(&state, &user, project.clone(), &headers, None).await?,
+        );
+        let title = format!("{} Settings", project.name);
+        return Ok(ProjectShowTemplate {
+            shared: shared_base
+                .with_user(Some(user))
+                .with_canonical_path(format!("/projects/{}", project.id))
+                .with_meta(PageMeta::new().title(title).robots("noindex,nofollow")),
+            project,
+            project_team,
+            environments,
+            active_env,
+            active_env_base_name,
+            effective_pr_base_env_id,
+            active_tab,
+            can_write,
+            services: Vec::new(),
+            stopped_service_count: 0,
+            scheduled_deletions: Vec::new(),
+            plugins: Vec::new(),
+            any_deploying: false,
+            settings,
+        });
+    }
+
+    let (raw_services, scheduled_deletions) = tokio::try_join!(
+        Service::list_for_environment(db, active_env.id),
+        Service::list_scheduled_for_deletion(db, active_env.id),
+    )?;
     let any_deploying = raw_services.iter().any(|s| s.status.is_in_progress());
-    let plugins = Plugin::list_enabled(state.db.as_ref()).await?;
+    let stopped_service_count = raw_services
+        .iter()
+        .filter(|s| {
+            !s.is_native_builtin_plugin()
+                && !s.status.is_in_progress()
+                && s.status != crate::domain::value_objects::orchestrator::ServiceStatus::Running
+        })
+        .count();
+
+    let plugins = if active_tab == "plugins" {
+        Plugin::list_enabled(db).await?
+    } else if active_tab == "canvas" {
+        let pids: Vec<PrimaryKey> = raw_services
+            .iter()
+            .filter_map(|s| s.plugin_id)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        Plugin::find_by_ids(db, &pids).await?
+    } else {
+        Vec::new()
+    };
+    let plugin_by_id: std::collections::HashMap<PrimaryKey, &Plugin> =
+        plugins.iter().map(|p| (p.id, p)).collect();
+    let mut installed_counts: std::collections::HashMap<PrimaryKey, usize> =
+        std::collections::HashMap::new();
+    for s in &raw_services {
+        if let Some(pid) = s.plugin_id {
+            *installed_counts.entry(pid).or_insert(0) += 1;
+        }
+    }
+
     let active_telemetry: Vec<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
         raw_services
             .iter()
@@ -1031,7 +1179,7 @@ async fn show_project(
         .map(|service| {
             let update_notice = service
                 .plugin_id
-                .and_then(|pid| plugins.iter().find(|p| p.id == pid))
+                .and_then(|pid| plugin_by_id.get(&pid).copied())
                 .and_then(|plugin| service.update_notice(plugin));
             let mut link_labels = service.linked_summary_pairs();
             let mut linked_slugs = service.linked_service_slugs();
@@ -1100,30 +1248,24 @@ async fn show_project(
         })
         .collect();
 
-    let settings = if active_tab == "settings" {
-        Some(render_project_settings_modal(&state, &user, project.clone(), &headers).await?)
+    let plugin_options: Vec<ProjectPluginOption> = if active_tab == "plugins" {
+        plugins
+            .into_iter()
+            .map(|plugin| {
+                let installed_count = installed_counts.get(&plugin.id).copied().unwrap_or(0);
+                ProjectPluginOption {
+                    plugin,
+                    installed_count,
+                }
+            })
+            .collect()
     } else {
-        None
+        Vec::new()
     };
 
-    let plugin_options: Vec<ProjectPluginOption> = plugins
-        .into_iter()
-        .map(|plugin| {
-            let installed_count = services
-                .iter()
-                .filter(|card| card.service.plugin_id == Some(plugin.id))
-                .count();
-            ProjectPluginOption {
-                plugin,
-                installed_count,
-            }
-        })
-        .collect();
-
-    let title = format!("{} — Canvas", project.name);
+    let title = format!("{} Canvas", project.name);
     Ok(ProjectShowTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared_base
             .with_user(Some(user))
             .with_canonical_path(format!("/projects/{}", project.id))
             .with_meta(PageMeta::new().title(title).robots("noindex,nofollow")),
@@ -1131,12 +1273,16 @@ async fn show_project(
         project_team,
         environments,
         active_env,
+        active_env_base_name,
+        effective_pr_base_env_id,
         active_tab,
+        can_write,
         services,
+        stopped_service_count,
         scheduled_deletions,
         plugins: plugin_options,
         any_deploying,
-        settings,
+        settings: None,
     })
 }
 
@@ -1342,7 +1488,8 @@ async fn dump_service_database(
         query.format.trim().to_ascii_lowercase().as_str(),
         "gz" | "gzip" | "sql.gz"
     );
-    let dump = crate::infra::db_viewer::dump_database(&project, &env, &service, gzip).await?;
+    let dump =
+        crate::infra::db_viewer::stream_database_dump(&project, &env, &service, gzip).await?;
     let disposition = format!("attachment; filename=\"{}\"", dump.filename);
     Ok((
         [
@@ -1353,7 +1500,7 @@ async fn dump_service_database(
             (axum::http::header::CONTENT_DISPOSITION, disposition),
             (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
         ],
-        dump.bytes,
+        dump.body,
     ))
 }
 
@@ -1465,6 +1612,10 @@ struct CreateEnvironmentForm {
     name: String,
     #[serde(default)]
     base_environment_id: String,
+    #[serde(default)]
+    blank_secrets: Option<String>,
+    #[serde(default)]
+    auto_deploy: Option<String>,
 }
 
 impl Validate for CreateEnvironmentForm {
@@ -1484,11 +1635,37 @@ async fn create_environment(
     ValidatedForm(form): ValidatedForm<CreateEnvironmentForm>,
 ) -> Result<impl IntoResponse> {
     let base_environment_id = form.base_environment_id.trim().parse::<PrimaryKey>().ok();
+    let blank_secrets = form.blank_secrets.is_some();
     let env = state
         .orchestrator
-        .create_environment(&user, id, &form.name, base_environment_id)
+        .create_environment_with_options(&user, id, &form.name, base_environment_id, blank_secrets)
         .await?;
+    if form.auto_deploy.is_some() && base_environment_id.is_some() {
+        let state_clone = state.clone();
+        let user_clone = user.clone();
+        let env_id = env.id;
+        tokio::spawn(async move {
+            let _ = state_clone
+                .orchestrator
+                .deploy_environment(&user_clone, id, env_id)
+                .await;
+        });
+    }
     let url = format!("/projects/{}?env={}", id, env.id);
+    Ok(redirect!(&url, &headers))
+}
+
+async fn deploy_environment_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((id, env_id)): Path<(PrimaryKey, PrimaryKey)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    state
+        .orchestrator
+        .deploy_environment(&user, id, env_id)
+        .await?;
+    let url = format!("/projects/{id}?env={env_id}");
     Ok(redirect!(&url, &headers))
 }
 
@@ -1499,7 +1676,8 @@ struct SaveTemplateModal {
     environment: Environment,
     suggested_slug: String,
     suggested_author: String,
-    exportable_count: usize,
+    exportable_services: Vec<String>,
+    skipped_services: Vec<String>,
     categories: &'static [(&'static str, &'static str)],
     logos: &'static [LogoChoice],
 }
@@ -1512,25 +1690,15 @@ async fn save_template_modal(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let project = Project::find_by_id(db, id).await?;
-    Project::ensure_user_can_read(db, &user, &project).await?;
+    Project::ensure_user_can_write(db, &user, &project).await?;
     let envs = Environment::list_for_project(db, project.id).await?;
     let environment = query
         .env
         .and_then(|eid| envs.iter().find(|e| e.id == eid).cloned())
         .or_else(|| envs.into_iter().next())
         .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?;
-    let services = Service::list_for_environment(db, environment.id).await?;
-    let exportable_count = services
-        .iter()
-        .filter(|s| {
-            !s.is_scheduled_for_deletion()
-                && (s.plugin_id.is_some()
-                    || s.is_native_builtin_plugin()
-                    || (s.source_kind == ServiceSourceKind::Git
-                        && s.git_repo.starts_with("https://"))
-                    || (s.source_kind != ServiceSourceKind::Git && !s.image.trim().is_empty()))
-        })
-        .count();
+    let (exportable_services, skipped_services) =
+        Service::exportable_preview_for_environment(db, environment.id).await?;
     let suggested_slug = format!("{}-template", project.slug.as_str());
     let suggested_author = if user.full_name.trim().is_empty() {
         "community".to_string()
@@ -1542,7 +1710,8 @@ async fn save_template_modal(
         environment,
         suggested_slug,
         suggested_author,
-        exportable_count,
+        exportable_services,
+        skipped_services,
         categories: TEMPLATE_CATEGORIES,
         logos: &PROJECT_LOGOS,
     })
@@ -1582,7 +1751,7 @@ async fn save_project_as_template(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let project = Project::find_by_id(db, id).await?;
-    Project::ensure_user_can_read(db, &user, &project).await?;
+    Project::ensure_user_can_write(db, &user, &project).await?;
     let env = Environment::find_by_id(db, form.environment_id).await?;
     if env.project_id != project.id {
         return Err(AppError::Forbidden(
@@ -1590,10 +1759,14 @@ async fn save_project_as_template(
         ));
     }
 
-    let (services, plugins) = tokio::try_join!(
-        Service::list_for_environment(db, env.id),
-        Plugin::list_all(db),
-    )?;
+    let services = Service::list_for_environment(db, env.id).await?;
+    let plugin_ids: Vec<PrimaryKey> = services
+        .iter()
+        .filter_map(|s| s.plugin_id)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let plugins = Plugin::find_by_ids(db, &plugin_ids).await?;
     let plugins_by_id: std::collections::HashMap<PrimaryKey, Plugin> =
         plugins.into_iter().map(|p| (p.id, p)).collect();
     let author = if form.author.trim().is_empty() {
@@ -1618,6 +1791,7 @@ async fn save_project_as_template(
 
     let auto_approve = !connect::is_relay_enabled();
     let template = ProjectTemplate::submit(db, &manifest_toml, user.id, auto_approve).await?;
+    crate::infra::api::templates::invalidate_registry_cache();
     let url = format!("/templates/{}", template.slug);
     Ok(redirect!(&url, &headers))
 }
@@ -1650,7 +1824,7 @@ async fn new_service_modal(
     Query(query): Query<ProjectQuery>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let envs = Environment::list_for_project(state.db.as_ref(), project.id).await?;
     let environment_id = query
         .env
@@ -1683,7 +1857,11 @@ async fn browse_dir_partial(
             "Admin privileges are required to browse host folders.".to_string(),
         ));
     }
-    let listing = source_picker::list_directory(query.path.as_deref())?;
+    let path = query.path;
+    let listing =
+        tokio::task::spawn_blocking(move || source_picker::list_directory(path.as_deref()))
+            .await
+            .map_err(|e| AppError::Internal(format!("Folder browse task failed: {e}")))??;
     Ok(FolderBrowserPartial { listing })
 }
 
@@ -1882,7 +2060,12 @@ async fn load_deployments_for_inspector(
     let names: std::collections::HashMap<PrimaryKey, String> =
         siblings.iter().map(|s| (s.id, s.name.clone())).collect();
     let raw = if service.is_builds_plugin() {
-        let attached = service.builds_attached_ids();
+        // Defense-in-depth: only load deployments for services belonging to this environment.
+        let attached: Vec<PrimaryKey> = service
+            .builds_attached_ids()
+            .into_iter()
+            .filter(|id| names.contains_key(id))
+            .collect();
         Deployment::list_for_services(db, &attached, 15).await?
     } else {
         Deployment::list_for_service(db, service.id, 10).await?
@@ -2151,44 +2334,49 @@ async fn load_inspect_modal_ext(
     } else {
         Vec::new()
     };
-    let builds_attached = if !service.is_native_builtin_plugin() {
-        Service::is_service_builds_attached(state.db.as_ref(), service.environment_id, service.id)
-            .await
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    let builds_attached = !service.is_native_builtin_plugin()
+        && siblings.iter().any(|s| {
+            s.is_builds_plugin()
+                && s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+                && s.builds_attached_ids().contains(&service.id)
+        });
     let builds_webhook_url = format!("{builds_base_url}/api/webhooks/builds/{}", service.id);
-    let backups_cfg = crate::infra::backups::load_config(state.db.as_ref())
-        .await
-        .unwrap_or_default();
+    let backups_attached = !service.is_native_builtin_plugin()
+        && siblings.iter().any(|s| {
+            s.is_backups_plugin()
+                && s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+                && s.backups_attached_ids().contains(&service.id)
+        });
+    let (backups_cfg_res, raw_backups) = tokio::join!(
+        crate::infra::backups::load_config(state.db.as_ref()),
+        async {
+            if service.is_backups_plugin() {
+                crate::infra::backups::ServiceBackup::list_for_environment(
+                    state.db.as_ref(),
+                    project.id,
+                    service.environment_id,
+                    30,
+                )
+                .await
+                .unwrap_or_default()
+            } else if !service.is_native_builtin_plugin() {
+                crate::infra::backups::ServiceBackup::list_for_service(
+                    state.db.as_ref(),
+                    service.id,
+                    10,
+                )
+                .await
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+    );
+    let backups_cfg = backups_cfg_res.unwrap_or_default();
     let backups_backend_label = backups_cfg.backend.label();
     let backups_schedule_label = backups_cfg.schedule.label();
     let backups_retention = backups_cfg.retention_count;
     let backups_engine_label = crate::infra::backups::BackupEngine::detect(&service).label();
-    let backups_attached = if !service.is_native_builtin_plugin() {
-        Service::is_service_backups_attached(state.db.as_ref(), service.environment_id, service.id)
-            .await
-            .unwrap_or(false)
-    } else {
-        false
-    };
-    let raw_backups = if service.is_backups_plugin() {
-        crate::infra::backups::ServiceBackup::list_for_environment(
-            state.db.as_ref(),
-            project.id,
-            service.environment_id,
-            30,
-        )
-        .await
-        .unwrap_or_default()
-    } else if !service.is_native_builtin_plugin() {
-        crate::infra::backups::ServiceBackup::list_for_service(state.db.as_ref(), service.id, 10)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     let backups_targets: Vec<BackupsTargetOption> = if service.is_backups_plugin() {
         let attached_set: std::collections::HashSet<PrimaryKey> =
             service.backups_attached_ids().into_iter().collect();

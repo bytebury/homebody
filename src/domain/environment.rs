@@ -5,6 +5,7 @@ use crate::prelude::*;
 pub struct Environment {
     pub id: PrimaryKey,
     pub project_id: PrimaryKey,
+    pub base_environment_id: Option<PrimaryKey>,
     pub name: String,
     pub slug: Slug,
     pub is_production: bool,
@@ -24,7 +25,7 @@ impl Environment {
         let rows = sqlx::query_as!(
             Environment,
             r#"
-            SELECT id, project_id, name,
+            SELECT id, project_id, base_environment_id, name,
                    slug as "slug: Slug",
                    is_production, created_at, updated_at
               FROM environments
@@ -45,7 +46,7 @@ impl Environment {
         let row = sqlx::query_as!(
             Environment,
             r#"
-            SELECT id, project_id, name,
+            SELECT id, project_id, base_environment_id, name,
                    slug as "slug: Slug",
                    is_production, created_at, updated_at
               FROM environments
@@ -68,16 +69,31 @@ impl Environment {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
+        Self::create_with_base(exec, project_id, name, slug, is_production, None).await
+    }
+
+    pub async fn create_with_base<'e, E>(
+        exec: E,
+        project_id: PrimaryKey,
+        name: &str,
+        slug: &Slug,
+        is_production: bool,
+        base_environment_id: Option<PrimaryKey>,
+    ) -> Result<Self>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
         let row = sqlx::query_as!(
             Environment,
             r#"
-            INSERT INTO environments (project_id, name, slug, is_production)
-            VALUES ($1, $2, $3, $4)
-            RETURNING id, project_id, name,
+            INSERT INTO environments (project_id, base_environment_id, name, slug, is_production)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id, project_id, base_environment_id, name,
                       slug as "slug: Slug",
                       is_production, created_at, updated_at
             "#,
             project_id,
+            base_environment_id,
             name,
             slug.as_str(),
             is_production,

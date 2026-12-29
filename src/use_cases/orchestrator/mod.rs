@@ -17,7 +17,21 @@ use crate::infra::db::SharedDatabase;
 use crate::infra::docker::{DeploySpec, DockerDriver};
 use crate::infra::plugins::hooks::{HookDispatcher, HookPayload};
 use crate::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+struct CloneEnvOptions<'a> {
+    pr_branch_override: Option<(&'a [String], &'a str)>,
+    skip_ephemeral_plugins: bool,
+    blank_secrets: bool,
+}
+
+pub struct TemplateProjectRequest<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub logo: &'a str,
+    pub team_id: Option<PrimaryKey>,
+    pub env_overrides: &'a BTreeMap<(String, String), String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct PluginSyncReport {
@@ -147,6 +161,11 @@ impl OrchestratorUseCases {
                     "PR base environment must belong to this project.".to_string(),
                 ));
             }
+            if base_env.is_pr_preview() {
+                return Err(AppError::BadRequest(
+                    "Cannot use a PR preview environment as the PR base environment.".to_string(),
+                ));
+            }
         }
 
         let updated = Project::update(
@@ -231,8 +250,8 @@ impl OrchestratorUseCases {
         }
         let owner = User::find_by_id(self.db.as_ref(), project.user_id).await?;
         let env_slug = Slug::parse(&format!("pr-{pr_number}"))?;
-        let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
-        let existing_env = envs.into_iter().find(|e| e.slug == env_slug);
+        let all_envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+        let existing_env = all_envs.iter().find(|e| e.slug == env_slug).cloned();
 
         if action == "closed" {
             if let Some(env) = existing_env {
@@ -248,15 +267,25 @@ impl OrchestratorUseCases {
             return Ok(format!("Ignored pull_request action '{action}'."));
         }
 
+        let clean_branch = head_branch.trim();
+        crate::infra::docker::validate_git_branch(clean_branch).map_err(AppError::BadRequest)?;
+
+        let base_env = project
+            .pr_base_environment_id
+            .and_then(|bid| all_envs.iter().find(|e| e.id == bid && !e.is_pr_preview()))
+            .or_else(|| all_envs.iter().find(|e| e.is_production))
+            .or_else(|| all_envs.iter().find(|e| !e.is_pr_preview()));
+
         let target_env = match existing_env {
             Some(e) => e,
             None => {
-                Environment::create(
+                Environment::create_with_base(
                     self.db.as_ref(),
                     project.id,
                     &format!("PR #{pr_number}"),
                     &env_slug,
                     false,
+                    base_env.map(|e| e.id),
                 )
                 .await?
             }
@@ -268,14 +297,9 @@ impl OrchestratorUseCases {
 
         if existing_services.is_empty() {
             // Clone services & plugins from the configured PR base environment
-            // (defaulting to Production when unset), switching matching Git
-            // services to the PR branch and deploying them.
-            let all_envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
-            let base_env = project
-                .pr_base_environment_id
-                .and_then(|bid| all_envs.iter().find(|e| e.id == bid))
-                .or_else(|| all_envs.iter().find(|e| e.is_production))
-                .or_else(|| all_envs.first());
+            // (excluding status-page and backups so ephemeral PRs never leak
+            // status publicly or back up temporary DBs), then start backing
+            // services before deploying PR Git services.
             if let Some(base_env) = base_env {
                 let cloned = self
                     .clone_environment_services(
@@ -283,16 +307,26 @@ impl OrchestratorUseCases {
                         project,
                         base_env.id,
                         &target_env,
-                        Some((repo_urls, head_branch.trim())),
+                        CloneEnvOptions {
+                            pr_branch_override: Some((repo_urls, clean_branch)),
+                            skip_ephemeral_plugins: true,
+                            blank_secrets: false,
+                        },
                     )
                     .await?;
-                for svc in cloned {
-                    if svc.source_kind == ServiceSourceKind::Git
-                        && git_repo_matches(&svc.git_repo, repo_urls)
-                    {
-                        let _ = self.deploy_service(&owner, svc.id).await;
-                        deployed += 1;
-                    }
+                // Start non-native backing plugins/images first so DBs/caches are up.
+                for svc in cloned.iter().filter(|s| {
+                    !s.is_native_builtin_plugin() && s.source_kind != ServiceSourceKind::Git
+                }) {
+                    let _ = self.deploy_service(&owner, svc.id).await;
+                    deployed += 1;
+                }
+                for svc in cloned.iter().filter(|s| {
+                    s.source_kind == ServiceSourceKind::Git
+                        && git_repo_matches(&s.git_repo, repo_urls)
+                }) {
+                    let _ = self.deploy_service(&owner, svc.id).await;
+                    deployed += 1;
                 }
             }
         } else {
@@ -307,7 +341,7 @@ impl OrchestratorUseCases {
                     svc.id,
                     &svc.image,
                     &svc.git_repo,
-                    head_branch.trim(),
+                    clean_branch,
                     svc.internal_port,
                 )
                 .await;
@@ -344,7 +378,9 @@ impl OrchestratorUseCases {
                     .await;
                 }
                 self.teardown_service_runtime(&project, env, svc).await;
+                crate::infra::project_metrics::evict_service(svc.id);
             }
+            crate::infra::project_metrics::evict_environment(project.id, env.id);
             let _ = self
                 .docker
                 .remove_network(project.slug.as_str(), env.slug.as_str())
@@ -361,6 +397,18 @@ impl OrchestratorUseCases {
         name: &str,
         base_environment_id: Option<PrimaryKey>,
     ) -> Result<Environment> {
+        self.create_environment_with_options(user, project_id, name, base_environment_id, false)
+            .await
+    }
+
+    pub async fn create_environment_with_options(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        name: &str,
+        base_environment_id: Option<PrimaryKey>,
+        blank_secrets: bool,
+    ) -> Result<Environment> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
         Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         let name = name.trim();
@@ -368,6 +416,21 @@ impl OrchestratorUseCases {
             return Err(AppError::BadRequest(
                 "Environment name must be between 1 and 40 characters.".to_string(),
             ));
+        }
+
+        let slug = Slug::from_name(name)?;
+        if slug.as_str().starts_with("pr-") {
+            return Err(AppError::BadRequest(
+                "Environment names starting with 'pr-' are reserved for GitHub PR previews."
+                    .to_string(),
+            ));
+        }
+
+        let existing_envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+        if existing_envs.iter().any(|e| e.slug == slug) {
+            return Err(AppError::BadRequest(format!(
+                "An environment named '{name}' already exists in this project."
+            )));
         }
 
         if let Some(src_env_id) = base_environment_id {
@@ -379,29 +442,49 @@ impl OrchestratorUseCases {
             }
         }
 
-        let slug = Slug::from_name(name)?;
-        let env = Environment::create(self.db.as_ref(), project.id, name, &slug, false).await?;
+        let env = Environment::create_with_base(
+            self.db.as_ref(),
+            project.id,
+            name,
+            &slug,
+            false,
+            base_environment_id,
+        )
+        .await?;
 
-        if let Some(src_env_id) = base_environment_id {
-            let _ = self
-                .clone_environment_services(user, &project, src_env_id, &env, None)
-                .await?;
+        if let Some(src_env_id) = base_environment_id
+            && let Err(err) = self
+                .clone_environment_services(
+                    user,
+                    &project,
+                    src_env_id,
+                    &env,
+                    CloneEnvOptions {
+                        pr_branch_override: None,
+                        skip_ephemeral_plugins: false,
+                        blank_secrets,
+                    },
+                )
+                .await
+        {
+            let _ = Environment::delete(self.db.as_ref(), env.id).await;
+            return Err(err);
         }
 
         Ok(env)
     }
 
-    /// Clones services, plugins, env vars, and native plugin attachments from
-    /// `src_env_id` into `target_env` (stripping `public_domain` so hostnames
-    /// never collide across environments). When `pr_branch_override` is set,
-    /// matching Git services receive the PR head branch.
+    /// Clones services, plugins, env vars, serverless settings, and native
+    /// plugin attachments (including full `StatusPage` metadata & monitors) from
+    /// `src_env_id` into `target_env`, stripping `public_domain` so hostnames
+    /// never collide across environments.
     async fn clone_environment_services(
         &self,
         _user: &User,
         project: &Project,
         src_env_id: PrimaryKey,
         target_env: &Environment,
-        pr_branch_override: Option<(&[String], &str)>,
+        opts: CloneEnvOptions<'_>,
     ) -> Result<Vec<Service>> {
         let src_services = Service::list_for_environment(self.db.as_ref(), src_env_id).await?;
         let mut id_map = std::collections::HashMap::<PrimaryKey, PrimaryKey>::new();
@@ -412,13 +495,29 @@ impl OrchestratorUseCases {
             .iter()
             .filter(|s| !s.is_native_builtin_plugin())
         {
-            let git_branch = if let Some((repos, head_branch)) = pr_branch_override
+            let git_branch = if let Some((repos, head_branch)) = opts.pr_branch_override
                 && src.source_kind == ServiceSourceKind::Git
                 && git_repo_matches(&src.git_repo, repos)
             {
                 head_branch.to_string()
             } else {
                 src.git_branch.clone()
+            };
+            let env_vars = if opts.blank_secrets {
+                src.env_vars
+                    .iter()
+                    .map(|(k, v)| {
+                        if !v.contains("${{")
+                            && crate::domain::project_template::is_sensitive_env_key(k)
+                        {
+                            (k.clone(), String::new())
+                        } else {
+                            (k.clone(), v.clone())
+                        }
+                    })
+                    .collect()
+            } else {
+                src.env_vars.clone()
             };
             let created = Service::create(
                 self.db.as_ref(),
@@ -437,17 +536,31 @@ impl OrchestratorUseCases {
                     start_command: src.start_command.clone(),
                     internal_port: src.internal_port,
                     public_domain: String::new(),
-                    env_vars: src.env_vars.clone(),
+                    env_vars,
                     plugin_config_json: src.plugin_config_json.clone(),
                 },
             )
             .await?;
+            if src.serverless || src.idle_timeout_minutes != 15 {
+                let _ = Service::update_serverless(
+                    self.db.as_ref(),
+                    created.id,
+                    src.serverless,
+                    src.idle_timeout_minutes,
+                )
+                .await;
+            }
             id_map.insert(src.id, created.id);
             created_all.push(created);
         }
 
         // Pass 2: clone native built-in plugins with remapped `attached_service_ids`.
         for src in src_services.iter().filter(|s| s.is_native_builtin_plugin()) {
+            if opts.skip_ephemeral_plugins
+                && (src.is_status_page_plugin() || src.is_backups_plugin())
+            {
+                continue;
+            }
             let remapped_ids: Vec<PrimaryKey> = if src.is_telemetry_plugin() {
                 src.telemetry_attached_ids()
             } else if src.is_builds_plugin() {
@@ -461,7 +574,7 @@ impl OrchestratorUseCases {
             .filter_map(|old_id| id_map.get(&old_id).copied())
             .collect();
 
-            let plugin_config_json = Service::encode_status_page_attached_ids(&remapped_ids);
+            let plugin_config_json = Service::encode_attached_service_ids(&remapped_ids);
             let created = Service::create(
                 self.db.as_ref(),
                 &CreateService {
@@ -509,19 +622,44 @@ impl OrchestratorUseCases {
                 )
                 .await;
             } else if src.is_status_page_plugin() {
-                let _ = crate::domain::status_page::StatusPage::ensure_for_service(
-                    self.db.as_ref(),
-                    &created,
-                    project,
-                )
-                .await;
-                let _ = crate::domain::status_page::StatusMonitor::sync_attached_services(
-                    self.db.as_ref(),
-                    created.id,
-                    &created_all,
-                    &remapped_ids,
-                )
-                .await;
+                if let Ok(Some(src_page)) =
+                    crate::domain::status_page::StatusPage::find_by_service_id(
+                        self.db.as_ref(),
+                        src.id,
+                    )
+                    .await
+                {
+                    let _ = crate::domain::status_page::StatusPage::clone_from_source(
+                        self.db.as_ref(),
+                        &src_page,
+                        &created,
+                        project,
+                        target_env,
+                    )
+                    .await;
+                    let _ = crate::domain::status_page::StatusMonitor::clone_for_page(
+                        self.db.as_ref(),
+                        src.id,
+                        created.id,
+                        &id_map,
+                        &created_all,
+                    )
+                    .await;
+                } else {
+                    let _ = crate::domain::status_page::StatusPage::ensure_for_service(
+                        self.db.as_ref(),
+                        &created,
+                        project,
+                    )
+                    .await;
+                    let _ = crate::domain::status_page::StatusMonitor::sync_attached_services(
+                        self.db.as_ref(),
+                        created.id,
+                        &created_all,
+                        &remapped_ids,
+                    )
+                    .await;
+                }
             }
             created_all.push(created);
         }
@@ -529,18 +667,73 @@ impl OrchestratorUseCases {
         Ok(created_all)
     }
 
-    /// Creates a new project and immediately provisions every plugin, database,
-    /// monitor, image, or public Git starter service declared in an approved
-    /// `ProjectTemplate`.
-    pub async fn create_project_from_template(
+    /// Deploys every stopped/pending/failed non-native service in `environment_id`,
+    /// starting backing databases/plugins/images first before Git app services.
+    pub async fn deploy_environment(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        environment_id: PrimaryKey,
+    ) -> Result<usize> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let env = Environment::find_by_id(self.db.as_ref(), environment_id).await?;
+        if env.project_id != project.id {
+            return Err(AppError::Forbidden(
+                "Environment does not belong to this project.".to_string(),
+            ));
+        }
+        let services = Service::list_for_environment(self.db.as_ref(), env.id).await?;
+        let eligible: Vec<Service> = services
+            .into_iter()
+            .filter(|s| {
+                !s.is_native_builtin_plugin()
+                    && !s.status.is_in_progress()
+                    && s.status != ServiceStatus::Running
+            })
+            .collect();
+
+        let mut started = 0usize;
+        // Phase 1: plugins & Docker images (backing databases, caches, storage).
+        for svc in eligible
+            .iter()
+            .filter(|s| s.plugin_id.is_some() || s.source_kind != ServiceSourceKind::Git)
+        {
+            if self.deploy_service(user, svc.id).await.is_ok() {
+                started += 1;
+            }
+        }
+        // Phase 2: Git app services.
+        for svc in eligible
+            .iter()
+            .filter(|s| s.plugin_id.is_none() && s.source_kind == ServiceSourceKind::Git)
+        {
+            if self.deploy_service(user, svc.id).await.is_ok() {
+                started += 1;
+            }
+        }
+        Ok(started)
+    }
+
+    /// Applies an approved `ProjectTemplate` onto an existing project environment.
+    /// Pre-flights every referenced plugin before mutating the environment.
+    pub async fn apply_template_to_environment(
         &self,
         user: &User,
         template_slug: &str,
-        project_name: &str,
-        description: &str,
-        logo: &str,
-        team_id: Option<PrimaryKey>,
-    ) -> Result<(Project, usize)> {
+        project_id: PrimaryKey,
+        environment_id: PrimaryKey,
+        env_overrides: &BTreeMap<(String, String), String>,
+    ) -> Result<usize> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let env = Environment::find_by_id(self.db.as_ref(), environment_id).await?;
+        if env.project_id != project.id {
+            return Err(AppError::Forbidden(
+                "Environment does not belong to this project.".to_string(),
+            ));
+        }
+
         let template = crate::domain::project_template::ProjectTemplate::find_by_slug(
             self.db.as_ref(),
             template_slug,
@@ -553,26 +746,47 @@ impl OrchestratorUseCases {
         }
         let manifest = template.parsed_manifest()?;
 
-        let resolved_desc = if description.trim().is_empty() {
-            template.description.as_str()
-        } else {
-            description.trim()
-        };
-        let resolved_logo = if logo.trim().is_empty() {
-            template.logo.as_str()
-        } else {
-            logo.trim()
-        };
+        // Pre-flight verify all referenced plugins exist, are approved, and enabled.
+        for spec in &manifest.services {
+            if !spec.plugin.is_empty() {
+                let plugin = Plugin::find_by_slug(self.db.as_ref(), &spec.plugin)
+                    .await
+                    .map_err(|_| {
+                        AppError::BadRequest(format!(
+                            "Template requires plugin '{}' which is not installed in your Plugin Hub.",
+                            spec.plugin
+                        ))
+                    })?;
+                if !plugin.enabled || !plugin.is_approved() {
+                    return Err(AppError::Forbidden(format!(
+                        "Template plugin '{}' is disabled or not yet approved.",
+                        plugin.name
+                    )));
+                }
+            }
+        }
 
-        let project = self
-            .create_project_with_options(user, project_name, resolved_desc, resolved_logo, team_id)
+        let provisioned = self
+            .provision_template_manifest(user, &project, &env, &manifest, env_overrides)
             .await?;
-        let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
-        let prod_env = envs
-            .into_iter()
-            .find(|e| e.is_production)
-            .ok_or_else(|| AppError::Internal("Production environment missing.".into()))?;
 
+        let _ = crate::domain::project_template::ProjectTemplate::increment_uses(
+            self.db.as_ref(),
+            template.id,
+        )
+        .await;
+
+        Ok(provisioned)
+    }
+
+    async fn provision_template_manifest(
+        &self,
+        user: &User,
+        project: &Project,
+        target_env: &Environment,
+        manifest: &crate::domain::project_template::TemplateManifest,
+        env_overrides: &BTreeMap<(String, String), String>,
+    ) -> Result<usize> {
         let mut name_to_id = std::collections::HashMap::<String, PrimaryKey>::new();
         let mut provisioned = 0usize;
 
@@ -582,6 +796,15 @@ impl OrchestratorUseCases {
                 "telemetry" | "homebody-builds" | "homebody-backups" | "status-page"
             )
         };
+
+        let mut existing_slugs: std::collections::HashSet<String> = sqlx::query_scalar!(
+            "SELECT slug FROM services WHERE environment_id = $1",
+            target_env.id
+        )
+        .fetch_all(self.db.as_ref())
+        .await?
+        .into_iter()
+        .collect();
 
         // Pass 1: non-native plugins, Docker images, and public Git repos.
         for spec in manifest
@@ -595,17 +818,31 @@ impl OrchestratorUseCases {
                         user,
                         &spec.plugin,
                         project.id,
-                        Some(prod_env.id),
+                        Some(target_env.id),
                         Some(&spec.name),
                         &spec.config,
                     )
                     .await?;
+                existing_slugs.insert(svc.slug.to_string());
                 if !spec.env.is_empty() {
                     let mut merged = svc.env_vars.clone();
                     for (k, v) in &spec.env {
-                        merged.insert(k.clone(), v.clone());
+                        let resolved = env_overrides
+                            .get(&(spec.name.clone(), k.clone()))
+                            .filter(|ov| !ov.is_empty())
+                            .unwrap_or(v);
+                        // Never wipe freshly generated plugin secrets/URIs with an empty value.
+                        if resolved.is_empty()
+                            && merged.get(k).is_some_and(|existing| !existing.is_empty())
+                        {
+                            continue;
+                        }
+                        merged.insert(k.clone(), resolved.clone());
                     }
                     let _ = Service::update_env_vars(self.db.as_ref(), svc.id, &merged).await;
+                }
+                if spec.serverless {
+                    let _ = Service::update_serverless(self.db.as_ref(), svc.id, true, 15).await;
                 }
                 svc
             } else {
@@ -614,16 +851,26 @@ impl OrchestratorUseCases {
                 } else {
                     ServiceSourceKind::Image
                 };
-                let slug = Slug::from_name(&spec.name)?;
+                let (display_name, slug) =
+                    dedupe_service_name_and_slug(&spec.name, &existing_slugs)?;
+                existing_slugs.insert(slug.to_string());
+                let mut resolved_env = spec.env.clone();
+                for (k, v) in resolved_env.iter_mut() {
+                    if let Some(ov) = env_overrides.get(&(spec.name.clone(), k.clone()))
+                        && !ov.is_empty()
+                    {
+                        *v = ov.clone();
+                    }
+                }
                 let svc = Service::create(
                     self.db.as_ref(),
                     &CreateService {
                         project_id: project.id,
-                        environment_id: prod_env.id,
+                        environment_id: target_env.id,
                         plugin_id: None,
                         plugin_version: String::new(),
                         auto_upgrade: AutoUpgradePolicy::Security,
-                        name: spec.name.clone(),
+                        name: display_name,
                         slug,
                         source_kind,
                         image: spec.image.clone(),
@@ -632,7 +879,7 @@ impl OrchestratorUseCases {
                         start_command: spec.start_command.clone(),
                         internal_port: spec.internal_port,
                         public_domain: String::new(),
-                        env_vars: spec.env.clone(),
+                        env_vars: resolved_env,
                         plugin_config_json: "{}".to_string(),
                     },
                 )
@@ -657,32 +904,33 @@ impl OrchestratorUseCases {
                     user,
                     &spec.plugin,
                     project.id,
-                    Some(prod_env.id),
+                    Some(target_env.id),
                     Some(&spec.name),
                     &spec.config,
                 )
                 .await?;
 
             if !spec.attach_to.is_empty() {
-                let attached_ids: Vec<PrimaryKey> = spec
+                let mut attached_ids: Vec<PrimaryKey> = spec
                     .attach_to
                     .iter()
                     .filter_map(|target_name| {
                         name_to_id.get(&target_name.to_ascii_lowercase()).copied()
                     })
                     .collect();
-                let encoded = Service::encode_status_page_attached_ids(&attached_ids);
-                let _ =
-                    Service::update_plugin_config_json(self.db.as_ref(), svc.id, &encoded).await;
-                if svc.is_telemetry_plugin() {
-                    crate::infra::app_proxy::sync_environment_telemetry(
-                        self.db.as_ref(),
-                        prod_env.id,
-                    )
-                    .await;
-                } else if svc.is_status_page_plugin() {
+                if svc.is_status_page_plugin() {
                     let env_svcs =
-                        Service::list_for_environment(self.db.as_ref(), prod_env.id).await?;
+                        Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+                    // Filter to eligible application services BEFORE encoding config_json
+                    // so ineligible databases never draw phantom monitor arrows on Canvas.
+                    attached_ids.retain(|id| {
+                        env_svcs
+                            .iter()
+                            .any(|s| s.id == *id && s.is_status_page_eligible())
+                    });
+                    let encoded = Service::encode_attached_service_ids(&attached_ids);
+                    let _ = Service::update_plugin_config_json(self.db.as_ref(), svc.id, &encoded)
+                        .await;
                     let _ = crate::domain::status_page::StatusMonitor::sync_attached_services(
                         self.db.as_ref(),
                         svc.id,
@@ -690,10 +938,127 @@ impl OrchestratorUseCases {
                         &attached_ids,
                     )
                     .await;
+                } else {
+                    let encoded = Service::encode_attached_service_ids(&attached_ids);
+                    let _ = Service::update_plugin_config_json(self.db.as_ref(), svc.id, &encoded)
+                        .await;
+                    if svc.is_telemetry_plugin() {
+                        crate::infra::app_proxy::sync_environment_telemetry(
+                            self.db.as_ref(),
+                            target_env.id,
+                        )
+                        .await;
+                    }
                 }
             }
             provisioned += 1;
         }
+
+        Ok(provisioned)
+    }
+
+    /// Creates a new project and immediately provisions every plugin, database,
+    /// monitor, image, or public Git starter service declared in an approved
+    /// `ProjectTemplate`. Rolls back the project on any mid-way error.
+    pub async fn create_project_from_template(
+        &self,
+        user: &User,
+        template_slug: &str,
+        project_name: &str,
+        description: &str,
+        logo: &str,
+        team_id: Option<PrimaryKey>,
+    ) -> Result<(Project, usize)> {
+        self.create_project_from_template_with_env(
+            user,
+            template_slug,
+            TemplateProjectRequest {
+                name: project_name,
+                description,
+                logo,
+                team_id,
+                env_overrides: &BTreeMap::new(),
+            },
+        )
+        .await
+    }
+
+    pub async fn create_project_from_template_with_env(
+        &self,
+        user: &User,
+        template_slug: &str,
+        req: TemplateProjectRequest<'_>,
+    ) -> Result<(Project, usize)> {
+        let project_name = req.name;
+        let description = req.description;
+        let logo = req.logo;
+        let team_id = req.team_id;
+        let env_overrides = req.env_overrides;
+        let template = crate::domain::project_template::ProjectTemplate::find_by_slug(
+            self.db.as_ref(),
+            template_slug,
+        )
+        .await?;
+        if !template.is_approved() || !template.enabled {
+            return Err(AppError::Forbidden(
+                "This template is pending review or disabled and cannot be used yet.".into(),
+            ));
+        }
+        let manifest = template.parsed_manifest()?;
+
+        // Pre-flight check all referenced plugins before creating the project.
+        for spec in &manifest.services {
+            if !spec.plugin.is_empty() {
+                let plugin = Plugin::find_by_slug(self.db.as_ref(), &spec.plugin)
+                    .await
+                    .map_err(|_| {
+                        AppError::BadRequest(format!(
+                            "Template requires plugin '{}' which is not installed in your Plugin Hub.",
+                            spec.plugin
+                        ))
+                    })?;
+                if !plugin.enabled || !plugin.is_approved() {
+                    return Err(AppError::Forbidden(format!(
+                        "Template plugin '{}' is disabled or not yet approved.",
+                        plugin.name
+                    )));
+                }
+            }
+        }
+
+        let resolved_desc = if description.trim().is_empty() {
+            template.description.as_str()
+        } else {
+            description.trim()
+        };
+        let resolved_logo = if logo.trim().is_empty() {
+            template.logo.as_str()
+        } else {
+            logo.trim()
+        };
+
+        let project = self
+            .create_project_with_options(user, project_name, resolved_desc, resolved_logo, team_id)
+            .await?;
+        let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
+        let prod_env = match envs.into_iter().find(|e| e.is_production) {
+            Some(e) => e,
+            None => {
+                let _ = Project::delete(self.db.as_ref(), project.id).await;
+                return Err(AppError::Internal("Production environment missing.".into()));
+            }
+        };
+
+        let provisioned = match self
+            .provision_template_manifest(user, &project, &prod_env, &manifest, env_overrides)
+            .await
+        {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = Project::delete(self.db.as_ref(), project.id).await;
+                return Err(err);
+            }
+        };
 
         let _ = crate::domain::project_template::ProjectTemplate::increment_uses(
             self.db.as_ref(),
@@ -707,17 +1072,18 @@ impl OrchestratorUseCases {
     /// Syncs approved official and community templates from `homebody.cloud`.
     pub async fn sync_template_registry(&self) -> Result<usize> {
         let base = crate::infra::connect::relay_url();
+        if !cfg!(debug_assertions) && !base.starts_with("https://") {
+            return Err(AppError::BadRequest(
+                "Template registry URL must use https://.".into(),
+            ));
+        }
         let url = format!("{}/api/templates/registry", base.trim_end_matches('/'));
-        let client = reqwest::Client::builder()
+        let resp = crate::infra::plugins::hooks::trusted_http_client()
+            .get(&url)
             .timeout(std::time::Duration::from_secs(6))
-            .user_agent("homebody-template-sync/1.0")
-            .build()
-            .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
-
-        let resp =
-            client.get(&url).send().await.map_err(|e| {
-                AppError::BadRequest(format!("Could not reach template registry: {e}"))
-            })?;
+            .send()
+            .await
+            .map_err(|e| AppError::BadRequest(format!("Could not reach template registry: {e}")))?;
         if !resp.status().is_success() {
             return Err(AppError::BadRequest(format!(
                 "Template registry returned HTTP {}.",
@@ -725,24 +1091,27 @@ impl OrchestratorUseCases {
             )));
         }
 
+        let body = crate::infra::plugins::hooks::read_response_capped(resp, 4 * 1024 * 1024)
+            .await
+            .map_err(AppError::BadRequest)?;
+
         #[derive(Deserialize)]
         struct Feed {
             templates: Vec<crate::domain::project_template::RegistryTemplateEntry>,
         }
-        let feed: Feed = resp
-            .json()
-            .await
+        let feed: Feed = serde_json::from_slice(&body)
             .map_err(|e| AppError::BadRequest(format!("Invalid template registry feed: {e}")))?;
 
         let mut synced = 0usize;
-        for entry in &feed.templates {
-            if crate::domain::project_template::ProjectTemplate::upsert_from_registry(
-                self.db.as_ref(),
-                entry,
-            )
-            .await
-            .is_ok()
-            {
+        for entry in feed.templates.iter().take(250) {
+            if matches!(
+                crate::domain::project_template::ProjectTemplate::upsert_from_registry(
+                    self.db.as_ref(),
+                    entry,
+                )
+                .await,
+                Ok(true)
+            ) {
                 synced += 1;
             }
         }
@@ -791,7 +1160,9 @@ impl OrchestratorUseCases {
                 .await;
             }
             self.teardown_service_runtime(&project, &env, svc).await;
+            crate::infra::project_metrics::evict_service(svc.id);
         }
+        crate::infra::project_metrics::evict_environment(project.id, env.id);
 
         let _ = self
             .docker
@@ -824,7 +1195,7 @@ impl OrchestratorUseCases {
         raw_env: &str,
     ) -> Result<Service> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         let env = Environment::find_by_id(self.db.as_ref(), environment_id).await?;
         if env.project_id != project.id {
             return Err(AppError::Forbidden(
@@ -845,6 +1216,11 @@ impl OrchestratorUseCases {
         }
         let image = image.trim();
         let git_repo = git_repo.trim();
+        let clean_branch = if git_branch.trim().is_empty() {
+            "main"
+        } else {
+            git_branch.trim()
+        };
 
         // Smart default: auto-infer source kind when the user fills in a Git URL /
         // local path without changing the dropdown (or vice versa).
@@ -865,6 +1241,10 @@ impl OrchestratorUseCases {
         if !image.is_empty() {
             crate::infra::docker::validate_container_image(image).map_err(AppError::BadRequest)?;
         }
+        if !git_repo.is_empty() {
+            crate::infra::docker::validate_git_source(git_repo, clean_branch)
+                .map_err(AppError::BadRequest)?;
+        }
 
         let slug = Slug::from_name(name)?;
         let env_vars = Service::parse_env_text(raw_env)?;
@@ -881,11 +1261,7 @@ impl OrchestratorUseCases {
                 source_kind,
                 image: image.to_string(),
                 git_repo: git_repo.to_string(),
-                git_branch: if git_branch.trim().is_empty() {
-                    "main".to_string()
-                } else {
-                    git_branch.trim().to_string()
-                },
+                git_branch: clean_branch.to_string(),
                 start_command: start_command.trim().to_string(),
                 internal_port,
                 public_domain: public_domain.trim().to_string(),
@@ -959,15 +1335,31 @@ impl OrchestratorUseCases {
             None => (String::new(), 8080, String::new()),
         };
 
+        // Validate any caller-supplied `attach_service_id` against this exact
+        // project & environment to prevent cross-project IDOR.
+        let validated_attach_target = if let Some(target_id) = config_overrides
+            .get("attach_service_id")
+            .and_then(|v| v.trim().parse::<PrimaryKey>().ok())
+        {
+            let target = Service::find_by_id(self.db.as_ref(), target_id).await?;
+            if target.project_id != project.id || target.environment_id != target_env.id {
+                return Err(AppError::Forbidden(
+                    "Attached target service must belong to this project environment.".to_string(),
+                ));
+            }
+            if target.is_native_builtin_plugin() {
+                return Err(AppError::BadRequest(
+                    "Cannot attach a native plugin to another native plugin.".to_string(),
+                ));
+            }
+            Some(target)
+        } else {
+            None
+        };
+
         let config_json = if plugin.slug.as_str() == "telemetry" {
-            // If caller passed an explicit target service ID, attach only that one;
-            // otherwise attach any already-published services in this environment as
-            // a smart default (users can attach/detach individual services anytime).
-            if let Some(target_id) = config_overrides
-                .get("attach_service_id")
-                .and_then(|v| v.trim().parse::<PrimaryKey>().ok())
-            {
-                Service::encode_telemetry_attached_ids(&[target_id])
+            if let Some(target) = validated_attach_target {
+                Service::encode_telemetry_attached_ids(&[target.id])
             } else {
                 let existing =
                     Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
@@ -981,11 +1373,8 @@ impl OrchestratorUseCases {
                 Service::encode_telemetry_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "homebody-builds" {
-            if let Some(target_id) = config_overrides
-                .get("attach_service_id")
-                .and_then(|v| v.trim().parse::<PrimaryKey>().ok())
-            {
-                Service::encode_builds_attached_ids(&[target_id])
+            if let Some(target) = validated_attach_target {
+                Service::encode_builds_attached_ids(&[target.id])
             } else {
                 let existing =
                     Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
@@ -997,11 +1386,8 @@ impl OrchestratorUseCases {
                 Service::encode_builds_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "homebody-backups" {
-            if let Some(target_id) = config_overrides
-                .get("attach_service_id")
-                .and_then(|v| v.trim().parse::<PrimaryKey>().ok())
-            {
-                Service::encode_backups_attached_ids(&[target_id])
+            if let Some(target) = validated_attach_target {
+                Service::encode_backups_attached_ids(&[target.id])
             } else {
                 let existing =
                     Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
@@ -1016,11 +1402,14 @@ impl OrchestratorUseCases {
                 Service::encode_backups_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "status-page" {
-            if let Some(target_id) = config_overrides
-                .get("attach_service_id")
-                .and_then(|v| v.trim().parse::<PrimaryKey>().ok())
-            {
-                Service::encode_status_page_attached_ids(&[target_id])
+            if let Some(target) = validated_attach_target {
+                if !target.is_status_page_eligible() {
+                    return Err(AppError::BadRequest(
+                        "Only application services are eligible for Status Page monitoring."
+                            .to_string(),
+                    ));
+                }
+                Service::encode_status_page_attached_ids(&[target.id])
             } else {
                 let existing =
                     Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
@@ -1813,7 +2202,7 @@ impl OrchestratorUseCases {
     ) -> Result<bool> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         let parsed = Service::parse_env_text(raw_env)?;
         if parsed == service.env_vars {
             return Ok(false);
@@ -1933,7 +2322,7 @@ impl OrchestratorUseCases {
     ) -> Result<()> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         let port = if (1..=65535).contains(&internal_port) {
             internal_port
         } else {
@@ -1945,18 +2334,15 @@ impl OrchestratorUseCases {
             git_branch.trim()
         };
         let image = image.trim();
+        let git_repo = git_repo.trim();
         if !image.is_empty() {
             crate::infra::docker::validate_container_image(image).map_err(AppError::BadRequest)?;
         }
-        Service::update_source(
-            self.db.as_ref(),
-            service.id,
-            image,
-            git_repo.trim(),
-            branch,
-            port,
-        )
-        .await
+        if !git_repo.is_empty() {
+            crate::infra::docker::validate_git_source(git_repo, branch)
+                .map_err(AppError::BadRequest)?;
+        }
+        Service::update_source(self.db.as_ref(), service.id, image, git_repo, branch, port).await
     }
 
     /// Links a single variable from a sibling service in the same environment
@@ -2276,6 +2662,7 @@ impl OrchestratorUseCases {
             self.teardown_service_runtime(project, &env, service).await;
         }
         Service::delete(self.db.as_ref(), service.id).await?;
+        crate::infra::project_metrics::evict_service(service.id);
         if was_telemetry {
             crate::infra::app_proxy::sync_environment_telemetry(
                 self.db.as_ref(),
@@ -3078,16 +3465,21 @@ impl OrchestratorUseCases {
             return Ok(PluginSyncReport::default());
         }
 
-        let feed_url = format!("{}/api/plugins/registry", connect::relay_url());
-        let client = reqwest::Client::builder()
+        let base = connect::relay_url();
+        if !cfg!(debug_assertions) && !base.starts_with("https://") {
+            return Err(AppError::Internal(
+                "Plugin registry URL must use https://.".into(),
+            ));
+        }
+        let feed_url = format!("{}/api/plugins/registry", base.trim_end_matches('/'));
+        let resp = crate::infra::plugins::hooks::trusted_http_client()
+            .get(&feed_url)
             .timeout(std::time::Duration::from_secs(15))
-            .user_agent("homebody-plugin-sync/1")
-            .build()
-            .map_err(|e| AppError::Internal(format!("HTTP client init failed: {e}")))?;
-
-        let resp = client.get(&feed_url).send().await.map_err(|e| {
-            AppError::Internal(format!("Could not reach plugin registry ({feed_url}): {e}"))
-        })?;
+            .send()
+            .await
+            .map_err(|e| {
+                AppError::Internal(format!("Could not reach plugin registry ({feed_url}): {e}"))
+            })?;
         if !resp.status().is_success() {
             return Err(AppError::Internal(format!(
                 "Plugin registry returned HTTP {}",
@@ -3095,12 +3487,14 @@ impl OrchestratorUseCases {
             )));
         }
 
-        let feed: RegistryFeedResponse = resp
-            .json()
+        let body = crate::infra::plugins::hooks::read_response_capped(resp, 4 * 1024 * 1024)
             .await
+            .map_err(AppError::Internal)?;
+        let feed: RegistryFeedResponse = serde_json::from_slice(&body)
             .map_err(|e| AppError::Internal(format!("Invalid plugin registry JSON: {e}")))?;
 
-        self.apply_registry_entries(&feed.plugins).await
+        let capped = &feed.plugins[..feed.plugins.len().min(250)];
+        self.apply_registry_entries(capped).await
     }
 
     /// Applies fetched registry entries to the local catalog and triggers
@@ -3133,6 +3527,9 @@ impl OrchestratorUseCases {
             plugins.into_iter().map(|p| (p.id, p)).collect();
 
         let plugin_services = Service::list_plugin_services(self.db.as_ref()).await?;
+        let mut project_cache: HashMap<PrimaryKey, Option<Project>> = HashMap::new();
+        let mut user_cache: HashMap<PrimaryKey, Option<User>> = HashMap::new();
+
         for svc in plugin_services {
             let Some(pid) = svc.plugin_id else {
                 continue;
@@ -3147,10 +3544,25 @@ impl OrchestratorUseCases {
                 continue;
             }
 
-            let Ok(project) = Project::find_by_id(self.db.as_ref(), svc.project_id).await else {
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                project_cache.entry(svc.project_id)
+            {
+                let p = Project::find_by_id(self.db.as_ref(), svc.project_id)
+                    .await
+                    .ok();
+                e.insert(p);
+            }
+            let Some(project) = project_cache.get(&svc.project_id).and_then(|p| p.as_ref()) else {
                 continue;
             };
-            let Ok(owner) = User::find_by_id(self.db.as_ref(), project.user_id).await else {
+            if let std::collections::hash_map::Entry::Vacant(e) = user_cache.entry(project.user_id)
+            {
+                let u = User::find_by_id(self.db.as_ref(), project.user_id)
+                    .await
+                    .ok();
+                e.insert(u);
+            }
+            let Some(owner) = user_cache.get(&project.user_id).and_then(|u| u.as_ref()) else {
                 continue;
             };
 
@@ -3168,7 +3580,7 @@ impl OrchestratorUseCases {
                     || !svc.runtime_id.is_empty();
 
                 if was_deployed {
-                    match self.upgrade_plugin_service(&owner, svc.id).await {
+                    match self.upgrade_plugin_service(owner, svc.id).await {
                         Ok(_) => {
                             report.services_auto_upgraded += 1;
                             let title = if notice.is_security_update {
@@ -4060,7 +4472,7 @@ description = "Waiting for review"
 
 [[services]]
 name = "Cache"
-plugin = "redis-7"
+plugin = "redis"
 "#;
         ProjectTemplate::submit(&pool, pending_toml, owner.id, false)
             .await
@@ -4078,12 +4490,144 @@ plugin = "redis-7"
             Err(AppError::Forbidden(_))
         ));
 
-        // 3. Creating a new environment from a base environment clones services and
-        //    remaps native plugin attachments to the new environment's service IDs.
+        // 2b. Export-then-redeploy preserves generated plugin secrets (never wiped to "")
+        //     and strips/blanks literal secrets safely.
+        let plugins_all = Plugin::list_all(&pool).await.unwrap();
+        let plugins_by_id: HashMap<PrimaryKey, Plugin> =
+            plugins_all.into_iter().map(|p| (p.id, p)).collect();
+        let exported_toml =
+            crate::domain::project_template::TemplateManifest::export_from_environment(
+                crate::domain::project_template::TemplateMetadata {
+                    slug: "exported-starter-stack".into(),
+                    name: "Exported Starter Stack".into(),
+                    version: "1.0.0".into(),
+                    author: "owner".into(),
+                    description: "Round-trip export test".into(),
+                    category: "fullstack".into(),
+                    logo: "bolt".into(),
+                },
+                &prod_svcs,
+                &plugins_by_id,
+            )
+            .unwrap();
+        ProjectTemplate::submit(&pool, &exported_toml, owner.id, true)
+            .await
+            .unwrap();
+        let (redeployed_proj, redeployed_cnt) = uc
+            .create_project_from_template(
+                &owner,
+                "exported-starter-stack",
+                "Redeployed App",
+                "",
+                "",
+                None,
+            )
+            .await
+            .expect("round-trip exported template should deploy cleanly");
+        assert_eq!(redeployed_cnt, 4);
+        let redeployed_env = Environment::list_for_project(&pool, redeployed_proj.id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let redeployed_svcs = Service::list_for_environment(&pool, redeployed_env.id)
+            .await
+            .unwrap();
+        let redeployed_pg = redeployed_svcs
+            .iter()
+            .find(|s| s.name == "PostgreSQL 18")
+            .unwrap();
+        assert!(
+            redeployed_pg
+                .env_vars
+                .get("POSTGRES_PASSWORD")
+                .is_some_and(|p| !p.is_empty()),
+            "redeployed postgres must retain freshly generated POSTGRES_PASSWORD"
+        );
+        assert!(
+            redeployed_pg
+                .env_vars
+                .get("DATABASE_URL")
+                .is_some_and(|u| u.starts_with("postgres://") || u.starts_with("postgresql://")),
+            "redeployed postgres must retain generated DATABASE_URL"
+        );
+
+        // 2c. Template referencing missing plugin fails pre-flight without leaving orphaned project.
+        let broken_toml = r#"
+[template]
+slug = "missing-plugin-stack"
+name = "Missing Plugin Stack"
+
+[[services]]
+name = "Mystery"
+plugin = "does-not-exist-plugin"
+"#;
+        ProjectTemplate::submit(&pool, broken_toml, owner.id, true)
+            .await
+            .unwrap();
+        let before_count = Project::list_visible(&pool, &owner).await.unwrap().len();
+        assert!(
+            uc.create_project_from_template(
+                &owner,
+                "missing-plugin-stack",
+                "Never Created",
+                "",
+                "",
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            Project::list_visible(&pool, &owner).await.unwrap().len(),
+            before_count,
+            "failed template deploy must not leave behind an orphaned project"
+        );
+
+        // 2d. Apply template onto an existing environment works cleanly.
+        let added = uc
+            .apply_template_to_environment(
+                &owner,
+                "sqlite-edge-stack",
+                redeployed_proj.id,
+                redeployed_env.id,
+                &BTreeMap::new(),
+            )
+            .await
+            .expect("apply_template_to_environment should succeed");
+        assert_eq!(added, 3);
+
+        // 3. Creating a new environment from a base environment clones services,
+        //    preserves serverless + private status-page privacy, and remaps attachments.
+        Service::update_serverless(&pool, prod_pg.id, true, 30)
+            .await
+            .unwrap();
+        let prod_status = prod_svcs
+            .iter()
+            .find(|s| s.is_status_page_plugin())
+            .expect("status page installed");
+        let prod_sp =
+            crate::domain::status_page::StatusPage::find_by_service_id(&pool, prod_status.id)
+                .await
+                .unwrap()
+                .unwrap();
+        crate::domain::status_page::StatusPage::update_settings(
+            &pool,
+            prod_status.id,
+            &prod_sp.public_slug,
+            "Private Prod Status",
+            "Internal only",
+            false,
+            120,
+        )
+        .await
+        .unwrap();
+
         let staging = uc
-            .create_environment(&owner, project.id, "Staging", Some(prod.id))
+            .create_environment_with_options(&owner, project.id, "Staging", Some(prod.id), true)
             .await
             .expect("staging cloned from prod");
+        assert_eq!(staging.base_environment_id, Some(prod.id));
         let staging_svcs = Service::list_for_environment(&pool, staging.id)
             .await
             .unwrap();
@@ -4093,6 +4637,33 @@ plugin = "redis-7"
             .find(|s| s.name == "PostgreSQL 18")
             .expect("cloned postgres");
         assert_ne!(staging_pg.id, prod_pg.id);
+        assert!(
+            staging_pg.serverless,
+            "serverless must be preserved on clone"
+        );
+        assert_eq!(staging_pg.idle_timeout_minutes, 30);
+        assert_eq!(
+            staging_pg
+                .env_vars
+                .get("POSTGRES_PASSWORD")
+                .map(String::as_str),
+            Some(""),
+            "blank_secrets=true must clear sensitive literal env vars"
+        );
+        let staging_status = staging_svcs
+            .iter()
+            .find(|s| s.is_status_page_plugin())
+            .expect("cloned status page");
+        let staging_sp =
+            crate::domain::status_page::StatusPage::find_by_service_id(&pool, staging_status.id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            !staging_sp.is_public,
+            "cloning a private status page must preserve is_public = false"
+        );
+        assert_eq!(staging_sp.check_interval_secs, 120);
         let staging_backups = staging_svcs
             .iter()
             .find(|s| s.is_backups_plugin())
@@ -4107,6 +4678,29 @@ plugin = "redis-7"
             !staging_backups.backups_attached_ids().contains(&prod_pg.id),
             "cloned backups must never point to production postgres ID"
         );
+
+        // 3b. Manual `pr-*` environment names are reserved.
+        assert!(matches!(
+            uc.create_environment(&owner, project.id, "PR 99", None)
+                .await,
+            Err(AppError::BadRequest(_))
+        ));
+
+        // 3c. Cross-project `attach_service_id` IDOR in `install_plugin` is blocked.
+        let mut evil_cfg = BTreeMap::new();
+        evil_cfg.insert("attach_service_id".to_string(), prod_pg.id.to_string());
+        assert!(matches!(
+            uc.install_plugin(
+                &owner,
+                "homebody-backups",
+                redeployed_proj.id,
+                Some(redeployed_env.id),
+                Some("Evil Backups"),
+                &evil_cfg,
+            )
+            .await,
+            Err(AppError::Forbidden(_))
+        ));
 
         // 4. Setting pr_base_environment_id works for same-project env and rejects cross-project env.
         let updated = uc

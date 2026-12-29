@@ -40,6 +40,27 @@ pub struct Service {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Lightweight per-project service projection for MCP `get_project` without
+/// decrypting `env_vars_encrypted`.
+#[derive(Debug, Clone)]
+pub struct ServiceMcpSummary {
+    pub id: PrimaryKey,
+    pub environment_id: PrimaryKey,
+    pub name: String,
+    pub slug: Slug,
+    pub status: ServiceStatus,
+    pub image: String,
+    pub internal_port: i32,
+    pub public_domain: String,
+    pub serverless: bool,
+}
+
+impl ServiceMcpSummary {
+    pub fn internal_hostname(&self) -> String {
+        format!("{}.homebody.internal", self.slug.as_str())
+    }
+}
+
 struct ServiceRow {
     id: PrimaryKey,
     project_id: PrimaryKey,
@@ -336,7 +357,7 @@ impl Service {
         Self::encode_attached_service_ids(ids)
     }
 
-    fn encode_attached_service_ids(ids: &[PrimaryKey]) -> String {
+    pub fn encode_attached_service_ids(ids: &[PrimaryKey]) -> String {
         let mut clean: Vec<PrimaryKey> = ids.to_vec();
         clean.sort_unstable();
         clean.dedup();
@@ -532,6 +553,73 @@ impl Service {
         .fetch_all(exec)
         .await?;
         rows.into_iter().map(ServiceRow::decrypt).collect()
+    }
+
+    /// Lightweight per-project service projection for MCP `get_project` that
+    /// avoids N+1 environment queries and skips `env_vars_encrypted` decryption.
+    pub async fn list_mcp_summaries_for_project<'e, E>(
+        exec: E,
+        project_id: PrimaryKey,
+    ) -> Result<Vec<ServiceMcpSummary>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            ServiceMcpSummary,
+            r#"
+            SELECT id, environment_id, name, slug as "slug: Slug",
+                   status as "status: ServiceStatus",
+                   image, internal_port, public_domain, serverless
+              FROM services
+             WHERE project_id = $1
+               AND scheduled_delete_at IS NULL
+             ORDER BY created_at ASC, id ASC
+            "#,
+            project_id
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Lists `(exportable_names, skipped_local_names)` for the "Save as Template"
+    /// preview modal without decrypting `env_vars_encrypted`.
+    pub async fn exportable_preview_for_environment<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<(Vec<String>, Vec<String>)>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT name, plugin_id,
+                   source_kind as "source_kind: ServiceSourceKind",
+                   image, git_repo, runtime_id
+              FROM services
+             WHERE environment_id = $1
+               AND scheduled_delete_at IS NULL
+             ORDER BY created_at ASC, id ASC
+            "#,
+            environment_id
+        )
+        .fetch_all(exec)
+        .await?;
+        let mut exportable = Vec::new();
+        let mut skipped = Vec::new();
+        for r in rows {
+            let is_native = r.runtime_id.starts_with("builtin:");
+            let can_export = r.plugin_id.is_some()
+                || is_native
+                || (r.source_kind == ServiceSourceKind::Git && r.git_repo.starts_with("https://"))
+                || (r.source_kind != ServiceSourceKind::Git && !r.image.trim().is_empty());
+            if can_export {
+                exportable.push(r.name);
+            } else {
+                skipped.push(r.name);
+            }
+        }
+        Ok((exportable, skipped))
     }
 
     /// Lists every service in `environment_id`, including ones currently in the

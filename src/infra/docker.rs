@@ -1697,20 +1697,9 @@ pub fn validate_runtime_id(id: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), String> {
-    if repo.is_empty() || repo.starts_with('-') || repo.chars().any(char::is_whitespace) {
-        return Err("Invalid Git repository URL or path.".to_string());
-    }
-    let is_remote =
-        repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@");
-    let is_local_dir = repo.starts_with('/') && !repo.contains("..") && Path::new(repo).is_dir();
-    if !is_remote && !is_local_dir {
-        return Err(
-            "Source must be an https://, http://, or git@ URL—or an existing local folder path (e.g. /home/user/my-app)."
-                .to_string(),
-        );
-    }
+pub fn validate_git_branch(branch: &str) -> std::result::Result<(), String> {
     if branch.is_empty()
+        || branch.len() > 128
         || branch.starts_with('-')
         || branch.contains("..")
         || !branch
@@ -1720,6 +1709,22 @@ fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), Stri
         return Err("Invalid Git branch name.".to_string());
     }
     Ok(())
+}
+
+pub fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), String> {
+    if repo.is_empty() || repo.starts_with('-') || repo.chars().any(char::is_whitespace) {
+        return Err("Invalid Git repository URL or path.".to_string());
+    }
+    let is_remote =
+        repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@");
+    let is_local_dir = repo.starts_with('/') && !repo.contains("..") && Path::new(repo).is_dir();
+    if !is_remote && !is_local_dir {
+        return Err(
+            "Source must be an https://, http://, or git@ URL, or an existing local folder path (e.g. /home/user/my-app)."
+                .to_string(),
+        );
+    }
+    validate_git_branch(branch)
 }
 
 async fn resolve_github_token(

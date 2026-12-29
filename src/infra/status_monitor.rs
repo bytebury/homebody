@@ -99,9 +99,20 @@ async fn run_due_probes(db: &DbPool) {
     let Ok(pages) = StatusPage::list_active_pages(db).await else {
         return;
     };
-    for page in pages {
-        probe_page(db, &page, false).await;
+    if pages.len() <= 1 {
+        for page in pages {
+            probe_page(db, &page, false).await;
+        }
+        return;
     }
+    let mut set = JoinSet::new();
+    for page in pages {
+        let db = db.clone();
+        set.spawn(async move {
+            probe_page(&db, &page, false).await;
+        });
+    }
+    while set.join_next().await.is_some() {}
 }
 
 async fn probe_page(db: &DbPool, page: &StatusPage, force: bool) {
@@ -212,17 +223,24 @@ async fn probe_page(db: &DbPool, page: &StatusPage, force: bool) {
                     &dedupe,
                 )
                 .await;
-            } else if transition.previous_state == "down" && transition.new_state == "operational" {
+            } else if transition.previous_state == "down"
+                && matches!(transition.new_state.as_str(), "operational" | "degraded")
+            {
                 let lat = outcome
                     .latency_ms
                     .map(|ms| format!(" ({ms} ms)"))
                     .unwrap_or_default();
+                let state_desc = if transition.new_state == "degraded" {
+                    "responding again (degraded latency)"
+                } else {
+                    "operational again"
+                };
                 let _ = alerts::emit_for_user_now(
                     db,
                     user_id,
                     AlertEvent::ServiceRecovered,
                     &format!("{} recovered", monitor.label),
-                    &format!("{} is operational again{lat}.", monitor.label),
+                    &format!("{} is {state_desc}{lat}.", monitor.label),
                     &status_url,
                     &format!("{dedupe}-recovered"),
                 )
@@ -384,9 +402,10 @@ async fn probe_tcp_or_container(service: &Service) -> ProbeOutcome {
     }
 }
 
-/// Probes an external HTTPS URL with strict SSRF protection: validates the URL
-/// syntax, resolves DNS once, rejects the target if ANY resolved IP is
-/// non-public, pins the validated socket address, and disables redirects.
+/// Probes an external HTTPS URL with strict SSRF protection using the shared
+/// `hooks::public_http_client()` (validates URL syntax, rejects any private/
+/// loopback/link-local DNS resolution inside Hyper's connector, and disables
+/// redirects without allocating a fresh TLS root store per probe).
 async fn probe_external_url(raw_url: &str, expected_status: i32) -> ProbeOutcome {
     let parsed = match hooks::validate_webhook_url(raw_url) {
         Ok(u) => u,
@@ -416,45 +435,13 @@ async fn probe_external_url(raw_url: &str, expected_status: i32) -> ProbeOutcome
             error: String::new(),
         };
     }
-    let port = parsed.port_or_known_default().unwrap_or(443);
 
-    let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
-        Ok(iter) => iter.collect(),
-        Err(err) => {
-            return ProbeOutcome {
-                state: "down",
-                status_code: None,
-                latency_ms: None,
-                error: format!("DNS lookup failed: {err}"),
-            };
-        }
-    };
-    if addrs.is_empty() || !addrs.iter().all(|a| hooks::is_public_ip(a.ip())) {
-        return ProbeOutcome {
-            state: "down",
-            status_code: None,
-            latency_ms: None,
-            error: "Target resolved to a private or non-routable IP address".into(),
-        };
-    }
-    let pinned = addrs[0];
-
-    let Ok(client) = Client::builder()
-        .timeout(PROBE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(&host, pinned)
-        .user_agent("homebody-status-monitor/1.0")
-        .build()
-    else {
-        return ProbeOutcome {
-            state: "down",
-            status_code: None,
-            latency_ms: None,
-            error: "Failed to initialize HTTP probe client".into(),
-        };
-    };
-
-    execute_http_probe(&client, parsed.as_str(), expected_status).await
+    execute_http_probe(
+        hooks::public_http_client(),
+        parsed.as_str(),
+        expected_status,
+    )
+    .await
 }
 
 async fn execute_http_probe(client: &Client, url: &str, expected_status: i32) -> ProbeOutcome {

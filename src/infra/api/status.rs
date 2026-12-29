@@ -30,6 +30,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/status/{slug}/badge.svg", get(show_status_badge))
 }
 
+use std::sync::Arc;
+
 #[derive(Deserialize, Default)]
 struct BadgeQuery {
     #[serde(default)]
@@ -42,7 +44,7 @@ struct BadgeQuery {
 #[template(path = "status/show.html")]
 struct StatusPageTemplate {
     shared: SharedContext,
-    view: StatusPagePublicView,
+    view: Arc<StatusPagePublicView>,
 }
 
 async fn load_authorized_status_page(
@@ -83,8 +85,8 @@ async fn show_status_page(
 ) -> Result<impl IntoResponse> {
     if let Some(json_slug) = slug.strip_suffix(".json") {
         let page = load_authorized_status_page(&state, user.as_ref(), json_slug).await?;
-        let view = StatusPage::build_public_view(state.db.as_ref(), page).await?;
-        return Ok(render_status_json(view).into_response());
+        let view = StatusPage::cached_public_view(state.db.as_ref(), page).await?;
+        return Ok(render_status_json(&view).into_response());
     }
 
     let page = load_authorized_status_page(&state, user.as_ref(), &slug).await?;
@@ -103,11 +105,14 @@ async fn show_status_page(
     } else {
         PageMeta::private(page.title.clone())
     };
-    let view = StatusPage::build_public_view(state.db.as_ref(), page).await?;
+    let (view_res, shared_base) = tokio::join!(
+        StatusPage::cached_public_view(state.db.as_ref(), page),
+        SharedContext::new(&state),
+    );
+    let view = view_res?;
 
     Ok(StatusPageTemplate {
-        shared: SharedContext::new(&state)
-            .await
+        shared: shared_base
             .with_user(user)
             .with_canonical_path(&canonical)
             .with_meta(meta),
@@ -122,8 +127,8 @@ async fn show_status_json(
     Path(slug): Path<String>,
 ) -> Result<impl IntoResponse> {
     let page = load_authorized_status_page(&state, user.as_ref(), &slug).await?;
-    let view = StatusPage::build_public_view(state.db.as_ref(), page).await?;
-    Ok(render_status_json(view))
+    let view = StatusPage::cached_public_view(state.db.as_ref(), page).await?;
+    Ok(render_status_json(&view))
 }
 
 async fn show_status_logo(
@@ -160,7 +165,7 @@ async fn show_status_badge(
 ) -> Result<impl IntoResponse> {
     let page = load_authorized_status_page(&state, user.as_ref(), &slug).await?;
     let is_public = page.is_public;
-    let view = StatusPage::build_public_view(state.db.as_ref(), page).await?;
+    let view = StatusPage::cached_public_view(state.db.as_ref(), page).await?;
     let light = query.theme.trim().eq_ignore_ascii_case("light");
     let custom_label = query.label.trim();
     let label = if custom_label.is_empty() {
@@ -217,6 +222,10 @@ fn render_status_badge_svg(view: &StatusPagePublicView, raw_label: &str, light: 
             let color = if light { "#15803d" } else { "#34d399" };
             (txt, "#34d399", color)
         }
+        "pending" => {
+            let color = if light { "#52525b" } else { "#a1a1aa" };
+            ("pending".to_string(), "#71717a", color)
+        }
         "degraded" => {
             let color = if light { "#b45309" } else { "#fbbf24" };
             ("degraded".to_string(), "#f59e0b", color)
@@ -270,7 +279,7 @@ fn render_status_badge_svg(view: &StatusPagePublicView, raw_label: &str, light: 
     )
 }
 
-fn render_status_json(view: StatusPagePublicView) -> impl IntoResponse {
+fn render_status_json(view: &StatusPagePublicView) -> impl IntoResponse + use<> {
     let monitors: Vec<_> = view
         .monitors
         .iter()

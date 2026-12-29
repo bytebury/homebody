@@ -541,19 +541,12 @@ pub async fn fetch_github_repos(db: &PgPool) -> GitHubReposState {
 
     let Some(token) = token else {
         state.error = Some(
-            "GitHub token unavailable — click sign out and sign in again to refresh.".to_string(),
+            "GitHub token unavailable: click sign out and sign in again to refresh.".to_string(),
         );
         return state;
     };
 
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent("homebody/0.1")
-        .build()
-    else {
-        state.error = Some("Failed to initialize HTTP client for GitHub API.".to_string());
-        return state;
-    };
+    let client = &*GITHUB_HTTP_CLIENT;
 
     // Resolve GitHub username if we didn't get it from `gh auth status`.
     if state.account.is_none()
@@ -1116,29 +1109,100 @@ pub async fn sync_project_github_webhooks(
         return report;
     };
 
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("homebody/0.1")
-        .build()
-    else {
-        return report;
-    };
+    let client = &*GITHUB_HTTP_CLIENT;
+    let mut set = tokio::task::JoinSet::new();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
 
     for (owner, repo) in repos {
-        let status = sync_single_repo_webhook(
-            &client,
-            &token,
-            &owner,
-            &repo,
-            webhook_url,
-            webhook_secret,
-            force_update,
-        )
-        .await;
-        report.results.push(status);
+        let token = token.clone();
+        let webhook_url = webhook_url.to_string();
+        let webhook_secret = webhook_secret.to_string();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            sync_single_repo_webhook(
+                client,
+                &token,
+                &owner,
+                &repo,
+                &webhook_url,
+                &webhook_secret,
+                force_update,
+            )
+            .await
+        });
     }
 
+    while let Some(Ok(status)) = set.join_next().await {
+        report.results.push(status);
+    }
+    report.results.sort_by(|a, b| a.repo.cmp(&b.repo));
+
     report
+}
+
+/// Fast local-only webhook status snapshot for `GET` settings page renders
+/// (zero outbound GitHub API calls).
+pub async fn project_webhook_status_preview(
+    db: &PgPool,
+    project_id: PrimaryKey,
+    webhook_url: &str,
+) -> ProjectWebhookSyncReport {
+    let is_public = webhook_url.starts_with("https://")
+        && !webhook_url.contains("localhost")
+        && !webhook_url.contains("127.0.0.1");
+    let github_connected = cached_github_token().is_some()
+        || sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM app_secrets WHERE key = 'github_oauth_token'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap_or(0)
+            > 0;
+
+    let git_urls: Vec<String> = sqlx::query_scalar!(
+        r#"
+        SELECT DISTINCT git_repo
+          FROM services
+         WHERE project_id = $1
+           AND source_kind = 'git'
+           AND scheduled_delete_at IS NULL
+           AND git_repo <> ''
+        "#,
+        project_id
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+
+    let mut results = Vec::new();
+    for raw in git_urls {
+        if let Some((owner, repo)) = parse_github_owner_repo(&raw) {
+            let full = format!("{owner}/{repo}");
+            if !results
+                .iter()
+                .any(|r: &RepoWebhookSyncStatus| r.repo.eq_ignore_ascii_case(&full))
+            {
+                results.push(RepoWebhookSyncStatus {
+                    repo: full,
+                    ok: is_public && github_connected,
+                    detail: if is_public && github_connected {
+                        "Click Sync Now to verify on GitHub".to_string()
+                    } else if !is_public {
+                        "Requires public HTTPS dashboard URL".to_string()
+                    } else {
+                        "Connect GitHub in Settings".to_string()
+                    },
+                });
+            }
+        }
+    }
+
+    ProjectWebhookSyncReport {
+        github_connected,
+        webhook_url_public: is_public,
+        results,
+    }
 }
 
 #[cfg(test)]

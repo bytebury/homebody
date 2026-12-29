@@ -38,12 +38,17 @@
       <p class="mt-2 max-w-md text-sm text-zinc-400">
         Create your first project to deploy containers, wire up Postgres or Redis plugins, and manage isolated environments on Docker.
       </p>
-      <button type="button" hx-get="/projects/new" hx-target="#modal" class="btn-primary mt-5">
-        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-          <path fill="currentColor" d="M5 2h2v3h3v2H7v3H5V7H2V5h3V2z" />
-        </svg>
-        <span>Create Project</span>
-      </button>
+      <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
+        <button type="button" hx-get="/projects/new" hx-target="#modal" class="btn-primary">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M5 2h2v3h3v2H7v3H5V7H2V5h3V2z" />
+          </svg>
+          <span>Create Project</span>
+        </button>
+        <a href="/templates" class="btn-secondary">
+          <span>Start from a Template</span>
+        </a>
+      </div>
     </div>
   {% else %}
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">

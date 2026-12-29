@@ -95,25 +95,16 @@ pub async fn resolve_pixel_logo(
 
 async fn fetch_logo_bytes_safely(url: &str) -> Result<Vec<u8>, String> {
     hooks::validate_webhook_url(url).map_err(|e| e.to_string())?;
-    let client = reqwest::Client::builder()
+    let resp = hooks::public_http_client()
+        .get(url)
         .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .send()
+        .await
         .map_err(|e| e.to_string())?;
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    if let Some(len) = resp.content_length()
-        && len as usize > MAX_LOGO_FETCH_BYTES
-    {
-        return Err("Logo image exceeds 2 MiB limit.".to_string());
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_LOGO_FETCH_BYTES {
-        return Err("Logo image exceeds 2 MiB limit.".to_string());
-    }
-    Ok(bytes.to_vec())
+    hooks::read_response_capped(resp, MAX_LOGO_FETCH_BYTES).await
 }
 
 /// Downscales any PNG/JPEG/WebP/GIF logo to a crisp 16x16 pixel grid and

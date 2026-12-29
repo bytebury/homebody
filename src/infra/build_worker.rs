@@ -1422,6 +1422,8 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
         job.git_repo, job.git_branch
     ));
 
+    crate::infra::docker::validate_git_source(&job.git_repo, &job.git_branch)?;
+
     let mut git = Command::new("git");
     git.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(ref gh_tok) = job.github_token

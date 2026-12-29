@@ -35,6 +35,33 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const LOOP_GUARD_HEADER: &str = "x-homebody-proxy";
 const WAKE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Per-process random secret stamped on internal reverse-proxy hops so external
+/// callers can never spoof `X-Homebody-Proxy` to bypass app routing and reach
+/// Homebody's control plane on a published app domain.
+static LOOP_GUARD_TOKEN: LazyLock<String> = LazyLock::new(|| {
+    use base64::Engine;
+    use rand::RngExt;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+});
+
+fn has_valid_loop_guard(headers: &HeaderMap) -> bool {
+    let Some(val) = headers.get(LOOP_GUARD_HEADER).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let expected = LOOP_GUARD_TOKEN.as_bytes();
+    let provided = val.as_bytes();
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in provided.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 #[derive(Debug, Clone)]
 pub struct ProxyTarget {
     pub service_id: PrimaryKey,
@@ -477,7 +504,7 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
 /// Outermost Axum middleware: transparently proxies requests whose `Host`
 /// matches a published Homebody service and records real user latency & traffic.
 pub async fn middleware(request: Request, next: Next) -> Response {
-    if request.headers().contains_key(LOOP_GUARD_HEADER) {
+    if has_valid_loop_guard(request.headers()) {
         return next.run(request).await;
     }
 
@@ -551,13 +578,16 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
     let build_base_request = |force_close: bool| {
         let mut req_builder = PROXY_CLIENT.request(req_method.clone(), &upstream_uri);
         for (name, value) in &parts.headers {
-            if is_hop_by_hop(name) || (can_buffer_for_retry && name == header::CONTENT_LENGTH) {
+            if is_hop_by_hop(name)
+                || name.as_str().eq_ignore_ascii_case(LOOP_GUARD_HEADER)
+                || (can_buffer_for_retry && name == header::CONTENT_LENGTH)
+            {
                 continue;
             }
             req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
         req_builder = req_builder
-            .header(LOOP_GUARD_HEADER, "1")
+            .header(LOOP_GUARD_HEADER, LOOP_GUARD_TOKEN.as_str())
             .header("x-forwarded-host", &host);
         if !parts.headers.contains_key("x-forwarded-proto") {
             req_builder = req_builder.header("x-forwarded-proto", "https");

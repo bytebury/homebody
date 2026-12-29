@@ -79,37 +79,51 @@
       </svg>
       <span>Plugins</span>
     </a>
-    <a
-      href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=settings"
-      class="inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "settings" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
-    >
-      <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-        <path fill="currentColor" d="M5 1h2v2h2v2h2v2H9v2H7v2H5V9H3V7H1V5h2V3h2V1zm0 4v2h2V5H5z" />
-      </svg>
-      <span>Settings</span>
-    </a>
+    {% if can_write %}
+      <a
+        href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=settings"
+        class="inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "settings" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
+      >
+        <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M5 1h2v2h2v2h2v2H9v2H7v2H5V9H3V7H1V5h2V3h2V1zm0 4v2h2V5H5z" />
+        </svg>
+        <span>Settings</span>
+      </a>
+    {% endif %}
   </nav>
 
   {% if active_tab != "settings" %}
     {# Environment Bar #}
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
-        {% for env in environments %}
+        {% for env in &environments %}
           <a
             href="/projects/{{ project.id }}?env={{ env.id }}{% if active_tab != "canvas" %}&tab={{ active_tab }}{% endif %}"
-            class="{% if env.id == active_env.id %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+            class="{% if env.id == active_env.id %}filter-chip filter-chip-active{% else %}filter-chip{% endif %} inline-flex items-center gap-1.5"
           >
-            {{ env.name }}
+            <span>{{ env.name }}</span>
+            {% if env.is_pr_preview() %}
+              <span class="badge-warning text-[9px] px-1 py-0">PR</span>
+            {% else if self.is_pr_base_env(env.id) %}
+              <span class="font-mono text-[9px] text-emerald-400" data-tooltip="Base environment for GitHub PR previews">PR base</span>
+            {% endif %}
           </a>
         {% endfor %}
-        {% let new_env_url = format!("/projects/{}/environments/new", self.project.id) %}
-        <button type="button" hx-get="{{ new_env_url }}" hx-target="#modal" class="btn-ghost text-xs">
-          + Environment
-        </button>
-        {% let save_tpl_url = format!("/projects/{}/save-template?env={}", self.project.id, self.active_env.id) %}
-        <button type="button" hx-get="{{ save_tpl_url }}" hx-target="#modal" class="btn-ghost text-xs">
-          Save as Template
-        </button>
+        {% if can_write %}
+          {% let new_env_url = format!("/projects/{}/environments/new", self.project.id) %}
+          <button type="button" hx-get="{{ new_env_url }}" hx-target="#modal" class="btn-ghost text-xs">
+            + Environment
+          </button>
+          {% if stopped_service_count > 0 %}
+            {% let deploy_env_url = format!("/projects/{}/environments/{}/deploy", self.project.id, self.active_env.id) %}
+            {% let deploy_env_label = format!("Deploy All ({})", self.stopped_service_count) %}
+            {% call ui::spinner_button("post", deploy_env_url.as_str(), deploy_env_label.as_str(), "btn-mint text-xs") %}{% endcall %}
+          {% endif %}
+          {% let save_tpl_url = format!("/projects/{}/save-template?env={}", self.project.id, self.active_env.id) %}
+          <button type="button" hx-get="{{ save_tpl_url }}" hx-target="#modal" class="btn-ghost text-xs">
+            Save as Template
+          </button>
+        {% endif %}
         {% if !active_env.is_production && environments.len() > 1 %}
           {% let delete_env_url = format!("/projects/{}/environments/{}", self.project.id, self.active_env.id) %}
           {% let delete_env_confirm = format!("Delete '{}' and tear down all of its services, domains, and network?", self.active_env.name) %}
@@ -135,6 +149,13 @@
   {% endif %}
 
   {% if active_tab == "canvas" %}
+    {% if active_env.is_pr_preview() %}
+      <div role="status" class="flex flex-wrap items-center justify-between gap-2 border border-amber-500/35 bg-amber-500/10 px-4 py-2 font-mono text-xs text-amber-200">
+        <span>
+          PR Preview Environment ({{ active_env.name }}){% if let Some(base_name) = active_env_base_name %} &middot; cloned from {{ base_name }}{% endif %} &middot; auto-teardown on PR close or merge.
+        </span>
+      </div>
+    {% endif %}
     {# Project Architecture Canvas #}
     <section
       id="project-canvas"
@@ -151,11 +172,16 @@
           {% call mascot::server_buddy("h-12 w-12") %}{% endcall %}
           <h2 class="mt-4 text-base font-medium text-zinc-100">Canvas ready for {{ active_env.name }}</h2>
           <p class="mt-1.5 max-w-md text-sm text-zinc-400">
-            Add a container image or Git repository service, or drop in a built-in plugin from the Plugins tab.
+            Add a container image or Git repository service, drop in a built-in plugin, or apply a ready-made template stack.
           </p>
-          <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary mt-5">
-            + Add First Service
-          </button>
+          <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
+            <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary">
+              + Add First Service
+            </button>
+            <a href="/templates" class="btn-secondary">
+              Apply Template
+            </a>
+          </div>
         </div>
       {% else %}
         <div class="relative pt-9 pb-6" data-canvas-stage>
@@ -576,9 +602,11 @@
                           Production (default)
                         </option>
                         {% for env in &s.environments %}
-                          <option value="{{ env.id }}" {% if project.has_pr_base_env(env.id) %}selected{% endif %}>
-                            {{ env.name }}{% if env.is_production && env.name != "Production" %} (Production){% endif %}
-                          </option>
+                          {% if !env.is_production %}
+                            <option value="{{ env.id }}" {% if project.has_pr_base_env(env.id) %}selected{% endif %}>
+                              {{ env.name }}
+                            </option>
+                          {% endif %}
                         {% endfor %}
                       </select>
                     </label>

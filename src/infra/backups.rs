@@ -950,6 +950,9 @@ pub async fn run_due_scheduled_backups(db: &DbPool) -> Result<usize> {
             let Ok(target) = Service::find_by_id(db, target_id).await else {
                 continue;
             };
+            if target.project_id != project.id || target.environment_id != env.id {
+                continue;
+            }
             if target.is_scheduled_for_deletion() || target.status != ServiceStatus::Running {
                 continue;
             }
@@ -1036,11 +1039,8 @@ pub async fn test_s3_connection(cfg: &BackupsConfig) -> Result<String> {
         cfg.s3_endpoint.trim_end_matches('/'),
         cfg.s3_bucket.trim_matches('/')
     );
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
-    let resp = send_signed_s3_request(&client, cfg, "HEAD", &url, &[]).await?;
+    let client = crate::infra::plugins::hooks::trusted_http_client();
+    let resp = send_signed_s3_request(client, cfg, "HEAD", &url, &[]).await?;
     if resp.status().is_success() {
         Ok(format!(
             "Connected to bucket '{}' ({}) successfully.",
@@ -1048,7 +1048,7 @@ pub async fn test_s3_connection(cfg: &BackupsConfig) -> Result<String> {
         ))
     } else {
         Err(AppError::BadRequest(format!(
-            "S3 bucket check returned HTTP {} — verify endpoint, bucket name, region, and access keys.",
+            "S3 bucket check returned HTTP {} (verify endpoint, bucket name, region, and access keys).",
             resp.status()
         )))
     }
@@ -1472,11 +1472,8 @@ async fn write_encrypted_backup(cfg: &BackupsConfig, key: &str, data: &[u8]) -> 
         }
         BackupStorageBackend::S3 => {
             let url = s3_object_url(cfg, key);
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(120))
-                .build()
-                .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
-            let resp = send_signed_s3_request(&client, cfg, "PUT", &url, data).await?;
+            let client = crate::infra::plugins::hooks::trusted_http_client();
+            let resp = send_signed_s3_request(client, cfg, "PUT", &url, data).await?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
@@ -1510,11 +1507,8 @@ async fn read_decrypted_backup(
                 ));
             }
             let url = s3_object_url(cfg, key);
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(120))
-                .build()
-                .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
-            let resp = send_signed_s3_request(&client, cfg, "GET", &url, &[]).await?;
+            let client = crate::infra::plugins::hooks::trusted_http_client();
+            let resp = send_signed_s3_request(client, cfg, "GET", &url, &[]).await?;
             if !resp.status().is_success() {
                 return Err(AppError::NotFound(format!(
                     "Could not fetch backup from S3 (HTTP {})",
@@ -1549,11 +1543,8 @@ async fn delete_stored_backup(
                 return Ok(());
             }
             let url = s3_object_url(cfg, key);
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
-            let _ = send_signed_s3_request(&client, cfg, "DELETE", &url, &[]).await?;
+            let client = crate::infra::plugins::hooks::trusted_http_client();
+            let _ = send_signed_s3_request(client, cfg, "DELETE", &url, &[]).await?;
             Ok(())
         }
     }

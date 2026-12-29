@@ -113,6 +113,24 @@ impl ReleaseContributor {
     }
 }
 
+/// Lightweight release summary omitting full Markdown body for compact MCP lists.
+#[derive(Debug, Clone)]
+pub struct BlogSummary {
+    pub id: PrimaryKey,
+    pub title: String,
+    pub image_url: String,
+    pub contributors_json: String,
+    pub commit_sha: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl BlogSummary {
+    pub fn contributors(&self) -> Vec<ReleaseContributor> {
+        serde_json::from_str(&self.contributors_json).unwrap_or_default()
+    }
+}
+
 fn is_valid_github_login(login: &str) -> bool {
     !login.is_empty()
         && login.len() <= 39
@@ -451,6 +469,32 @@ impl Blog {
         .fetch_all(exec)
         .await?;
         Ok(blogs)
+    }
+
+    pub async fn list_recent_summaries<'e, E>(exec: E, limit: i64) -> Result<Vec<BlogSummary>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            BlogSummary,
+            r#"
+            SELECT
+                id,
+                title,
+                image_url,
+                contributors_json,
+                commit_sha,
+                created_at,
+                updated_at
+            FROM blogs
+            ORDER BY created_at DESC, id DESC
+            LIMIT $1
+            "#,
+            limit.clamp(1, 100)
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
     }
 
     pub async fn update<'e, E>(

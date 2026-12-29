@@ -306,41 +306,6 @@ pub fn build_webhook_payload(
     })
 }
 
-async fn verify_dns_is_public(url: &url::Url) -> std::result::Result<(), String> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| "error: webhook URL missing host".to_string())?;
-    let port = url.port_or_known_default().unwrap_or(443);
-    let addrs = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| "error: DNS lookup timed out".to_string())?
-    .map_err(|e| format!("error: DNS lookup failed ({e})"))?;
-
-    let mut resolved = false;
-    for addr in addrs {
-        resolved = true;
-        if notification_event::is_disallowed_webhook_ip(addr.ip()) {
-            return Err("error: webhook host resolved to a private/loopback IP".into());
-        }
-    }
-    if !resolved {
-        return Err("error: webhook host did not resolve".into());
-    }
-    Ok(())
-}
-
-static ALERT_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(WEBHOOK_TIMEOUT)
-        .user_agent("Homebody-Alerts/1.0")
-        .build()
-        .expect("Alert webhook HTTP client init")
-});
-
 async fn deliver_to_channel(
     channel: &NotificationChannel,
     event: AlertEvent,
@@ -355,9 +320,6 @@ async fn deliver_to_channel(
         .map_err(|_| "error: failed to decrypt webhook URL".to_string())?;
     let valid_url = notification_event::validate_webhook_url(kind, &raw_url)
         .map_err(|e| format!("error: {e}"))?;
-    let parsed_url =
-        url::Url::parse(&valid_url).map_err(|_| "error: invalid webhook URL".to_string())?;
-    verify_dns_is_public(&parsed_url).await?;
 
     let timestamp = Utc::now().to_rfc3339();
     let payload = match kind {
@@ -374,10 +336,9 @@ async fn deliver_to_channel(
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("error: failed to serialize payload ({e})"))?;
 
-    let client = &*ALERT_HTTP_CLIENT;
-
-    let mut req = client
+    let mut req = crate::infra::plugins::hooks::public_http_client()
         .post(valid_url)
+        .timeout(WEBHOOK_TIMEOUT)
         .header("Content-Type", "application/json")
         .header("X-Homebody-Event", event.key())
         .header("X-Homebody-Severity", severity.as_str());

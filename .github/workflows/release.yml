@@ -158,8 +158,12 @@ jobs:
             TAG_TARGET="${BASE_SHA}"
             if git fetch origin dev 2>/dev/null; then
               git checkout -B dev origin/dev
-              git merge --no-edit "${BUMP_SHA}" || true
-              git push origin HEAD:dev || true
+              if ! git merge --no-edit "${BUMP_SHA}"; then
+                git merge --abort || true
+                echo "Skipped syncing version bump to dev due to merge conflict."
+              else
+                git push origin HEAD:dev || true
+              fi
             else
               git push origin "${BUMP_SHA}:refs/heads/dev" || true
             fi

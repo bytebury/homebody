@@ -185,6 +185,27 @@ static PROJECT_TRAFFIC: LazyLock<Mutex<ProjectTrafficMap>> =
 static SERVICE_TRAFFIC: LazyLock<Mutex<ServiceTrafficMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Evicts cached metrics & traffic buckets for a deleted service so ephemeral
+/// PR previews and removed services never leak memory over long uptimes.
+pub fn evict_service(service_id: PrimaryKey) {
+    if let Ok(mut g) = SERVICE_HISTORY.lock() {
+        g.remove(&service_id);
+    }
+    if let Ok(mut g) = SERVICE_TRAFFIC.lock() {
+        g.remove(&service_id);
+    }
+}
+
+/// Evicts cached metrics & traffic buckets for a deleted environment.
+pub fn evict_environment(project_id: PrimaryKey, environment_id: PrimaryKey) {
+    if let Ok(mut g) = PROJECT_HISTORY.lock() {
+        g.remove(&(project_id, environment_id));
+    }
+    if let Ok(mut g) = PROJECT_TRAFFIC.lock() {
+        g.remove(&(project_id, environment_id));
+    }
+}
+
 /// Records a real user HTTP/API request observed by Homebody's `telemetry`
 /// plugin proxy.
 pub fn record_user_request(
@@ -202,6 +223,9 @@ pub fn record_user_request(
     };
     {
         let mut guard = PROJECT_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            guard.retain(|_, b| !b.samples.is_empty());
+        }
         guard
             .entry((project_id, environment_id))
             .or_default()
@@ -209,6 +233,9 @@ pub fn record_user_request(
     }
     {
         let mut guard = SERVICE_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 512 {
+            guard.retain(|_, b| !b.samples.is_empty());
+        }
         guard.entry(service_id).or_default().push(sample);
     }
 }

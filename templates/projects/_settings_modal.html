@@ -162,9 +162,11 @@
                 Production (default)
               </option>
               {% for env in &environments %}
-                <option value="{{ env.id }}" {% if project.has_pr_base_env(env.id) %}selected{% endif %}>
-                  {{ env.name }}{% if env.is_production && env.name != "Production" %} (Production){% endif %}
-                </option>
+                {% if !env.is_production %}
+                  <option value="{{ env.id }}" {% if project.has_pr_base_env(env.id) %}selected{% endif %}>
+                    {{ env.name }}
+                  </option>
+                {% endif %}
               {% endfor %}
             </select>
           </label>
