@@ -53,27 +53,49 @@ function renderBrandedHtml(host, status) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>${meta.code} &mdash; ${meta.title} &middot; Homebody</title>
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#12100e">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f3eb">
+<title>${meta.code} | ${meta.title} | Homebody</title>
 <style>
-:root{color-scheme:dark}
+:root{
+  --bg:#12100e;--surface:#1b1714;--surface2:#0f0d0b;--border:#2e2822;--border-hi:#473e35;
+  --text:#f5ede3;--muted:#b2a495;--dim:#96897b;
+  --accent:#e59355;--accent-hover:#ee9f62;--accent-fg:#1b120b;--accent-soft:#271c14;--accent-border:#6b4326;
+  --amber:#e2a447;--amber-soft:#241c11;--amber-border:#59431f;
+  --btn-p-shadow:#7a4420;--btn-s-shadow:#090706;
+  --cup:#f5ede3;--cup-dim:#cbbba8;--cup-shadow:#2c2620;
+  color-scheme:dark;
+}
+@media (prefers-color-scheme:light){
+  :root{
+    --bg:#f7f3eb;--surface:#fffdf9;--surface2:#f1ebe0;--border:#dfd6c7;--border-hi:#c4b7a3;
+    --text:#1c1917;--muted:#574f46;--dim:#6c6257;
+    --accent:#c45d3a;--accent-hover:#ad4f30;--accent-fg:#fffdf9;--accent-soft:#f7e6de;--accent-border:#ddb2a0;
+    --amber:#9a6700;--amber-soft:#faf0dc;--amber-border:#e3cb9b;
+    --btn-p-shadow:#8c3d22;--btn-s-shadow:#cfc4b2;
+    --cup:#2a2520;--cup-dim:#5c534a;--cup-shadow:#d8cfc2;
+    color-scheme:light;
+  }
+}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#09090c;color:#f3f3f6;font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-.wrap{width:100%;max-width:460px;background:#111116;border:1px solid #272732;box-shadow:4px 4px 0 #050507;padding:28px}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.wrap{width:100%;max-width:460px;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:0 12px 32px rgba(0,0,0,.22);padding:28px}
 .top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
-.brand{display:inline-flex;align-items:center;gap:10px;text-decoration:none;color:#f3f3f6;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;font-size:14px;letter-spacing:-0.02em}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid rgba(251,191,36,.35);background:rgba(251,191,36,.1);color:#fcd34d;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px}
-.dot{width:7px;height:7px;background:#fbbf24;display:inline-block}
-h1{margin:0 0 8px;font-size:20px;font-weight:600;letter-spacing:-0.02em}
-p{margin:0 0 16px;font-size:13px;line-height:1.6;color:#a1a1aa}
-.host{background:#0a0a0d;border:1px solid #23232e;padding:10px 12px;margin:0 0 20px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#6ee7b7;overflow-wrap:anywhere}
+.brand{display:inline-flex;align-items:center;gap:10px;text-decoration:none;color:var(--text);font-family:Georgia,"Times New Roman",serif;font-weight:700;font-size:17px;letter-spacing:-0.015em}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:9999px;border:1px solid var(--amber-border);background:var(--amber-soft);color:var(--amber);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:500}
+.dot{width:6px;height:6px;border-radius:9999px;background:var(--amber);display:inline-block}
+h1{margin:0 0 8px;font-family:Georgia,"Times New Roman",serif;font-size:22px;font-weight:700;letter-spacing:-0.02em;line-height:1.25}
+p{margin:0 0 16px;font-size:13.5px;line-height:1.6;color:var(--muted)}
+.host{background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:10px 12px;margin:0 0 20px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--accent);overflow-wrap:anywhere}
 .actions{display:flex;flex-wrap:wrap;gap:10px}
-.btn{display:inline-flex;align-items:center;justify-content:center;padding:9px 14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:600;text-decoration:none;cursor:pointer;border:1px solid #3c3c4e}
-.btn-primary{background:#f3f3f6;color:#09090c;border-color:#f3f3f6;box-shadow:2px 2px 0 #34d399}
-.btn-primary:hover{background:#ffffff}
-.btn-secondary{background:#14141b;color:#d4d4d8}
-.btn-secondary:hover{border-color:#525268;color:#ffffff}
-.foot{margin-top:22px;padding-top:14px;border-top:1px solid #20202a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#71717a;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.foot a{color:#6ee7b7;text-decoration:none}
+.btn{display:inline-flex;align-items:center;justify-content:center;padding:9px 14px;border-radius:3px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:600;text-decoration:none;cursor:pointer;border:1px solid var(--border-hi)}
+.btn-primary{background:var(--accent);color:var(--accent-fg);border-color:var(--accent);box-shadow:2px 2px 0 var(--btn-p-shadow)}
+.btn-primary:hover{background:var(--accent-hover)}
+.btn-secondary{background:var(--surface);color:var(--text);box-shadow:2px 2px 0 var(--btn-s-shadow)}
+.btn-secondary:hover{border-color:var(--accent-border)}
+.foot{margin-top:22px;padding-top:14px;border-top:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--dim);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.foot a{color:var(--accent);text-decoration:none}
 .foot a:hover{text-decoration:underline}
 </style>
 </head>
@@ -82,15 +104,32 @@ p{margin:0 0 16px;font-size:13px;line-height:1.6;color:#a1a1aa}
   <div class="top">
     <a class="brand" href="https://homebody.cloud" rel="noopener noreferrer">
       <svg width="26" height="26" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
-        <rect x="7" y="1" width="2" height="2" fill="#34d399"/>
-        <rect x="3" y="4" width="10" height="8" fill="#f3f3f6"/>
-        <rect x="4" y="5" width="8" height="6" fill="#09090c"/>
-        <rect x="5" y="7" width="2" height="2" fill="#34d399"/>
-        <rect x="9" y="7" width="2" height="2" fill="#34d399"/>
-        <rect x="2" y="6" width="1" height="4" fill="#a1a1aa"/>
-        <rect x="13" y="6" width="1" height="4" fill="#a1a1aa"/>
-        <rect x="5" y="12" width="2" height="2" fill="#a1a1aa"/>
-        <rect x="9" y="12" width="2" height="2" fill="#a1a1aa"/>
+        <rect x="4" y="4" width="1" height="1" fill="var(--accent)"/>
+        <rect x="5" y="3" width="1" height="1" fill="var(--accent)"/>
+        <rect x="4" y="2" width="1" height="1" fill="var(--accent)"/>
+        <rect x="7" y="4" width="1" height="1" fill="var(--accent)"/>
+        <rect x="8" y="3" width="1" height="1" fill="var(--accent)"/>
+        <rect x="7" y="2" width="1" height="1" fill="var(--accent)"/>
+        <rect x="8" y="1" width="1" height="1" fill="var(--accent)"/>
+        <rect x="10" y="4" width="1" height="1" fill="var(--accent)"/>
+        <rect x="11" y="3" width="1" height="1" fill="var(--accent)"/>
+        <rect x="10" y="2" width="1" height="1" fill="var(--accent)"/>
+        <rect x="3" y="14" width="9" height="1" fill="var(--cup-shadow)"/>
+        <rect x="12" y="7" width="2" height="1" fill="var(--cup)"/>
+        <rect x="14" y="8" width="1" height="3" fill="var(--cup)"/>
+        <rect x="12" y="11" width="2" height="1" fill="var(--cup)"/>
+        <rect x="2" y="6" width="11" height="1" fill="var(--cup)"/>
+        <rect x="2" y="7" width="1" height="5" fill="var(--cup)"/>
+        <rect x="3" y="7" width="9" height="1" fill="var(--accent)"/>
+        <rect x="12" y="7" width="1" height="5" fill="var(--cup)"/>
+        <rect x="3" y="8" width="9" height="5" fill="var(--cup)"/>
+        <rect x="11" y="8" width="1" height="4" fill="var(--cup-dim)"/>
+        <rect x="10" y="12" width="2" height="1" fill="var(--cup-dim)"/>
+        <rect x="6" y="9" width="1" height="1" fill="#d96b6b"/>
+        <rect x="8" y="9" width="1" height="1" fill="#d96b6b"/>
+        <rect x="6" y="10" width="3" height="1" fill="#d96b6b"/>
+        <rect x="7" y="11" width="1" height="1" fill="#d96b6b"/>
+        <rect x="1" y="13" width="13" height="1" fill="var(--cup)"/>
       </svg>
       <span>homebody</span>
     </a>
