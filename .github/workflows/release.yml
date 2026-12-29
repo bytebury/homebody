@@ -191,3 +191,103 @@ jobs:
     with:
       tag: ${{ needs.release.outputs.tag }}
     secrets: inherit
+
+  publish_release_notes:
+    name: Publish Release Notes to homebody.cloud
+    needs: [release, docker]
+    if: needs.release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Draft & publish release notes on homebody.cloud
+        env:
+          HOMEBODY_RELEASE_TOKEN: ${{ secrets.HOMEBODY_RELEASE_TOKEN }}
+          HOMEBODY_URL: ${{ vars.HOMEBODY_URL || 'https://homebody.cloud' }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBODY_RELEASE_TOKEN}" ]; then
+            echo "HOMEBODY_RELEASE_TOKEN secret is not set; skipping homebody.cloud release note publish."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          base_url = os.environ["HOMEBODY_URL"].rstrip("/")
+          token = os.environ["HOMEBODY_RELEASE_TOKEN"].strip()
+          tag = os.environ["RELEASE_TAG"].strip()
+          endpoint = f"{base_url}/mcp"
+
+          req_id = 0
+
+          def call_tool(name, arguments):
+              global req_id
+              req_id += 1
+              payload = json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": req_id,
+                  "method": "tools/call",
+                  "params": {"name": name, "arguments": arguments},
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  endpoint,
+                  data=payload,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Content-Type": "application/json",
+                      "Accept": "application/json",
+                      "User-Agent": "homebody-release-workflow/1.0",
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      body = json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  detail = e.read().decode("utf-8", errors="replace")[:300]
+                  raise SystemExit(f"HTTP {e.code} calling {name}: {detail}")
+              if "error" in body:
+                  raise SystemExit(f"RPC error calling {name}: {body['error']}")
+              result = body.get("result") or {}
+              text = ""
+              content = result.get("content") or []
+              if content and isinstance(content[0], dict):
+                  text = content[0].get("text") or ""
+              if result.get("isError"):
+                  raise SystemExit(f"Tool error calling {name}: {text}")
+              return json.loads(text) if text else {}
+
+          # 1. Idempotency check: skip if this tag is already published.
+          existing = call_tool("list_releases", {"limit": 20})
+          tag_lower = tag.lower()
+          for rel in existing.get("releases") or []:
+              title = (rel.get("title") or "").strip().lower()
+              if title == tag_lower or title.startswith(f"{tag_lower} ") or title.startswith(f"{tag_lower}:"):
+                  print(f"Release {tag} already published on {base_url} ({rel.get('url')}); skipping.")
+                  sys.exit(0)
+
+          # 2. Generate grouped release notes & contributor avatars from GitHub.
+          draft = call_tool(
+              "draft_release_from_github",
+              {"to_ref": tag, "version": tag, "limit": 50},
+          )
+          title = (draft.get("title") or tag).strip()
+          content = (draft.get("content") or "").strip()
+          if not content:
+              raise SystemExit(f"draft_release_from_github returned empty content for {tag}")
+
+          # 3. Publish release note to homebody.cloud.
+          args = {"title": title, "content": content}
+          if draft.get("head_commit_sha"):
+              args["commit_sha"] = draft["head_commit_sha"]
+          if draft.get("contributors"):
+              args["contributors"] = draft["contributors"]
+
+          created = call_tool("create_release", args)
+          print(f"Published {created.get('title', title)} -> {base_url}{created.get('url', '/releases')}")
+          PY
