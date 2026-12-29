@@ -159,6 +159,38 @@ pub fn routes() -> Router<SharedState> {
             axum::routing::delete(delete_service_backup_handler),
         )
         .route(
+            "/projects/{id}/services/{service_id}/status-page/attach",
+            post(toggle_service_status_page),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/status-page/settings",
+            post(update_status_page_settings),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/status-page/check",
+            post(check_status_page_now),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/status-page/monitors",
+            post(add_status_custom_monitor),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/status-page/monitors/{monitor_id}/path",
+            post(update_status_monitor_path),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/status-page/monitors/{monitor_id}",
+            axum::routing::delete(delete_status_custom_monitor),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/status-page/incidents",
+            post(create_status_incident),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/status-page/incidents/{incident_id}",
+            post(update_status_incident).delete(delete_status_incident),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/stop",
             post(stop_service),
         )
@@ -929,6 +961,22 @@ async fn show_project(
                 )
             })
             .collect();
+    let active_status_pages: Vec<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
+        raw_services
+            .iter()
+            .filter(|s| {
+                s.is_status_page_plugin()
+                    && s.status
+                        == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+            })
+            .map(|s| {
+                (
+                    s.id,
+                    s.slug.to_string(),
+                    s.status_page_attached_ids().into_iter().collect(),
+                )
+            })
+            .collect();
 
     let services: Vec<CanvasServiceCard> = raw_services
         .into_iter()
@@ -978,6 +1026,20 @@ async fn show_project(
                     }
                     if !linked_slugs.iter().any(|s| s == backups_slug) {
                         linked_slugs.push(backups_slug.clone());
+                    }
+                }
+            }
+            for (status_id, status_slug, attached_ids) in &active_status_pages {
+                if service.id != *status_id && attached_ids.contains(&service.id) {
+                    let pair = format!("{status_slug}:status monitor");
+                    if link_labels.is_empty() {
+                        link_labels = pair;
+                    } else {
+                        link_labels.push(';');
+                        link_labels.push_str(&pair);
+                    }
+                    if !linked_slugs.iter().any(|s| s == status_slug) {
+                        linked_slugs.push(status_slug.clone());
                     }
                 }
             }
@@ -1678,6 +1740,18 @@ struct FormattedBackup {
     log_lines: Vec<FormattedLogLine>,
 }
 
+struct StatusTargetOption {
+    service_id: PrimaryKey,
+    monitor_id: Option<PrimaryKey>,
+    name: String,
+    probe_target: String,
+    probe_path: String,
+    state_label: &'static str,
+    led_class: &'static str,
+    latency_label: String,
+    is_attached: bool,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_inspect_service.html")]
 struct InspectServiceModal {
@@ -1700,6 +1774,14 @@ struct InspectServiceModal {
     backups_list: Vec<FormattedBackup>,
     backups_notice: Option<String>,
     backups_error: Option<String>,
+    status_page: Option<crate::domain::status_page::StatusPage>,
+    status_page_path: String,
+    status_page_share_url: String,
+    status_targets: Vec<StatusTargetOption>,
+    status_custom_monitors: Vec<crate::domain::status_page::StatusMonitor>,
+    status_incidents: Vec<crate::domain::status_page::StatusIncident>,
+    status_notice: Option<String>,
+    status_error: Option<String>,
     deployments: Vec<FormattedDeployment>,
     has_active_deployments: bool,
     active_build_count: usize,
@@ -1936,6 +2018,116 @@ async fn load_inspect_modal_ext(
             FormattedBackup { backup, log_lines }
         })
         .collect();
+    let (
+        status_page,
+        status_page_path,
+        status_page_share_url,
+        status_targets,
+        status_custom_monitors,
+        status_incidents,
+    ) = if service.is_status_page_plugin() {
+        let page = crate::domain::status_page::StatusPage::ensure_for_service(
+            state.db.as_ref(),
+            &service,
+            &project,
+        )
+        .await
+        .ok();
+        let attached_ids = service.status_page_attached_ids();
+        let (monitors_res, incidents_res) = tokio::join!(
+            crate::domain::status_page::StatusMonitor::list_for_page(state.db.as_ref(), service.id),
+            crate::domain::status_page::StatusIncident::list_for_page(
+                state.db.as_ref(),
+                service.id,
+                10,
+            ),
+        );
+        let mut monitors = monitors_res.unwrap_or_default();
+        let incidents = incidents_res.unwrap_or_default();
+        let attached_set: std::collections::HashSet<PrimaryKey> =
+            attached_ids.iter().copied().collect();
+        let existing_target_set: std::collections::HashSet<PrimaryKey> = monitors
+            .iter()
+            .filter_map(|m| m.target_service_id)
+            .collect();
+        let labels_match = monitors.iter().all(|m| {
+            m.target_service_id.is_none_or(|tid| {
+                siblings
+                    .iter()
+                    .find(|s| s.id == tid)
+                    .is_some_and(|s| s.name == m.label)
+            })
+        });
+        if existing_target_set != attached_set || !labels_match {
+            let _ = crate::domain::status_page::StatusMonitor::sync_attached_services(
+                state.db.as_ref(),
+                service.id,
+                &siblings,
+                &attached_ids,
+            )
+            .await;
+            monitors = crate::domain::status_page::StatusMonitor::list_for_page(
+                state.db.as_ref(),
+                service.id,
+            )
+            .await
+            .unwrap_or(monitors);
+        }
+        let targets: Vec<StatusTargetOption> = siblings
+            .iter()
+            .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
+            .map(|s| {
+                let mon = monitors.iter().find(|m| m.target_service_id == Some(s.id));
+                let probe_target = if !s.public_domain.is_empty() {
+                    s.public_domain.clone()
+                } else if !s.local_url.is_empty() {
+                    s.local_url.clone()
+                } else {
+                    format!("container:{}", s.slug)
+                };
+                StatusTargetOption {
+                    service_id: s.id,
+                    monitor_id: mon.map(|m| m.id),
+                    name: s.name.clone(),
+                    probe_target,
+                    probe_path: mon
+                        .map(|m| m.probe_path.clone())
+                        .unwrap_or_else(|| "/".to_string()),
+                    state_label: mon.map(|m| m.state_label()).unwrap_or("Not monitored"),
+                    led_class: mon.map(|m| m.led_class()).unwrap_or("led-stopped"),
+                    latency_label: mon
+                        .and_then(|m| m.last_latency_ms)
+                        .map(|ms| format!("{ms} ms"))
+                        .unwrap_or_default(),
+                    is_attached: attached_set.contains(&s.id),
+                }
+            })
+            .collect();
+        let custom_monitors: Vec<_> = monitors.into_iter().filter(|m| m.is_custom_url()).collect();
+        let path = page
+            .as_ref()
+            .map(|p| format!("/status/{}", p.public_slug))
+            .unwrap_or_default();
+        let share_url = if path.is_empty() {
+            String::new()
+        } else if let Some(ref cfg) = connect_client
+            && !cfg.dashboard_url.trim().is_empty()
+        {
+            format!("{}{}", cfg.dashboard_url.trim_end_matches('/'), path)
+        } else {
+            path.clone()
+        };
+        (page, path, share_url, targets, custom_monitors, incidents)
+    } else {
+        (
+            None,
+            String::new(),
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
     let env_text = service.env_vars_text();
     Ok(InspectServiceModal {
         project,
@@ -1957,6 +2149,14 @@ async fn load_inspect_modal_ext(
         backups_list,
         backups_notice,
         backups_error,
+        status_page,
+        status_page_path,
+        status_page_share_url,
+        status_targets,
+        status_custom_monitors,
+        status_incidents,
+        status_notice: None,
+        status_error: None,
         deployments,
         has_active_deployments,
         active_build_count,
@@ -2473,6 +2673,371 @@ async fn delete_service_backup_handler(
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
     ))
+}
+
+async fn load_status_service_for_write(
+    state: &SharedState,
+    user: &crate::domain::user::User,
+    project_id: PrimaryKey,
+    service_id: PrimaryKey,
+) -> Result<(Project, Service)> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id || !service.is_status_page_plugin() {
+        return Err(AppError::NotFound("Status Page plugin not found.".into()));
+    }
+    let _ = crate::domain::status_page::StatusPage::ensure_for_service(
+        state.db.as_ref(),
+        &service,
+        &project,
+    )
+    .await?;
+    Ok((project, service))
+}
+
+async fn render_status_modal(
+    state: &SharedState,
+    user: &crate::domain::user::User,
+    project: Project,
+    service_id: PrimaryKey,
+    notice: Option<String>,
+    err: Option<String>,
+    trigger_canvas: bool,
+) -> Result<axum::response::Response> {
+    let mut modal = load_inspect_modal(state, user, project, service_id, "logs", None).await?;
+    modal.status_notice = notice;
+    modal.status_error = err;
+    if trigger_canvas {
+        Ok((
+            [
+                ("HX-Retarget", "#modal"),
+                ("HX-Reswap", "innerHTML"),
+                ("HX-Trigger", "canvasUpdated"),
+            ],
+            modal,
+        )
+            .into_response())
+    } else {
+        Ok((
+            [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+            modal,
+        )
+            .into_response())
+    }
+}
+
+async fn toggle_service_status_page(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let attach = matches!(
+        form.attached.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    let (notice, err) = match state
+        .orchestrator
+        .set_status_page_attachment(
+            &user,
+            project.id,
+            service.id,
+            form.target_service_id,
+            attach,
+        )
+        .await
+    {
+        Ok(()) => (
+            Some(if attach {
+                "Service attached to status page.".to_string()
+            } else {
+                "Service detached from status page.".to_string()
+            }),
+            None,
+        ),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, true).await
+}
+
+#[derive(Deserialize)]
+struct StatusPageSettingsForm {
+    public_slug: String,
+    title: String,
+    #[serde(default)]
+    subtitle: String,
+    #[serde(default)]
+    is_public: String,
+    #[serde(default)]
+    check_interval_secs: i32,
+}
+
+impl Validate for StatusPageSettingsForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn update_status_page_settings(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<StatusPageSettingsForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let is_public = matches!(
+        form.is_public.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    let interval = if form.check_interval_secs <= 0 {
+        60
+    } else {
+        form.check_interval_secs
+    };
+    let (notice, err) = match crate::domain::status_page::StatusPage::update_settings(
+        state.db.as_ref(),
+        service.id,
+        &form.public_slug,
+        &form.title,
+        &form.subtitle,
+        is_public,
+        interval,
+    )
+    .await
+    {
+        Ok(page) => (
+            Some(format!("Status page saved (/status/{}).", page.public_slug)),
+            None,
+        ),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
+}
+
+async fn check_status_page_now(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let (notice, err) =
+        match crate::infra::status_monitor::probe_status_page_now(state.db.as_ref(), service.id)
+            .await
+        {
+            Ok(()) => (Some("Completed live uptime probes.".to_string()), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
+}
+
+#[derive(Deserialize)]
+struct AddCustomMonitorForm {
+    label: String,
+    probe_url: String,
+}
+
+impl Validate for AddCustomMonitorForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn add_status_custom_monitor(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<AddCustomMonitorForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let (notice, err) = match crate::domain::status_page::StatusMonitor::create_custom(
+        state.db.as_ref(),
+        service.id,
+        &form.label,
+        &form.probe_url,
+    )
+    .await
+    {
+        Ok(mon) => {
+            let db_bg = state.db.clone();
+            let sid = service.id;
+            tokio::spawn(async move {
+                let _ =
+                    crate::infra::status_monitor::probe_status_page_now(db_bg.as_ref(), sid).await;
+            });
+            (Some(format!("Added monitor '{}'.", mon.label)), None)
+        }
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
+}
+
+#[derive(Deserialize)]
+struct UpdateMonitorPathForm {
+    probe_path: String,
+}
+
+impl Validate for UpdateMonitorPathForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn update_status_monitor_path(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, monitor_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<UpdateMonitorPathForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let (notice, err) = match crate::domain::status_page::StatusMonitor::update_probe_path(
+        state.db.as_ref(),
+        service.id,
+        monitor_id,
+        &form.probe_path,
+    )
+    .await
+    {
+        Ok(()) => (Some("Probe path updated.".to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
+}
+
+async fn delete_status_custom_monitor(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, monitor_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let (notice, err) = match crate::domain::status_page::StatusMonitor::delete_custom(
+        state.db.as_ref(),
+        service.id,
+        monitor_id,
+    )
+    .await
+    {
+        Ok(()) => (Some("Removed custom monitor.".to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
+}
+
+#[derive(Deserialize)]
+struct CreateStatusIncidentForm {
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    impact: String,
+}
+
+impl Validate for CreateStatusIncidentForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn create_status_incident(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<CreateStatusIncidentForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let status = if form.status.trim().is_empty() {
+        "investigating"
+    } else {
+        form.status.as_str()
+    };
+    let impact = if form.impact.trim().is_empty() {
+        "minor"
+    } else {
+        form.impact.as_str()
+    };
+    let (notice, err) = match crate::domain::status_page::StatusIncident::create(
+        state.db.as_ref(),
+        service.id,
+        &form.title,
+        &form.body,
+        status,
+        impact,
+    )
+    .await
+    {
+        Ok(_) => (Some("Incident posted to status page.".to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
+}
+
+#[derive(Deserialize)]
+struct UpdateStatusIncidentForm {
+    status: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+impl Validate for UpdateStatusIncidentForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn update_status_incident(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, incident_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<UpdateStatusIncidentForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let (notice, err) = match crate::domain::status_page::StatusIncident::update(
+        state.db.as_ref(),
+        service.id,
+        incident_id,
+        &form.status,
+        form.body.as_deref().filter(|s| !s.trim().is_empty()),
+    )
+    .await
+    {
+        Ok(inc) => (
+            Some(format!("Incident marked as {}.", inc.status_label())),
+            None,
+        ),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
+}
+
+async fn delete_status_incident(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, incident_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let (project, service) =
+        load_status_service_for_write(&state, &user, project_id, service_id).await?;
+    let (notice, err) = match crate::domain::status_page::StatusIncident::delete(
+        state.db.as_ref(),
+        service.id,
+        incident_id,
+    )
+    .await
+    {
+        Ok(()) => (Some("Incident deleted.".to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_status_modal(&state, &user, project, service.id, notice, err, false).await
 }
 
 #[derive(Deserialize)]

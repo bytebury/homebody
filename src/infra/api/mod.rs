@@ -110,6 +110,7 @@ pub mod plugins;
 pub mod projects;
 pub mod releases;
 pub mod settings;
+pub mod status;
 pub mod teams;
 pub mod users;
 
@@ -134,6 +135,7 @@ pub fn routes(state: SharedState) -> Router<SharedState> {
         .merge(countries::routes())
         .merge(announcements::routes())
         .merge(releases::routes())
+        .merge(status::routes())
         .merge(avatars::routes())
         .merge(payments::routes())
         .merge(plugins::routes())

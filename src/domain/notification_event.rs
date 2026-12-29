@@ -22,6 +22,8 @@ pub enum AlertEvent {
     LowDisk,
     BackupFailed,
     PluginSecurityUpdate,
+    ServiceDown,
+    ServiceRecovered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +61,7 @@ pub struct AlertEventSpec {
     pub cooldown_secs: u64,
 }
 
-pub const ALERT_EVENT_SPECS: [AlertEventSpec; 11] = [
+pub const ALERT_EVENT_SPECS: [AlertEventSpec; 13] = [
     AlertEventSpec {
         event: AlertEvent::SignIn,
         key: "auth.sign_in",
@@ -208,6 +210,34 @@ pub const ALERT_EVENT_SPECS: [AlertEventSpec; 11] = [
         description: "Notify when a security patch is applied or available for an installed plugin.",
         default_enabled: true,
         default_severity: AlertSeverity::Warning,
+        default_threshold: None,
+        threshold_unit: "",
+        threshold_min: 0,
+        threshold_max: 0,
+        cooldown_secs: 0,
+    },
+    AlertEventSpec {
+        event: AlertEvent::ServiceDown,
+        key: "monitor.service_down",
+        category: "Uptime & Status Page",
+        title: "Monitored Service Down",
+        description: "Critical alert when a service monitored by your Status Page fails consecutive health checks.",
+        default_enabled: true,
+        default_severity: AlertSeverity::Critical,
+        default_threshold: None,
+        threshold_unit: "",
+        threshold_min: 0,
+        threshold_max: 0,
+        cooldown_secs: 15 * 60,
+    },
+    AlertEventSpec {
+        event: AlertEvent::ServiceRecovered,
+        key: "monitor.service_recovered",
+        category: "Uptime & Status Page",
+        title: "Monitored Service Recovered",
+        description: "Notify when a previously down service returns to operational health.",
+        default_enabled: true,
+        default_severity: AlertSeverity::Info,
         default_threshold: None,
         threshold_unit: "",
         threshold_min: 0,

@@ -63,7 +63,7 @@ curl -sS https://your-server.homebody.nexus/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'
 ```
 
-## Available MCP Tools (29 Tools)
+## Available MCP Tools (31 Tools)
 
 ### Projects, Environments & Services
 
@@ -122,6 +122,8 @@ When `submit_plugin` runs:
 | Tool | Scope | Description |
 | --- | --- | --- |
 | `list_self_hosts` | Read | List linked self-hosted Homebody servers (Connect nodes), dashboard URLs, MCP endpoints, and app routes |
+| `get_status_page` | Read | Inspect a Status Page plugin service's public URL, 30-day uptime, monitor statuses, latency, and incidents |
+| `manage_status_incident` | Write | Create, update, resolve, or delete an incident on a Status Page plugin service |
 | `get_node_status` | Admin | Inspect host CPU, RAM, disk, Docker health, Connect, and Backups status |
 | `search_docs` | Read | Search Homebody documentation and return matching Markdown sections |
 

@@ -69,11 +69,11 @@
   </div>
 
   {# Quick Connect & New Table Collapsible Tools #}
-  <div class="flex flex-wrap gap-2">
-    <details class="min-w-0 flex-1 border border-zinc-800 bg-[#0d0d11]">
-      <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 font-mono text-[11px] text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
-        <span>Connect (Internal Network URI)</span>
-        <span class="text-[10px] text-zinc-500">{{ service.internal_hostname() }}:{{ service.internal_port }}</span>
+  <div class="flex flex-col gap-2 md:flex-row md:flex-wrap md:items-start">
+    <details class="w-full min-w-0 border border-zinc-800 bg-[#0d0d11] md:min-w-[230px] md:flex-1">
+      <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
+        <span class="shrink-0">Connect (Internal URI)</span>
+        <span class="truncate text-[10px] text-zinc-500">{{ service.internal_hostname() }}:{{ service.internal_port }}</span>
       </summary>
       <div class="border-t border-zinc-800/80 px-3 py-2 font-mono text-[11px] text-emerald-300 break-all">
         {{ db.connection_internal }}
@@ -81,10 +81,10 @@
     </details>
 
     {% if db.kind.as_str() != "redis" %}
-      <details class="min-w-0 flex-1 border border-zinc-800 bg-[#0d0d11]">
-        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
-          <span>Dump &amp; Import</span>
-          <span class="text-[10px] text-zinc-500">.sql / .sql.gz / .dump</span>
+      <details class="w-full min-w-0 border border-zinc-800 bg-[#0d0d11] md:min-w-[210px] md:flex-1">
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
+          <span class="shrink-0">Dump &amp; Import</span>
+          <span class="truncate text-[10px] text-zinc-500">.sql / .sql.gz / .dump</span>
         </summary>
         <div class="space-y-3 border-t border-zinc-800/80 p-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -142,10 +142,10 @@
         </div>
       </details>
 
-      <details class="min-w-0 flex-1 border border-zinc-800 bg-[#0d0d11]">
-        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
-          <span>+ New Table</span>
-          <span class="text-[10px] text-zinc-500">SQL DDL</span>
+      <details class="w-full min-w-0 border border-zinc-800 bg-[#0d0d11] md:min-w-[180px] md:flex-1">
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
+          <span class="shrink-0">+ New Table</span>
+          <span class="truncate text-[10px] text-zinc-500">SQL DDL</span>
         </summary>
         <form
           hx-post="/projects/{{ project.id }}/services/{{ service.id }}/database/query"

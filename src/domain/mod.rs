@@ -16,6 +16,7 @@ pub mod push_subscription;
 pub mod region;
 pub mod service;
 pub mod sign_in;
+pub mod status_page;
 pub mod system_status;
 pub mod team;
 pub mod upload;

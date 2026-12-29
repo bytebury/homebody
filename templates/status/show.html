@@ -1,0 +1,148 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/logos.html" as logos %}
+
+{% block content %}
+<div class="mx-auto max-w-3xl space-y-6">
+  {# Header #}
+  <div class="page-header">
+    <div class="flex items-start gap-3">
+      <div class="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden border border-zinc-800 bg-[#111116]">
+        {% call logos::project_icon(view.project_logo.as_str(), view.project_custom_logo_url.as_str(), "h-7 w-7") %}{% endcall %}
+      </div>
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 class="page-title">{{ view.page.title }}</h1>
+          {% if !view.page.is_public %}
+            <span class="badge-neutral">Private</span>
+          {% endif %}
+        </div>
+        {% if !view.page.subtitle.is_empty() %}
+          <p class="page-subtitle">{{ view.page.subtitle }}</p>
+        {% endif %}
+      </div>
+    </div>
+    <div class="flex shrink-0 items-center gap-2">
+      <a href="/status/{{ view.page.public_slug }}" class="btn-secondary px-3 py-1.5 text-xs">
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M4 1h4v1h2v2H8V3H4v1H3v2H2V3h1V2h1V1zm6 5v3H9v1H8v1H4v-1H2V8h2v1h4V8h1V6h1zM8 1h3v3H8V1zM1 8h3v3H1V8z" />
+        </svg>
+        <span>Refresh</span>
+      </a>
+      <a href="/status/{{ view.page.public_slug }}.json" class="btn-ghost px-2.5 py-1.5 font-mono text-[11px]">JSON</a>
+    </div>
+  </div>
+
+  {# Overall Status Banner #}
+  <section class="status-banner {{ view.overall_banner_class }} flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+    <div class="flex items-center gap-2.5">
+      <span class="led {{ view.overall_led_class }}" aria-hidden="true"></span>
+      <span class="text-sm font-semibold">{{ view.overall_label }}</span>
+    </div>
+    <div class="flex flex-wrap items-center gap-3 font-mono text-xs cozy-muted">
+      <span>30-day uptime: <strong class="text-zinc-100">{{ view.overall_uptime_label }}</strong></span>
+      {% if let Some(checked) = view.last_checked_at %}
+        <span aria-hidden="true">&middot;</span>
+        <span>Checked <time data-utc="{{ checked }}"></time></span>
+      {% endif %}
+    </div>
+  </section>
+
+  {# Active Incidents #}
+  {% if !view.active_incidents.is_empty() %}
+    <section class="space-y-3">
+      <h2 class="font-mono text-xs font-medium uppercase tracking-wider cozy-muted">Active Incidents</h2>
+      <div class="space-y-2.5">
+        {% for inc in &view.active_incidents %}
+          <article class="card space-y-2 border-rose-500/40 p-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="{{ inc.impact_badge_class() }}">{{ inc.status_label() }}</span>
+                <h3 class="text-sm font-semibold text-zinc-100">{{ inc.title }}</h3>
+              </div>
+              <span class="font-mono text-[11px] cozy-muted">
+                <time data-utc="{{ inc.created_at }}"></time>
+              </span>
+            </div>
+            {% if !inc.body.is_empty() %}
+              <p class="whitespace-pre-line text-xs leading-relaxed cozy-muted">{{ inc.body }}</p>
+            {% endif %}
+          </article>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+
+  {# Monitored Services & 30-Day Uptime Bars #}
+  <section class="space-y-3">
+    <div class="flex items-center justify-between gap-2">
+      <h2 class="font-mono text-xs font-medium uppercase tracking-wider cozy-muted">
+        Services ({{ view.monitors.len() }})
+      </h2>
+      <span class="font-mono text-[11px] cozy-muted">Last 30 days</span>
+    </div>
+
+    {% if view.monitors.is_empty() %}
+      <div class="card p-6 text-center">
+        <p class="text-xs cozy-muted">No services are attached to this status page yet.</p>
+      </div>
+    {% else %}
+      <div class="space-y-3">
+        {% for item in &view.monitors %}
+          {% let mon = &item.monitor %}
+          <article class="card space-y-2.5 p-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex min-w-0 items-center gap-2.5">
+                <span class="led {{ mon.led_class() }}" aria-hidden="true"></span>
+                <h3 class="truncate text-sm font-semibold text-zinc-100">{{ mon.label }}</h3>
+              </div>
+              <div class="flex shrink-0 flex-wrap items-center gap-2">
+                {% if let Some(ms) = item.avg_latency_ms %}
+                  <span class="font-mono text-[11px] cozy-muted">{{ ms }} ms</span>
+                {% endif %}
+                <span class="font-mono text-[11px] text-zinc-200">{{ item.uptime_label }}</span>
+                <span class="{{ mon.badge_class() }}">{{ mon.state_label() }}</span>
+              </div>
+            </div>
+
+            <div class="uptime-bars" role="img" aria-label="{{ mon.label }} 30-day uptime history">
+              {% for bar in &item.bars %}
+                <span class="uptime-bar {{ bar.css_class }}" data-tooltip="{{ bar.tooltip }}"></span>
+              {% endfor %}
+            </div>
+
+            <div class="flex items-center justify-between font-mono text-[10px] cozy-muted">
+              <span>30 days ago</span>
+              <span>Today</span>
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </section>
+
+  {# Past Incidents #}
+  {% if !view.past_incidents.is_empty() %}
+    <section class="space-y-3">
+      <h2 class="font-mono text-xs font-medium uppercase tracking-wider cozy-muted">Past Incidents</h2>
+      <div class="space-y-2.5">
+        {% for inc in &view.past_incidents %}
+          <article class="card space-y-1.5 p-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="badge-success">Resolved</span>
+                <h3 class="text-sm font-medium text-zinc-100">{{ inc.title }}</h3>
+              </div>
+              <span class="font-mono text-[11px] cozy-muted">
+                <time data-utc="{{ inc.created_at }}"></time>
+              </span>
+            </div>
+            {% if !inc.body.is_empty() %}
+              <p class="whitespace-pre-line text-xs leading-relaxed cozy-muted">{{ inc.body }}</p>
+            {% endif %}
+          </article>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+</div>
+{% endblock %}

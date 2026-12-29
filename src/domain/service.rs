@@ -258,8 +258,18 @@ impl Service {
                 && self.slug.as_str().contains("homebody-backups"))
     }
 
+    pub fn is_status_page_plugin(&self) -> bool {
+        self.runtime_id == "builtin:status-page"
+            || (self.source_kind == ServiceSourceKind::Plugin
+                && self.image.trim().is_empty()
+                && self.slug.as_str().contains("status-page"))
+    }
+
     pub fn is_native_builtin_plugin(&self) -> bool {
-        self.is_telemetry_plugin() || self.is_builds_plugin() || self.is_backups_plugin()
+        self.is_telemetry_plugin()
+            || self.is_builds_plugin()
+            || self.is_backups_plugin()
+            || self.is_status_page_plugin()
     }
 
     pub fn is_database_service(&self) -> bool {
@@ -278,6 +288,10 @@ impl Service {
     }
 
     pub fn backups_attached_ids(&self) -> Vec<PrimaryKey> {
+        self.attached_service_ids()
+    }
+
+    pub fn status_page_attached_ids(&self) -> Vec<PrimaryKey> {
         self.attached_service_ids()
     }
 
@@ -307,6 +321,10 @@ impl Service {
     }
 
     pub fn encode_backups_attached_ids(ids: &[PrimaryKey]) -> String {
+        Self::encode_attached_service_ids(ids)
+    }
+
+    pub fn encode_status_page_attached_ids(ids: &[PrimaryKey]) -> String {
         Self::encode_attached_service_ids(ids)
     }
 
@@ -351,6 +369,8 @@ impl Service {
             "homebody-builds"
         } else if slug.contains("homebody-backups") || self.runtime_id == "builtin:backups" {
             "homebody-backups"
+        } else if slug.contains("status-page") || self.runtime_id == "builtin:status-page" {
+            "status-page"
         } else {
             ""
         }
@@ -956,6 +976,44 @@ impl Service {
               JOIN plugins p ON p.id = s.plugin_id
              WHERE s.environment_id = $1
                AND p.slug = 'homebody-backups'
+               AND s.scheduled_delete_at IS NULL
+             ORDER BY s.id ASC
+             LIMIT 1
+            "#,
+            environment_id
+        )
+        .fetch_optional(exec)
+        .await?;
+        row.map(ServiceRow::decrypt).transpose()
+    }
+
+    /// Finds the built-in Status Page plugin service in an environment (if installed).
+    pub async fn find_status_page_for_environment<'e, E>(
+        exec: E,
+        environment_id: PrimaryKey,
+    ) -> Result<Option<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            ServiceRow,
+            r#"
+            SELECT s.id, s.project_id, s.environment_id, s.plugin_id,
+                   s.plugin_version,
+                   s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
+                   s.name, s.slug as "slug: Slug",
+                   s.source_kind as "source_kind: ServiceSourceKind",
+                   s.image, s.git_repo, s.git_branch, s.start_command,
+                   s.internal_port, s.public_domain, s.local_url, s.replicas,
+                   s.status as "status: ServiceStatus",
+                   s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
+                   s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
+                   s.serverless, s.idle_timeout_minutes,
+                   s.created_at, s.updated_at
+              FROM services s
+              JOIN plugins p ON p.id = s.plugin_id
+             WHERE s.environment_id = $1
+               AND p.slug = 'status-page'
                AND s.scheduled_delete_at IS NULL
              ORDER BY s.id ASC
              LIMIT 1

@@ -641,6 +641,22 @@ impl OrchestratorUseCases {
                     .collect();
                 Service::encode_backups_attached_ids(&initial_ids)
             }
+        } else if plugin.slug.as_str() == "status-page" {
+            if let Some(target_id) = config_overrides
+                .get("attach_service_id")
+                .and_then(|v| v.trim().parse::<PrimaryKey>().ok())
+            {
+                Service::encode_status_page_attached_ids(&[target_id])
+            } else {
+                let existing =
+                    Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+                let initial_ids: Vec<PrimaryKey> = existing
+                    .into_iter()
+                    .filter(|s| !s.is_native_builtin_plugin())
+                    .map(|s| s.id)
+                    .collect();
+                Service::encode_status_page_attached_ids(&initial_ids)
+            }
         } else {
             serde_json::to_string(config_overrides).unwrap_or_else(|_| "{}".into())
         };
@@ -701,6 +717,37 @@ impl OrchestratorUseCases {
                 true,
             )
             .await?;
+        } else if plugin.slug.as_str() == "status-page" {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:status-page",
+                true,
+            )
+            .await?;
+            let _ = crate::domain::status_page::StatusPage::ensure_for_service(
+                self.db.as_ref(),
+                &service,
+                &project,
+            )
+            .await?;
+            let env_services =
+                Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+            let attached = service.status_page_attached_ids();
+            let _ = crate::domain::status_page::StatusMonitor::sync_attached_services(
+                self.db.as_ref(),
+                service.id,
+                &env_services,
+                &attached,
+            )
+            .await;
+            let db_bg = self.db.clone();
+            let sid = service.id;
+            tokio::spawn(async move {
+                let _ =
+                    crate::infra::status_monitor::probe_status_page_now(db_bg.as_ref(), sid).await;
+            });
         }
 
         let provision_logs = self
@@ -866,6 +913,52 @@ impl OrchestratorUseCases {
                 "Homebody Backups active",
                 &log_line,
                 "builtin:backups",
+            )
+            .await;
+        }
+
+        // Built-in Status Page plugin runs natively inside Homebody.
+        if service.is_status_page_plugin() {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:status-page",
+                true,
+            )
+            .await?;
+            let page = crate::domain::status_page::StatusPage::ensure_for_service(
+                self.db.as_ref(),
+                &service,
+                &project,
+            )
+            .await?;
+            let env_services = Service::list_for_environment(self.db.as_ref(), env.id).await?;
+            let attached = service.status_page_attached_ids();
+            let _ = crate::domain::status_page::StatusMonitor::sync_attached_services(
+                self.db.as_ref(),
+                service.id,
+                &env_services,
+                &attached,
+            )
+            .await;
+            let _ =
+                crate::infra::status_monitor::probe_status_page_now(self.db.as_ref(), service.id)
+                    .await;
+            let log_line = format!(
+                "[homebody:status-page] uptime monitor active at /status/{} (attached_services={}, interval={}s)\n",
+                page.public_slug,
+                attached.len(),
+                page.check_interval_secs
+            );
+            return Deployment::create(
+                self.db.as_ref(),
+                service.id,
+                Some(user.id),
+                DeploymentStatus::Succeeded,
+                "Status Page active",
+                &log_line,
+                "builtin:status-page",
             )
             .await;
         }
@@ -1299,7 +1392,8 @@ impl OrchestratorUseCases {
         let is_telemetry = service.is_telemetry_plugin();
         let is_builds = service.is_builds_plugin();
         let is_backups = service.is_backups_plugin();
-        let is_native = is_telemetry || is_builds || is_backups;
+        let is_status_page = service.is_status_page_plugin();
+        let is_native = is_telemetry || is_builds || is_backups || is_status_page;
         if !is_native {
             let _ = self.docker.stop(&service.runtime_id).await;
         }
@@ -1314,6 +1408,8 @@ impl OrchestratorUseCases {
                 "builtin:builds"
             } else if is_backups {
                 "builtin:backups"
+            } else if is_status_page {
+                "builtin:status-page"
             } else {
                 ""
             },
@@ -1327,7 +1423,7 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
-        } else if !is_builds && !is_backups {
+        } else if !is_builds && !is_backups && !is_status_page {
             crate::infra::app_proxy::remove_route(&service.public_domain);
         }
         Ok(())
@@ -1789,9 +1885,11 @@ impl OrchestratorUseCases {
         let was_telemetry = service.is_telemetry_plugin();
         let was_builds = service.is_builds_plugin();
         let was_backups = service.is_backups_plugin();
+        let was_status_page = service.is_status_page_plugin();
         if !was_telemetry
             && !was_builds
             && !was_backups
+            && !was_status_page
             && let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
         {
             crate::infra::backups::maybe_run_pre_delete_snapshot(
@@ -1810,7 +1908,7 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
-        } else if !was_builds && !was_backups {
+        } else if !was_builds && !was_backups && !was_status_page {
             if let Ok(Some(tel)) =
                 Service::find_telemetry_for_environment(self.db.as_ref(), service.environment_id)
                     .await
@@ -1849,12 +1947,102 @@ impl OrchestratorUseCases {
                         .await;
                 }
             }
+            if let Ok(Some(status_svc)) =
+                Service::find_status_page_for_environment(self.db.as_ref(), service.environment_id)
+                    .await
+            {
+                let mut ids = status_svc.status_page_attached_ids();
+                let before = ids.len();
+                ids.retain(|&id| id != service.id);
+                if ids.len() != before {
+                    let json = Service::encode_status_page_attached_ids(&ids);
+                    let _ =
+                        Service::update_plugin_config_json(self.db.as_ref(), status_svc.id, &json)
+                            .await;
+                }
+            }
         }
         info!(
             project_id = project.id,
             service_id = service.id,
             "service permanently torn down and deleted"
         );
+        Ok(())
+    }
+
+    /// Attaches or detaches a sibling service to/from a Status Page plugin and
+    /// syncs its monitor row immediately.
+    pub async fn set_status_page_attachment(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        status_service_id: PrimaryKey,
+        target_service_id: PrimaryKey,
+        attach: bool,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let status_svc = Service::find_by_id(self.db.as_ref(), status_service_id).await?;
+        if status_svc.project_id != project.id || !status_svc.is_status_page_plugin() {
+            return Err(AppError::NotFound("Status Page plugin not found.".into()));
+        }
+        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
+        if target.project_id != project.id || target.environment_id != status_svc.environment_id {
+            return Err(AppError::NotFound("Target service not found.".into()));
+        }
+        if target.is_native_builtin_plugin() {
+            return Err(AppError::BadRequest(
+                "Status Page monitors runnable services, not native plugins.".into(),
+            ));
+        }
+
+        let _ = crate::domain::status_page::StatusPage::ensure_for_service(
+            self.db.as_ref(),
+            &status_svc,
+            &project,
+        )
+        .await?;
+
+        let mut ids = status_svc.status_page_attached_ids();
+        if attach {
+            if !ids.contains(&target.id) {
+                ids.push(target.id);
+            }
+            if status_svc.status != ServiceStatus::Running {
+                Service::update_runtime_state(
+                    self.db.as_ref(),
+                    status_svc.id,
+                    ServiceStatus::Running,
+                    "builtin:status-page",
+                    true,
+                )
+                .await?;
+            }
+        } else {
+            ids.retain(|&id| id != target.id);
+        }
+
+        let json = Service::encode_status_page_attached_ids(&ids);
+        Service::update_plugin_config_json(self.db.as_ref(), status_svc.id, &json).await?;
+
+        let env_services =
+            Service::list_for_environment(self.db.as_ref(), status_svc.environment_id).await?;
+        crate::domain::status_page::StatusMonitor::sync_attached_services(
+            self.db.as_ref(),
+            status_svc.id,
+            &env_services,
+            &ids,
+        )
+        .await?;
+
+        if attach {
+            let db_bg = self.db.clone();
+            let sid = status_svc.id;
+            tokio::spawn(async move {
+                let _ =
+                    crate::infra::status_monitor::probe_status_page_now(db_bg.as_ref(), sid).await;
+            });
+        }
         Ok(())
     }
 

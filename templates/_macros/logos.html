@@ -194,6 +194,19 @@
       <rect x="10" y="8" width="4" height="1" />
     </g>
     <rect class="telemetry-led" x="12" y="4" width="1" height="1" fill="#fbbf24" />
+  {% else if slug == "status-page" %}
+    {# Status Page & Uptime pixel board with live emerald uptime bars #}
+    <rect x="1" y="2" width="14" height="12" fill="#27272a" />
+    <rect x="2" y="3" width="12" height="10" fill="#0d0d11" />
+    <rect x="3" y="4" width="2" height="2" fill="#34d399" />
+    <rect x="6" y="4" width="7" height="1" fill="#e4e4e7" />
+    <rect x="6" y="6" width="5" height="1" fill="#71717a" />
+    <rect x="3" y="8" width="1" height="4" fill="#34d399" />
+    <rect x="5" y="8" width="1" height="4" fill="#34d399" />
+    <rect x="7" y="8" width="1" height="4" fill="#34d399" />
+    <rect x="9" y="9" width="1" height="3" fill="#fbbf24" />
+    <rect x="11" y="8" width="1" height="4" fill="#34d399" />
+    <rect x="13" y="8" width="1" height="4" fill="#6ee7b7" />
   {% else if slug == "cron-runner" %}
     {# Cron Scheduler pixel clock #}
     <rect x="6" y="1" width="4" height="1" fill="#fbbf24" />
@@ -337,6 +350,28 @@
   <rect x="3" y="14" width="10" height="1" fill="#7c411e" />
   <rect x="6" y="10" width="4" height="2" fill="#f5ede3" />
   <rect x="7" y="10" width="2" height="1" fill="#7eb08a" />
+</svg>
+{% endmacro %}
+
+{% macro status_page_logo(class = "h-7 w-7") %}
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 16 16"
+  shape-rendering="crispEdges"
+  class="pixel-art shrink-0 {{ class }}"
+  aria-hidden="true"
+>
+  <rect x="1" y="2" width="14" height="12" fill="#27272a" />
+  <rect x="2" y="3" width="12" height="10" fill="#0d0d11" />
+  <rect x="3" y="4" width="2" height="2" fill="#34d399" />
+  <rect x="6" y="4" width="7" height="1" fill="#e4e4e7" />
+  <rect x="6" y="6" width="5" height="1" fill="#71717a" />
+  <rect x="3" y="8" width="1" height="4" fill="#34d399" />
+  <rect x="5" y="8" width="1" height="4" fill="#34d399" />
+  <rect x="7" y="8" width="1" height="4" fill="#34d399" />
+  <rect x="9" y="9" width="1" height="3" fill="#fbbf24" />
+  <rect x="11" y="8" width="1" height="4" fill="#34d399" />
+  <rect x="13" y="8" width="1" height="4" fill="#6ee7b7" />
 </svg>
 {% endmacro %}
 

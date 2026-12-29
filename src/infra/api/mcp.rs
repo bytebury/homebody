@@ -15,6 +15,7 @@ use crate::domain::environment::Environment;
 use crate::domain::plugin::Plugin;
 use crate::domain::project::Project;
 use crate::domain::service::Service;
+use crate::domain::status_page::{StatusIncident, StatusPage};
 use crate::domain::user::User;
 use crate::domain::value_objects::markdown::Markdown;
 use crate::domain::value_objects::orchestrator::ServiceSourceKind;
@@ -652,6 +653,36 @@ fn tool_definitions() -> Value {
             "annotations": { "readOnlyHint": true }
         },
         {
+            "name": "get_status_page",
+            "description": "Inspect a Status Page plugin service: public URL, 30-day uptime, monitor statuses, latency, and active incidents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "service_id": { "type": "integer" } },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "manage_status_incident",
+            "description": "Create, update, resolve, or delete an incident on a Status Page plugin service.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "action": { "type": "string", "enum": ["create", "update", "delete"] },
+                    "incident_id": { "type": "integer" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "status": { "type": "string", "enum": ["investigating", "identified", "monitoring", "resolved"] },
+                    "impact": { "type": "string", "enum": ["none", "minor", "major", "critical"] }
+                },
+                "required": ["service_id", "action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
             "name": "get_node_status",
             "description": "[Admin] Host CPU, RAM, disk, Docker, and Backups posture.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
@@ -793,6 +824,8 @@ async fn dispatch_tool(
         "create_release" => tool_create_release(state, token, user, args).await,
         "update_release" => tool_update_release(state, token, user, args).await,
         "list_self_hosts" => tool_list_self_hosts(state, user).await,
+        "get_status_page" => tool_get_status_page(state, user, args).await,
+        "manage_status_incident" => tool_manage_status_incident(state, token, user, args).await,
         "get_node_status" => tool_get_node_status(state, user).await,
         "search_docs" => tool_search_docs(args),
         other => tool_err(format!("Unknown tool: {other}")),
@@ -2154,6 +2187,174 @@ async fn tool_list_self_hosts(state: &SharedState, user: &User) -> Value {
     }
 }
 
+async fn tool_get_status_page(state: &SharedState, user: &User, args: &Value) -> Value {
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+    if !service.is_status_page_plugin() {
+        return tool_err("Service is not a Status Page plugin.");
+    }
+    let page = match StatusPage::ensure_for_service(state.db.as_ref(), &service, &project).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let view = match StatusPage::build_public_view(state.db.as_ref(), page).await {
+        Ok(v) => v,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let monitors: Vec<Value> = view
+        .monitors
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id": m.monitor.id,
+                "label": m.monitor.label,
+                "state": m.monitor.current_state,
+                "uptime_30d": m.uptime_label,
+                "avg_latency_ms": m.avg_latency_ms,
+                "last_error": m.monitor.last_error,
+                "last_checked_at": m.monitor.last_checked_at.map(|t| t.to_rfc3339()),
+            })
+        })
+        .collect();
+    let incidents: Vec<Value> = view
+        .active_incidents
+        .into_iter()
+        .map(|i| {
+            json!({
+                "id": i.id,
+                "title": i.title,
+                "body": i.body,
+                "status": i.status,
+                "impact": i.impact,
+                "created_at": i.created_at.to_rfc3339(),
+            })
+        })
+        .collect();
+    tool_ok(json!({
+        "service_id": service.id,
+        "public_path": format!("/status/{}", view.page.public_slug),
+        "title": view.page.title,
+        "is_public": view.page.is_public,
+        "check_interval_secs": view.page.check_interval_secs,
+        "overall_state": view.overall_state,
+        "overall_label": view.overall_label,
+        "overall_uptime_30d": view.overall_uptime_label,
+        "monitors": monitors,
+        "active_incidents": incidents,
+    }))
+}
+
+async fn tool_manage_status_incident(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let action = match arg_str(args, "action") {
+        Ok(a) => a.to_ascii_lowercase(),
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+    if !service.is_status_page_plugin() {
+        return tool_err("Service is not a Status Page plugin.");
+    }
+    if let Err(e) = StatusPage::ensure_for_service(state.db.as_ref(), &service, &project).await {
+        return tool_err(e.to_string());
+    }
+
+    match action.as_str() {
+        "create" => {
+            let title = match arg_str(args, "title") {
+                Ok(t) => t,
+                Err(e) => return tool_err(e),
+            };
+            let body = args.get("body").and_then(Value::as_str).unwrap_or("");
+            let status = args
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("investigating");
+            let impact = args
+                .get("impact")
+                .and_then(Value::as_str)
+                .unwrap_or("minor");
+            match StatusIncident::create(state.db.as_ref(), service.id, title, body, status, impact)
+                .await
+            {
+                Ok(inc) => tool_ok(json!({
+                    "id": inc.id,
+                    "title": inc.title,
+                    "status": inc.status,
+                    "impact": inc.impact,
+                })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        "update" => {
+            let incident_id = match arg_i32(args, "incident_id") {
+                Ok(id) => id,
+                Err(e) => return tool_err(e),
+            };
+            let status = match arg_str(args, "status") {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            };
+            let body = args.get("body").and_then(Value::as_str);
+            match StatusIncident::update(state.db.as_ref(), service.id, incident_id, status, body)
+                .await
+            {
+                Ok(inc) => tool_ok(json!({
+                    "id": inc.id,
+                    "title": inc.title,
+                    "status": inc.status,
+                    "resolved_at": inc.resolved_at.map(|t| t.to_rfc3339()),
+                })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        "delete" => {
+            let incident_id = match arg_i32(args, "incident_id") {
+                Ok(id) => id,
+                Err(e) => return tool_err(e),
+            };
+            match StatusIncident::delete(state.db.as_ref(), service.id, incident_id).await {
+                Ok(()) => tool_ok(json!({ "deleted": true, "incident_id": incident_id })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        other => tool_err(format!("Unknown incident action `{other}`.")),
+    }
+}
+
 async fn tool_get_node_status(state: &SharedState, user: &User) -> Value {
     if !can_access_node(user) {
         return tool_err("Admin privileges on a self-hosted Homebody server are required.");
@@ -2313,8 +2514,10 @@ mod tests {
     fn mcp_tool_catalog_has_expected_tools_and_resources() {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
-        assert_eq!(arr.len(), 29);
+        assert_eq!(arr.len(), 31);
         assert!(arr.iter().any(|t| t["name"] == "list_self_hosts"));
+        assert!(arr.iter().any(|t| t["name"] == "get_status_page"));
+        assert!(arr.iter().any(|t| t["name"] == "manage_status_incident"));
         assert!(arr.iter().any(|t| t["name"] == "draft_release_from_github"));
         let resources = resource_definitions();
         assert!(resources.as_array().unwrap().len() > docs::all_pages().len());

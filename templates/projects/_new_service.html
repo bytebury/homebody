@@ -14,25 +14,43 @@
     {# Step 1: Pick source type #}
     <div class="space-y-2">
       <span class="label">1. Where does your app live?</span>
-      <div class="flex flex-wrap gap-2" role="group" aria-label="Service source">
-        <button type="button" data-source-tab="local" class="filter-chip filter-chip-active" aria-pressed="true">
-          <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-            <path fill="currentColor" d="M1 2h4v1h6v7H1V2zm1 2v5h8V4H2z" />
-          </svg>
-          <span>Local Folder</span>
-        </button>
-        <button type="button" data-source-tab="git" class="filter-chip" aria-pressed="false">
-          <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-            <path fill="currentColor" d="M2 1h3v3H4v3h4V5H7V2h3v3H9v3H4v2h1v1H2V8h1V4H2V1z" />
-          </svg>
-          <span>Git Repo</span>
-        </button>
-        <button type="button" data-source-tab="image" class="filter-chip" aria-pressed="false">
-          <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-            <path fill="currentColor" d="M5 1h2v1h2v1h2v6H9v1H7v1H5v-1H3V9H1V3h2V2h2V1zm0 2v2H3v3h2v1h2V8h2V5H7V3H5z" />
-          </svg>
-          <span>Docker Image</span>
-        </button>
+      <div class="grid grid-cols-1 gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Service source">
+        <label data-source-tab="local" class="radio-tile is-selected flex-row items-center gap-2.5 p-2.5 sm:flex-col sm:items-start sm:gap-2 sm:p-3">
+          <input type="radio" name="source_mode" value="local" class="sr-only" checked />
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0d0d11]">
+            <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art text-amber-400" aria-hidden="true">
+              <path fill="currentColor" d="M1 2h4v1h6v7H1V2zm1 2v5h8V4H2z" />
+            </svg>
+          </div>
+          <div class="min-w-0">
+            <div class="font-mono text-xs font-semibold text-zinc-100">Local Folder</div>
+            <div class="font-mono text-[10px] text-zinc-400">From this machine</div>
+          </div>
+        </label>
+        <label data-source-tab="git" class="radio-tile flex-row items-center gap-2.5 p-2.5 sm:flex-col sm:items-start sm:gap-2 sm:p-3">
+          <input type="radio" name="source_mode" value="git" class="sr-only" />
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0d0d11]">
+            <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art text-emerald-400" aria-hidden="true">
+              <path fill="currentColor" d="M2 1h3v3H4v3h4V5H7V2h3v3H9v3H4v2h1v1H2V8h1V4H2V1z" />
+            </svg>
+          </div>
+          <div class="min-w-0">
+            <div class="font-mono text-xs font-semibold text-zinc-100">Git Repo</div>
+            <div class="font-mono text-[10px] text-zinc-400">GitHub or Git URL</div>
+          </div>
+        </label>
+        <label data-source-tab="image" class="radio-tile flex-row items-center gap-2.5 p-2.5 sm:flex-col sm:items-start sm:gap-2 sm:p-3">
+          <input type="radio" name="source_mode" value="image" class="sr-only" />
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0d0d11]">
+            <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art text-sky-400" aria-hidden="true">
+              <path fill="currentColor" d="M5 1h2v1h2v1h2v6H9v1H7v1H5v-1H3V9H1V3h2V2h2V1zm0 2v2H3v3h2v1h2V8h2V5H7V3H5z" />
+            </svg>
+          </div>
+          <div class="min-w-0">
+            <div class="font-mono text-xs font-semibold text-zinc-100">Docker Image</div>
+            <div class="font-mono text-[10px] text-zinc-400">Docker Hub / GHCR</div>
+          </div>
+        </label>
       </div>
     </div>
 

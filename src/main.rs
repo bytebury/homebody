@@ -306,6 +306,7 @@ async fn run_server() {
     app_proxy::start_tunnel_watchdog(state.db.clone());
     connect::spawn_edge_error_worker_sync();
     alerts::start_performance_monitor(state.db.clone());
+    homebody_server::infra::status_monitor::start(state.db.clone());
     self_update::start_checker();
     homebody_server::infra::project_metrics::warm_caches();
 

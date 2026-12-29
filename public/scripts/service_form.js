@@ -162,8 +162,11 @@
     function activate(mode) {
       for (const tab of tabs) {
         const active = tab.getAttribute("data-source-tab") === mode;
-        tab.className = active ? "filter-chip filter-chip-active" : "filter-chip";
-        tab.setAttribute("aria-pressed", active ? "true" : "false");
+        tab.classList.toggle("is-selected", active);
+        const radio = tab.querySelector("input[type='radio']");
+        if (radio) {
+          radio.checked = active;
+        }
       }
 
       if (kindInput) {
@@ -223,9 +226,18 @@
     }
 
     for (const tab of tabs) {
-      tab.addEventListener("click", () => {
-        activate(tab.getAttribute("data-source-tab") || "local");
-      });
+      const radio = tab.querySelector("input[type='radio']");
+      if (radio) {
+        radio.addEventListener("change", () => {
+          if (radio.checked) {
+            activate(tab.getAttribute("data-source-tab") || "local");
+          }
+        });
+      } else {
+        tab.addEventListener("click", () => {
+          activate(tab.getAttribute("data-source-tab") || "local");
+        });
+      }
     }
 
     activate("local");

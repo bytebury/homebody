@@ -2510,6 +2510,63 @@
     box-shadow: var(--hb-shadow-sm);
 }
 
+/* Native Status Page & Uptime Monitor */
+.status-banner {
+    border: 1px solid var(--hb-border);
+    background-color: var(--hb-surface);
+}
+.status-banner-ok {
+    border-color: rgba(52, 211, 153, 0.35);
+    background-color: var(--hb-accent-soft);
+}
+.status-banner-degraded {
+    border-color: rgba(245, 158, 11, 0.4);
+    background-color: var(--hb-amber-soft);
+}
+.status-banner-down {
+    border-color: rgba(244, 63, 94, 0.45);
+    background-color: var(--hb-danger-soft);
+}
+.status-banner-neutral {
+    border-color: var(--hb-border);
+    background-color: var(--hb-surface);
+}
+.uptime-bars {
+    display: grid;
+    grid-template-columns: repeat(30, minmax(0, 1fr));
+    gap: 3px;
+    height: 26px;
+    align-items: stretch;
+}
+@media (max-width: 640px) {
+    .uptime-bars {
+        gap: 2px;
+        height: 22px;
+    }
+}
+.uptime-bar {
+    display: block;
+    border-radius: 1px;
+    background-color: var(--hb-border);
+    transition: opacity 120ms ease;
+}
+.uptime-bar:hover {
+    opacity: 0.75;
+}
+.uptime-bar-ok {
+    background-color: var(--hb-sage, #34d399);
+}
+.uptime-bar-degraded {
+    background-color: var(--hb-amber, #f59e0b);
+}
+.uptime-bar-down {
+    background-color: var(--hb-danger, #f43f5e);
+}
+.uptime-bar-empty {
+    background-color: var(--hb-surface-2, #1c1c24);
+    border: 1px solid var(--hb-border);
+}
+
 @media (prefers-reduced-motion: no-preference) {
     @view-transition {
         navigation: auto;

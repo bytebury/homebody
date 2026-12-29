@@ -59,6 +59,8 @@ pub async fn run_tick(state: &SharedState) {
     }
 
     if !crate::infra::connect::is_relay_enabled() {
+        let _ =
+            crate::domain::status_page::DailyRollup::prune_older_than(state.db.as_ref(), 90).await;
         match crate::infra::backups::run_due_scheduled_backups(state.db.as_ref()).await {
             Ok(0) => {}
             Ok(count) => info!(count, "completed scheduled service backups"),
