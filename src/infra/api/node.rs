@@ -1,5 +1,3 @@
-use crate::domain::compute_provider::ComputeProvider;
-use crate::domain::value_objects::orchestrator::ProviderKind;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
@@ -31,6 +29,14 @@ pub fn routes() -> Router<SharedState> {
         .route("/node/builds/config", post(update_node_builds_config))
         .route("/node/backups/config", post(update_node_backups_config))
         .route("/node/backups/test", post(test_node_backups_s3))
+        .route(
+            "/node/backups/{backup_id}/download",
+            get(download_node_backup),
+        )
+        .route(
+            "/node/backups/{backup_id}",
+            axum::routing::delete(delete_node_backup),
+        )
         .route("/node/builds/github-login", post(start_builds_github_login))
         .route("/node/builds/poll-github", get(poll_builds_github_login))
         .route("/node/builds/workers", post(pair_build_worker))
@@ -376,6 +382,59 @@ async fn test_node_backups_s3(
     let (notice, err) = match backups::test_s3_connection(&cfg).await {
         Ok(msg) => (Some(msg), None),
         Err(e) => (None, Some(e.to_string())),
+    };
+    let bk = backups::inspect_status(state.db.as_ref(), notice, err).await;
+    Ok(BackupsCardTemplate { bk, is_admin: true })
+}
+
+async fn download_node_backup(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    axum::extract::Path(backup_id): axum::extract::Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to download archived node backups.".into(),
+        ));
+    }
+    let backup = backups::ServiceBackup::find_by_id(state.db.as_ref(), backup_id)
+        .await
+        .map_err(|_| AppError::NotFound("Backup not found.".into()))?;
+    let (filename, bytes) = backups::download_backup_bytes(state.db.as_ref(), &backup).await?;
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/octet-stream".to_string(),
+            ),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+            (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        bytes,
+    ))
+}
+
+async fn delete_node_backup(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    axum::extract::Path(backup_id): axum::extract::Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to delete archived node backups.".into(),
+        ));
+    }
+    let (notice, err) = match backups::ServiceBackup::find_by_id(state.db.as_ref(), backup_id).await
+    {
+        Ok(backup) => match backups::delete_backup(state.db.as_ref(), &backup).await {
+            Ok(()) => (
+                Some(format!("Archived snapshot #{} deleted.", backup.id)),
+                None,
+            ),
+            Err(e) => (None, Some(e.to_string())),
+        },
+        Err(_) => (None, Some("Backup snapshot not found.".to_string())),
     };
     let bk = backups::inspect_status(state.db.as_ref(), notice, err).await;
     Ok(BackupsCardTemplate { bk, is_admin: true })
@@ -894,7 +953,6 @@ async fn action_modal(
 
 async fn run_node_action(
     CurrentUser(user): CurrentUser,
-    State(state): State<SharedState>,
     Path(action_slug): Path<String>,
     headers: HeaderMap,
     body: String,
@@ -947,19 +1005,7 @@ async fn run_node_action(
     .await;
 
     match outcome {
-        ActionOutcome::Succeeded(_) => {
-            if matches!(action, NodeAction::FixDocker | NodeAction::RunFullSetup)
-                && let Ok(providers) = ComputeProvider::list_visible(state.db.as_ref(), &user).await
-            {
-                for p in providers
-                    .into_iter()
-                    .filter(|p| p.kind == ProviderKind::SelfHosted)
-                {
-                    let _ = state.orchestrator.check_provider_health(&user, p.id).await;
-                }
-            }
-            Ok(refresh!(&headers))
-        }
+        ActionOutcome::Succeeded(_) => Ok(refresh!(&headers)),
         ActionOutcome::OpenLoginUrl { url } => {
             let modal = TailscaleLoginModal { login_url: url };
             Ok((

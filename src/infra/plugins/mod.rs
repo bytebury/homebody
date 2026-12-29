@@ -1,5 +1,7 @@
+pub mod audit;
 pub mod builtin;
 pub mod hooks;
+pub mod pixel_logo;
 
 use crate::domain::plugin::Plugin;
 use crate::infra::db::DbPool;

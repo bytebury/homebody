@@ -1,4 +1,3 @@
-use crate::domain::compute_provider::{ComputeProvider, CreateComputeProvider};
 use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::{Plugin, RegistryPluginEntry, UpdateOfficialPlugin, UpsertPlugin};
@@ -9,15 +8,14 @@ use crate::domain::service::{CreateService, Service};
 use crate::domain::team::Team;
 use crate::domain::user::User;
 use crate::domain::value_objects::orchestrator::{
-    AutoUpgradePolicy, DeploymentStatus, PluginSourceKind, ProviderKind, ServiceSourceKind,
-    ServiceStatus,
+    AutoUpgradePolicy, DeploymentStatus, PluginSourceKind, ServiceSourceKind, ServiceStatus,
 };
 use crate::domain::value_objects::plugin_manifest::{HookEvent, PluginManifest};
 use crate::domain::value_objects::slug::Slug;
 use crate::infra::connect;
 use crate::infra::db::SharedDatabase;
+use crate::infra::docker::{DeploySpec, DockerDriver};
 use crate::infra::plugins::hooks::{HookDispatcher, HookPayload};
-use crate::infra::providers::{DeploySpec, DriverRegistry};
 use crate::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 
@@ -36,7 +34,7 @@ struct RegistryFeedResponse {
 
 pub struct OrchestratorUseCases {
     db: SharedDatabase,
-    drivers: DriverRegistry,
+    docker: DockerDriver,
     hooks: HookDispatcher,
 }
 
@@ -44,131 +42,9 @@ impl OrchestratorUseCases {
     pub fn new(db: SharedDatabase) -> Self {
         Self {
             db,
-            drivers: DriverRegistry::new(),
+            docker: DockerDriver,
             hooks: HookDispatcher::new(),
         }
-    }
-
-    pub fn drivers(&self) -> &DriverRegistry {
-        &self.drivers
-    }
-
-    /// Ensures every user/node has at least an in-house local Docker provider ready
-    /// so they can start deploying immediately without cloud setup.
-    pub async fn ensure_default_provider(&self, user: &User) -> Result<Vec<ComputeProvider>> {
-        let mut providers = ComputeProvider::list_visible(self.db.as_ref(), user).await?;
-        if providers.is_empty() {
-            let local = ComputeProvider::create(
-                self.db.as_ref(),
-                &CreateComputeProvider {
-                    user_id: user.id,
-                    name: "In-House Docker".to_string(),
-                    slug: Slug::parse("in-house-docker")?,
-                    kind: ProviderKind::SelfHosted,
-                    region: "local".to_string(),
-                    endpoint: "unix:///var/run/docker.sock".to_string(),
-                    credentials_json: "{}".to_string(),
-                    is_default: true,
-                },
-            )
-            .await?;
-            let health = self
-                .drivers
-                .driver_for(local.kind)
-                .health_check(&local)
-                .await;
-            ComputeProvider::update_status(
-                self.db.as_ref(),
-                local.id,
-                health.status,
-                &health.message,
-            )
-            .await?;
-            providers = ComputeProvider::list_visible(self.db.as_ref(), user).await?;
-        }
-        Ok(providers)
-    }
-
-    pub async fn create_provider(
-        &self,
-        user: &User,
-        name: &str,
-        kind: ProviderKind,
-        region: &str,
-        endpoint: &str,
-        credentials_json: &str,
-    ) -> Result<ComputeProvider> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > 80 {
-            return Err(AppError::BadRequest(
-                "Provider name must be between 1 and 80 characters.".to_string(),
-            ));
-        }
-        let creds = credentials_json.trim();
-        let normalized_creds = if creds.is_empty() {
-            "{}".to_string()
-        } else {
-            let _: serde_json::Value = serde_json::from_str(creds).map_err(|_| {
-                AppError::BadRequest("Credentials must be valid JSON (or left blank).".to_string())
-            })?;
-            creds.to_string()
-        };
-
-        if kind == ProviderKind::SelfHosted {
-            crate::infra::providers::docker::validate_docker_endpoint(endpoint)
-                .map_err(AppError::BadRequest)?;
-        }
-
-        let existing = ComputeProvider::list_visible(self.db.as_ref(), user).await?;
-        let slug = Slug::from_name(name)?;
-        let provider = ComputeProvider::create(
-            self.db.as_ref(),
-            &CreateComputeProvider {
-                user_id: user.id,
-                name: name.to_string(),
-                slug,
-                kind,
-                region: if region.trim().is_empty() {
-                    "local".to_string()
-                } else {
-                    region.trim().to_string()
-                },
-                endpoint: endpoint.trim().to_string(),
-                credentials_json: normalized_creds,
-                is_default: existing.is_empty(),
-            },
-        )
-        .await?;
-
-        self.check_provider_health(user, provider.id).await
-    }
-
-    pub async fn check_provider_health(
-        &self,
-        user: &User,
-        provider_id: PrimaryKey,
-    ) -> Result<ComputeProvider> {
-        let provider = ComputeProvider::find_by_id(self.db.as_ref(), provider_id).await?;
-        user.ensure_can_write(&provider)?;
-        let health = self
-            .drivers
-            .driver_for(provider.kind)
-            .health_check(&provider)
-            .await;
-        ComputeProvider::update_status(
-            self.db.as_ref(),
-            provider.id,
-            health.status,
-            &health.message,
-        )
-        .await?;
-        ComputeProvider::find_by_id(self.db.as_ref(), provider.id).await
-    }
-
-    pub async fn delete_provider(&self, user: &User, provider_id: PrimaryKey) -> Result<()> {
-        let provider = ComputeProvider::find_by_id(self.db.as_ref(), provider_id).await?;
-        user.ensure_can_write(&provider)?;
-        ComputeProvider::delete(self.db.as_ref(), provider.id).await
     }
 
     pub async fn create_project(
@@ -176,17 +52,9 @@ impl OrchestratorUseCases {
         user: &User,
         name: &str,
         description: &str,
-        default_provider_id: Option<PrimaryKey>,
     ) -> Result<Project> {
-        self.create_project_with_options(
-            user,
-            name,
-            description,
-            "rocket",
-            None,
-            default_provider_id,
-        )
-        .await
+        self.create_project_with_options(user, name, description, "rocket", None)
+            .await
     }
 
     pub async fn create_project_with_options(
@@ -196,7 +64,6 @@ impl OrchestratorUseCases {
         description: &str,
         logo: &str,
         team_id: Option<PrimaryKey>,
-        default_provider_id: Option<PrimaryKey>,
     ) -> Result<Project> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
@@ -213,16 +80,6 @@ impl OrchestratorUseCases {
             ));
         }
 
-        let providers = self.ensure_default_provider(user).await?;
-        let provider_id = match default_provider_id {
-            Some(pid) => {
-                let p = ComputeProvider::find_by_id(self.db.as_ref(), pid).await?;
-                user.ensure_can_read(&p)?;
-                Some(p.id)
-            }
-            None => providers.first().map(|p| p.id),
-        };
-
         let slug = Slug::from_name(name)?;
         let project = Project::create(
             self.db.as_ref(),
@@ -233,7 +90,6 @@ impl OrchestratorUseCases {
                 description: description.trim().to_string(),
                 logo: normalize_logo(logo, "rocket").to_string(),
                 team_id,
-                default_provider_id: provider_id,
                 auto_deploy: true,
                 pr_environments: false,
                 cdn_caching: true,
@@ -284,13 +140,6 @@ impl OrchestratorUseCases {
             ));
         }
 
-        if req.default_provider_id != project.default_provider_id
-            && let Some(pid) = req.default_provider_id
-        {
-            let p = ComputeProvider::find_by_id(self.db.as_ref(), pid).await?;
-            user.ensure_can_read(&p)?;
-        }
-
         let updated = Project::update(
             self.db.as_ref(),
             project.id,
@@ -299,7 +148,6 @@ impl OrchestratorUseCases {
                 description: req.description.trim().to_string(),
                 logo: normalize_logo_preserving_custom(&req.logo, "rocket"),
                 team_id: req.team_id,
-                default_provider_id: req.default_provider_id,
                 auto_deploy: req.auto_deploy,
                 pr_environments: req.pr_environments,
                 cdn_caching: req.cdn_caching,
@@ -429,7 +277,6 @@ impl OrchestratorUseCases {
                         &CreateService {
                             project_id: project.id,
                             environment_id: target_env.id,
-                            provider_id: src.provider_id,
                             plugin_id: None,
                             plugin_version: String::new(),
                             name: src.name.clone(),
@@ -484,30 +331,27 @@ impl OrchestratorUseCases {
         // Tear down every service container, published domain, build image, and
         // isolated Docker bridge network BEFORE removing the DB records.
         let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
-        let fallback_provider = match project.default_provider_id {
-            Some(pid) => ComputeProvider::find_by_id(self.db.as_ref(), pid)
-                .await
-                .ok(),
-            None => ComputeProvider::list_for_user(self.db.as_ref(), project.user_id)
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().next()),
-        };
 
         for env in &envs {
             let services =
                 Service::list_all_for_environment_including_scheduled(self.db.as_ref(), env.id)
                     .await?;
             for svc in &services {
+                if !svc.is_native_builtin_plugin() {
+                    crate::infra::backups::maybe_run_pre_delete_snapshot(
+                        self.db.as_ref(),
+                        &project,
+                        env,
+                        svc,
+                    )
+                    .await;
+                }
                 self.teardown_service_runtime(&project, env, svc).await;
             }
-            if let Some(ref provider) = fallback_provider {
-                let _ = self
-                    .drivers
-                    .driver_for(provider.kind)
-                    .remove_network(provider, project.slug.as_str(), env.slug.as_str())
-                    .await;
-            }
+            let _ = self
+                .docker
+                .remove_network(project.slug.as_str(), env.slug.as_str())
+                .await;
         }
 
         Project::delete(self.db.as_ref(), project.id).await
@@ -563,25 +407,22 @@ impl OrchestratorUseCases {
         let services =
             Service::list_all_for_environment_including_scheduled(self.db.as_ref(), env.id).await?;
         for svc in &services {
+            if !svc.is_native_builtin_plugin() {
+                crate::infra::backups::maybe_run_pre_delete_snapshot(
+                    self.db.as_ref(),
+                    &project,
+                    &env,
+                    svc,
+                )
+                .await;
+            }
             self.teardown_service_runtime(&project, &env, svc).await;
         }
 
-        let fallback_provider = match project.default_provider_id {
-            Some(pid) => ComputeProvider::find_by_id(self.db.as_ref(), pid)
-                .await
-                .ok(),
-            None => ComputeProvider::list_for_user(self.db.as_ref(), project.user_id)
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().next()),
-        };
-        if let Some(ref provider) = fallback_provider {
-            let _ = self
-                .drivers
-                .driver_for(provider.kind)
-                .remove_network(provider, project.slug.as_str(), env.slug.as_str())
-                .await;
-        }
+        let _ = self
+            .docker
+            .remove_network(project.slug.as_str(), env.slug.as_str())
+            .await;
 
         Environment::delete(self.db.as_ref(), env.id).await?;
         info!(
@@ -598,7 +439,6 @@ impl OrchestratorUseCases {
         user: &User,
         project_id: PrimaryKey,
         environment_id: PrimaryKey,
-        provider_id: Option<PrimaryKey>,
         name: &str,
         source_kind: ServiceSourceKind,
         image: &str,
@@ -617,15 +457,6 @@ impl OrchestratorUseCases {
                 "Environment does not belong to this project.".to_string(),
             ));
         }
-
-        let resolved_provider = match provider_id.or(project.default_provider_id) {
-            Some(pid) => {
-                let p = ComputeProvider::find_by_id(self.db.as_ref(), pid).await?;
-                user.ensure_can_read(&p)?;
-                Some(p.id)
-            }
-            None => None,
-        };
 
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
@@ -658,8 +489,7 @@ impl OrchestratorUseCases {
             ));
         }
         if !image.is_empty() {
-            crate::infra::providers::docker::validate_container_image(image)
-                .map_err(AppError::BadRequest)?;
+            crate::infra::docker::validate_container_image(image).map_err(AppError::BadRequest)?;
         }
 
         let slug = Slug::from_name(name)?;
@@ -669,7 +499,6 @@ impl OrchestratorUseCases {
             &CreateService {
                 project_id: project.id,
                 environment_id: env.id,
-                provider_id: resolved_provider,
                 plugin_id: None,
                 plugin_version: String::new(),
                 auto_upgrade: AutoUpgradePolicy::Security,
@@ -713,6 +542,11 @@ impl OrchestratorUseCases {
         user.ensure_can_write(&project)?;
 
         let plugin = Plugin::find_by_slug(self.db.as_ref(), plugin_slug).await?;
+        if !plugin.is_approved() {
+            return Err(AppError::Forbidden(
+                "This plugin is awaiting admin approval and cannot be installed yet.".to_string(),
+            ));
+        }
         if !plugin.enabled {
             return Err(AppError::BadRequest(
                 "This plugin is currently disabled.".to_string(),
@@ -816,7 +650,6 @@ impl OrchestratorUseCases {
             &CreateService {
                 project_id: project.id,
                 environment_id: target_env.id,
-                provider_id: project.default_provider_id,
                 plugin_id: Some(plugin.id),
                 plugin_version: plugin.version.clone(),
                 auto_upgrade: AutoUpgradePolicy::Security,
@@ -890,7 +723,6 @@ impl OrchestratorUseCases {
                 self.db.as_ref(),
                 service.id,
                 Some(user.id),
-                ProviderKind::SelfHosted,
                 DeploymentStatus::Succeeded,
                 "Plugin provisioned",
                 &provision_logs,
@@ -966,7 +798,6 @@ impl OrchestratorUseCases {
                 self.db.as_ref(),
                 service.id,
                 Some(user.id),
-                ProviderKind::SelfHosted,
                 DeploymentStatus::Succeeded,
                 "Telemetry proxy active",
                 "[homebody:telemetry] built-in HTTP request telemetry proxy attached to published services in this environment\n",
@@ -999,7 +830,6 @@ impl OrchestratorUseCases {
                 self.db.as_ref(),
                 service.id,
                 Some(user.id),
-                ProviderKind::SelfHosted,
                 DeploymentStatus::Succeeded,
                 "Homebody Builds active",
                 &log_line,
@@ -1032,7 +862,6 @@ impl OrchestratorUseCases {
                 self.db.as_ref(),
                 service.id,
                 Some(user.id),
-                ProviderKind::SelfHosted,
                 DeploymentStatus::Succeeded,
                 "Homebody Backups active",
                 &log_line,
@@ -1040,21 +869,6 @@ impl OrchestratorUseCases {
             )
             .await;
         }
-
-        let provider = match service.provider_id.or(project.default_provider_id) {
-            Some(pid) => {
-                let p = ComputeProvider::find_by_id(self.db.as_ref(), pid).await?;
-                user.ensure_can_read(&p)?;
-                p
-            }
-            None => {
-                let providers = self.ensure_default_provider(user).await?;
-                providers
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| AppError::BadRequest("No compute provider available.".into()))?
-            }
-        };
 
         let plugin_manifest = match service.plugin_id {
             Some(pid) => Plugin::find_by_id(self.db.as_ref(), pid)
@@ -1105,7 +919,6 @@ impl OrchestratorUseCases {
             self.db.as_ref(),
             service.id,
             Some(user.id),
-            provider.kind,
             DeploymentStatus::Deploying,
             initial_summary,
             &initial_logs,
@@ -1132,7 +945,7 @@ impl OrchestratorUseCases {
         };
 
         let db = self.db.clone();
-        let drivers = self.drivers.clone();
+        let docker = self.docker;
         let hooks = self.hooks.clone();
         let user_id = user.id;
         let deployment_id = deployment.id;
@@ -1208,7 +1021,6 @@ impl OrchestratorUseCases {
                 full_logs.push_str(&msg);
                 spec.image = prebuilt_image;
             } else if !reuse_cached_image
-                && provider.kind == ProviderKind::SelfHosted
                 && spec.image.trim().is_empty()
                 && !spec.git_repo.trim().is_empty()
             {
@@ -1249,7 +1061,7 @@ impl OrchestratorUseCases {
             }
 
             let driver_res = if let Some(err_summary) = offloaded_build_error {
-                Ok(crate::infra::providers::DeployOutcome {
+                Ok(crate::infra::docker::DeployOutcome {
                     succeeded: false,
                     runtime_ref: String::new(),
                     summary: err_summary,
@@ -1259,10 +1071,7 @@ impl OrchestratorUseCases {
                     preserve_existing_on_failure: !service.runtime_id.is_empty(),
                 })
             } else {
-                drivers
-                    .driver_for(provider.kind)
-                    .deploy_with_logs(&provider, &spec, Some(log_tx.clone()))
-                    .await
+                docker.deploy_with_logs(&spec, Some(log_tx.clone())).await
             };
 
             let (
@@ -1420,13 +1229,8 @@ impl OrchestratorUseCases {
             // Gracefully drain and remove the superseded blue/green slot in the
             // background now that live traffic has atomically switched over.
             if succeeded && let Some(old_container) = retiring_runtime_id {
-                let drivers_drain = drivers.clone();
-                let provider_drain = provider.clone();
                 tokio::spawn(async move {
-                    let _ = drivers_drain
-                        .driver_for(provider_drain.kind)
-                        .retire_container(&provider_drain, &old_container)
-                        .await;
+                    let _ = docker.retire_container(&old_container).await;
                 });
             }
 
@@ -1442,10 +1246,7 @@ impl OrchestratorUseCases {
 
             info!(
                 service_id = service.id,
-                deployment_id,
-                provider_kind = %provider.kind,
-                succeeded,
-                "service deployment finished"
+                deployment_id, succeeded, "service deployment finished"
             );
 
             let deep_link = format!("/projects/{}?env={}", project.id, env.id);
@@ -1455,7 +1256,7 @@ impl OrchestratorUseCases {
                     user_id,
                     crate::domain::notification_event::AlertEvent::DeploySucceeded,
                     format!("Deployed {}", service.name),
-                    format!("{} ({}) is up on {}", project.name, env.name, provider.name),
+                    format!("{} ({}) is up", project.name, env.name),
                     deep_link,
                     format!("deploy-{}", service.id),
                 );
@@ -1487,23 +1288,7 @@ impl OrchestratorUseCases {
         if service.runtime_id.trim().is_empty() {
             return Ok(None);
         }
-        let provider = match service.provider_id.or(project.default_provider_id) {
-            Some(pid) => ComputeProvider::find_by_id(self.db.as_ref(), pid)
-                .await
-                .ok(),
-            None => ComputeProvider::list_for_user(self.db.as_ref(), project.user_id)
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().next()),
-        };
-        let Some(provider) = provider else {
-            return Ok(None);
-        };
-        Ok(self
-            .drivers
-            .driver_for(provider.kind)
-            .container_logs(&provider, &service.runtime_id)
-            .await)
+        Ok(self.docker.container_logs(&service.runtime_id).await)
     }
 
     pub async fn stop_service(&self, user: &User, service_id: PrimaryKey) -> Result<()> {
@@ -1515,15 +1300,8 @@ impl OrchestratorUseCases {
         let is_builds = service.is_builds_plugin();
         let is_backups = service.is_backups_plugin();
         let is_native = is_telemetry || is_builds || is_backups;
-        if !is_native
-            && let Some(pid) = service.provider_id.or(project.default_provider_id)
-            && let Ok(provider) = ComputeProvider::find_by_id(self.db.as_ref(), pid).await
-        {
-            let _ = self
-                .drivers
-                .driver_for(provider.kind)
-                .stop(&provider, &service.runtime_id)
-                .await;
+        if !is_native {
+            let _ = self.docker.stop(&service.runtime_id).await;
         }
 
         Service::update_runtime_state(
@@ -1624,14 +1402,10 @@ impl OrchestratorUseCases {
             if !service.runtime_id.trim().is_empty()
                 && let Ok(env) =
                     Environment::find_by_id(self.db.as_ref(), service.environment_id).await
-                && let Some(pid) = service.provider_id.or(project.default_provider_id)
-                && let Ok(provider) = ComputeProvider::find_by_id(self.db.as_ref(), pid).await
             {
                 let _ = self
-                    .drivers
-                    .driver_for(provider.kind)
+                    .docker
                     .update_network_alias(
-                        &provider,
                         project.slug.as_str(),
                         env.slug.as_str(),
                         &service.runtime_id,
@@ -1702,8 +1476,7 @@ impl OrchestratorUseCases {
         };
         let image = image.trim();
         if !image.is_empty() {
-            crate::infra::providers::docker::validate_container_image(image)
-                .map_err(AppError::BadRequest)?;
+            crate::infra::docker::validate_container_image(image).map_err(AppError::BadRequest)?;
         }
         Service::update_source(
             self.db.as_ref(),
@@ -1900,29 +1673,15 @@ impl OrchestratorUseCases {
                 .await;
         }
 
-        let provider = match service.provider_id.or(project.default_provider_id) {
-            Some(pid) => ComputeProvider::find_by_id(self.db.as_ref(), pid)
-                .await
-                .ok(),
-            None => ComputeProvider::list_for_user(self.db.as_ref(), project.user_id)
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().next()),
-        };
-
-        if let Some(provider) = provider {
-            let _ = self
-                .drivers
-                .driver_for(provider.kind)
-                .cleanup_service_artifacts(
-                    &provider,
-                    project.slug.as_str(),
-                    env.slug.as_str(),
-                    service.slug.as_str(),
-                    &service.runtime_id,
-                )
-                .await;
-        }
+        let _ = self
+            .docker
+            .cleanup_service_artifacts(
+                project.slug.as_str(),
+                env.slug.as_str(),
+                service.slug.as_str(),
+                &service.runtime_id,
+            )
+            .await;
     }
 
     /// Schedules a service for permanent deletion in 7 days while keeping its
@@ -2035,15 +1794,13 @@ impl OrchestratorUseCases {
             && !was_backups
             && let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
         {
-            if service.is_scheduled_for_deletion() {
-                crate::infra::backups::maybe_run_pre_delete_snapshot(
-                    self.db.as_ref(),
-                    project,
-                    &env,
-                    service,
-                )
-                .await;
-            }
+            crate::infra::backups::maybe_run_pre_delete_snapshot(
+                self.db.as_ref(),
+                project,
+                &env,
+                service,
+            )
+            .await;
             self.teardown_service_runtime(project, &env, service).await;
         }
         Service::delete(self.db.as_ref(), service.id).await?;
@@ -2350,28 +2107,26 @@ impl OrchestratorUseCases {
         project_id: PrimaryKey,
         service_id: PrimaryKey,
         backup_id: PrimaryKey,
-    ) -> Result<(crate::infra::backups::ServiceBackup, Service)> {
+    ) -> Result<crate::infra::backups::ServiceBackup> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         if service.project_id != project_id {
             return Err(AppError::NotFound("Service not found.".into()));
         }
         let backup =
             crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id).await?;
-        if backup.project_id != project_id {
-            return Err(AppError::NotFound("Backup not found.".into()));
-        }
-        let target = Service::find_by_id(self.db.as_ref(), backup.service_id).await?;
-        if target.project_id != project_id {
+        if backup.project_id != Some(project_id) {
             return Err(AppError::NotFound("Backup not found.".into()));
         }
         if service.is_backups_plugin() {
-            if target.environment_id != service.environment_id {
+            if backup.environment_id.is_some()
+                && backup.environment_id != Some(service.environment_id)
+            {
                 return Err(AppError::NotFound("Backup not found.".into()));
             }
-        } else if backup.service_id != service.id {
+        } else if backup.service_id != Some(service.id) {
             return Err(AppError::NotFound("Backup not found.".into()));
         }
-        Ok((backup, target))
+        Ok(backup)
     }
 
     pub async fn restore_service_backup(
@@ -2383,9 +2138,18 @@ impl OrchestratorUseCases {
     ) -> Result<String> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
         Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
-        let (backup, target) = self
+        let backup = self
             .load_verified_backup_for_service(project.id, service_id, backup_id)
             .await?;
+        let target_id = backup.service_id.ok_or_else(|| {
+            AppError::BadRequest(
+                "The original service was deleted. Download this backup file and import it into a new database instead.".into(),
+            )
+        })?;
+        let target = Service::find_by_id(self.db.as_ref(), target_id).await?;
+        if target.project_id != project.id {
+            return Err(AppError::NotFound("Backup not found.".into()));
+        }
         let env = Environment::find_by_id(self.db.as_ref(), target.environment_id).await?;
         crate::infra::backups::restore_service_backup(
             self.db.as_ref(),
@@ -2406,7 +2170,7 @@ impl OrchestratorUseCases {
     ) -> Result<()> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
         Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
-        let (backup, _target) = self
+        let backup = self
             .load_verified_backup_for_service(project.id, service_id, backup_id)
             .await?;
         crate::infra::backups::delete_backup(self.db.as_ref(), &backup).await
@@ -2421,7 +2185,7 @@ impl OrchestratorUseCases {
     ) -> Result<(String, Vec<u8>)> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
         Project::ensure_user_can_read(self.db.as_ref(), user, &project).await?;
-        let (backup, _target) = self
+        let backup = self
             .load_verified_backup_for_service(project.id, service_id, backup_id)
             .await?;
         crate::infra::backups::download_backup_bytes(self.db.as_ref(), &backup).await
@@ -2433,8 +2197,63 @@ impl OrchestratorUseCases {
         manifest_toml: &str,
         source_url: &str,
     ) -> Result<Plugin> {
+        let (plugin, _logo) = self
+            .submit_plugin_for_review(
+                user,
+                manifest_toml,
+                source_url,
+                None,
+                None,
+                !user.is_admin(),
+            )
+            .await?;
+        Ok(plugin)
+    }
+
+    /// Validates a community/MCP plugin manifest, rejects duplicates with a
+    /// clear explanation, guarantees a crisp 16x16 pixelated SVG logo, and
+    /// places it into the admin approval bucket (`pending`) when required.
+    pub async fn submit_plugin_for_review(
+        &self,
+        user: &User,
+        manifest_toml: &str,
+        source_url: &str,
+        logo_svg: Option<&str>,
+        logo_url: Option<&str>,
+        require_approval: bool,
+    ) -> Result<(Plugin, crate::infra::plugins::pixel_logo::LogoResolution)> {
         let manifest = PluginManifest::parse(manifest_toml)?;
         let slug = Slug::parse(&manifest.plugin.slug)?;
+        let runtime_image = manifest.runtime.as_ref().map(|r| r.image.as_str());
+
+        if let Some(reason) = Plugin::find_duplicate(
+            self.db.as_ref(),
+            slug.as_str(),
+            &manifest.plugin.name,
+            runtime_image,
+        )
+        .await?
+        {
+            return Err(AppError::Conflict(reason));
+        }
+
+        // Remove any previously rejected row with the same slug so resubmission succeeds cleanly.
+        if let Some(prev) = Plugin::find_by_slug_optional(self.db.as_ref(), slug.as_str()).await?
+            && prev.is_rejected()
+        {
+            Plugin::delete(self.db.as_ref(), prev.id).await?;
+        }
+
+        let logo = crate::infra::plugins::pixel_logo::resolve_pixel_logo(
+            slug.as_str(),
+            &manifest.plugin.name,
+            &manifest.plugin.description,
+            manifest.plugin.category,
+            logo_svg,
+            logo_url,
+        )
+        .await;
+
         let source_kind = if source_url.trim().starts_with("oci://") {
             PluginSourceKind::Oci
         } else if !source_url.trim().is_empty() {
@@ -2442,6 +2261,13 @@ impl OrchestratorUseCases {
         } else {
             PluginSourceKind::Manifest
         };
+
+        let approval_status = if require_approval {
+            "pending"
+        } else {
+            "approved"
+        };
+        let enabled = !require_approval;
 
         let plugin = Plugin::create(
             self.db.as_ref(),
@@ -2458,6 +2284,9 @@ impl OrchestratorUseCases {
                 icon: manifest.plugin.icon,
                 manifest_toml: manifest_toml.trim().to_string(),
                 is_official: false,
+                enabled,
+                approval_status: approval_status.to_string(),
+                pixel_logo_svg: logo.svg.clone(),
             },
         )
         .await?;
@@ -2465,9 +2294,79 @@ impl OrchestratorUseCases {
         info!(
             plugin_id = plugin.id,
             user_id = user.id,
-            "community plugin registered"
+            approval_status,
+            logo_source = logo.source,
+            "community plugin submitted"
         );
-        Ok(plugin)
+        Ok((plugin, logo))
+    }
+
+    pub async fn approve_plugin(
+        &self,
+        admin: &User,
+        plugin_id: PrimaryKey,
+        notes: &str,
+    ) -> Result<Plugin> {
+        if !admin.is_admin() {
+            return Err(AppError::Forbidden(
+                "Only administrators can approve plugins.".to_string(),
+            ));
+        }
+        let plugin = Plugin::find_by_id(self.db.as_ref(), plugin_id).await?;
+        let updated = Plugin::set_approval(
+            self.db.as_ref(),
+            plugin.id,
+            "approved",
+            true,
+            admin.id,
+            notes,
+        )
+        .await?;
+        info!(
+            plugin_id = updated.id,
+            admin_id = admin.id,
+            "plugin approved"
+        );
+        Ok(updated)
+    }
+
+    pub async fn reject_plugin(
+        &self,
+        admin: &User,
+        plugin_id: PrimaryKey,
+        notes: &str,
+    ) -> Result<Plugin> {
+        if !admin.is_admin() {
+            return Err(AppError::Forbidden(
+                "Only administrators can reject plugins.".to_string(),
+            ));
+        }
+        let plugin = Plugin::find_by_id(self.db.as_ref(), plugin_id).await?;
+        if plugin.is_official {
+            return Err(AppError::Forbidden(
+                "Official built-in plugins cannot be rejected.".to_string(),
+            ));
+        }
+        let reason = if notes.trim().is_empty() {
+            "Rejected during admin audit."
+        } else {
+            notes.trim()
+        };
+        let updated = Plugin::set_approval(
+            self.db.as_ref(),
+            plugin.id,
+            "rejected",
+            false,
+            admin.id,
+            reason,
+        )
+        .await?;
+        info!(
+            plugin_id = updated.id,
+            admin_id = admin.id,
+            "plugin rejected"
+        );
+        Ok(updated)
     }
 
     pub async fn toggle_plugin(&self, user: &User, plugin_id: PrimaryKey) -> Result<Plugin> {
@@ -2922,14 +2821,7 @@ mod tests {
 
         let orch = OrchestratorUseCases::new(Arc::new(pool.clone()));
         let project = orch
-            .create_project_with_options(
-                &pro_user,
-                "My App",
-                "Initial",
-                "coffee",
-                Some(team.id),
-                None,
-            )
+            .create_project_with_options(&pro_user, "My App", "Initial", "coffee", Some(team.id))
             .await
             .unwrap();
         assert_eq!(project.logo, "coffee");
@@ -2959,7 +2851,6 @@ mod tests {
                     description: "Updated desc".to_string(),
                     logo: "gamepad".to_string(),
                     team_id: Some(team.id),
-                    default_provider_id: project.default_provider_id,
                     auto_deploy: false,
                     pr_environments: true,
                     cdn_caching: false,
@@ -2986,23 +2877,17 @@ mod tests {
 
         let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
         let project = uc
-            .create_project(&owner, "Cozy Stack", "In-house homelab", None)
+            .create_project(&owner, "Cozy Stack", "In-house homelab")
             .await
             .unwrap();
         assert_eq!(project.slug.as_str(), "cozy-stack");
 
-        // Production environment & default self-hosted provider are created automatically.
+        // Production environment is created automatically.
         let envs = Environment::list_for_project(&pool, project.id)
             .await
             .unwrap();
         assert_eq!(envs.len(), 1);
         assert_eq!(envs[0].slug.as_str(), "production");
-
-        let providers = ComputeProvider::list_for_user(&pool, owner.id)
-            .await
-            .unwrap();
-        assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].kind, ProviderKind::SelfHosted);
 
         // Installing official postgres plugin wires DATABASE_URL and bumps install_count.
         let pg_service = uc
@@ -3028,7 +2913,6 @@ mod tests {
                 &owner,
                 project.id,
                 envs[0].id,
-                None,
                 "Web API",
                 ServiceSourceKind::Image,
                 "nginx:alpine",
@@ -3127,7 +3011,7 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
         assert!(!community.is_official);
         assert_eq!(community.slug.as_str(), "nats-jetstream");
 
-        // IDOR checks: intruder cannot mutate owner's project, service, provider, or community plugin.
+        // IDOR checks: intruder cannot mutate owner's project, service, or community plugin.
         assert!(matches!(
             uc.delete_project(&intruder, project.id).await,
             Err(AppError::Forbidden(_))
@@ -3135,10 +3019,6 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
         assert!(matches!(
             uc.update_service_env(&intruder, pg_service.id, "FOO=bar")
                 .await,
-            Err(AppError::Forbidden(_))
-        ));
-        assert!(matches!(
-            uc.delete_provider(&intruder, providers[0].id).await,
             Err(AppError::Forbidden(_))
         ));
         assert!(matches!(
@@ -3155,10 +3035,7 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
         let owner = insert_user(&pool, "ops@example.com", Role::Admin, "127.0.0.1").await;
         let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
 
-        let project = uc
-            .create_project(&owner, "Ops Stack", "", None)
-            .await
-            .unwrap();
+        let project = uc.create_project(&owner, "Ops Stack", "").await.unwrap();
         let pg_auto = uc
             .install_plugin(
                 &owner,
@@ -3247,10 +3124,7 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
             insert_user(&pool, "del-intruder@example.com", Role::Free, "127.0.0.2").await;
         let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
 
-        let project = uc
-            .create_project(&owner, "Grace Stack", "", None)
-            .await
-            .unwrap();
+        let project = uc.create_project(&owner, "Grace Stack", "").await.unwrap();
         let envs = Environment::list_for_project(&pool, project.id)
             .await
             .unwrap();
@@ -3261,7 +3135,6 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
                 &owner,
                 project.id,
                 env_id,
-                None,
                 "Web App",
                 ServiceSourceKind::Image,
                 "nginx:alpine",
@@ -3338,7 +3211,6 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
                 &owner,
                 project.id,
                 env_id,
-                None,
                 "Temp Worker",
                 ServiceSourceKind::Image,
                 "alpine:latest",
@@ -3384,7 +3256,7 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
 
         let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
         let project = uc
-            .create_project_with_options(&owner, "Team App", "Desc", "rocket", Some(team.id), None)
+            .create_project_with_options(&owner, "Team App", "Desc", "rocket", Some(team.id))
             .await
             .unwrap();
 
@@ -3408,7 +3280,6 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
             description: "Updated".to_string(),
             logo: "rocket".to_string(),
             team_id: Some(team.id),
-            default_provider_id: project.default_provider_id,
             auto_deploy: true,
             pr_environments: false,
             cdn_caching: true,
@@ -3441,7 +3312,6 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
                 &owner,
                 project.id,
                 env_id,
-                None,
                 "Service A",
                 ServiceSourceKind::Image,
                 "nginx:alpine",
@@ -3459,7 +3329,6 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
                 &owner,
                 project.id,
                 env_id,
-                None,
                 "Service B",
                 ServiceSourceKind::Image,
                 "nginx:alpine",
@@ -3528,5 +3397,40 @@ template = "nats://{{INTERNAL_HOST}}:{{PORT}}"
                 .await,
             Err(AppError::Forbidden(_))
         ));
+
+        // Backups must outlast deleted services/databases and deleted projects.
+        sqlx::query!(
+            "UPDATE service_backups SET project_name = $1, environment_name = 'Production' WHERE id = $2",
+            project.name,
+            backup_id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        Service::delete(&pool, svc_a.id).await.unwrap();
+        let after_svc_delete = crate::infra::backups::ServiceBackup::find_by_id(&pool, backup_id)
+            .await
+            .expect("backup must survive service deletion");
+        assert_eq!(after_svc_delete.service_id, None);
+        assert_eq!(after_svc_delete.project_id, Some(project.id));
+        assert_eq!(after_svc_delete.environment_id, Some(env_id));
+        assert!(after_svc_delete.is_service_deleted());
+
+        let env_backups = crate::infra::backups::ServiceBackup::list_for_environment(
+            &pool, project.id, env_id, 20,
+        )
+        .await
+        .unwrap();
+        assert!(env_backups.iter().any(|b| b.id == backup_id));
+
+        Project::delete(&pool, project.id).await.unwrap();
+        let after_proj_delete = crate::infra::backups::ServiceBackup::find_by_id(&pool, backup_id)
+            .await
+            .expect("backup must survive project deletion");
+        assert_eq!(after_proj_delete.project_id, None);
+        assert_eq!(after_proj_delete.environment_id, None);
+        assert_eq!(after_proj_delete.service_id, None);
+        assert_eq!(after_proj_delete.service_name, "Service A");
+        assert_eq!(after_proj_delete.environment_name, "Production");
     }
 }

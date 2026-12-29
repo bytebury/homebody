@@ -240,23 +240,46 @@
                 Automatically installs Docker on Linux (configured non-root with <code class="text-zinc-200">no-new-privileges</code>) if needed, creates <code class="text-zinc-200">~/.homebody</code> with an auto-generated AES-256 encryption key, private Postgres database, and loopback-only Homebody server.
               </p>
             </div>
-            <a href="/install.sh" target="_blank" rel="noopener noreferrer" class="font-mono text-[11px] text-zinc-400 underline hover:text-zinc-200">
-              inspect install.sh &nearr;
-            </a>
+            <div class="flex items-center gap-3 font-mono text-[11px]">
+              <a href="/install.sh" target="_blank" rel="noopener noreferrer" class="text-zinc-400 underline hover:text-zinc-200">
+                install.sh &nearr;
+              </a>
+              <a href="/install.ps1" target="_blank" rel="noopener noreferrer" class="text-zinc-400 underline hover:text-zinc-200">
+                install.ps1 &nearr;
+              </a>
+            </div>
           </div>
 
-          <div class="terminal-box flex items-center justify-between gap-3 px-3.5 py-3 text-xs">
-            <div class="min-w-0 overflow-x-auto whitespace-nowrap">
-              <span class="select-none text-emerald-400">$</span>
-              <code class="ml-1.5 text-zinc-100">curl -fsSL https://homebody.cloud/install.sh | sh</code>
+          <div class="space-y-2">
+            <div class="terminal-box flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+              <div class="min-w-0 overflow-x-auto whitespace-nowrap">
+                <span class="mr-2 select-none font-mono text-[10px] uppercase tracking-wider text-zinc-500">Linux / macOS</span>
+                <span class="select-none text-emerald-400">$</span>
+                <code class="ml-1.5 text-zinc-100">curl -fsSL https://homebody.cloud/install.sh | sh</code>
+              </div>
+              <button
+                type="button"
+                data-copy-text="curl -fsSL https://homebody.cloud/install.sh | sh"
+                class="btn-secondary shrink-0 px-2.5 py-1 text-[11px]"
+              >
+                Copy
+              </button>
             </div>
-            <button
-              type="button"
-              data-copy-text="curl -fsSL https://homebody.cloud/install.sh | sh"
-              class="btn-secondary shrink-0 px-2.5 py-1 text-[11px]"
-            >
-              Copy
-            </button>
+
+            <div class="terminal-box flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+              <div class="min-w-0 overflow-x-auto whitespace-nowrap">
+                <span class="mr-2 select-none font-mono text-[10px] uppercase tracking-wider text-zinc-500">Windows (PS)</span>
+                <span class="select-none text-emerald-400">&gt;</span>
+                <code class="ml-1.5 text-zinc-100">irm https://homebody.cloud/install.ps1 | iex</code>
+              </div>
+              <button
+                type="button"
+                data-copy-text="irm https://homebody.cloud/install.ps1 | iex"
+                class="btn-secondary shrink-0 px-2.5 py-1 text-[11px]"
+              >
+                Copy
+              </button>
+            </div>
           </div>
         </div>
 

@@ -11,8 +11,8 @@
 //!   zero-downtime blue/green swap.
 
 use crate::domain::service::Service;
+use crate::infra::docker::{DeploySpec, LogSender};
 use crate::infra::encryption;
-use crate::infra::providers::{DeploySpec, LogSender};
 use crate::infra::source_picker;
 use crate::prelude::*;
 use base64::Engine;

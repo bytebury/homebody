@@ -474,26 +474,10 @@ initCooldowns();
 // Delivery channel radio-tile picker (`[data-channel-picker]`): swaps active
 // tile styling and toggles Discord / Slack / Custom Webhook panels cleanly.
 (function initChannelPicker() {
-    const ACTIVE = [
-        "border-emerald-400",
-        "bg-emerald-500/10",
-        "shadow-[2px_2px_0_#34d399]",
-    ];
-    const INACTIVE = [
-        "border-zinc-800",
-        "bg-[#0a0a0d]",
-        "hover:border-zinc-600",
-    ];
-
     function syncPicker(picker, selected) {
         picker.querySelectorAll("[data-channel-card]").forEach(function (card) {
             const isSelected = card.getAttribute("data-channel-card") === selected;
-            ACTIVE.forEach(function (cls) {
-                card.classList.toggle(cls, isSelected);
-            });
-            INACTIVE.forEach(function (cls) {
-                card.classList.toggle(cls, !isSelected);
-            });
+            card.classList.toggle("is-selected", isSelected);
         });
         picker.querySelectorAll("[data-channel-panel]").forEach(function (panel) {
             const isSelected = panel.getAttribute("data-channel-panel") === selected;
@@ -516,4 +500,232 @@ initCooldowns();
         }
         syncPicker(picker, input.value);
     });
+})();
+
+// Auto-growing textareas (`textarea[data-autogrow]`): smoothly expands up to
+// a sensible max-height (352px / 22rem) on input, modal open, and tab switch.
+(function initAutogrowTextareas() {
+    const MAX_HEIGHT = 352;
+    const MIN_HEIGHT = 120;
+
+    function resize(el) {
+        if (!el || el.offsetParent === null) return;
+        el.style.height = "auto";
+        const target = Math.max(MIN_HEIGHT, Math.min(el.scrollHeight + 2, MAX_HEIGHT));
+        el.style.height = target + "px";
+    }
+
+    function resizeAll(root) {
+        (root || document).querySelectorAll("textarea[data-autogrow]").forEach(resize);
+    }
+
+    document.addEventListener("input", function (event) {
+        const target = event.target;
+        if (target && target.matches && target.matches("textarea[data-autogrow]")) {
+            resize(target);
+        }
+    });
+
+    document.addEventListener("click", function (event) {
+        if (event.target && event.target.closest && event.target.closest("[data-inspect-tab]")) {
+            requestAnimationFrame(function () {
+                resizeAll(document);
+            });
+        }
+    });
+
+    document.addEventListener("htmx:afterSwap", function (event) {
+        requestAnimationFrame(function () {
+            resizeAll(event.target);
+        });
+    });
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", function () {
+            resizeAll(document);
+        });
+    } else {
+        resizeAll(document);
+    }
+})();
+
+// Global `/` keyboard shortcut to focus `[data-search-shortcut]` inputs
+// (and Escape to blur cleanly).
+(function initSearchShortcut() {
+    document.addEventListener("keydown", function (event) {
+        if (event.metaKey || event.ctrlKey || event.altKey) return;
+        const active = document.activeElement;
+        const isTyping =
+            active &&
+            (active.tagName === "INPUT" ||
+                active.tagName === "TEXTAREA" ||
+                active.tagName === "SELECT" ||
+                active.isContentEditable);
+
+        if (event.key === "/" && !isTyping) {
+            const target = document.querySelector("[data-search-shortcut]");
+            if (!target) return;
+            event.preventDefault();
+            target.focus();
+            if (typeof target.select === "function") target.select();
+        } else if (
+            event.key === "Escape" &&
+            active &&
+            active.matches &&
+            active.matches("[data-search-shortcut]")
+        ) {
+            active.blur();
+        }
+    });
+})();
+
+// Automatically make inline status & alert banners dismissible with a crisp
+// pixel close button across the whole app (excluding `#toast` and opted-out elements).
+(function initDismissibleBanners() {
+    const SELECTOR =
+        '[role="status"]:not(#toast):not([data-no-dismiss]), [role="alert"]:not(#toast):not([data-no-dismiss])';
+
+    function enhance(el) {
+        if (!el || el.dataset.dismissWired === "1") return;
+        if (el.querySelector("[data-banner-dismiss]")) return;
+        // Skip tiny inline elements or empty containers
+        if (!el.textContent || !el.textContent.trim()) return;
+        if (el.tagName === "SPAN" || el.tagName === "P") return;
+
+        el.dataset.dismissWired = "1";
+        el.classList.add("banner-dismissible");
+
+        const contentWrap = document.createElement("div");
+        contentWrap.className = "min-w-0 flex-1";
+        while (el.firstChild) {
+            contentWrap.appendChild(el.firstChild);
+        }
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "banner-dismiss-btn";
+        btn.setAttribute("aria-label", "Dismiss message");
+        btn.setAttribute("title", "Dismiss");
+        btn.setAttribute("data-banner-dismiss", "1");
+
+        const svgNS = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(svgNS, "svg");
+        svg.setAttribute("width", "10");
+        svg.setAttribute("height", "10");
+        svg.setAttribute("viewBox", "0 0 10 10");
+        svg.setAttribute("shape-rendering", "crispEdges");
+        svg.setAttribute("aria-hidden", "true");
+        svg.classList.add("pixel-art");
+        const path = document.createElementNS(svgNS, "path");
+        path.setAttribute("fill", "currentColor");
+        path.setAttribute(
+            "d",
+            "M1 1h2v2H1V1zm6 0h2v2H7V1zM3 3h4v4H3V3zM1 7h2v2H1V7zm6 0h2v2H7V7z"
+        );
+        svg.appendChild(path);
+        btn.appendChild(svg);
+
+        btn.addEventListener("click", function () {
+            el.remove();
+        });
+
+        el.appendChild(contentWrap);
+        el.appendChild(btn);
+    }
+
+    function scan(root) {
+        if (!root) return;
+        if (root.matches && root.matches(SELECTOR)) {
+            enhance(root);
+        }
+        if (root.querySelectorAll) {
+            root.querySelectorAll(SELECTOR).forEach(enhance);
+        }
+    }
+
+    document.addEventListener("htmx:afterSwap", function (event) {
+        scan(event.target);
+    });
+    document.addEventListener("htmx:afterSettle", function (event) {
+        scan(event.target);
+    });
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", function () {
+            scan(document);
+        });
+    } else {
+        scan(document);
+    }
+})();
+
+// Automatically add a Copy button (and language badge) to `.prose pre` code blocks.
+(function initCodeBlockCopyButtons() {
+    function enhancePre(pre) {
+        if (!pre || pre.dataset.copyWired === "1") return;
+        const codeEl = pre.querySelector("code") || pre;
+        const rawText = (codeEl.textContent || "").trim();
+        if (!rawText) return;
+
+        pre.dataset.copyWired = "1";
+
+        const wrap = document.createElement("div");
+        wrap.className = "code-block-wrap";
+        pre.parentNode.insertBefore(wrap, pre);
+
+        const bar = document.createElement("div");
+        bar.className = "code-block-bar";
+
+        const lang = (pre.getAttribute("data-lang") || "").trim();
+        const langLabel = document.createElement("span");
+        langLabel.className = "code-block-lang";
+        langLabel.textContent = lang || "code";
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "code-copy-btn";
+        btn.setAttribute("data-copy-text", rawText);
+        btn.setAttribute("aria-label", "Copy code snippet");
+
+        const svgNS = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(svgNS, "svg");
+        svg.setAttribute("width", "11");
+        svg.setAttribute("height", "11");
+        svg.setAttribute("viewBox", "0 0 12 12");
+        svg.setAttribute("shape-rendering", "crispEdges");
+        svg.setAttribute("aria-hidden", "true");
+        svg.classList.add("pixel-art");
+        const path = document.createElementNS(svgNS, "path");
+        path.setAttribute("fill", "currentColor");
+        path.setAttribute("d", "M4 1h7v7H4V1zm1 1v5h5V2H5zM1 4h2v1H2v5h5V9h1v2H1V4z");
+        svg.appendChild(path);
+
+        const label = document.createElement("span");
+        label.textContent = "Copy";
+
+        btn.appendChild(svg);
+        btn.appendChild(label);
+
+        bar.appendChild(langLabel);
+        bar.appendChild(btn);
+        wrap.appendChild(bar);
+        wrap.appendChild(pre);
+    }
+
+    function scan(root) {
+        if (!root || !root.querySelectorAll) return;
+        root.querySelectorAll(".prose pre").forEach(enhancePre);
+    }
+
+    document.addEventListener("htmx:afterSwap", function (event) {
+        scan(event.target);
+    });
+
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", function () {
+            scan(document);
+        });
+    } else {
+        scan(document);
+    }
 })();

@@ -21,7 +21,10 @@
       aria-selected="{% if active_tab == "profile" %}true{% else %}false{% endif %}"
       class="modal-tab {% if active_tab == "profile" %}modal-tab-active{% endif %}"
     >
-      Profile
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M4 1h4v4H4V1zM2 7h8v4H2V7z" />
+      </svg>
+      <span>Profile</span>
     </a>
     <a
       href="/settings?tab=channels"
@@ -30,7 +33,10 @@
       aria-selected="{% if active_tab == "channels" %}true{% else %}false{% endif %}"
       class="modal-tab {% if active_tab == "channels" %}modal-tab-active{% endif %}"
     >
-      Channels{% let total_channels = enabled_channel_count + push_subscriptions.len() %}{% if total_channels > 0 %} ({{ total_channels }}){% endif %}
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M1 2h10v6H5L2 10V8H1V2zm2 2v2h6V4H3z" />
+      </svg>
+      <span>Channels{% let total_channels = enabled_channel_count + push_subscriptions.len() %}{% if total_channels > 0 %} ({{ total_channels }}){% endif %}</span>
     </a>
     <a
       href="/settings?tab=rules"
@@ -39,7 +45,10 @@
       aria-selected="{% if active_tab == "rules" %}true{% else %}false{% endif %}"
       class="modal-tab {% if active_tab == "rules" %}modal-tab-active{% endif %}"
     >
-      Alert Rules ({{ active_notification_count }}/{{ total_notification_count }})
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M5 1h2v1h2v4h1v2H2V6h1V2h2V1zm0 8h2v2H5V9z" />
+      </svg>
+      <span>Alert Rules ({{ active_notification_count }}/{{ total_notification_count }})</span>
     </a>
     <a
       href="/settings?tab=history"
@@ -48,7 +57,22 @@
       aria-selected="{% if active_tab == "history" %}true{% else %}false{% endif %}"
       class="modal-tab {% if active_tab == "history" %}modal-tab-active{% endif %}"
     >
-      History{% if unread_alert_count > 0 %} <span class="ml-1 rounded-xs bg-emerald-400 px-1 py-0.25 text-[9px] font-bold text-zinc-950">{{ unread_alert_count }}</span>{% endif %}
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M2 1h8v10H2V1zm1 1v8h6V2H3zm1 1h4v1H4V3zm0 2h4v1H4V5zm0 2h3v1H4V7z" />
+      </svg>
+      <span>History{% if unread_alert_count > 0 %} <span class="ml-1 rounded-xs bg-emerald-400 px-1 py-0.25 text-[9px] font-bold text-zinc-950">{{ unread_alert_count }}</span>{% endif %}</span>
+    </a>
+    <a
+      href="/settings?tab=api"
+      role="tab"
+      data-page-tab="api"
+      aria-selected="{% if active_tab == "api" %}true{% else %}false{% endif %}"
+      class="modal-tab {% if active_tab == "api" %}modal-tab-active{% endif %}"
+    >
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M2 3h4v4H2V3zm1 1v2h2V4H3zm3 1h5v2H9v2H8V7H6V5z" />
+      </svg>
+      <span>API &amp; MCP{% if !api_tokens.is_empty() %} ({{ api_tokens.len() }}){% endif %}</span>
     </a>
     {% if shared.can_manage_local_host() %}
       <a
@@ -58,7 +82,10 @@
         aria-selected="{% if active_tab == "github" %}true{% else %}false{% endif %}"
         class="modal-tab {% if active_tab == "github" %}modal-tab-active{% endif %}"
       >
-        GitHub
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M2 1h3v3H4v3h4V5H7V2h3v3H9v3H4v2h1v1H2V8h1V4H2V1z" />
+        </svg>
+        <span>GitHub</span>
       </a>
     {% endif %}
   </nav>
@@ -340,18 +367,18 @@
                       </span>
                     </label>
                     {% if item.has_threshold %}
-                      <label class="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-zinc-400">
-                        <span>&gt;</span>
+                      <label class="threshold-input-group shrink-0">
+                        <span class="threshold-addon threshold-addon-prefix" aria-hidden="true">&gt;</span>
                         <input
                           type="number"
                           name="thr_{{ item.key }}"
                           min="{{ item.threshold_min }}"
                           max="{{ item.threshold_max }}"
                           value="{{ item.threshold_value }}"
-                          aria-label="{{ item.title }} threshold"
-                          class="input w-20 py-1 text-right font-mono text-xs"
+                          aria-label="{{ item.title }} threshold ({{ item.threshold_unit }})"
+                          class="threshold-input"
                         />
-                        <span class="text-zinc-500">{{ item.threshold_unit }}</span>
+                        <span class="threshold-addon threshold-addon-suffix">{{ item.threshold_unit }}</span>
                       </label>
                     {% endif %}
                   </div>
@@ -442,8 +469,13 @@
     </section>
   </div>
 
+  {# TAB 5: API & MCP Access Tokens #}
+  <div class="space-y-4" data-page-panel="api" {% if active_tab != "api" %}hidden{% endif %}>
+    {% include "settings/_api_tokens_card.html" %}
+  </div>
+
   {% if shared.can_manage_local_host() %}
-    {# TAB 5: GitHub Account (self-hosted only) #}
+    {# TAB 6: GitHub Account (self-hosted only) #}
     <div class="space-y-4" data-page-panel="github" {% if active_tab != "github" %}hidden{% endif %}>
       <section id="github-account" class="card">
         <div class="card-header">

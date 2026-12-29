@@ -18,9 +18,8 @@
 
 use crate::domain::service::Service;
 use crate::infra::build_worker::{self, BuildWorkerInfo};
+use crate::infra::docker::{DeploySpec, LogSender, validate_container_image};
 use crate::infra::encryption;
-use crate::infra::providers::docker::validate_container_image;
-use crate::infra::providers::{DeploySpec, LogSender};
 use crate::infra::source_picker::{self, GitHubAuthScopes};
 use crate::prelude::*;
 use base64::Engine;

@@ -201,7 +201,7 @@ pub async fn resolve_upstream_for_service(
             .unwrap_or_else(|e| e.into_inner())
             .insert(service_id, network);
         let runtime_id = (!r.runtime_id.trim().is_empty()).then_some(r.runtime_id.as_str());
-        if let Some(target) = crate::infra::providers::docker::resolve_container_proxy_target(
+        if let Some(target) = crate::infra::docker::resolve_container_proxy_target(
             &r.project_slug,
             &r.env_slug,
             &r.service_slug,
@@ -586,7 +586,7 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
                         .get(&target.service_id)
                         .cloned();
                     if let Some(network) = net {
-                        crate::infra::providers::docker::attach_self_to_network(&network).await;
+                        crate::infra::docker::attach_self_to_network(&network).await;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(120)).await;
@@ -980,7 +980,7 @@ pub async fn wake_service(db: &PgPool, service_id: PrimaryKey) -> Result<Option<
     }
 
     let runtime_opt = (!r.runtime_id.trim().is_empty()).then_some(r.runtime_id.as_str());
-    let live_local_url = crate::infra::providers::docker::inspect_live_loopback_url(
+    let live_local_url = crate::infra::docker::inspect_live_loopback_url(
         &r.project_slug,
         &r.env_slug,
         &r.service_slug,
@@ -1164,9 +1164,9 @@ pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
             // - On startup and every 15m, check for tight disk (<2 GB free or >82%
             //   used) and immediately reclaim space if needed.
             if tick_count.is_multiple_of(2880) {
-                let _ = crate::infra::providers::docker::auto_reclaim_disk_if_needed(false).await;
+                let _ = crate::infra::docker::auto_reclaim_disk_if_needed(false).await;
             } else if tick_count == 1 || tick_count.is_multiple_of(30) {
-                let _ = crate::infra::providers::docker::auto_reclaim_disk_if_needed(true).await;
+                let _ = crate::infra::docker::auto_reclaim_disk_if_needed(true).await;
             }
         }
     });
@@ -1293,7 +1293,7 @@ async fn reconcile_published_service_ports(db: &PgPool) {
 
     for row in rows {
         let runtime_id = (!row.runtime_id.trim().is_empty()).then_some(row.runtime_id.as_str());
-        let Some(live_url) = crate::infra::providers::docker::inspect_live_loopback_url(
+        let Some(live_url) = crate::infra::docker::inspect_live_loopback_url(
             &row.project_slug,
             &row.env_slug,
             &row.service_slug,

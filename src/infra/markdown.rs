@@ -1,6 +1,6 @@
 use crate::domain::blog;
 use crate::infra::images;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
 use std::sync::LazyLock;
 
 /// Screens this narrow get an uploaded image at `NARROW_IMAGE_WIDTH`, wide
@@ -8,15 +8,26 @@ use std::sync::LazyLock;
 const NARROW_SCREEN: &str = "(max-width: 640px)";
 const NARROW_IMAGE_WIDTH: u32 = 800;
 
-/// ammonia's defaults, plus what `render` writes for uploaded media: a
-/// `<picture>` / `<source>`, an `<img>`'s `srcset`, and `<video>` for uploaded
-/// blog videos.
+/// ammonia's defaults, plus what `render` writes for uploaded media and
+/// server-side syntax-highlighted code blocks (`tok-*` span classes).
 static SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
     let mut builder = ammonia::Builder::default();
     builder
         .add_tags(["picture", "source", "video"])
         .add_tag_attributes("source", ["media", "srcset"])
         .add_tag_attributes("img", ["srcset"])
+        .add_tag_attributes("pre", ["data-lang"])
+        .add_allowed_classes(
+            "span",
+            [
+                "tok-section",
+                "tok-key",
+                "tok-string",
+                "tok-number",
+                "tok-comment",
+                "tok-punct",
+            ],
+        )
         .add_tag_attributes(
             "video",
             [
@@ -90,6 +101,35 @@ pub fn render(source: &str) -> String {
                         }
                     }
                 }
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) => {
+                let lang_token = lang
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut code = String::new();
+                for inner in parser.by_ref() {
+                    match inner {
+                        Event::Text(t) | Event::Code(t) => code.push_str(&t),
+                        Event::End(TagEnd::CodeBlock) => break,
+                        _ => {}
+                    }
+                }
+                let trimmed_code = code.strip_suffix('\n').unwrap_or(&code);
+                let highlighted = highlight_code_block(&lang_token, trimmed_code);
+                let lang_attr = if !lang_token.is_empty()
+                    && lang_token
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    format!(" data-lang=\"{lang_token}\"")
+                } else {
+                    String::new()
+                };
+                events.push(Event::Html(
+                    format!("<pre{lang_attr}><code>{highlighted}</code></pre>\n").into(),
+                ));
             }
             Event::End(TagEnd::Image) => {
                 events.push(event);
@@ -180,12 +220,475 @@ pub fn to_plain_text(source: &str) -> String {
 
 /// Escapes text for HTML or XML: email bodies and the sitemap.
 pub fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    let mut out = String::with_capacity(value.len());
+    push_escaped(value, &mut out);
+    out
+}
+
+fn push_escaped(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_span(class: &str, text: &str, out: &mut String) {
+    out.push_str("<span class=\"");
+    out.push_str(class);
+    out.push_str("\">");
+    push_escaped(text, out);
+    out.push_str("</span>");
+}
+
+/// Highlights fenced code blocks using Homebody's theme-aware `.tok-*` CSS
+/// classes (zero JS, strict CSP safe, works in dark and light mode).
+pub fn highlight_code_block(lang: &str, src: &str) -> String {
+    match lang {
+        "toml" => highlight_toml_html(src),
+        "json" | "jsonc" => highlight_json_html(src),
+        "bash" | "sh" | "shell" | "zsh" | "powershell" | "ps1" => highlight_shell_html(src),
+        "sql" => highlight_sql_html(src),
+        _ => escape_html(src),
+    }
+}
+
+/// Highlights TOML manifest source into XSS-safe HTML spans using theme-aware
+/// `.tok-*` CSS classes (works in both Hearth Dark and Daylight Paper Light).
+pub fn highlight_toml_html(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() * 2);
+    for (idx, line) in src.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        highlight_toml_line(line, &mut out);
+    }
+    out
+}
+
+fn highlight_toml_line(line: &str, out: &mut String) {
+    let trimmed = line.trim_start();
+    let indent_len = line.len() - trimmed.len();
+    if indent_len > 0 {
+        out.push_str(&line[..indent_len]);
+    }
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.starts_with('#') {
+        push_span("tok-comment", trimmed, out);
+        return;
+    }
+    if trimmed.starts_with('[') {
+        let (header, rest) = split_toml_comment(trimmed);
+        push_span("tok-section", header, out);
+        if !rest.is_empty() {
+            push_span("tok-comment", rest, out);
+        }
+        return;
+    }
+    if let Some(eq_idx) = find_assignment_eq(trimmed) {
+        let key_part = &trimmed[..eq_idx];
+        let trimmed_key = key_part.trim_end();
+        push_span("tok-key", trimmed_key, out);
+        out.push_str(&key_part[trimmed_key.len()..]);
+        push_span("tok-punct", "=", out);
+        highlight_toml_value(&trimmed[eq_idx + 1..], out);
+        return;
+    }
+    highlight_toml_value(trimmed, out);
+}
+
+fn split_toml_comment(s: &str) -> (&str, &str) {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return (&s[..i], &s[i..]),
+            _ => {}
+        }
+    }
+    (s, "")
+}
+
+fn find_assignment_eq(s: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (i, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return None,
+            '=' => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn highlight_toml_value(val: &str, out: &mut String) {
+    let bytes = val.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = val[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '#' {
+            push_span("tok-comment", &val[i..], out);
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let c = val[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if quote == '"' && escaped {
+                    escaped = false;
+                    continue;
+                }
+                if quote == '"' && c == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if c == quote {
+                    break;
+                }
+            }
+            push_span("tok-string", &val[start..i], out);
+            continue;
+        }
+        if matches!(ch, '[' | ']' | '{' | '}' | ',' | '=') {
+            let start = i;
+            i += ch.len_utf8();
+            push_span("tok-punct", &val[start..i], out);
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            let c = val[i..].chars().next().unwrap();
+            if c.is_whitespace()
+                || matches!(c, '[' | ']' | '{' | '}' | ',' | '=' | '#' | '"' | '\'')
+            {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        let token = &val[start..i];
+        if token == "true"
+            || token == "false"
+            || token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-' | b'+'))
+        {
+            push_span("tok-number", token, out);
+        } else {
+            push_span("tok-key", token, out);
+        }
+    }
+}
+
+fn highlight_json_html(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() * 2);
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = src[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' {
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let c = src[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if c == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if c == '"' {
+                    break;
+                }
+            }
+            let after = src[i..].trim_start();
+            let class = if after.starts_with(':') {
+                "tok-key"
+            } else {
+                "tok-string"
+            };
+            push_span(class, &src[start..i], &mut out);
+            continue;
+        }
+        if matches!(ch, '{' | '}' | '[' | ']' | ':' | ',') {
+            let start = i;
+            i += ch.len_utf8();
+            push_span("tok-punct", &src[start..i], &mut out);
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            let c = src[i..].chars().next().unwrap();
+            if c.is_whitespace() || matches!(c, '{' | '}' | '[' | ']' | ':' | ',' | '"') {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        let token = &src[start..i];
+        if matches!(token, "true" | "false" | "null")
+            || token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
+        {
+            push_span("tok-number", token, &mut out);
+        } else {
+            push_escaped(token, &mut out);
+        }
+    }
+    out
+}
+
+fn highlight_shell_html(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() * 2);
+    for (idx, line) in src.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if indent > 0 {
+            out.push_str(&line[..indent]);
+        }
+        if trimmed.starts_with('#') {
+            push_span("tok-comment", trimmed, &mut out);
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        let mut first_word = true;
+        while i < bytes.len() {
+            let ch = trimmed[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if ch == '#' && (i == 0 || trimmed[..i].ends_with(char::is_whitespace)) {
+                push_span("tok-comment", &trimmed[i..], &mut out);
+                break;
+            }
+            if ch == '"' || ch == '\'' {
+                let quote = ch;
+                let start = i;
+                i += 1;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let c = trimmed[i..].chars().next().unwrap();
+                    i += c.len_utf8();
+                    if quote == '"' && escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if quote == '"' && c == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if c == quote {
+                        break;
+                    }
+                }
+                push_span("tok-string", &trimmed[start..i], &mut out);
+                first_word = false;
+                continue;
+            }
+            if matches!(ch, '|' | ';' | '&' | '\\') {
+                let start = i;
+                i += ch.len_utf8();
+                push_span("tok-punct", &trimmed[start..i], &mut out);
+                if ch == '|' || ch == ';' {
+                    first_word = true;
+                }
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() {
+                let c = trimmed[i..].chars().next().unwrap();
+                if c.is_whitespace() || matches!(c, '|' | ';' | '"' | '\'') {
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            let token = &trimmed[start..i];
+            if first_word {
+                push_span("tok-section", token, &mut out);
+                first_word = false;
+            } else if token.starts_with("--") || token.starts_with('-') {
+                push_span("tok-key", token, &mut out);
+            } else if token.starts_with('$') {
+                push_span("tok-number", token, &mut out);
+            } else if let Some(eq) = token.find('=') {
+                push_span("tok-key", &token[..eq], &mut out);
+                push_span("tok-punct", "=", &mut out);
+                push_span("tok-string", &token[eq + 1..], &mut out);
+            } else {
+                push_escaped(token, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn highlight_sql_html(src: &str) -> String {
+    const KEYWORDS: &[&str] = &[
+        "SELECT",
+        "FROM",
+        "WHERE",
+        "INSERT",
+        "INTO",
+        "VALUES",
+        "UPDATE",
+        "SET",
+        "DELETE",
+        "CREATE",
+        "TABLE",
+        "ALTER",
+        "DROP",
+        "INDEX",
+        "PRIMARY",
+        "KEY",
+        "NOT",
+        "NULL",
+        "DEFAULT",
+        "ORDER",
+        "BY",
+        "GROUP",
+        "LIMIT",
+        "OFFSET",
+        "JOIN",
+        "LEFT",
+        "INNER",
+        "ON",
+        "AS",
+        "AND",
+        "OR",
+        "WITH",
+        "EXPLAIN",
+        "RETURNING",
+    ];
+    let mut out = String::with_capacity(src.len() * 2);
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = src[i..].chars().next().unwrap();
+        if src[i..].starts_with("--") {
+            let end = src[i..].find('\n').map(|n| i + n).unwrap_or(bytes.len());
+            push_span("tok-comment", &src[i..end], &mut out);
+            i = end;
+            continue;
+        }
+        if ch == '\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let c = src[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if c == '\'' {
+                    if src[i..].starts_with('\'') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            push_span("tok-string", &src[start..i], &mut out);
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < bytes.len() {
+                let c = src[i..].chars().next().unwrap();
+                if !(c.is_ascii_alphanumeric() || c == '_') {
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            let word = &src[start..i];
+            if KEYWORDS.contains(&word.to_ascii_uppercase().as_str()) {
+                push_span("tok-section", word, &mut out);
+            } else {
+                push_escaped(word, &mut out);
+            }
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            push_span("tok-number", &src[start..i], &mut out);
+            continue;
+        }
+        push_escaped(&src[i..i + ch.len_utf8()], &mut out);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -204,6 +707,23 @@ mod tests {
                  <img src=\"/releases/images/{ID}\" alt=\"A pig\"></picture></p>\n"
             )
         );
+    }
+
+    #[test]
+    fn fenced_code_blocks_are_syntax_highlighted_and_xss_safe() {
+        let md = "```toml\n[plugin]\nslug = \"<script>alert(1)</script>\"\nport = 7700\n```\n";
+        let html = render(md);
+        assert!(html.contains("<pre data-lang=\"toml\"><code>"));
+        assert!(html.contains("<span class=\"tok-section\">[plugin]</span>"));
+        assert!(html.contains("<span class=\"tok-key\">slug</span>"));
+        assert!(html.contains("<span class=\"tok-number\">7700</span>"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;"));
+
+        let json_html = render("```json\n{\"url\": \"https://example.com\", \"ok\": true}\n```\n");
+        assert!(json_html.contains("<span class=\"tok-key\">\"url\"</span>"));
+        assert!(json_html.contains("<span class=\"tok-string\">\"https://example.com\"</span>"));
+        assert!(json_html.contains("<span class=\"tok-number\">true</span>"));
     }
 
     #[test]

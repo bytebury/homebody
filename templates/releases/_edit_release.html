@@ -7,11 +7,55 @@
     <button type="button" class="btn-ghost px-2 py-1 text-base" data-close-modal aria-label="Close">&times;</button>
   </div>
 
+  <div class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5" data-github-draft-box>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <span class="font-mono text-[11px] font-medium uppercase tracking-wider text-emerald-400">Refresh from GitHub</span>
+      <span class="font-mono text-[10px] text-zinc-500">Re-pulls changelog + contributor avatars</span>
+    </div>
+    <div class="grid gap-2 sm:grid-cols-3">
+      <input
+        type="text"
+        data-draft-repo
+        value="{{ default_repo }}"
+        placeholder="owner/repo"
+        aria-label="GitHub repository"
+        class="input py-1.5 font-mono text-xs"
+      />
+      <input
+        type="text"
+        data-draft-from
+        placeholder="Since tag / ref (auto)"
+        aria-label="Since tag or commit ref"
+        class="input py-1.5 font-mono text-xs"
+      />
+      <button type="button" data-draft-github class="btn-secondary w-full py-1.5 text-xs">
+        Pull from GitHub
+      </button>
+    </div>
+    <p class="font-mono text-[10px] text-zinc-500" data-draft-status hidden></p>
+  </div>
+
   <form hx-patch="/releases/{{ release.id }}" hx-encoding="multipart/form-data" hx-swap="none" class="space-y-4">
+    <input type="hidden" name="contributors_json" value="{{ release.contributors_json }}" data-contributors-input />
+
     <label class="block">
       <span class="label">Release Title / Version</span>
       <input type="text" name="title" class="input mt-1.5" required maxlength="200" value="{{ release.title }}" />
     </label>
+
+    {% let contribs = release.contributors() %}
+    <div class="space-y-1.5" data-contributors-wrap {% if contribs.is_empty() %}hidden{% endif %}>
+      <span class="label">Contributors (GitHub)</span>
+      <div class="flex flex-wrap items-center gap-2 pt-0.5" data-contributors-preview>
+        {% for c in &contribs %}
+          <span class="inline-flex items-center gap-1.5 border border-zinc-800 bg-zinc-900/70 px-2 py-1 font-mono text-[11px] text-zinc-200">
+            <img src="{{ c.avatar_url }}" alt="" width="18" height="18" class="h-4.5 w-4.5 rounded-xs object-cover" referrerpolicy="no-referrer" />
+            <span>@{{ c.login }}</span>
+            <span class="text-zinc-500">{{ c.commits }}</span>
+          </span>
+        {% endfor %}
+      </div>
+    </div>
 
     {% if let Some(cover) = release.cover_url() %}
       <div class="flex items-center gap-3">
@@ -48,7 +92,7 @@
       <button
         type="button"
         hx-delete="/releases/{{ release.id }}"
-        hx-confirm="Delete “{{ release.title }}”? This cannot be undone."
+        hx-confirm="Delete &ldquo;{{ release.title }}&rdquo;? This cannot be undone."
         class="btn-danger"
       >Delete</button>
       <button type="submit" class="btn-primary">Save Changes</button>

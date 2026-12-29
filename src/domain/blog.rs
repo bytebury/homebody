@@ -85,6 +85,105 @@ pub fn referenced_image_ids(content: &str) -> Vec<String> {
     ids
 }
 
+fn default_commit_count() -> u32 {
+    1
+}
+
+/// A GitHub contributor credited on a release note.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct ReleaseContributor {
+    pub login: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub avatar_url: String,
+    #[serde(default)]
+    pub profile_url: String,
+    #[serde(default = "default_commit_count")]
+    pub commits: u32,
+}
+
+impl ReleaseContributor {
+    pub fn display_commits(&self) -> String {
+        if self.commits == 1 {
+            "1 commit".to_string()
+        } else {
+            format!("{} commits", self.commits)
+        }
+    }
+}
+
+fn is_valid_github_login(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 39
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+}
+
+fn is_safe_avatar_url(url: &str) -> bool {
+    url.starts_with("https://avatars.githubusercontent.com/")
+        || url.starts_with("https://github.com/")
+}
+
+/// Validates, deduplicates, and normalizes contributor credits before storage
+/// or rendering so only safe GitHub profile/avatar URLs are stored.
+pub fn sanitize_contributors(raw: &[ReleaseContributor]) -> Vec<ReleaseContributor> {
+    let mut by_login: std::collections::BTreeMap<String, ReleaseContributor> =
+        std::collections::BTreeMap::new();
+    for item in raw {
+        let login = item.login.trim().trim_start_matches('@');
+        if !is_valid_github_login(login) {
+            continue;
+        }
+        let key = login.to_ascii_lowercase();
+        let avatar_url = if is_safe_avatar_url(item.avatar_url.trim()) {
+            item.avatar_url.trim().to_string()
+        } else {
+            format!("https://github.com/{login}.png?size=64")
+        };
+        let profile_url = format!("https://github.com/{login}");
+        let commits = item.commits.max(1);
+        let name = item.name.trim().chars().take(80).collect::<String>();
+
+        by_login
+            .entry(key)
+            .and_modify(|existing| {
+                existing.commits = existing.commits.saturating_add(commits);
+                if existing.name.is_empty() && !name.is_empty() {
+                    existing.name = name.clone();
+                }
+            })
+            .or_insert(ReleaseContributor {
+                login: login.to_string(),
+                name,
+                avatar_url,
+                profile_url,
+                commits,
+            });
+    }
+    let mut out: Vec<ReleaseContributor> = by_login.into_values().collect();
+    out.sort_by(|a, b| {
+        b.commits.cmp(&a.commits).then_with(|| {
+            a.login
+                .to_ascii_lowercase()
+                .cmp(&b.login.to_ascii_lowercase())
+        })
+    });
+    out.truncate(50);
+    out
+}
+
+pub fn sanitize_contributors_json(raw_json: &str) -> String {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return "[]".to_string();
+    }
+    let parsed: Vec<ReleaseContributor> = serde_json::from_str(trimmed).unwrap_or_default();
+    let cleaned = sanitize_contributors(&parsed);
+    serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string())
+}
+
 #[derive(Debug, Default, Deserialize, Serialize, Clone, FromRow)]
 pub struct Blog {
     pub id: PrimaryKey,
@@ -94,11 +193,20 @@ pub struct Blog {
     pub image_url: String,
     /// The id of an uploaded cover; it wins over `image_url`.
     pub image_id: Option<String>,
+    /// JSON array of [`ReleaseContributor`] credits (GitHub logins + avatars).
+    #[serde(default)]
+    pub contributors_json: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl Blog {
+    /// Parsed GitHub contributor credits for this release.
+    pub fn contributors(&self) -> Vec<ReleaseContributor> {
+        let parsed: Vec<ReleaseContributor> =
+            serde_json::from_str(&self.contributors_json).unwrap_or_default();
+        sanitize_contributors(&parsed)
+    }
     /// Where the cover image is served from: the app's own route for an
     /// uploaded image, else the linked URL.
     pub fn cover_url(&self) -> Option<String> {
@@ -183,11 +291,12 @@ impl Blog {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
+        let contributors_json = sanitize_contributors_json(&request.contributors_json);
         let blog = sqlx::query_as!(
             Blog,
             r#"
-            INSERT INTO blogs (user_id, title, content, image_url, image_id)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO blogs (user_id, title, content, image_url, image_id, contributors_json)
+            VALUES ($1, $2, $3, $4, $5, $6)
             RETURNING
                 id,
                 user_id,
@@ -195,6 +304,7 @@ impl Blog {
                 content as "content: Markdown",
                 image_url,
                 image_id,
+                contributors_json,
                 created_at,
                 updated_at
             "#,
@@ -203,6 +313,7 @@ impl Blog {
             request.content.raw(),
             cover.url,
             cover.id,
+            contributors_json,
         )
         .fetch_one(exec)
         .await?;
@@ -223,6 +334,7 @@ impl Blog {
                 content as "content: Markdown",
                 image_url,
                 image_id,
+                contributors_json,
                 created_at,
                 updated_at
             FROM blogs WHERE id = $1
@@ -248,6 +360,7 @@ impl Blog {
                 content as "content: Markdown",
                 image_url,
                 image_id,
+                contributors_json,
                 created_at,
                 updated_at
             FROM blogs
@@ -268,11 +381,12 @@ impl Blog {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
+        let contributors_json = sanitize_contributors_json(&request.contributors_json);
         let blog = sqlx::query_as(
             r#"
             UPDATE blogs
-            SET title = $1, content = $2, image_url = $3, image_id = $4
-            WHERE id = $5
+            SET title = $1, content = $2, image_url = $3, image_id = $4, contributors_json = $5
+            WHERE id = $6
             RETURNING
                 id,
                 user_id,
@@ -280,6 +394,7 @@ impl Blog {
                 content,
                 image_url,
                 image_id,
+                contributors_json,
                 created_at,
                 updated_at
             "#,
@@ -288,6 +403,7 @@ impl Blog {
         .bind(request.content.raw())
         .bind(&cover.url)
         .bind(&cover.id)
+        .bind(&contributors_json)
         .bind(blog_id)
         .fetch_one(exec)
         .await?;
@@ -341,6 +457,9 @@ pub struct BlogForm {
     /// "Remove image" was ticked.
     #[serde(default)]
     pub remove_image: bool,
+    /// JSON array of GitHub contributors credited on this release.
+    #[serde(default)]
+    pub contributors_json: String,
 }
 
 /// A submitted post: its fields plus the cover image, if one was chosen.
@@ -412,6 +531,7 @@ mod tests {
             content: Markdown("c".into()),
             image_url: image_url.into(),
             remove_image,
+            contributors_json: String::new(),
         }
     }
 

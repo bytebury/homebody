@@ -1,9 +1,9 @@
 pub mod announcement;
+pub mod api_token;
 pub mod avatar;
 pub mod blog;
 pub mod blog_image;
 pub mod city;
-pub mod compute_provider;
 pub mod country;
 pub mod deployment;
 pub mod environment;

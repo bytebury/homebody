@@ -39,7 +39,9 @@ pub struct PluginMetadata {
     #[serde(default)]
     pub repository: String,
     #[serde(default)]
-    pub supports_providers: Vec<String>,
+    pub deprecated: bool,
+    #[serde(default)]
+    pub deprecated_by: String,
 }
 
 fn default_icon() -> String {
@@ -182,7 +184,7 @@ impl PluginManifest {
             ));
         }
         if let Some(rt) = &self.runtime {
-            crate::infra::providers::docker::validate_container_image(&rt.image)
+            crate::infra::docker::validate_container_image(&rt.image)
                 .map_err(AppError::BadRequest)?;
             if !(1..=65535).contains(&rt.internal_port) {
                 return Err(AppError::BadRequest(

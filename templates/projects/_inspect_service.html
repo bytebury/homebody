@@ -139,8 +139,10 @@
   {% if service.is_builds_plugin() %}
     <div class="space-y-3 border border-amber-500/30 bg-[#0d0d11] p-3.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          {% call logos::builds_logo("h-5 w-5") %}{% endcall %}
+        <div class="flex items-center gap-2.5">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-[#111116]">
+            {% call logos::builds_logo("h-5 w-5") %}{% endcall %}
+          </div>
           <span class="font-mono text-[10px] font-medium uppercase tracking-wider text-amber-300">
             Homebody Builds &middot; Serverless Targets
           </span>
@@ -201,8 +203,10 @@
   {% if service.is_backups_plugin() %}
     <div class="space-y-3 border border-emerald-500/30 bg-[#0d0d11] p-3.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          {% call logos::backups_logo("h-5 w-5") %}{% endcall %}
+        <div class="flex items-center gap-2.5">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-[#111116]">
+            {% call logos::backups_logo("h-5 w-5") %}{% endcall %}
+          </div>
           <span class="font-mono text-[10px] font-medium uppercase tracking-wider text-emerald-300">
             Homebody Backups &middot; Encrypted Vault
           </span>
@@ -323,29 +327,49 @@
   <div class="modal-tabs" role="tablist" aria-label="Service inspector sections">
     {% if service.is_database_service() %}
       <button type="button" role="tab" data-inspect-tab="database" class="modal-tab {% if active_tab == "database" %}modal-tab-active{% endif %}">
-        Database
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M2 1h8v2H2V1zm0 3h8v2H2V4zm0 3h8v2H2V7zm0 3h8v1H2v-1z" />
+        </svg>
+        <span>Database</span>
       </button>
     {% endif %}
     <button type="button" role="tab" data-inspect-tab="logs" class="modal-tab {% if active_tab == "logs" %}modal-tab-active{% endif %}">
-      {% if service.is_builds_plugin() %}
-        Build Jobs{% if active_build_count > 0 %} ({{ active_build_count }}){% endif %}
-      {% else if service.is_backups_plugin() %}
-        Snapshots ({{ backups_list.len() }})
-      {% else %}
-        Logs &amp; Deploys
-      {% endif %}
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M1 2h10v8H1V2zm1 1v6h8V3H2zm1 1h1v1h1v1H4v1H3V6h1V5H3V4zm3 3h3v1H6V7z" />
+      </svg>
+      <span>
+        {% if service.is_builds_plugin() %}
+          Build Jobs{% if active_build_count > 0 %} ({{ active_build_count }}){% endif %}
+        {% else if service.is_backups_plugin() %}
+          Snapshots ({{ backups_list.len() }})
+        {% else %}
+          Logs &amp; Deploys
+        {% endif %}
+      </span>
     </button>
     <button type="button" role="tab" data-inspect-tab="usage" class="modal-tab {% if active_tab == "usage" %}modal-tab-active{% endif %}">
-      Usage
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M1 7h2v4H1V7zm4-3h2v7H5V4zm4-3h2v10H9V1z" />
+      </svg>
+      <span>Usage</span>
     </button>
     <button type="button" role="tab" data-inspect-tab="variables" class="modal-tab {% if active_tab == "variables" %}modal-tab-active{% endif %}">
-      Variables ({{ service.env_vars.len() }})
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M2 3h2v2H2V3zm3 0h5v2H5V3zM2 7h5v2H2V7zm6 0h2v2H8V7z" />
+      </svg>
+      <span>Variables ({{ service.env_vars.len() }})</span>
     </button>
     <button type="button" role="tab" data-inspect-tab="networking" class="modal-tab {% if active_tab == "networking" %}modal-tab-active{% endif %}">
-      Domains{% if service.is_custom_domain() %} &bull;{% endif %}
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M3 1h6v1h1v1h1v6h-1v1H9v1H3v-1H2V9H1V3h1V2h1V1zm1 2v2h4V3H4zm0 4v2h4V7H4z" />
+      </svg>
+      <span>Domains{% if service.is_custom_domain() %} &bull;{% endif %}</span>
     </button>
     <button type="button" role="tab" data-inspect-tab="settings" class="modal-tab {% if active_tab == "settings" %}modal-tab-active{% endif %}">
-      Settings
+      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M5 1h2v2h2v2h2v2H9v2H7v2H5V9H3V7H1V5h2V3h2V1zm0 4v2h2V5H5z" />
+      </svg>
+      <span>Settings</span>
     </button>
   </div>
 
@@ -389,6 +413,9 @@
                   <div class="flex min-w-0 flex-wrap items-center gap-2">
                     <span class="{{ bk.badge_class() }}">{{ bk.status }}</span>
                     <span class="font-mono font-semibold text-zinc-100">{{ bk.service_name }}</span>
+                    {% if bk.is_service_deleted() %}
+                      <span class="badge-warning text-[10px]">deleted</span>
+                    {% endif %}
                     <span class="badge-neutral text-[10px]">{{ bk.engine_label() }}</span>
                     <span class="badge-neutral text-[10px]">{{ bk.trigger_label() }}</span>
                     {% if bk.size_bytes > 0 %}
@@ -406,17 +433,19 @@
                     <span class="text-[11px] text-zinc-300">{{ bk.summary }}</span>
                     <div class="flex flex-wrap items-center gap-1.5">
                       {% if bk.status == "succeeded" %}
-                        <button
-                          type="button"
-                          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}/restore"
-                          hx-target="#modal"
-                          hx-swap="innerHTML"
-                          hx-disabled-elt="this"
-                          hx-confirm="Restore snapshot #{{ bk.id }} into {{ bk.service_name }}? Current data in {{ bk.service_name }} will be overwritten."
-                          class="btn-mint px-2.5 py-1 text-[11px]"
-                        >
-                          Restore
-                        </button>
+                        {% if !bk.is_service_deleted() %}
+                          <button
+                            type="button"
+                            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}/restore"
+                            hx-target="#modal"
+                            hx-swap="innerHTML"
+                            hx-disabled-elt="this"
+                            hx-confirm="Restore snapshot #{{ bk.id }} into {{ bk.service_name }}? Current data in {{ bk.service_name }} will be overwritten."
+                            class="btn-mint px-2.5 py-1 text-[11px]"
+                          >
+                            Restore
+                          </button>
+                        {% endif %}
                         <a
                           href="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}/download"
                           class="btn-secondary px-2.5 py-1 text-[11px]"
@@ -555,7 +584,9 @@
         id="service-env-vars"
         name="env_vars"
         rows="5"
-        class="input font-mono-dev text-xs"
+        data-autogrow
+        spellcheck="false"
+        class="input textarea-autogrow font-mono-dev text-xs"
         placeholder="KEY=value"
       >{{ env_text }}</textarea>
     </form>
@@ -775,11 +806,14 @@
         {% else %}
           <div class="space-y-3">
             <p class="text-xs leading-relaxed text-zinc-300">
-              Publish this app to <code class="text-emerald-300">https://{{ service.slug }}.{{ connect_domain }}</code> in one click &mdash; zero Cloudflare account or DNS setup required.
+              Publish this app to <code class="text-emerald-300">https://{{ service.slug }}.{{ connect_domain }}</code> with zero Cloudflare account or DNS setup required.
             </p>
             <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/connect/start" hx-target="#modal" hx-swap="innerHTML">
               <button type="submit" class="btn-secondary w-full py-2 text-xs">
-                Connect with {{ connect_domain }} ($0 &middot; 1-Click)
+                <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                  <path fill="currentColor" d="M3 1h6v1h1v1h1v6h-1v1H9v1H3v-1H2V9H1V3h1V2h1V1zm1 2v2h4V3H4zm0 4v2h4V7H4z" />
+                </svg>
+                <span>Connect with {{ connect_domain }}</span>
               </button>
             </form>
           </div>
@@ -837,7 +871,7 @@
               type="checkbox"
               name="serverless"
               value="1"
-              class="h-4 w-4 shrink-0 accent-emerald-400"
+              class="toggle"
               {% if service.serverless %}checked{% endif %}
             />
             <span>Enable serverless scale-to-zero</span>
@@ -897,8 +931,10 @@
     {% if !service.is_native_builtin_plugin() %}
       <div class="space-y-3 border border-emerald-500/25 bg-[#0d0d11] px-3.5 py-3">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex min-w-0 items-center gap-2.5">
-            {% call logos::backups_logo("h-6 w-6") %}{% endcall %}
+          <div class="flex min-w-0 items-center gap-3">
+            <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-[#111116]">
+              {% call logos::backups_logo("h-5 w-5") %}{% endcall %}
+            </div>
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-mono text-xs font-medium text-zinc-100">Homebody Backups</span>
@@ -1008,8 +1044,10 @@
 
     {% if !service.is_native_builtin_plugin() && !service.git_repo.is_empty() %}
       <div class="flex flex-wrap items-center justify-between gap-3 border border-amber-500/25 bg-[#0d0d11] px-3.5 py-3">
-        <div class="flex min-w-0 items-center gap-2.5">
-          {% call logos::builds_logo("h-6 w-6") %}{% endcall %}
+        <div class="flex min-w-0 items-center gap-3">
+          <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-[#111116]">
+            {% call logos::builds_logo("h-5 w-5") %}{% endcall %}
+          </div>
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-mono text-xs font-medium text-zinc-100">Homebody Builds (Serverless)</span>

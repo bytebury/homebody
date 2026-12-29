@@ -1,3 +1,4 @@
+use crate::domain::api_token::ApiToken;
 use crate::domain::avatar::{self, AvatarChoice, PIXEL_AVATARS};
 use crate::domain::notification_event::{
     self, ALERT_EVENT_SPECS, ChannelKind, NotificationCategoryGroup, NotificationChannelView,
@@ -98,6 +99,8 @@ pub fn routes() -> Router<SharedState> {
             "/settings/notifications/channels/{id}",
             delete(delete_notification_channel),
         )
+        .route("/settings/tokens", post(create_api_token))
+        .route("/settings/tokens/{id}", delete(revoke_api_token))
 }
 
 #[derive(Deserialize, Default)]
@@ -129,12 +132,19 @@ struct SettingsTemplate {
     channel_error: Option<String>,
     recent_alerts: Vec<NotificationEvent>,
     unread_alert_count: usize,
+    api_tokens: Vec<ApiToken>,
+    mcp_url: String,
+    newly_created_token: Option<String>,
+    mcp_snippet: String,
+    token_notice: Option<String>,
+    token_error: Option<String>,
     pixel_avatars: &'static [AvatarChoice],
 }
 
 async fn settings_page(
     State(state): State<SharedState>,
     CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
     Query(query): Query<SettingsQuery>,
 ) -> Result<impl IntoResponse> {
     let push_subscriptions = PushSubscription::list_for_user(state.db.as_ref(), user.id).await?;
@@ -149,6 +159,11 @@ async fn settings_page(
         .await
         .unwrap_or_default();
     let unread_alert_count = recent_alerts.iter().filter(|a| a.is_unread()).count();
+    let api_tokens = ApiToken::list_active_for_user(state.db.as_ref(), user.id)
+        .await
+        .unwrap_or_default();
+    let site_url = origin::resolve(Some(&headers));
+    let mcp_url = format!("{}/mcp", site_url.trim_end_matches('/'));
     let shared = SharedContext::new(&state)
         .await
         .with_user(Some(user.clone()))
@@ -158,6 +173,7 @@ async fn settings_page(
         "channels" | "push" | "notifications" => "channels",
         "rules" | "events" => "rules",
         "history" | "alerts" => "history",
+        "api" | "mcp" | "tokens" => "api",
         "github" | "integrations" if shared.can_manage_local_host() => "github",
         _ => "profile",
     };
@@ -196,6 +212,12 @@ async fn settings_page(
         channel_error,
         recent_alerts,
         unread_alert_count,
+        api_tokens,
+        mcp_url,
+        newly_created_token: None,
+        mcp_snippet: String::new(),
+        token_notice: None,
+        token_error: None,
         pixel_avatars: &PIXEL_AVATARS,
     })
 }
@@ -849,4 +871,96 @@ async fn delete_notification_channel(
             render_channels_card(state.db.as_ref(), user.id, None, Some(err.to_string())).await
         }
     }
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "settings/_api_tokens_card.html")]
+struct ApiTokensCardTemplate {
+    api_tokens: Vec<ApiToken>,
+    mcp_url: String,
+    newly_created_token: Option<String>,
+    mcp_snippet: String,
+    token_notice: Option<String>,
+    token_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateApiTokenForm {
+    name: String,
+    #[serde(default)]
+    scopes: String,
+}
+
+fn build_mcp_snippet(mcp_url: &str, raw_token: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "homebody": {
+                "url": mcp_url,
+                "headers": {
+                    "Authorization": format!("Bearer {raw_token}")
+                }
+            }
+        }
+    }))
+    .unwrap_or_default()
+}
+
+async fn create_api_token(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    Form(form): Form<CreateApiTokenForm>,
+) -> Result<impl IntoResponse> {
+    let site_url = origin::resolve(Some(&headers));
+    let mcp_url = format!("{}/mcp", site_url.trim_end_matches('/'));
+    let (newly_created_token, mcp_snippet, token_notice, token_error) =
+        match ApiToken::create(state.db.as_ref(), user.id, &form.name, &form.scopes).await {
+            Ok((tok, raw)) => {
+                let snippet = build_mcp_snippet(&mcp_url, &raw);
+                (
+                    Some(raw),
+                    snippet,
+                    Some(format!("Created API token \"{}\".", tok.name)),
+                    None,
+                )
+            }
+            Err(err) => (None, String::new(), None, Some(err.to_string())),
+        };
+    let api_tokens = ApiToken::list_active_for_user(state.db.as_ref(), user.id)
+        .await
+        .unwrap_or_default();
+    Ok(ApiTokensCardTemplate {
+        api_tokens,
+        mcp_url,
+        newly_created_token,
+        mcp_snippet,
+        token_notice,
+        token_error,
+    })
+}
+
+async fn revoke_api_token(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    Path(id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    let site_url = origin::resolve(Some(&headers));
+    let mcp_url = format!("{}/mcp", site_url.trim_end_matches('/'));
+    let (token_notice, token_error) = match ApiToken::revoke(state.db.as_ref(), user.id, id).await {
+        Ok(true) => (Some("API token revoked.".to_string()), None),
+        Ok(false) => (None, Some("API token not found.".to_string())),
+        Err(err) => (None, Some(err.to_string())),
+    };
+    let api_tokens = ApiToken::list_active_for_user(state.db.as_ref(), user.id)
+        .await
+        .unwrap_or_default();
+    Ok(ApiTokensCardTemplate {
+        api_tokens,
+        mcp_url,
+        newly_created_token: None,
+        mcp_snippet: String::new(),
+        token_notice,
+        token_error,
+    })
 }

@@ -69,7 +69,7 @@ jobs:
         run: cargo sqlx migrate run
 
       - name: cargo clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: cargo test
-        run: cargo test --locked
+        run: cargo test --workspace --locked

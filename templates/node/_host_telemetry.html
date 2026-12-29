@@ -29,7 +29,7 @@
           <span class="font-mono text-sm font-semibold text-zinc-100">{{ t.cpu_pct }}%</span>
         </div>
         <svg viewBox="0 0 100 6" preserveAspectRatio="none" class="h-1.5 w-full" aria-hidden="true">
-          <rect width="100" height="6" fill="#1e1e28" />
+          <rect width="100" height="6" fill="var(--hb-border)" />
           <rect width="{{ t.cpu_pct }}" height="6" fill="{{ t.cpu_fill() }}" />
         </svg>
         <div class="flex items-center justify-between gap-2 font-mono text-[11px] text-zinc-400">
@@ -45,7 +45,7 @@
           <span class="font-mono text-sm font-semibold text-zinc-100">{{ t.mem_pct }}%</span>
         </div>
         <svg viewBox="0 0 100 6" preserveAspectRatio="none" class="h-1.5 w-full" aria-hidden="true">
-          <rect width="100" height="6" fill="#1e1e28" />
+          <rect width="100" height="6" fill="var(--hb-border)" />
           <rect width="{{ t.mem_pct }}" height="6" fill="{{ t.mem_fill() }}" />
         </svg>
         <div class="space-y-0.5 font-mono text-[11px] text-zinc-400">
@@ -61,7 +61,7 @@
           <span class="font-mono text-sm font-semibold text-zinc-100">{{ t.disk_pct }}%</span>
         </div>
         <svg viewBox="0 0 100 6" preserveAspectRatio="none" class="h-1.5 w-full" aria-hidden="true">
-          <rect width="100" height="6" fill="#1e1e28" />
+          <rect width="100" height="6" fill="var(--hb-border)" />
           <rect width="{{ t.disk_pct }}" height="6" fill="{{ t.disk_fill() }}" />
         </svg>
         <div class="space-y-0.5 font-mono text-[11px] text-zinc-400">
@@ -81,7 +81,7 @@
           {% endif %}
         </div>
         <svg viewBox="0 0 100 6" preserveAspectRatio="none" class="h-1.5 w-full" aria-hidden="true">
-          <rect width="100" height="6" fill="#1e1e28" />
+          <rect width="100" height="6" fill="var(--hb-border)" />
           <rect width="{{ t.temp_bar_pct() }}" height="6" fill="{{ t.temp_fill() }}" />
         </svg>
         <div class="font-mono text-[11px] text-zinc-400">

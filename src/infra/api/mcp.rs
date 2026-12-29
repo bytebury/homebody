@@ -1,0 +1,2178 @@
+//! Built-in Streamable HTTP Model Context Protocol (MCP) server at `/mcp`.
+//!
+//! Designed to be fast and token-efficient (compact JSON output with nulls and
+//! empty fields pruned, parallel async fetches, non-blocking token touch) while
+//! enforcing the exact same IDOR, RBAC, and admin rules as the web UI.
+//!
+//! Authenticates strictly via Personal Access Tokens (`Authorization: Bearer hb_pat_...`)
+//! created in **Settings > API & MCP** (never via browser session cookies).
+
+use crate::SharedState;
+use crate::domain::api_token::ApiToken;
+use crate::domain::blog::{Blog, BlogForm, BlogSubmission};
+use crate::domain::deployment::Deployment;
+use crate::domain::environment::Environment;
+use crate::domain::plugin::Plugin;
+use crate::domain::project::Project;
+use crate::domain::service::Service;
+use crate::domain::user::User;
+use crate::domain::value_objects::markdown::Markdown;
+use crate::domain::value_objects::orchestrator::ServiceSourceKind;
+use crate::infra::{backups, connect, db_viewer, docs, log_format, node, origin};
+use crate::prelude::*;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn routes() -> Router<SharedState> {
+    Router::new()
+        .route("/mcp", get(mcp_discovery).post(mcp_rpc))
+        .route(
+            "/api/cli/services/{service_id}/database/dump",
+            get(cli_dump_database),
+        )
+}
+
+#[derive(Deserialize, Default)]
+struct CliDumpQuery {
+    #[serde(default)]
+    format: String,
+}
+
+/// Bearer-authenticated SQL dump endpoint used by `homebody db dump`.
+async fn cli_dump_database(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(service_id): Path<PrimaryKey>,
+    Query(query): Query<CliDumpQuery>,
+) -> Result<impl IntoResponse> {
+    let raw_token = extract_bearer(&headers).ok_or(AppError::Unauthorized)?;
+    let (_token, user) = ApiToken::authenticate(state.db.as_ref(), raw_token).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    let project = Project::find_by_id(state.db.as_ref(), service.project_id).await?;
+    Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
+    let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
+    let gzip = matches!(
+        query.format.trim().to_ascii_lowercase().as_str(),
+        "gz" | "gzip" | "sql.gz"
+    );
+    let dump = db_viewer::dump_database(&project, &env, &service, gzip).await?;
+    let disposition = format!("attachment; filename=\"{}\"", dump.filename);
+    Ok((
+        [
+            (CONTENT_TYPE, dump.content_type.to_string()),
+            (CONTENT_DISPOSITION, disposition),
+            (CACHE_CONTROL, "no-store".to_string()),
+        ],
+        dump.bytes,
+    ))
+}
+
+#[derive(Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        })),
+    )
+}
+
+fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message.into(),
+            },
+        })),
+    )
+}
+
+/// Strips `null`, empty strings `""`, and empty arrays `[]` from JSON objects
+/// recursively so MCP responses stay lean and token-efficient.
+pub fn compact_json(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let cv = compact_json(v);
+                let skip = match &cv {
+                    Value::Null => true,
+                    Value::String(s) => s.is_empty(),
+                    Value::Array(a) => a.is_empty(),
+                    _ => false,
+                };
+                if !skip {
+                    out.insert(k, cv);
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(compact_json).collect()),
+        other => other,
+    }
+}
+
+fn tool_ok(data: Value) -> Value {
+    let compact = compact_json(data);
+    let text = serde_json::to_string(&compact).unwrap_or_else(|_| compact.to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+    })
+}
+
+fn tool_text_ok(text: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text.into() }],
+        "isError": false,
+    })
+}
+
+fn tool_err(message: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message.into() }],
+        "isError": true,
+    })
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    raw.strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
+/// Public discovery endpoint (`GET /mcp`).
+async fn mcp_discovery(headers: HeaderMap) -> impl IntoResponse {
+    let base = origin::resolve(Some(&headers));
+    let base = base.trim_end_matches('/');
+    (
+        [
+            (CONTENT_TYPE, "application/json; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=300"),
+        ],
+        Json(json!({
+            "name": "homebody",
+            "version": SERVER_VERSION,
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "transport": "streamable-http",
+            "endpoint": format!("{base}/mcp"),
+            "auth": "Authorization: Bearer hb_pat_...",
+            "docs": format!("{base}/docs/mcp"),
+            "llms_txt": format!("{base}/llms.txt"),
+            "llms_full_txt": format!("{base}/llms-full.txt"),
+        })),
+    )
+}
+
+async fn mcp_rpc(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<JsonRpcRequest>,
+) -> impl IntoResponse {
+    let Some(raw_token) = extract_bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                axum::http::header::WWW_AUTHENTICATE,
+                "Bearer realm=\"Homebody MCP\"".to_string(),
+            )],
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": req.id.unwrap_or(Value::Null),
+                "error": {
+                    "code": -32001,
+                    "message": "Missing Authorization: Bearer hb_pat_... header. Create a token in Settings > API & MCP."
+                }
+            })),
+        )
+            .into_response();
+    };
+
+    let (token, user) = match ApiToken::authenticate(state.db.as_ref(), raw_token).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": req.id.unwrap_or(Value::Null),
+                    "error": {
+                        "code": -32001,
+                        "message": err.to_string()
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if req.id.is_none() || req.method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    let id = req.id.unwrap_or(Value::Null);
+    let resp = match req.method.as_str() {
+        "initialize" => jsonrpc_ok(
+            id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "homebody",
+                    "version": SERVER_VERSION
+                },
+                "instructions": "Homebody self-hosted cloud MCP. All project/service tools enforce IDOR/team permissions; releases and plugin approvals require admin. Submit community plugins via submit_plugin (goes to admin approval bucket with duplicate check and pixel logo)."
+            }),
+        ),
+        "ping" => jsonrpc_ok(id, json!({})),
+        "tools/list" => jsonrpc_ok(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let name = req
+                .params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let result = dispatch_tool(&state, &token, &user, name, &args).await;
+            jsonrpc_ok(id, result)
+        }
+        "resources/list" => jsonrpc_ok(id, json!({ "resources": resource_definitions() })),
+        "resources/read" => {
+            let uri = req
+                .params
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match read_resource(&state, &user, uri).await {
+                Ok(contents) => jsonrpc_ok(id, json!({ "contents": [contents] })),
+                Err(msg) => jsonrpc_err(id, -32602, msg),
+            }
+        }
+        other => jsonrpc_err(id, -32601, format!("Method not found: {other}")),
+    };
+
+    resp.into_response()
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "list_projects",
+            "description": "List projects accessible to the user.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "get_project",
+            "description": "Get project environments, services, domains, and statuses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_id": { "type": "integer" } },
+                "required": ["project_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "create_project",
+            "description": "Create a new project (optional team_id).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "team_id": { "type": "integer" }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "create_environment",
+            "description": "Create a new environment in a project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "integer" },
+                    "name": { "type": "string" }
+                },
+                "required": ["project_id", "name"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "get_service",
+            "description": "Get service config, domains, env keys (redacted), and recent deploys.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "service_id": { "type": "integer" } },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "create_service",
+            "description": "Create a Docker, Git, or local-folder service in an environment.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "integer" },
+                    "environment_id": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "source_kind": { "type": "string", "enum": ["docker_image", "git_repo", "local_folder"] },
+                    "image": { "type": "string" },
+                    "git_repo": { "type": "string" },
+                    "git_branch": { "type": "string" },
+                    "internal_port": { "type": "integer" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } }
+                },
+                "required": ["project_id", "environment_id", "name"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "install_plugin",
+            "description": "Install an approved plugin into a project environment.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "integer" },
+                    "environment_id": { "type": "integer" },
+                    "plugin_slug": { "type": "string" },
+                    "name": { "type": "string" },
+                    "config": { "type": "object", "additionalProperties": { "type": "string" } }
+                },
+                "required": ["project_id", "plugin_slug"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "deploy_service",
+            "description": "Deploy or redeploy a service.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "service_id": { "type": "integer" } },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "stop_service",
+            "description": "Stop a running service container.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "service_id": { "type": "integer" } },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "delete_service",
+            "description": "Schedule 7-day deletion (default) or purge immediately (runs pre-delete backup if attached).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "purge": { "type": "boolean" }
+                },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        },
+        {
+            "name": "restore_service",
+            "description": "Cancel scheduled deletion for a service.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "service_id": { "type": "integer" } },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "get_service_logs",
+            "description": "Fetch newest-first timestamped runtime or build logs (default 50 lines).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "source": { "type": "string", "enum": ["runtime", "build"] },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "update_service_env",
+            "description": "Set or unset env vars on a service (auto-redeploys if running).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "set": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "unset": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "query_database",
+            "description": "Run SQL (PostgreSQL/SQLite) or Redis query. Writes require Read & Write token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "query": { "type": "string" }
+                },
+                "required": ["service_id", "query"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "list_service_backups",
+            "description": "List encrypted backup snapshots for a service or backups plugin.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "create_service_backup",
+            "description": "Capture an immediate encrypted backup snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "service_id": { "type": "integer" } },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "restore_service_backup",
+            "description": "Restore a completed encrypted backup snapshot into its service.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "backup_id": { "type": "integer" }
+                },
+                "required": ["service_id", "backup_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        },
+        {
+            "name": "list_plugins",
+            "description": "Search approved plugins in the Plugin Hub.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "submit_plugin",
+            "description": "Submit a homebody-plugin.toml plugin to the admin approval bucket. Checks duplicates first and ensures a 16x16 pixel logo.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest_toml": { "type": "string", "description": "Valid homebody-plugin.toml manifest." },
+                    "source_url": { "type": "string" },
+                    "logo_svg": { "type": "string", "description": "Optional crisp pixel-art SVG (<=32x32 <rect> grid); smooth SVGs are replaced with a pixel equivalent." },
+                    "logo_url": { "type": "string", "description": "Optional HTTPS PNG/JPEG/WebP/GIF logo URL to pixelate into 16x16 pixel SVG." }
+                },
+                "required": ["manifest_toml"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "list_pending_plugins",
+            "description": "[Admin] List plugins waiting in the admin approval bucket with audit summaries.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "review_plugin",
+            "description": "[Admin] Audit, approve, or reject a plugin in the approval bucket.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "action": { "type": "string", "enum": ["audit", "approve", "reject"] },
+                    "notes": { "type": "string" }
+                },
+                "required": ["slug", "action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "list_releases",
+            "description": "List recent Homebody release notes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "limit": { "type": "integer" } },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "get_release",
+            "description": "Read a single release post by ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "release_id": { "type": "integer" } },
+                "required": ["release_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "draft_release_from_github",
+            "description": "[Admin] Pull GitHub commits and contributor avatars since the last tag (or a ref) to draft a release.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "owner/repo (defaults to bytebury/homebody)." },
+                    "from_ref": { "type": "string", "description": "Starting tag/SHA (optional; auto-detects latest tag)." },
+                    "to_ref": { "type": "string", "description": "Target branch/SHA (default main)." },
+                    "version": { "type": "string", "description": "Optional release title/version." },
+                    "limit": { "type": "integer", "description": "Max commits (default 30)." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "create_release",
+            "description": "[Admin] Publish a new release note in Markdown with optional GitHub contributor credits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "content": { "type": "string", "description": "Markdown body." },
+                    "image_url": { "type": "string" },
+                    "contributors": {
+                        "type": "array",
+                        "description": "GitHub usernames or {login, avatar_url, commits} objects."
+                    }
+                },
+                "required": ["title", "content"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "update_release",
+            "description": "[Admin] Update an existing release note and its contributors.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "release_id": { "type": "integer" },
+                    "title": { "type": "string" },
+                    "content": { "type": "string" },
+                    "image_url": { "type": "string" },
+                    "contributors": {
+                        "type": "array",
+                        "description": "Optional replacement list of GitHub contributors."
+                    }
+                },
+                "required": ["release_id", "title", "content"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "get_node_status",
+            "description": "[Admin] Host CPU, RAM, disk, Docker, and Backups posture.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "search_docs",
+            "description": "Search Homebody docs or fetch one page by slug.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "slug": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }
+    ])
+}
+
+fn resource_definitions() -> Value {
+    let mut resources: Vec<Value> = docs::all_pages()
+        .iter()
+        .map(|p| {
+            json!({
+                "uri": format!("homebody://docs/{}", p.slug),
+                "name": p.title,
+                "description": p.description,
+                "mimeType": "text/markdown",
+            })
+        })
+        .collect();
+
+    resources.push(json!({
+        "uri": "homebody://node/status",
+        "name": "Node & Host Status",
+        "description": "Live CPU, memory, disk, Docker posture, and Backups status.",
+        "mimeType": "application/json",
+    }));
+
+    Value::Array(resources)
+}
+
+async fn read_resource(
+    state: &SharedState,
+    user: &User,
+    uri: &str,
+) -> std::result::Result<Value, String> {
+    if let Some(slug) = uri.strip_prefix("homebody://docs/") {
+        let page = docs::find_page(slug).ok_or_else(|| format!("Unknown doc resource: {uri}"))?;
+        return Ok(json!({
+            "uri": format!("homebody://docs/{}", page.slug),
+            "mimeType": "text/markdown",
+            "text": page.markdown,
+        }));
+    }
+    if uri == "homebody://node/status" {
+        if !can_access_node(user) {
+            return Err("Admin privileges are required to read host node status.".to_string());
+        }
+        let status = compact_json(build_node_status(state).await);
+        return Ok(json!({
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": serde_json::to_string(&status).unwrap_or_default(),
+        }));
+    }
+    Err(format!("Unknown resource URI: {uri}"))
+}
+
+fn can_access_node(user: &User) -> bool {
+    user.is_admin() && !connect::is_relay_enabled()
+}
+
+fn arg_i32(args: &Value, key: &str) -> std::result::Result<PrimaryKey, String> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| format!("Missing or invalid integer `{key}`."))
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Missing non-empty string `{key}`."))
+}
+
+fn require_write_scope(token: &ApiToken) -> std::result::Result<(), String> {
+    if token.can_write() {
+        Ok(())
+    } else {
+        Err("Read-only token cannot perform write actions. Create a Read & Write token in Settings > API & MCP.".to_string())
+    }
+}
+
+fn require_admin(user: &User) -> std::result::Result<(), String> {
+    if user.is_admin() {
+        Ok(())
+    } else {
+        Err("Admin privileges are required for this action.".to_string())
+    }
+}
+
+async fn dispatch_tool(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    name: &str,
+    args: &Value,
+) -> Value {
+    match name {
+        "list_projects" => tool_list_projects(state, user).await,
+        "get_project" => tool_get_project(state, user, args).await,
+        "create_project" => tool_create_project(state, token, user, args).await,
+        "create_environment" => tool_create_environment(state, token, user, args).await,
+        "get_service" => tool_get_service(state, user, args).await,
+        "create_service" => tool_create_service(state, token, user, args).await,
+        "install_plugin" => tool_install_plugin(state, token, user, args).await,
+        "deploy_service" => tool_deploy_service(state, token, user, args).await,
+        "stop_service" => tool_stop_service(state, token, user, args).await,
+        "delete_service" => tool_delete_service(state, token, user, args).await,
+        "restore_service" => tool_restore_service(state, token, user, args).await,
+        "get_service_logs" => tool_get_service_logs(state, user, args).await,
+        "update_service_env" => tool_update_service_env(state, token, user, args).await,
+        "query_database" => tool_query_database(state, token, user, args).await,
+        "list_service_backups" => tool_list_service_backups(state, user, args).await,
+        "create_service_backup" => tool_create_service_backup(state, token, user, args).await,
+        "restore_service_backup" => tool_restore_service_backup(state, token, user, args).await,
+        "list_plugins" => tool_list_plugins(state, args).await,
+        "submit_plugin" => tool_submit_plugin(state, token, user, args).await,
+        "list_pending_plugins" => tool_list_pending_plugins(state, user).await,
+        "review_plugin" => tool_review_plugin(state, token, user, args).await,
+        "list_releases" => tool_list_releases(state, args).await,
+        "get_release" => tool_get_release(state, args).await,
+        "draft_release_from_github" => tool_draft_release_from_github(user, args).await,
+        "create_release" => tool_create_release(state, token, user, args).await,
+        "update_release" => tool_update_release(state, token, user, args).await,
+        "get_node_status" => tool_get_node_status(state, user).await,
+        "search_docs" => tool_search_docs(args),
+        other => tool_err(format!("Unknown tool: {other}")),
+    }
+}
+
+async fn tool_list_projects(state: &SharedState, user: &User) -> Value {
+    let projects = match Project::list_visible(state.db.as_ref(), user).await {
+        Ok(p) => p,
+        Err(err) => return tool_err(err.to_string()),
+    };
+    let items: Vec<Value> = projects
+        .into_iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "slug": p.slug.as_str(),
+                "description": p.description,
+                "team_id": p.team_id,
+                "auto_deploy": p.auto_deploy,
+            })
+        })
+        .collect();
+    tool_ok(json!({ "projects": items, "count": items.len() }))
+}
+
+async fn tool_get_project(state: &SharedState, user: &User, args: &Value) -> Value {
+    let project_id = match arg_i32(args, "project_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+    let envs = Environment::list_for_project(state.db.as_ref(), project.id)
+        .await
+        .unwrap_or_default();
+
+    let mut env_views = Vec::with_capacity(envs.len());
+    for env in envs {
+        let services = Service::list_for_environment(state.db.as_ref(), env.id)
+            .await
+            .unwrap_or_default();
+        let svc_views: Vec<Value> = services
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "slug": s.slug.as_str(),
+                    "status": s.status.as_str(),
+                    "image": s.image,
+                    "internal_host": format!("{}:{}", s.internal_hostname(), s.internal_port),
+                    "public_domain": s.public_domain,
+                    "serverless": s.serverless,
+                    "db": db_viewer::DatabaseKind::detect(&s).map(|k| k.as_str()),
+                })
+            })
+            .collect();
+        env_views.push(json!({
+            "id": env.id,
+            "name": env.name,
+            "slug": env.slug.as_str(),
+            "is_production": env.is_production,
+            "services": svc_views,
+        }));
+    }
+
+    tool_ok(json!({
+        "id": project.id,
+        "name": project.name,
+        "slug": project.slug.as_str(),
+        "description": project.description,
+        "auto_deploy": project.auto_deploy,
+        "environments": env_views,
+    }))
+}
+
+async fn tool_create_project(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let name = match arg_str(args, "name") {
+        Ok(s) => s,
+        Err(e) => return tool_err(e),
+    };
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let team_id = args
+        .get("team_id")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
+
+    match state
+        .orchestrator
+        .create_project_with_options(user, name, description, "rocket", team_id)
+        .await
+    {
+        Ok(project) => {
+            let default_env_id = Environment::list_for_project(state.db.as_ref(), project.id)
+                .await
+                .ok()
+                .and_then(|envs| envs.first().map(|e| e.id));
+            tool_ok(json!({
+                "id": project.id,
+                "name": project.name,
+                "slug": project.slug.as_str(),
+                "default_environment_id": default_env_id,
+            }))
+        }
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_create_environment(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let project_id = match arg_i32(args, "project_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let name = match arg_str(args, "name") {
+        Ok(s) => s,
+        Err(e) => return tool_err(e),
+    };
+    match state
+        .orchestrator
+        .create_environment(user, project_id, name)
+        .await
+    {
+        Ok(env) => tool_ok(json!({
+            "id": env.id,
+            "project_id": env.project_id,
+            "name": env.name,
+            "slug": env.slug.as_str(),
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_get_service(state: &SharedState, user: &User, args: &Value) -> Value {
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+    let (domains, deployments) = tokio::join!(
+        Service::list_domains(state.db.as_ref(), service.id),
+        Deployment::list_for_service(state.db.as_ref(), service.id, 5),
+    );
+    let domains = domains.unwrap_or_default();
+    let deployments = deployments.unwrap_or_default();
+
+    let env_keys: Vec<&String> = service.env_vars.keys().collect();
+    let domain_views: Vec<Value> = domains
+        .into_iter()
+        .map(|d| json!({ "hostname": d.hostname, "url": d.url, "provider": d.provider }))
+        .collect();
+    let deploy_views: Vec<Value> = deployments
+        .into_iter()
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "status": d.status.as_str(),
+                "summary": d.summary,
+                "started_at": d.started_at,
+                "finished_at": d.finished_at,
+            })
+        })
+        .collect();
+
+    tool_ok(json!({
+        "id": service.id,
+        "project_id": service.project_id,
+        "environment_id": service.environment_id,
+        "name": service.name,
+        "slug": service.slug.as_str(),
+        "status": service.status.as_str(),
+        "image": service.image,
+        "source_kind": service.source_kind.as_str(),
+        "git_repo": service.git_repo,
+        "git_branch": service.git_branch,
+        "internal_host": service.internal_hostname(),
+        "internal_port": service.internal_port,
+        "public_domain": service.public_domain,
+        "domains": domain_views,
+        "serverless": service.serverless,
+        "idle_timeout_minutes": service.idle_timeout_minutes,
+        "db": db_viewer::DatabaseKind::detect(&service).map(|k| k.as_str()),
+        "env_var_keys": env_keys,
+        "last_deployed_at": service.last_deployed_at,
+        "recent_deployments": deploy_views,
+    }))
+}
+
+async fn tool_create_service(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let project_id = match arg_i32(args, "project_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let environment_id = match arg_i32(args, "environment_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let name = match arg_str(args, "name") {
+        Ok(s) => s,
+        Err(e) => return tool_err(e),
+    };
+    let source_kind = match args
+        .get("source_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("docker_image")
+    {
+        "git_repo" | "git" => ServiceSourceKind::Git,
+        _ => ServiceSourceKind::Image,
+    };
+    let image = args.get("image").and_then(Value::as_str).unwrap_or("");
+    let git_repo = args.get("git_repo").and_then(Value::as_str).unwrap_or("");
+    let git_branch = args
+        .get("git_branch")
+        .and_then(Value::as_str)
+        .unwrap_or("main");
+    let internal_port = args
+        .get("internal_port")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(8080);
+
+    let mut env_lines = Vec::new();
+    if let Some(obj) = args.get("env").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                env_lines.push(format!("{k}={s}"));
+            }
+        }
+    }
+    let raw_env = env_lines.join("\n");
+
+    match state
+        .orchestrator
+        .create_service(
+            user,
+            project_id,
+            environment_id,
+            name,
+            source_kind,
+            image,
+            git_repo,
+            git_branch,
+            "",
+            internal_port,
+            "",
+            &raw_env,
+        )
+        .await
+    {
+        Ok(svc) => tool_ok(json!({
+            "id": svc.id,
+            "project_id": svc.project_id,
+            "environment_id": svc.environment_id,
+            "name": svc.name,
+            "slug": svc.slug.as_str(),
+            "status": svc.status.as_str(),
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_install_plugin(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let project_id = match arg_i32(args, "project_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let plugin_slug = match arg_str(args, "plugin_slug") {
+        Ok(s) => s,
+        Err(e) => return tool_err(e),
+    };
+    let environment_id = args
+        .get("environment_id")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok());
+    let custom_name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut overrides = BTreeMap::new();
+    if let Some(obj) = args.get("config").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                overrides.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+
+    match state
+        .orchestrator
+        .install_plugin(
+            user,
+            plugin_slug,
+            project_id,
+            environment_id,
+            custom_name,
+            &overrides,
+        )
+        .await
+    {
+        Ok(svc) => tool_ok(json!({
+            "service_id": svc.id,
+            "name": svc.name,
+            "slug": svc.slug.as_str(),
+            "status": svc.status.as_str(),
+            "internal_host": format!("{}:{}", svc.internal_hostname(), svc.internal_port),
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_deploy_service(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    match state.orchestrator.deploy_service(user, service_id).await {
+        Ok(dep) => tool_ok(json!({
+            "deployment_id": dep.id,
+            "service_id": dep.service_id,
+            "status": dep.status.as_str(),
+            "summary": dep.summary,
+            "started_at": dep.started_at,
+            "finished_at": dep.finished_at,
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_stop_service(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    match state.orchestrator.stop_service(user, service_id).await {
+        Ok(()) => tool_ok(json!({ "service_id": service_id, "status": "stopped" })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_delete_service(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let purge = args.get("purge").and_then(Value::as_bool).unwrap_or(false);
+    let res = if purge {
+        state.orchestrator.purge_service_now(user, service_id).await
+    } else {
+        state.orchestrator.delete_service(user, service_id).await
+    };
+    match res {
+        Ok(project_id) => tool_ok(json!({
+            "service_id": service_id,
+            "project_id": project_id,
+            "action": if purge { "purged" } else { "scheduled_for_deletion_7d" },
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_restore_service(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    match state.orchestrator.restore_service(user, service_id).await {
+        Ok(project_id) => tool_ok(json!({
+            "service_id": service_id,
+            "project_id": project_id,
+            "restored": true,
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_get_service_logs(state: &SharedState, user: &User, args: &Value) -> Value {
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let source = args
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("runtime");
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 400) as usize;
+
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+
+    if source == "build" {
+        let deployments = Deployment::list_for_service(state.db.as_ref(), service.id, 1)
+            .await
+            .unwrap_or_default();
+        let Some(latest) = deployments.into_iter().next() else {
+            return tool_text_ok("No deployments recorded yet.");
+        };
+        let formatted =
+            log_format::format_log_lines_with_fallback(&latest.logs, Some(latest.started_at));
+        let lines: Vec<String> = formatted
+            .into_iter()
+            .take(limit)
+            .map(|l| format!("{} {}", l.timestamp_fallback, l.text))
+            .collect();
+        return tool_ok(json!({
+            "deployment_id": latest.id,
+            "status": latest.status.as_str(),
+            "lines": lines,
+        }));
+    }
+
+    let raw = match state.orchestrator.runtime_logs(user, service.id).await {
+        Ok(r) => r.unwrap_or_default(),
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if raw.trim().is_empty() {
+        return tool_text_ok("No runtime container logs available yet.");
+    }
+    let formatted = log_format::format_log_lines(&raw);
+    let lines: Vec<String> = formatted
+        .into_iter()
+        .take(limit)
+        .map(|l| {
+            let prefix = l.timestamp_utc.as_deref().unwrap_or(&l.timestamp_fallback);
+            format!("{prefix} {}", l.text)
+        })
+        .collect();
+
+    tool_ok(json!({ "lines": lines }))
+}
+
+async fn tool_update_service_env(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+
+    let mut merged: BTreeMap<String, String> = service.env_vars.clone();
+    if let Some(obj) = args.get("set").and_then(Value::as_object) {
+        for (k, v) in obj {
+            let key = k.trim();
+            if key.is_empty() || key.contains('=') || key.contains('\n') {
+                return tool_err(format!("Invalid env key: `{k}`"));
+            }
+            let Some(val) = v.as_str() else {
+                return tool_err(format!("Value for `{key}` must be a string."));
+            };
+            if val.contains('\n') || val.contains('\r') {
+                return tool_err(format!("Multiline values not supported for `{key}`."));
+            }
+            merged.insert(key.to_string(), val.to_string());
+        }
+    }
+    if let Some(arr) = args.get("unset").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(k) = item.as_str() {
+                merged.remove(k.trim());
+            }
+        }
+    }
+
+    let raw_env = merged
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    match state
+        .orchestrator
+        .update_service_env(user, service.id, &raw_env)
+        .await
+    {
+        Ok(redeployed) => tool_ok(json!({
+            "service_id": service.id,
+            "env_var_keys": merged.keys().collect::<Vec<_>>(),
+            "redeployed": redeployed,
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_list_service_backups(state: &SharedState, user: &User, args: &Value) -> Value {
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(20)
+        .clamp(1, 50);
+
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+
+    let rows = if service.is_backups_plugin() {
+        backups::ServiceBackup::list_for_environment(
+            state.db.as_ref(),
+            project.id,
+            service.environment_id,
+            limit,
+        )
+        .await
+    } else {
+        backups::ServiceBackup::list_for_service(state.db.as_ref(), service.id, limit).await
+    };
+
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => return tool_err(e.to_string()),
+    };
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "service_id": b.service_id,
+                "service_name": b.service_name,
+                "deleted": b.is_service_deleted(),
+                "engine": b.engine,
+                "trigger": b.trigger_kind,
+                "status": b.status,
+                "size": b.size_label(),
+                "created_at": b.created_at,
+            })
+        })
+        .collect();
+
+    tool_ok(json!({ "backups": items, "count": items.len() }))
+}
+
+async fn tool_create_service_backup(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    match state
+        .orchestrator
+        .trigger_service_backup(user, service.project_id, service.id, service.id)
+        .await
+    {
+        Ok(b) => tool_ok(json!({
+            "id": b.id,
+            "service_name": b.service_name,
+            "engine": b.engine,
+            "status": b.status,
+            "size": b.size_label(),
+            "summary": b.summary,
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_restore_service_backup(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let backup_id = match arg_i32(args, "backup_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    match state
+        .orchestrator
+        .restore_service_backup(user, service.project_id, service.id, backup_id)
+        .await
+    {
+        Ok(msg) => tool_ok(json!({ "restored": true, "message": msg })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_query_database(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let query = match arg_str(args, "query") {
+        Ok(q) => q,
+        Err(e) => return tool_err(e),
+    };
+
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let Some(kind) = db_viewer::DatabaseKind::detect(&service) else {
+        return tool_err("This service is not a PostgreSQL, SQLite, or Redis database.");
+    };
+
+    let read_only = is_read_only_db_query(kind, query);
+    if !read_only {
+        if let Err(e) = require_write_scope(token) {
+            return tool_err(e);
+        }
+        if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
+            return tool_err(e.to_string());
+        }
+    } else if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+
+    let env = match Environment::find_by_id(state.db.as_ref(), service.environment_id).await {
+        Ok(e) => e,
+        Err(e) => return tool_err(e.to_string()),
+    };
+
+    let view = db_viewer::run_query(&project, &env, &service, query).await;
+    if let Some(err) = view.error {
+        return tool_err(err);
+    }
+    let Some(qr) = view.result else {
+        return tool_err("Query produced no result.");
+    };
+    if let Some(err) = qr.error {
+        return tool_err(err);
+    }
+
+    tool_ok(json!({
+        "database": view.db_name,
+        "kind": view.kind.as_str(),
+        "duration_ms": qr.duration_ms,
+        "row_count": qr.row_count,
+        "truncated": qr.truncated,
+        "message": qr.message,
+        "columns": qr.columns,
+        "rows": qr.rows,
+    }))
+}
+
+async fn tool_list_plugins(state: &SharedState, args: &Value) -> Value {
+    let filter = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let plugins = match Plugin::list_enabled(state.db.as_ref()).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let items: Vec<Value> = plugins
+        .into_iter()
+        .filter(|p| {
+            filter.is_empty()
+                || p.name.to_ascii_lowercase().contains(&filter)
+                || p.slug.as_str().contains(&filter)
+                || p.description.to_ascii_lowercase().contains(&filter)
+                || p.category.as_str().contains(&filter)
+        })
+        .map(|p| {
+            json!({
+                "slug": p.slug.as_str(),
+                "name": p.name,
+                "version": p.version,
+                "category": p.category.as_str(),
+                "official": p.is_official,
+                "deprecated": p.is_deprecated(),
+                "deprecated_by": p.deprecated_by(),
+                "description": p.description,
+            })
+        })
+        .collect();
+    tool_ok(json!({ "plugins": items, "count": items.len() }))
+}
+
+async fn tool_submit_plugin(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let manifest_toml = match arg_str(args, "manifest_toml") {
+        Ok(m) => m,
+        Err(e) => return tool_err(e),
+    };
+    let source_url = args.get("source_url").and_then(Value::as_str).unwrap_or("");
+    let logo_svg = args.get("logo_svg").and_then(Value::as_str);
+    let logo_url = args.get("logo_url").and_then(Value::as_str);
+
+    // MCP-generated plugins ALWAYS enter the admin approval bucket (`pending`)
+    // so an admin can audit & approve before publishing to the catalog.
+    match state
+        .orchestrator
+        .submit_plugin_for_review(user, manifest_toml, source_url, logo_svg, logo_url, true)
+        .await
+    {
+        Ok((plugin, logo)) => {
+            let audit = plugin.audit_report();
+            tool_ok(json!({
+                "id": plugin.id,
+                "slug": plugin.slug.as_str(),
+                "name": plugin.name,
+                "version": plugin.version,
+                "approval_status": plugin.approval_status,
+                "logo_source": logo.source,
+                "logo_note": logo.note,
+                "audit_summary": audit.summary,
+                "audit_checks": audit.checks,
+            }))
+        }
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_list_pending_plugins(state: &SharedState, user: &User) -> Value {
+    if let Err(e) = require_admin(user) {
+        return tool_err(e);
+    }
+    let pending = match Plugin::list_pending(state.db.as_ref()).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let items: Vec<Value> = pending
+        .into_iter()
+        .map(|p| {
+            let audit = p.audit_report();
+            json!({
+                "id": p.id,
+                "slug": p.slug.as_str(),
+                "name": p.name,
+                "version": p.version,
+                "author": p.author,
+                "category": p.category.as_str(),
+                "image": p.runtime_image(),
+                "has_pixel_logo": p.has_custom_pixel_logo(),
+                "audit": audit.summary,
+                "failures": audit.failures,
+                "warnings": audit.warnings,
+                "created_at": p.created_at,
+            })
+        })
+        .collect();
+    tool_ok(json!({ "pending": items, "count": items.len() }))
+}
+
+async fn tool_review_plugin(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_admin(user) {
+        return tool_err(e);
+    }
+    let slug = match arg_str(args, "slug") {
+        Ok(s) => s,
+        Err(e) => return tool_err(e),
+    };
+    let action = match arg_str(args, "action") {
+        Ok(a) => a.to_ascii_lowercase(),
+        Err(e) => return tool_err(e),
+    };
+    let notes = args.get("notes").and_then(Value::as_str).unwrap_or("");
+
+    let plugin = match Plugin::find_by_slug(state.db.as_ref(), slug).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+
+    match action.as_str() {
+        "audit" => {
+            let audit = plugin.audit_report();
+            tool_ok(json!({
+                "id": plugin.id,
+                "slug": plugin.slug.as_str(),
+                "name": plugin.name,
+                "version": plugin.version,
+                "author": plugin.author,
+                "approval_status": plugin.approval_status,
+                "source_url": plugin.source_url,
+                "has_pixel_logo": plugin.has_custom_pixel_logo() || plugin.is_official,
+                "audit": audit,
+                "manifest_toml": plugin.manifest_toml,
+            }))
+        }
+        "approve" => {
+            if let Err(e) = require_write_scope(token) {
+                return tool_err(e);
+            }
+            match state
+                .orchestrator
+                .approve_plugin(user, plugin.id, notes)
+                .await
+            {
+                Ok(updated) => tool_ok(json!({
+                    "id": updated.id,
+                    "slug": updated.slug.as_str(),
+                    "approval_status": updated.approval_status,
+                    "enabled": updated.enabled,
+                })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        "reject" => {
+            if let Err(e) = require_write_scope(token) {
+                return tool_err(e);
+            }
+            match state
+                .orchestrator
+                .reject_plugin(user, plugin.id, notes)
+                .await
+            {
+                Ok(updated) => tool_ok(json!({
+                    "id": updated.id,
+                    "slug": updated.slug.as_str(),
+                    "approval_status": updated.approval_status,
+                    "review_notes": updated.review_notes,
+                })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        other => tool_err(format!(
+            "Invalid review action `{other}` (use `audit`, `approve`, or `reject`)."
+        )),
+    }
+}
+
+fn parse_contributors_arg(args: &Value) -> Option<String> {
+    let arr = args.get("contributors")?.as_array()?;
+    let mut list = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(login) = item.as_str() {
+            list.push(crate::domain::blog::ReleaseContributor {
+                login: login.to_string(),
+                commits: 1,
+                ..Default::default()
+            });
+        } else if let Ok(c) =
+            serde_json::from_value::<crate::domain::blog::ReleaseContributor>(item.clone())
+        {
+            list.push(c);
+        }
+    }
+    let cleaned = crate::domain::blog::sanitize_contributors(&list);
+    Some(serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string()))
+}
+
+async fn tool_draft_release_from_github(user: &User, args: &Value) -> Value {
+    if let Err(e) = require_admin(user) {
+        return tool_err(e);
+    }
+    let repo = args.get("repo").and_then(Value::as_str);
+    let from_ref = args.get("from_ref").and_then(Value::as_str);
+    let to_ref = args.get("to_ref").and_then(Value::as_str);
+    let version = args.get("version").and_then(Value::as_str);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .clamp(1, 100) as usize;
+    match crate::infra::github_releases::draft_release_from_github(
+        repo, from_ref, to_ref, version, limit,
+    )
+    .await
+    {
+        Ok(draft) => tool_ok(json!({
+            "repo": draft.repo,
+            "compare_range": draft.compare_range,
+            "title": draft.title,
+            "content": draft.content,
+            "commit_count": draft.commit_count,
+            "contributors": draft.contributors,
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(15)
+        .clamp(1, 50) as usize;
+    let releases = match Blog::find_all_for_sitemap(state.db.as_ref()).await {
+        Ok(r) => r,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let items: Vec<Value> = releases
+        .into_iter()
+        .take(limit)
+        .map(|b| {
+            let contribs = b.contributors();
+            json!({
+                "id": b.id,
+                "title": b.title,
+                "slug": b.slug(),
+                "url": format!("/releases/{}/{}", b.id, b.slug()),
+                "contributors": contribs.iter().map(|c| c.login.as_str()).collect::<Vec<_>>(),
+                "created_at": b.created_at,
+                "updated_at": b.updated_at,
+            })
+        })
+        .collect();
+    tool_ok(json!({ "releases": items, "count": items.len() }))
+}
+
+async fn tool_get_release(state: &SharedState, args: &Value) -> Value {
+    let release_id = match arg_i32(args, "release_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let blog = match Blog::find_by_id(state.db.as_ref(), release_id).await {
+        Ok(b) => b,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    tool_ok(json!({
+        "id": blog.id,
+        "title": blog.title,
+        "slug": blog.slug(),
+        "content": blog.content.raw(),
+        "cover_url": blog.cover_url(),
+        "contributors": blog.contributors(),
+        "created_at": blog.created_at,
+        "updated_at": blog.updated_at,
+    }))
+}
+
+async fn tool_create_release(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_admin(user) {
+        return tool_err(e);
+    }
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let title = match arg_str(args, "title") {
+        Ok(t) => t.to_string(),
+        Err(e) => return tool_err(e),
+    };
+    let content = match arg_str(args, "content") {
+        Ok(c) => Markdown::from(c.to_string()),
+        Err(e) => return tool_err(e),
+    };
+    let image_url = args
+        .get("image_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let contributors_json = parse_contributors_arg(args).unwrap_or_else(|| "[]".to_string());
+
+    let form = BlogForm {
+        title,
+        content,
+        image_url,
+        remove_image: false,
+        contributors_json,
+    };
+    if let Err(e) = form.validate() {
+        return tool_err(e.to_string());
+    }
+    match state
+        .blog_use_cases
+        .save
+        .execute(user, None, BlogSubmission { form, image: None })
+        .await
+    {
+        Ok(blog) => tool_ok(json!({
+            "id": blog.id,
+            "title": blog.title,
+            "url": format!("/releases/{}/{}", blog.id, blog.slug()),
+            "contributors": blog.contributors().len(),
+            "created_at": blog.created_at,
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_update_release(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_admin(user) {
+        return tool_err(e);
+    }
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let release_id = match arg_i32(args, "release_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let existing = match Blog::find_by_id(state.db.as_ref(), release_id).await {
+        Ok(b) => b,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let title = match arg_str(args, "title") {
+        Ok(t) => t.to_string(),
+        Err(e) => return tool_err(e),
+    };
+    let content = match arg_str(args, "content") {
+        Ok(c) => Markdown::from(c.to_string()),
+        Err(e) => return tool_err(e),
+    };
+    let image_url = args
+        .get("image_url")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| existing.image_url.clone());
+    let contributors_json =
+        parse_contributors_arg(args).unwrap_or_else(|| existing.contributors_json.clone());
+
+    let form = BlogForm {
+        title,
+        content,
+        image_url,
+        remove_image: false,
+        contributors_json,
+    };
+    if let Err(e) = form.validate() {
+        return tool_err(e.to_string());
+    }
+    match state
+        .blog_use_cases
+        .save
+        .execute(user, Some(&existing), BlogSubmission { form, image: None })
+        .await
+    {
+        Ok(blog) => tool_ok(json!({
+            "id": blog.id,
+            "title": blog.title,
+            "url": format!("/releases/{}/{}", blog.id, blog.slug()),
+            "contributors": blog.contributors().len(),
+            "updated_at": blog.updated_at,
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn build_node_status(state: &SharedState) -> Value {
+    let (posture, telemetry, backups_status) = tokio::join!(
+        node::inspect_node(),
+        node::inspect_host_telemetry(),
+        backups::inspect_status(state.db.as_ref(), None, None),
+    );
+    json!({
+        "hostname": telemetry.hostname,
+        "os": telemetry.os_name,
+        "uptime": telemetry.uptime,
+        "cpu_pct": telemetry.cpu_pct,
+        "cpu_cores": telemetry.cpu_cores,
+        "load_1m": telemetry.load_1m,
+        "load_5m": telemetry.load_5m,
+        "memory_pct": telemetry.mem_pct,
+        "memory_used": telemetry.mem_used_label(),
+        "memory_total": telemetry.mem_total_label(),
+        "disk_pct": telemetry.disk_pct,
+        "disk_available": telemetry.disk_avail_label(),
+        "docker_ready": posture.docker_ready,
+        "firewall_active": posture.firewall_active,
+        "cloudflared_running": posture.cloudflared.running,
+        "backups": {
+            "backend": backups_status.config.backend.as_str(),
+            "schedule": backups_status.config.schedule.as_str(),
+            "retention_count": backups_status.config.retention_count,
+            "pre_delete_snapshot": backups_status.config.pre_delete_snapshot,
+            "total_snapshots": backups_status.total_snapshots,
+            "total_size": backups_status.total_size_label,
+            "archived_snapshots": backups_status.archived_backups.len(),
+        }
+    })
+}
+
+async fn tool_get_node_status(state: &SharedState, user: &User) -> Value {
+    if !can_access_node(user) {
+        return tool_err("Admin privileges on a self-hosted Homebody server are required.");
+    }
+    tool_ok(build_node_status(state).await)
+}
+
+fn tool_search_docs(args: &Value) -> Value {
+    if let Some(slug) = args.get("slug").and_then(Value::as_str)
+        && !slug.trim().is_empty()
+    {
+        return match docs::find_page(slug) {
+            Some(page) => tool_text_ok(page.markdown),
+            None => tool_err(format!("No documentation page found for slug `{slug}`.")),
+        };
+    }
+
+    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+    let hits = docs::search_pages(query, 5);
+    let results: Vec<Value> = hits
+        .into_iter()
+        .map(|h| {
+            json!({
+                "slug": h.slug,
+                "title": h.title,
+                "section": h.section,
+                "excerpt": h.excerpt,
+            })
+        })
+        .collect();
+    tool_ok(json!({ "results": results, "count": results.len() }))
+}
+
+/// Conservative read-only query classifier for Read-only Personal Access Tokens.
+pub fn is_read_only_db_query(kind: db_viewer::DatabaseKind, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    match kind {
+        db_viewer::DatabaseKind::Redis => {
+            let cmd = trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            matches!(
+                cmd.as_str(),
+                "GET"
+                    | "MGET"
+                    | "HGET"
+                    | "HGETALL"
+                    | "HKEYS"
+                    | "HLEN"
+                    | "LRANGE"
+                    | "LLEN"
+                    | "SMEMBERS"
+                    | "SCARD"
+                    | "ZRANGE"
+                    | "ZCARD"
+                    | "KEYS"
+                    | "SCAN"
+                    | "TYPE"
+                    | "TTL"
+                    | "PTTL"
+                    | "DBSIZE"
+                    | "INFO"
+                    | "EXISTS"
+                    | "PING"
+            )
+        }
+        db_viewer::DatabaseKind::Postgres | db_viewer::DatabaseKind::Sqlite => {
+            let without_trailing_semi = trimmed.trim_end_matches(';').trim();
+            if without_trailing_semi.contains(';') {
+                return false;
+            }
+            let upper = without_trailing_semi.to_ascii_uppercase();
+            let first = upper.split_whitespace().next().unwrap_or("");
+            let allowed_lead = matches!(
+                first,
+                "SELECT" | "SHOW" | "EXPLAIN" | "WITH" | "VALUES" | "PRAGMA" | "\\D" | "\\DT"
+            );
+            if !allowed_lead {
+                return false;
+            }
+            let forbidden = [
+                "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "TRUNCATE", "CREATE", "GRANT",
+                "REVOKE", "COPY", "MERGE", "VACUUM", "REINDEX", "CALL", "DO",
+            ];
+            for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if forbidden.contains(&token) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_json_strips_nulls_and_empty_fields() {
+        let v = compact_json(json!({
+            "id": 1,
+            "name": "app",
+            "empty_str": "",
+            "empty_arr": [],
+            "missing": null,
+            "nested": { "ok": true, "blank": "" }
+        }));
+        let s = serde_json::to_string(&v).unwrap();
+        assert!(!s.contains("empty_str"));
+        assert!(!s.contains("empty_arr"));
+        assert!(!s.contains("missing"));
+        assert!(!s.contains("blank"));
+        assert!(s.contains("\"id\":1"));
+        assert!(s.contains("\"ok\":true"));
+    }
+
+    #[test]
+    fn read_only_query_guard_allows_selects_and_blocks_mutations() {
+        assert!(is_read_only_db_query(
+            db_viewer::DatabaseKind::Postgres,
+            "SELECT id, email FROM users LIMIT 10;"
+        ));
+        assert!(is_read_only_db_query(
+            db_viewer::DatabaseKind::Postgres,
+            "WITH recent AS (SELECT * FROM posts) SELECT count(*) FROM recent"
+        ));
+        assert!(!is_read_only_db_query(
+            db_viewer::DatabaseKind::Postgres,
+            "SELECT 1; DROP TABLE users;"
+        ));
+        assert!(!is_read_only_db_query(
+            db_viewer::DatabaseKind::Postgres,
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"
+        ));
+        assert!(!is_read_only_db_query(
+            db_viewer::DatabaseKind::Postgres,
+            "UPDATE users SET role = 'admin'"
+        ));
+        assert!(is_read_only_db_query(
+            db_viewer::DatabaseKind::Redis,
+            "KEYS session:*"
+        ));
+        assert!(!is_read_only_db_query(
+            db_viewer::DatabaseKind::Redis,
+            "FLUSHALL"
+        ));
+    }
+
+    #[test]
+    fn mcp_tool_catalog_has_expected_tools_and_resources() {
+        let tools = tool_definitions();
+        let arr = tools.as_array().expect("tools array");
+        assert_eq!(arr.len(), 28);
+        assert!(arr.iter().any(|t| t["name"] == "draft_release_from_github"));
+        let resources = resource_definitions();
+        assert!(resources.as_array().unwrap().len() > docs::all_pages().len());
+    }
+}

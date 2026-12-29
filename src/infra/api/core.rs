@@ -22,6 +22,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/site.webmanifest", get(site_webmanifest))
         .route("/service-worker.js", get(service_worker_js))
         .route("/install.sh", get(install_script))
+        .route("/install.ps1", get(install_ps1_script))
         .route("/docker-compose.yml", get(docker_compose_yml))
         .route("/api/version", get(api_version))
 }
@@ -51,14 +52,18 @@ async fn homepage(
     MaybeCurrentUser(user): MaybeCurrentUser,
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
-    let plugins = Plugin::list_enabled(state.db.as_ref()).await?;
+    let plugins: Vec<Plugin> = Plugin::list_enabled(state.db.as_ref())
+        .await?
+        .into_iter()
+        .filter(|p| !p.is_deprecated())
+        .collect();
     Ok(HomepageTemplate {
         shared: SharedContext::new(&state)
             .await
             .with_user(user)
             .with_canonical_path("/")
             .with_meta(PageMeta::new().description(
-                "Run-it-yourself cloud orchestrator for self-hosted Docker, AWS, and GCP with first-class community plugins.",
+                "Self-hosted Railway alternative in a 19 MB Rust binary. Ship Docker apps from GitHub with instant HTTPS, a built-in database viewer, serverless sleep, and encrypted backups.",
             )),
         plugins,
     })
@@ -79,7 +84,9 @@ static_page!(
 
 async fn robots_txt() -> impl IntoResponse {
     let site_url = origin::resolve(None);
-    let body = format!("User-agent: *\nAllow: /\nSitemap: {site_url}/sitemap.xml\n");
+    let body = format!(
+        "User-agent: *\nAllow: /\nSitemap: {site_url}/sitemap.xml\n# LLMs: {site_url}/llms.txt\n"
+    );
     (
         [
             (CONTENT_TYPE, "text/plain; charset=utf-8"),
@@ -93,6 +100,8 @@ async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoRespon
     let site_url = origin::resolve(None);
     let mut urls = vec![
         sitemap_url(&site_url, "/", None),
+        sitemap_url(&site_url, "/docs", None),
+        sitemap_url(&site_url, "/connect", None),
         sitemap_url(&site_url, "/plugins", None),
         sitemap_url(&site_url, "/releases", None),
         sitemap_url(&site_url, "/sign-in", None),
@@ -100,6 +109,14 @@ async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoRespon
         sitemap_url(&site_url, "/privacy", None),
         sitemap_url(&site_url, "/terms", None),
     ];
+
+    for page in crate::infra::docs::all_pages() {
+        urls.push(sitemap_url(
+            &site_url,
+            &format!("/docs/{}", page.slug),
+            None,
+        ));
+    }
 
     for release in Blog::find_all_for_sitemap(state.db.as_ref()).await? {
         urls.push(sitemap_url(
@@ -170,7 +187,7 @@ async fn site_webmanifest(State(state): State<SharedState>) -> impl IntoResponse
     let manifest = serde_json::json!({
         "name": web_app.name,
         "short_name": web_app.short_name,
-        "description": "Zero-exposure self-hosted cloud orchestrator for Docker, AWS, GCP, and community plugins.",
+        "description": "Zero-exposure self-hosted cloud orchestrator for Docker and community plugins.",
         "start_url": start_url,
         "scope": "/",
         "display": web_app.display,
@@ -667,6 +684,126 @@ async fn install_script() -> impl IntoResponse {
     )
 }
 
+fn render_install_ps1() -> String {
+    format!(
+        r#"# Homebody Windows Installer (https://homebody.cloud)
+# Requires Docker Desktop with the WSL2 backend.
+# Run in PowerShell:
+#   irm https://homebody.cloud/install.ps1 | iex
+$ErrorActionPreference = "Stop"
+
+$HomebodyPort = if ($env:HOMEBODY_PORT) {{ $env:HOMEBODY_PORT }} else {{ "4480" }}
+$HomebodyImage = if ($env:HOMEBODY_IMAGE) {{ $env:HOMEBODY_IMAGE }} else {{ "ghcr.io/bytebury/homebody:latest" }}
+$HomebodyDir = if ($env:HOMEBODY_DIR) {{ $env:HOMEBODY_DIR }} else {{ Join-Path $env:USERPROFILE ".homebody" }}
+
+Write-Host ""
+Write-Host "  Homebody Windows Installer"
+Write-Host "  --------------------------"
+Write-Host ""
+
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {{
+    Write-Error "Docker Desktop is required to run Homebody on Windows. Install it from https://www.docker.com/products/docker-desktop/ (with WSL2 enabled) and re-run."
+    exit 1
+}}
+
+& docker compose version *> $null
+if ($LASTEXITCODE -ne 0) {{
+    Write-Error "Docker Compose v2 ('docker compose') is required. Please update Docker Desktop and re-run."
+    exit 1
+}}
+
+& docker info *> $null
+if ($LASTEXITCODE -ne 0) {{
+    Write-Error "Docker is installed, but the Docker daemon is not running. Start Docker Desktop and re-run."
+    exit 1
+}}
+
+function New-RandomHex([int]$Bytes) {{
+    $buf = New-Object byte[] $Bytes
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {{
+        $rng.GetBytes($buf)
+    }} finally {{
+        $rng.Dispose()
+    }}
+    return ([System.BitConverter]::ToString($buf) -replace "-", "").ToLowerInvariant()
+}}
+
+New-Item -ItemType Directory -Path $HomebodyDir -Force | Out-Null
+$EnvFile = Join-Path $HomebodyDir ".env"
+$ComposeFile = Join-Path $HomebodyDir "docker-compose.yml"
+
+if (-not (Test-Path $EnvFile)) {{
+    $EncKey = New-RandomHex 32
+    $PgPass = New-RandomHex 20
+    $EnvContent = @"
+POSTGRES_PASSWORD=$PgPass
+ENCRYPTION_KEY=$EncKey
+HOMEBODY_PORT=$HomebodyPort
+HOMEBODY_IMAGE=$HomebodyImage
+DOCKER_GID=0
+HOMEBODY_CONNECT_URL=https://homebody.cloud
+"@
+    Set-Content -Path $EnvFile -Value $EnvContent -Encoding UTF8
+    # Restrict .env permissions to the current Windows user
+    & icacls $EnvFile /inheritance:r /grant:r "${{env:USERNAME}}:(R,W)" *> $null
+    Write-Host "Created encrypted config in $EnvFile"
+}} else {{
+    Write-Host "Keeping existing config in $EnvFile"
+    $PortLine = Get-Content $EnvFile | Where-Object {{ $_ -match '^HOMEBODY_PORT=' }} | Select-Object -First 1
+    if ($PortLine) {{
+        $HomebodyPort = ($PortLine -split '=', 2)[1].Trim()
+    }}
+}}
+
+$ComposeContent = @'
+{compose}'@
+Set-Content -Path $ComposeFile -Value $ComposeContent -Encoding UTF8
+
+Write-Host "Starting Homebody on http://127.0.0.1:$HomebodyPort ..."
+& docker compose --env-file $EnvFile -f $ComposeFile pull
+& docker compose --env-file $EnvFile -f $ComposeFile up -d
+if ($LASTEXITCODE -ne 0) {{
+    Write-Error "Failed to start Homebody containers."
+    exit 1
+}}
+
+for ($i = 0; $i -lt 15; $i++) {{
+    try {{
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$HomebodyPort/sign-in" -UseBasicParsing -TimeoutSec 2
+        if ($resp.StatusCode -eq 200) {{ break }}
+    }} catch {{}}
+    Start-Sleep -Seconds 1
+}}
+
+$HostName = $env:COMPUTERNAME.ToLowerInvariant()
+Write-Host ""
+Write-Host "  Homebody is running!"
+Write-Host "  --------------------"
+Write-Host "  Local URL:  http://127.0.0.1:$HomebodyPort"
+Write-Host ""
+
+& docker compose --env-file $EnvFile -f $ComposeFile exec -T homebody ./app connect --name $HostName --port $HomebodyPort
+
+Write-Host ""
+Write-Host "  Need a fresh link later? Run:"
+Write-Host "  docker compose -f `"$ComposeFile`" exec homebody ./app link"
+Write-Host ""
+"#,
+        compose = DOCKER_COMPOSE_TEMPLATE
+    )
+}
+
+async fn install_ps1_script() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=300"),
+        ],
+        render_install_ps1(),
+    )
+}
+
 fn sitemap_url(site_url: &str, path: &str, updated_at: Option<DateTime<Utc>>) -> String {
     let lastmod = updated_at
         .map(|updated_at| format!("    <lastmod>{}</lastmod>\n", updated_at.to_rfc3339()))
@@ -711,5 +848,15 @@ mod tests {
             "install.sh failed POSIX sh -n syntax check: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn install_ps1_generates_valid_windows_installer() {
+        let script = render_install_ps1();
+        assert!(script.contains("RandomNumberGenerator"));
+        assert!(script.contains("icacls $EnvFile"));
+        assert!(script.contains("docker compose --env-file $EnvFile"));
+        assert!(script.contains("DOCKER_GID=0"));
+        assert!(script.contains("ghcr.io/bytebury/homebody:latest"));
     }
 }

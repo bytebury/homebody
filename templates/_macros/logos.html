@@ -8,7 +8,7 @@
   class="pixel-art shrink-0 {{ class }}"
   aria-hidden="true"
 >
-  {% if slug == "postgres" %}
+  {% if slug == "postgres" || slug == "postgres-18" %}
     {# PostgreSQL pixel elephant #}
     <rect x="6" y="2" width="5" height="1" fill="#60a5fa" />
     <rect x="2" y="3" width="3" height="6" fill="#25588a" />
@@ -116,43 +116,64 @@
     <rect x="7" y="11" width="2" height="2" fill="#f3f3f6" />
     <rect x="11" y="11" width="2" height="2" fill="#52525b" />
   {% else if slug == "homebody-backups" %}
-    {# Homebody Backups: animated pixel encrypted vault with cascading snapshot stream #}
-    <g class="backups-stream-1" fill="#38bdf8">
-      <rect x="7" y="1" width="2" height="1" />
+    {# Homebody Backups: animated pixel archive box opening and closing with a snapshot dropping in #}
+    <g class="box-lid-open">
+      {# Open box interior #}
+      <rect x="4" y="5" width="8" height="2" fill="#2c1d14" />
+      {# Left & right flaps popped open #}
+      <rect x="2" y="4" width="2" height="1" fill="#e8a06a" />
+      <rect x="1" y="5" width="3" height="2" fill="#d48348" />
+      <rect x="12" y="4" width="2" height="1" fill="#d48348" />
+      <rect x="12" y="5" width="3" height="2" fill="#a85c2c" />
+      {# Glowing snapshot packet dropping in #}
+      <g class="box-packet">
+        <rect x="7" y="2" width="2" height="2" fill="#7eb08a" />
+        <rect x="7" y="2" width="1" height="1" fill="#d1fae5" />
+      </g>
     </g>
-    <g class="backups-stream-2" fill="#34d399">
-      <rect x="6" y="2" width="4" height="1" />
-      <rect x="7" y="3" width="2" height="1" />
+    <g class="box-lid-closed">
+      {# Folded-shut top flaps + seal tape #}
+      <rect x="2" y="5" width="12" height="2" fill="#e8a06a" />
+      <rect x="12" y="5" width="2" height="2" fill="#a85c2c" />
+      <rect x="7" y="5" width="2" height="3" fill="#f5ede3" />
     </g>
-    <rect x="3" y="4" width="10" height="1" fill="#d4d4de" />
-    <rect x="2" y="5" width="12" height="8" fill="#a1a1aa" />
-    <rect x="3" y="6" width="10" height="6" fill="#18181f" />
-    <rect x="4" y="7" width="8" height="4" fill="#0a0a0d" />
-    <rect class="backups-vault-core" x="6" y="8" width="4" height="2" fill="#34d399" />
-    <rect x="7" y="7" width="2" height="4" fill="#34d399" class="backups-vault-core" />
-    <rect class="backups-led" x="11" y="6" width="1" height="1" fill="#fbbf24" />
-    <rect x="3" y="13" width="3" height="2" fill="#71717a" />
-    <rect x="10" y="13" width="3" height="2" fill="#71717a" />
-    <rect x="6" y="13" width="4" height="1" fill="#34d399" />
+    {# Cardboard box body #}
+    <rect x="3" y="7" width="10" height="7" fill="#d48348" />
+    <rect x="3" y="7" width="1" height="7" fill="#e8a06a" />
+    <rect x="11" y="7" width="2" height="7" fill="#a85c2c" />
+    <rect x="3" y="14" width="10" height="1" fill="#7c411e" />
+    {# Front archive label #}
+    <rect x="6" y="10" width="4" height="2" fill="#f5ede3" />
+    <rect x="7" y="10" width="2" height="1" fill="#7eb08a" />
   {% else if slug == "homebody-builds" %}
-    {# Homebody Builds: animated pixel cloud forge & container anvil with rising sparks #}
-    <g class="builds-spark-2" fill="#38bdf8">
-      <rect x="4" y="1" width="1" height="1" />
-      <rect x="11" y="1" width="1" height="1" />
-      <rect x="7" y="1" width="2" height="1" />
+    {# Homebody Builds: animated pixel UFO beaming up a container crate to a remote builder #}
+    <g class="ufo-beam-1" fill="#7eb08a">
+      <rect x="6" y="9" width="4" height="1" />
+      <rect x="5" y="10" width="6" height="1" />
     </g>
-    <g class="builds-spark-1" fill="#fbbf24">
-      <rect x="5" y="3" width="1" height="1" />
-      <rect x="10" y="3" width="1" height="1" />
-      <rect x="7" y="2" width="2" height="2" />
+    <g class="ufo-beam-2" fill="#7eb08a">
+      <rect x="4" y="11" width="8" height="2" />
+      <rect x="3" y="13" width="10" height="2" />
     </g>
-    <rect x="5" y="5" width="6" height="1" fill="#f3f3f6" />
-    <rect x="4" y="6" width="8" height="4" fill="#d4d4de" />
-    <rect x="5" y="7" width="6" height="2" fill="#0a0a0d" />
-    <rect class="builds-core" x="6" y="7" width="4" height="2" fill="#f59e0b" />
-    <rect x="2" y="10" width="12" height="2" fill="#a1a1aa" />
-    <rect x="4" y="12" width="8" height="2" fill="#71717a" />
-    <rect x="3" y="14" width="10" height="1" fill="#34d399" />
+    <g class="ufo-cargo">
+      <rect x="7" y="12" width="2" height="2" fill="#e59355" />
+      <rect x="7" y="12" width="1" height="1" fill="#fde68a" />
+    </g>
+    <g class="ufo-ship">
+      {# Glass dome #}
+      <rect x="6" y="2" width="4" height="1" fill="#7dd3fc" />
+      <rect x="5" y="3" width="6" height="2" fill="#38bdf8" />
+      <rect x="6" y="3" width="1" height="1" fill="#f8fafc" />
+      {# Saucer hull #}
+      <rect x="3" y="5" width="10" height="1" fill="#e4e4e7" />
+      <rect x="1" y="6" width="14" height="1" fill="#a1a1aa" />
+      <rect x="3" y="7" width="10" height="1" fill="#71717a" />
+      <rect x="5" y="8" width="6" height="1" fill="#52525b" />
+      {# Chasing saucer lights #}
+      <rect class="ufo-light-1" x="3" y="6" width="1" height="1" fill="#e59355" />
+      <rect class="ufo-light-2" x="7" y="6" width="2" height="1" fill="#fbbf24" />
+      <rect class="ufo-light-3" x="12" y="6" width="1" height="1" fill="#7eb08a" />
+    </g>
   {% else if slug == "telemetry" %}
     {# Telemetry animated pixel oscilloscope ECG sweep #}
     <rect x="1" y="2" width="14" height="12" fill="#18181f" />
@@ -216,61 +237,6 @@
 </svg>
 {% endmacro %}
 
-{% macro provider_logo(kind, class = "h-6 w-6") %}
-<svg
-  xmlns="http://www.w3.org/2000/svg"
-  viewBox="0 0 16 16"
-  shape-rendering="crispEdges"
-  class="pixel-art shrink-0 {{ class }}"
-  aria-hidden="true"
->
-  {% if kind == "self_hosted" %}
-    {# Docker pixel whale + stacked containers #}
-    <rect x="6" y="3" width="2" height="2" fill="#34d399" />
-    <rect x="4" y="5" width="2" height="2" fill="#38bdf8" />
-    <rect x="7" y="5" width="2" height="2" fill="#60a5fa" />
-    <rect x="10" y="5" width="2" height="2" fill="#38bdf8" />
-    <rect x="1" y="6" width="2" height="2" fill="#2496ed" />
-    <rect x="2" y="8" width="12" height="3" fill="#2496ed" />
-    <rect x="3" y="11" width="10" height="2" fill="#1d78c2" />
-    <rect x="5" y="13" width="6" height="1" fill="#1d78c2" />
-    <rect x="12" y="9" width="1" height="1" fill="#f3f3f6" />
-  {% else if kind == "digitalocean" %}
-    {# DigitalOcean iconic pixel ring + bottom-left droplet squares #}
-    <rect x="5" y="2" width="6" height="2" fill="#0080ff" />
-    <rect x="3" y="4" width="2" height="2" fill="#0080ff" />
-    <rect x="11" y="4" width="2" height="2" fill="#0080ff" />
-    <rect x="2" y="6" width="2" height="2" fill="#0080ff" />
-    <rect x="12" y="6" width="2" height="4" fill="#0080ff" />
-    <rect x="11" y="10" width="2" height="2" fill="#0080ff" />
-    <rect x="8" y="12" width="3" height="2" fill="#0080ff" />
-    <rect x="6" y="10" width="2" height="2" fill="#38bdf8" />
-    <rect x="4" y="12" width="2" height="2" fill="#38bdf8" />
-    <rect x="3" y="10" width="1" height="1" fill="#60a5fa" />
-  {% else if kind == "aws" %}
-    {# AWS pixel cube + iconic orange smile arrow #}
-    <rect x="5" y="2" width="6" height="2" fill="#f3f3f6" />
-    <rect x="4" y="4" width="8" height="4" fill="#d4d4de" />
-    <rect x="7" y="4" width="2" height="4" fill="#0a0a0d" />
-    <rect x="2" y="10" width="2" height="1" fill="#ff9900" />
-    <rect x="4" y="11" width="8" height="2" fill="#ff9900" />
-    <rect x="12" y="10" width="2" height="2" fill="#ff9900" />
-    <rect x="11" y="9" width="3" height="1" fill="#fbbf24" />
-    <rect x="13" y="12" width="1" height="1" fill="#ff9900" />
-  {% else %}
-    {# GCP 4-color pixel cloud #}
-    <rect x="5" y="3" width="4" height="2" fill="#ea4335" />
-    <rect x="3" y="5" width="3" height="3" fill="#ea4335" />
-    <rect x="9" y="4" width="3" height="2" fill="#4285f4" />
-    <rect x="11" y="6" width="3" height="4" fill="#4285f4" />
-    <rect x="2" y="8" width="4" height="3" fill="#fbbc05" />
-    <rect x="4" y="11" width="4" height="2" fill="#fbbc05" />
-    <rect x="8" y="10" width="5" height="3" fill="#34a853" />
-    <rect x="6" y="6" width="4" height="4" fill="#0a0a0d" />
-  {% endif %}
-</svg>
-{% endmacro %}
-
 {% macro connect_logo(class = "h-7 w-7") %}
 <svg
   xmlns="http://www.w3.org/2000/svg"
@@ -309,24 +275,34 @@
   class="pixel-art shrink-0 {{ class }}"
   aria-hidden="true"
 >
-  {# Homebody Builds: animated pixel cloud forge & container anvil with rising amber/cyan sparks #}
-  <g class="builds-spark-2" fill="#38bdf8">
-    <rect x="4" y="1" width="1" height="1" />
-    <rect x="11" y="1" width="1" height="1" />
-    <rect x="7" y="1" width="2" height="1" />
+  {# Homebody Builds: animated pixel UFO beaming up a container crate to a remote builder #}
+  <g class="ufo-beam-1" fill="#7eb08a">
+    <rect x="6" y="9" width="4" height="1" />
+    <rect x="5" y="10" width="6" height="1" />
   </g>
-  <g class="builds-spark-1" fill="#fbbf24">
-    <rect x="5" y="3" width="1" height="1" />
-    <rect x="10" y="3" width="1" height="1" />
-    <rect x="7" y="2" width="2" height="2" />
+  <g class="ufo-beam-2" fill="#7eb08a">
+    <rect x="4" y="11" width="8" height="2" />
+    <rect x="3" y="13" width="10" height="2" />
   </g>
-  <rect x="5" y="5" width="6" height="1" fill="#f3f3f6" />
-  <rect x="4" y="6" width="8" height="4" fill="#d4d4de" />
-  <rect x="5" y="7" width="6" height="2" fill="#0a0a0d" />
-  <rect class="builds-core" x="6" y="7" width="4" height="2" fill="#f59e0b" />
-  <rect x="2" y="10" width="12" height="2" fill="#a1a1aa" />
-  <rect x="4" y="12" width="8" height="2" fill="#71717a" />
-  <rect x="3" y="14" width="10" height="1" fill="#34d399" />
+  <g class="ufo-cargo">
+    <rect x="7" y="12" width="2" height="2" fill="#e59355" />
+    <rect x="7" y="12" width="1" height="1" fill="#fde68a" />
+  </g>
+  <g class="ufo-ship">
+    {# Glass dome #}
+    <rect x="6" y="2" width="4" height="1" fill="#7dd3fc" />
+    <rect x="5" y="3" width="6" height="2" fill="#38bdf8" />
+    <rect x="6" y="3" width="1" height="1" fill="#f8fafc" />
+    {# Saucer hull #}
+    <rect x="3" y="5" width="10" height="1" fill="#e4e4e7" />
+    <rect x="1" y="6" width="14" height="1" fill="#a1a1aa" />
+    <rect x="3" y="7" width="10" height="1" fill="#71717a" />
+    <rect x="5" y="8" width="6" height="1" fill="#52525b" />
+    {# Chasing saucer lights #}
+    <rect class="ufo-light-1" x="3" y="6" width="1" height="1" fill="#e59355" />
+    <rect class="ufo-light-2" x="7" y="6" width="2" height="1" fill="#fbbf24" />
+    <rect class="ufo-light-3" x="12" y="6" width="1" height="1" fill="#7eb08a" />
+  </g>
 </svg>
 {% endmacro %}
 
@@ -338,24 +314,29 @@
   class="pixel-art shrink-0 {{ class }}"
   aria-hidden="true"
 >
-  {# Homebody Backups: animated pixel encrypted vault with cascading snapshot stream #}
-  <g class="backups-stream-1" fill="#38bdf8">
-    <rect x="7" y="1" width="2" height="1" />
+  {# Homebody Backups: animated pixel archive box opening and closing with a snapshot dropping in #}
+  <g class="box-lid-open">
+    <rect x="4" y="5" width="8" height="2" fill="#2c1d14" />
+    <rect x="2" y="4" width="2" height="1" fill="#e8a06a" />
+    <rect x="1" y="5" width="3" height="2" fill="#d48348" />
+    <rect x="12" y="4" width="2" height="1" fill="#d48348" />
+    <rect x="12" y="5" width="3" height="2" fill="#a85c2c" />
+    <g class="box-packet">
+      <rect x="7" y="2" width="2" height="2" fill="#7eb08a" />
+      <rect x="7" y="2" width="1" height="1" fill="#d1fae5" />
+    </g>
   </g>
-  <g class="backups-stream-2" fill="#34d399">
-    <rect x="6" y="2" width="4" height="1" />
-    <rect x="7" y="3" width="2" height="1" />
+  <g class="box-lid-closed">
+    <rect x="2" y="5" width="12" height="2" fill="#e8a06a" />
+    <rect x="12" y="5" width="2" height="2" fill="#a85c2c" />
+    <rect x="7" y="5" width="2" height="3" fill="#f5ede3" />
   </g>
-  <rect x="3" y="4" width="10" height="1" fill="#d4d4de" />
-  <rect x="2" y="5" width="12" height="8" fill="#a1a1aa" />
-  <rect x="3" y="6" width="10" height="6" fill="#18181f" />
-  <rect x="4" y="7" width="8" height="4" fill="#0a0a0d" />
-  <rect class="backups-vault-core" x="6" y="8" width="4" height="2" fill="#34d399" />
-  <rect class="backups-vault-core" x="7" y="7" width="2" height="4" fill="#34d399" />
-  <rect class="backups-led" x="11" y="6" width="1" height="1" fill="#fbbf24" />
-  <rect x="3" y="13" width="3" height="2" fill="#71717a" />
-  <rect x="10" y="13" width="3" height="2" fill="#71717a" />
-  <rect x="6" y="13" width="4" height="1" fill="#34d399" />
+  <rect x="3" y="7" width="10" height="7" fill="#d48348" />
+  <rect x="3" y="7" width="1" height="7" fill="#e8a06a" />
+  <rect x="11" y="7" width="2" height="7" fill="#a85c2c" />
+  <rect x="3" y="14" width="10" height="1" fill="#7c411e" />
+  <rect x="6" y="10" width="4" height="2" fill="#f5ede3" />
+  <rect x="7" y="10" width="2" height="1" fill="#7eb08a" />
 </svg>
 {% endmacro %}
 

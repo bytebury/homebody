@@ -2,7 +2,7 @@
   <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
     <div>
       <h2 class="text-base font-semibold text-zinc-100">Add Service to {{ project.name }}</h2>
-      <p class="mt-0.5 font-mono text-[11px] text-zinc-500">Pick a local folder, GitHub repo, or Docker image—smart defaults handle the rest.</p>
+      <p class="mt-0.5 font-mono text-[11px] text-zinc-500">Pick a local folder, GitHub repo, or Docker image. Smart defaults handle the rest.</p>
     </div>
     <button type="button" data-close-modal aria-label="Close" class="btn-ghost px-2 py-1 text-base">&times;</button>
   </div>
@@ -16,13 +16,22 @@
       <span class="label">1. Where does your app live?</span>
       <div class="flex flex-wrap gap-2" role="group" aria-label="Service source">
         <button type="button" data-source-tab="local" class="filter-chip filter-chip-active" aria-pressed="true">
-          Local Folder
+          <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M1 2h4v1h6v7H1V2zm1 2v5h8V4H2z" />
+          </svg>
+          <span>Local Folder</span>
         </button>
         <button type="button" data-source-tab="git" class="filter-chip" aria-pressed="false">
-          Git Repo
+          <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M2 1h3v3H4v3h4V5H7V2h3v3H9v3H4v2h1v1H2V8h1V4H2V1z" />
+          </svg>
+          <span>Git Repo</span>
         </button>
         <button type="button" data-source-tab="image" class="filter-chip" aria-pressed="false">
-          Docker Image
+          <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M5 1h2v1h2v1h2v6H9v1H7v1H5v-1H3V9H1V3h2V2h2V1zm0 2v2H3v3h2v1h2V8h2V5H7V3H5z" />
+          </svg>
+          <span>Docker Image</span>
         </button>
       </div>
     </div>
@@ -33,7 +42,10 @@
       <div data-local-controls class="space-y-2.5">
         <div class="flex flex-wrap items-center gap-2">
           <button type="button" data-open-native-folder class="btn-primary px-3 py-1.5 text-xs">
-            Open File Explorer...
+            <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+              <path fill="currentColor" d="M1 2h4v1h6v7H1V2zm1 2v5h8V4H2z" />
+            </svg>
+            <span>Open File Explorer...</span>
           </button>
           <button
             type="button"
@@ -43,7 +55,10 @@
             hx-swap="innerHTML"
             class="btn-secondary px-3 py-1.5 text-xs"
           >
-            Browse Server Folders
+            <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+              <path fill="currentColor" d="M1 2h10v3H1V2zm1 1v1h1V3H2zM1 7h10v3H1V7zm1 1v1h1V8H2z" />
+            </svg>
+            <span>Browse Server Folders</span>
           </button>
           <span data-detected-stack class="badge-success hidden"></span>
         </div>
@@ -93,25 +108,14 @@
     {# Optional Advanced Settings (collapsed by default with smart defaults!) #}
     <details class="border border-zinc-800 bg-[#0d0d11]">
       <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-2.5 font-mono text-xs text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
-        <span class="min-w-0">Advanced options (port 8080, provider, start command, env)</span>
+        <span class="min-w-0">Advanced options (port 8080, start command, env)</span>
         <span class="shrink-0 whitespace-nowrap text-[10px] text-zinc-500">optional</span>
       </summary>
       <div class="space-y-3 border-t border-zinc-800 p-3.5">
-        <div class="grid gap-3 sm:grid-cols-3">
-          <label class="block">
-            <span class="label">Internal Port</span>
-            <input name="internal_port" type="number" min="1" max="65535" value="8080" class="input mt-1.5" />
-          </label>
-
-          <label class="block sm:col-span-2">
-            <span class="label">Compute Provider</span>
-            <select name="provider_id" class="input mt-1.5">
-              {% for provider in providers %}
-                <option value="{{ provider.id }}">{{ provider.name }} ({{ provider.kind.short_label() }})</option>
-              {% endfor %}
-            </select>
-          </label>
-        </div>
+        <label class="block">
+          <span class="label">Internal Port</span>
+          <input name="internal_port" type="number" min="1" max="65535" value="8080" class="input mt-1.5" />
+        </label>
 
         <label class="block">
           <span class="label">Start Command (optional)</span>

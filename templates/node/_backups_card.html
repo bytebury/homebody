@@ -82,16 +82,16 @@
 
       <label class="flex cursor-pointer items-start justify-between gap-4 border border-zinc-800 bg-[#0d0d11] p-3 hover:bg-zinc-900/40">
         <div class="min-w-0 space-y-0.5">
-          <div class="text-xs font-medium text-zinc-100">Final snapshot before scheduled deletion teardown</div>
+          <div class="text-xs font-medium text-zinc-100">Final backup before destroying any database or service</div>
           <p class="text-[11px] leading-relaxed text-zinc-400">
-            Automatically capture one last encrypted snapshot right before an attached service is permanently torn down after its 7-day deletion grace period.
+            Automatically capture one last encrypted snapshot right before an attached database or service is permanently destroyed. Backups outlast deleted services, environments, and projects.
           </p>
         </div>
         <input
           type="checkbox"
           name="pre_delete_snapshot"
           value="true"
-          class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+          class="toggle"
           {% if bk.config.pre_delete_snapshot %}checked{% endif %}
         />
       </label>
@@ -100,7 +100,7 @@
         <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 font-mono text-xs text-zinc-300 hover:bg-zinc-900/40 [&::-webkit-details-marker]:hidden">
           <span>Off-site S3 / Cloudflare R2 / Backblaze B2 Bucket Settings</span>
           <span class="text-[10px] text-zinc-500">
-            {% if bk.config.s3_configured() %}configured &middot; {{ bk.config.s3_bucket }}{% else %}optional &mdash; local disk: {{ bk.local_dir_display }}{% endif %}
+            {% if bk.config.s3_configured() %}configured &middot; {{ bk.config.s3_bucket }}{% else %}optional &middot; local disk: {{ bk.local_dir_display }}{% endif %}
           </span>
         </summary>
         <div class="space-y-3 border-t border-zinc-800/80 p-3.5">
@@ -163,7 +163,7 @@
                 name="s3_secret_access_key"
                 value=""
                 autocomplete="off"
-                placeholder="{% if bk.config.s3_configured() %}•••••••• (saved — leave blank to keep){% else %}R2 / S3 Secret Access Key{% endif %}"
+                placeholder="{% if bk.config.s3_configured() %}•••••••• (saved, leave blank to keep){% else %}R2 / S3 Secret Access Key{% endif %}"
                 class="input mt-1 font-mono text-xs"
               />
             </label>
@@ -193,5 +193,51 @@
         </div>
       </div>
     </form>
+
+    {% if !bk.archived_backups.is_empty() %}
+      <details class="mt-4 border border-zinc-800 bg-[#0d0d11]">
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 font-mono text-xs text-zinc-300 hover:bg-zinc-900/40 [&::-webkit-details-marker]:hidden">
+          <span>Archived Backups from Deleted Services ({{ bk.archived_backups.len() }})</span>
+          <span class="text-[10px] text-zinc-500">downloadable anytime</span>
+        </summary>
+        <div class="divide-y divide-zinc-800/80 border-t border-zinc-800/80">
+          {% for ab in bk.archived_backups %}
+            <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+              <div class="flex min-w-0 flex-wrap items-center gap-2">
+                <span class="{{ ab.badge_class() }}">{{ ab.status }}</span>
+                <span class="font-mono font-semibold text-zinc-100">{{ ab.service_name }}</span>
+                <span class="font-mono text-[10px] text-zinc-500">{{ ab.origin_label() }}</span>
+                <span class="badge-neutral text-[10px]">{{ ab.engine_label() }}</span>
+                <span class="badge-neutral text-[10px]">{{ ab.trigger_label() }}</span>
+                {% if ab.size_bytes > 0 %}
+                  <span class="font-mono text-[11px] text-emerald-400">{{ ab.size_label() }}</span>
+                {% endif %}
+                <time class="font-mono text-[10px] text-zinc-500" data-utc="{{ ab.created_at }}"></time>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5">
+                {% if ab.status == "succeeded" %}
+                  <a
+                    href="/node/backups/{{ ab.id }}/download"
+                    class="btn-secondary px-2.5 py-1 text-[11px]"
+                  >
+                    Download
+                  </a>
+                {% endif %}
+                <button
+                  type="button"
+                  hx-delete="/node/backups/{{ ab.id }}"
+                  hx-target="#homebody_backups_card"
+                  hx-swap="outerHTML"
+                  hx-confirm="Delete archived snapshot #{{ ab.id }} ({{ ab.service_name }}) permanently from storage?"
+                  class="btn-danger px-2.5 py-1 text-[11px]"
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+      </details>
+    {% endif %}
   {% endif %}
 </div>

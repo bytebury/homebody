@@ -1,10 +1,41 @@
-use crate::domain::compute_provider::ComputeProvider;
-use crate::domain::value_objects::orchestrator::{ProviderKind, ProviderStatus};
-use crate::infra::providers::{
-    ComputeDriver, DeployOutcome, DeploySpec, LogSender, ProviderHealth,
-};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone)]
+pub struct DeploySpec {
+    pub project_slug: String,
+    pub environment_slug: String,
+    pub service_slug: String,
+    pub image: String,
+    pub git_repo: String,
+    pub git_branch: String,
+    pub start_command: String,
+    pub internal_port: i32,
+    pub public_domain: String,
+    pub expose_loopback: bool,
+    pub reuse_cached_image: bool,
+    pub cdn_caching: bool,
+    pub replicas: i32,
+    pub env_vars: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeployOutcome {
+    pub succeeded: bool,
+    pub runtime_ref: String,
+    pub summary: String,
+    pub logs: String,
+    pub access_url: Option<String>,
+    /// Previous healthy container/revision to gracefully drain and remove
+    /// AFTER live traffic has atomically switched to the new deployment.
+    pub retiring_runtime_id: Option<String>,
+    /// True when a blue/green rollout failed its readiness check and rolled
+    /// back automatically, leaving the previously running slot healthy & live.
+    pub preserve_existing_on_failure: bool,
+}
+
+pub type LogSender = tokio::sync::mpsc::UnboundedSender<String>;
+
 use crate::prelude::*;
-use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -15,6 +46,7 @@ const GIT_CLONE_TIMEOUT: Duration = Duration::from_secs(90);
 const DOCKER_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_BUILD_LOG_LINES: usize = 80;
 
+#[derive(Debug, Clone, Copy, Default)]
 pub struct DockerDriver;
 
 struct TempBuildDir(PathBuf);
@@ -55,16 +87,8 @@ fn emit(logs: &mut String, log_tx: &Option<LogSender>, line: &str) {
 }
 
 impl DockerDriver {
-    fn command(provider: &ComputeProvider) -> Command {
-        let mut cmd = Command::new("docker");
-        let endpoint = provider.endpoint.trim();
-        if !endpoint.is_empty()
-            && endpoint != "unix:///var/run/docker.sock"
-            && validate_docker_endpoint(endpoint).is_ok()
-        {
-            cmd.arg("-H").arg(endpoint);
-        }
-        cmd
+    fn command() -> Command {
+        Command::new("docker")
     }
 
     fn container_name(spec: &DeploySpec) -> String {
@@ -87,7 +111,6 @@ impl DockerDriver {
     }
 
     async fn find_running_service_container(
-        provider: &ComputeProvider,
         project_slug: &str,
         env_slug: &str,
         service_slug: &str,
@@ -95,7 +118,7 @@ impl DockerDriver {
         for candidate in Self::slot_names(project_slug, env_slug, service_slug) {
             if let Ok(Ok(out)) = tokio::time::timeout(
                 Duration::from_secs(3),
-                Self::command(provider)
+                Self::command()
                     .args(["inspect", "--format", "{{.State.Running}}", &candidate])
                     .output(),
             )
@@ -113,7 +136,6 @@ impl DockerDriver {
     /// TCP port and remain healthy for a brief stability window before switching
     /// live traffic over. Fails fast if the container crashes on startup.
     async fn wait_until_container_ready(
-        provider: &ComputeProvider,
         container: &str,
         network: &str,
         container_port: i32,
@@ -137,7 +159,7 @@ impl DockerDriver {
         while tokio::time::Instant::now() < deadline {
             let running = tokio::time::timeout(
                 Duration::from_secs(3),
-                Self::command(provider)
+                Self::command()
                     .args(["inspect", "--format", "{{.State.Running}}", container])
                     .output(),
             )
@@ -166,7 +188,7 @@ impl DockerDriver {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                     let still_running = tokio::time::timeout(
                         Duration::from_secs(3),
-                        Self::command(provider)
+                        Self::command()
                             .args(["inspect", "--format", "{{.State.Running}}", container])
                             .output(),
                     )
@@ -205,15 +227,13 @@ impl DockerDriver {
         )
     }
 
-    async fn image_exists_locally(provider: &ComputeProvider, image: &str) -> bool {
+    async fn image_exists_locally(image: &str) -> bool {
         if image.trim().is_empty() {
             return false;
         }
         tokio::time::timeout(
             Duration::from_secs(3),
-            Self::command(provider)
-                .args(["image", "inspect", image])
-                .output(),
+            Self::command().args(["image", "inspect", image]).output(),
         )
         .await
         .ok()
@@ -223,14 +243,10 @@ impl DockerDriver {
 
     /// Resolves an already-built local image for this service so env-only updates
     /// can recreate the container immediately without cloning or rebuilding.
-    async fn find_cached_image(
-        provider: &ComputeProvider,
-        container: &str,
-        latest_tag: &str,
-    ) -> Option<String> {
+    async fn find_cached_image(container: &str, latest_tag: &str) -> Option<String> {
         if let Ok(Ok(out)) = tokio::time::timeout(
             Duration::from_secs(3),
-            Self::command(provider)
+            Self::command()
                 .args(["inspect", "--format", "{{.Config.Image}}", container])
                 .output(),
         )
@@ -238,19 +254,18 @@ impl DockerDriver {
             && out.status.success()
         {
             let existing = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !existing.is_empty() && Self::image_exists_locally(provider, &existing).await {
+            if !existing.is_empty() && Self::image_exists_locally(&existing).await {
                 return Some(existing);
             }
         }
 
-        if Self::image_exists_locally(provider, latest_tag).await {
+        if Self::image_exists_locally(latest_tag).await {
             return Some(latest_tag.to_string());
         }
         None
     }
 
     async fn build_from_git(
-        provider: &ComputeProvider,
         spec: &DeploySpec,
         logs: &mut String,
         log_tx: &Option<LogSender>,
@@ -426,14 +441,14 @@ impl DockerDriver {
         }
         let has_buildx = tokio::time::timeout(
             Duration::from_secs(3),
-            Self::command(provider).args(["buildx", "version"]).output(),
+            Self::command().args(["buildx", "version"]).output(),
         )
         .await
         .ok()
         .and_then(|r| r.ok())
         .is_some_and(|out| out.status.success());
 
-        let mut build_cmd = Self::command(provider);
+        let mut build_cmd = Self::command();
         build_cmd.arg("build");
         if has_buildx {
             build_cmd
@@ -510,12 +525,10 @@ impl DockerDriver {
         match status_res {
             Ok(Ok(status)) if status.success() => {
                 emit(logs, log_tx, &format!("[build] image ready: {image_tag}"));
-                let prov_clone = provider.clone();
                 let spec_clone = spec.clone();
                 let keep_tag = image_tag.clone();
                 tokio::spawn(async move {
-                    Self::prune_superseded_service_images(&prov_clone, &spec_clone, &keep_tag)
-                        .await;
+                    Self::prune_superseded_service_images(&spec_clone, &keep_tag).await;
                 });
                 Ok(image_tag)
             }
@@ -524,16 +537,12 @@ impl DockerDriver {
                 if summary.contains("out of disk space") {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(15),
-                        Self::command(provider)
-                            .args(["builder", "prune", "-af"])
-                            .output(),
+                        Self::command().args(["builder", "prune", "-af"]).output(),
                     )
                     .await;
                     let _ = tokio::time::timeout(
                         Duration::from_secs(15),
-                        Self::command(provider)
-                            .args(["image", "prune", "-f"])
-                            .output(),
+                        Self::command().args(["image", "prune", "-f"]).output(),
                     )
                     .await;
                 }
@@ -557,11 +566,7 @@ impl DockerDriver {
     /// Deletes superseded `hb-build/<project>-<env>-<svc>:<old_sha>` tags after
     /// a successful rollout so redeployments never leak disk space, while
     /// preserving the active tag and `:latest`.
-    async fn prune_superseded_service_images(
-        provider: &ComputeProvider,
-        spec: &DeploySpec,
-        keep_tag: &str,
-    ) {
+    async fn prune_superseded_service_images(spec: &DeploySpec, keep_tag: &str) {
         let repo_prefix = format!(
             "hb-build/{}-{}-{}",
             spec.project_slug, spec.environment_slug, spec.service_slug
@@ -569,7 +574,7 @@ impl DockerDriver {
         let latest_tag = Self::latest_image_tag(spec);
         if let Ok(Ok(out)) = tokio::time::timeout(
             Duration::from_secs(5),
-            Self::command(provider)
+            Self::command()
                 .args([
                     "images",
                     "--format",
@@ -590,7 +595,7 @@ impl DockerDriver {
                 {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(5),
-                        Self::command(provider).args(["rmi", "--", tag]).output(),
+                        Self::command().args(["rmi", "--", tag]).output(),
                     )
                     .await;
                 }
@@ -598,21 +603,15 @@ impl DockerDriver {
         }
         let _ = tokio::time::timeout(
             Duration::from_secs(10),
-            Self::command(provider)
-                .args(["image", "prune", "-f"])
-                .output(),
+            Self::command().args(["image", "prune", "-f"]).output(),
         )
         .await;
     }
 
-    async fn detect_exposed_port(
-        provider: &ComputeProvider,
-        image: &str,
-        configured_port: i32,
-    ) -> Option<i32> {
+    async fn detect_exposed_port(image: &str, configured_port: i32) -> Option<i32> {
         let out = tokio::time::timeout(
             Duration::from_secs(4),
-            Self::command(provider)
+            Self::command()
                 .args([
                     "image",
                     "inspect",
@@ -632,15 +631,11 @@ impl DockerDriver {
         pick_exposed_port(&raw, configured_port)
     }
 
-    async fn resolve_loopback_url(
-        provider: &ComputeProvider,
-        container: &str,
-        internal_port: i32,
-    ) -> Option<String> {
+    async fn resolve_loopback_url(container: &str, internal_port: i32) -> Option<String> {
         let port_spec = format!("{internal_port}/tcp");
         let out = tokio::time::timeout(
             Duration::from_secs(3),
-            Self::command(provider)
+            Self::command()
                 .args(["port", container, &port_spec])
                 .output(),
         )
@@ -664,14 +659,12 @@ impl DockerDriver {
 
     async fn run_deploy(
         &self,
-        provider: &ComputeProvider,
         spec: &DeploySpec,
         log_tx: Option<LogSender>,
     ) -> Result<DeployOutcome> {
         let base_container = Self::container_name(spec);
         let network = Self::network_name(spec);
         let active_existing = Self::find_running_service_container(
-            provider,
             &spec.project_slug,
             &spec.environment_slug,
             &spec.service_slug,
@@ -684,18 +677,7 @@ impl DockerDriver {
             base_container.clone()
         };
         let mut logs = String::new();
-        emit(
-            &mut logs,
-            &log_tx,
-            &format!(
-                "[homebody] target=self_hosted endpoint={}",
-                if provider.endpoint.is_empty() {
-                    "unix:///var/run/docker.sock"
-                } else {
-                    provider.endpoint.as_str()
-                }
-            ),
-        );
+        emit(&mut logs, &log_tx, "[homebody] runtime=docker");
 
         let image_to_run = if !spec.image.trim().is_empty() {
             let img = spec.image.trim();
@@ -711,7 +693,7 @@ impl DockerDriver {
                     preserve_existing_on_failure: active_existing.is_some(),
                 });
             }
-            if img.starts_with("hb-remote/") && Self::image_exists_locally(provider, img).await {
+            if img.starts_with("hb-remote/") && Self::image_exists_locally(img).await {
                 emit(
                     &mut logs,
                     &log_tx,
@@ -721,17 +703,17 @@ impl DockerDriver {
                 if img.starts_with("ghcr.io/")
                     && let Some(token) = resolve_github_token(&spec.env_vars).await
                 {
-                    let _ = docker_login_ghcr(provider, &token).await;
+                    let _ = docker_login_ghcr(&token).await;
                 }
                 emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
                 let pull = tokio::time::timeout(
                     Duration::from_secs(180),
-                    Self::command(provider).args(["pull", "--", img]).output(),
+                    Self::command().args(["pull", "--", img]).output(),
                 )
                 .await;
                 if let Ok(Ok(out)) = pull
                     && !out.status.success()
-                    && !Self::image_exists_locally(provider, img).await
+                    && !Self::image_exists_locally(img).await
                 {
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     let first = stderr
@@ -759,8 +741,7 @@ impl DockerDriver {
             let latest_tag = Self::latest_image_tag(spec);
             let cache_probe = active_existing.as_deref().unwrap_or(&base_container);
             if spec.reuse_cached_image
-                && let Some(cached) =
-                    Self::find_cached_image(provider, cache_probe, &latest_tag).await
+                && let Some(cached) = Self::find_cached_image(cache_probe, &latest_tag).await
             {
                 emit(
                     &mut logs,
@@ -771,7 +752,7 @@ impl DockerDriver {
                 );
                 cached
             } else {
-                match Self::build_from_git(provider, spec, &mut logs, &log_tx).await {
+                match Self::build_from_git(spec, &mut logs, &log_tx).await {
                     Ok(built_tag) => built_tag,
                     Err(summary) => {
                         return Ok(DeployOutcome {
@@ -803,7 +784,7 @@ impl DockerDriver {
             });
         };
 
-        let net_out = Self::command(provider)
+        let net_out = Self::command()
             .args(["network", "create", "--driver", "bridge", &network])
             .output()
             .await;
@@ -870,7 +851,7 @@ impl DockerDriver {
 
         // Only clear the TARGET slot — never stop `active_existing` before the
         // new container passes its readiness health check!
-        let _ = Self::command(provider)
+        let _ = Self::command()
             .args(["rm", "-f", &container])
             .output()
             .await;
@@ -880,7 +861,7 @@ impl DockerDriver {
         // - For app services (`expose_loopback`), publish ONLY on 127.0.0.1::<port> so
         //   the owner can open the app locally in their browser without exposing it
         // - Isolated per-environment bridge network + no-new-privileges + auto-restart
-        let mut run = Self::command(provider);
+        let mut run = Self::command();
         run.args([
             "run",
             "-d",
@@ -905,7 +886,7 @@ impl DockerDriver {
         ]);
 
         let effective_port = if spec.expose_loopback && !spec.env_vars.contains_key("PORT") {
-            match Self::detect_exposed_port(provider, &image_to_run, spec.internal_port).await {
+            match Self::detect_exposed_port(&image_to_run, spec.internal_port).await {
                 Some(detected) if detected != spec.internal_port => {
                     emit(
                         &mut logs,
@@ -970,8 +951,7 @@ impl DockerDriver {
                 );
 
                 let access_url = if spec.expose_loopback {
-                    let url =
-                        Self::resolve_loopback_url(provider, &container, effective_port).await;
+                    let url = Self::resolve_loopback_url(&container, effective_port).await;
                     if let Some(ref u) = url {
                         emit(
                             &mut logs,
@@ -993,7 +973,6 @@ impl DockerDriver {
                         ),
                     );
                     if let Err(reason) = Self::wait_until_container_ready(
-                        provider,
                         &container,
                         &network,
                         effective_port,
@@ -1006,14 +985,14 @@ impl DockerDriver {
                             &log_tx,
                             &format!("[homebody] readiness check failed: {reason}"),
                         );
-                        if let Some(crash_logs) = self.container_logs(provider, &container).await {
+                        if let Some(crash_logs) = self.container_logs(&container).await {
                             emit(
                                 &mut logs,
                                 &log_tx,
                                 &format!("[docker] new slot startup logs:\n{crash_logs}"),
                             );
                         }
-                        let _ = Self::command(provider)
+                        let _ = Self::command()
                             .args(["rm", "-f", &container])
                             .output()
                             .await;
@@ -1106,87 +1085,22 @@ impl DockerDriver {
             }
         }
     }
-}
 
-#[async_trait]
-impl ComputeDriver for DockerDriver {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::SelfHosted
-    }
-
-    async fn health_check(&self, provider: &ComputeProvider) -> ProviderHealth {
-        let output = Self::command(provider)
-            .args([
-                "info",
-                "--format",
-                "Docker {{.ServerVersion}} · {{.ContainersRunning}} running / {{.Containers}} total",
-            ])
-            .output()
-            .await;
-
-        match output {
-            Ok(out) if out.status.success() => {
-                let info = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                ProviderHealth {
-                    status: ProviderStatus::Connected,
-                    message: if info.is_empty() {
-                        "Docker Engine reachable".to_string()
-                    } else {
-                        info
-                    },
-                }
-            }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let lower = stderr.to_ascii_lowercase();
-                let message = if lower.contains("permission denied")
-                    && lower.contains("docker.sock")
-                {
-                    "Permission denied on /var/run/docker.sock — add this user to the docker group (`sudo usermod -aG docker $USER`, then restart session) or run Homebody via systemd (`scripts/install.sh`).".to_string()
-                } else if stderr.is_empty() {
-                    "Docker daemon returned a non-zero exit status.".to_string()
-                } else {
-                    stderr
-                        .lines()
-                        .next()
-                        .unwrap_or("Docker unreachable")
-                        .to_string()
-                };
-                ProviderHealth {
-                    status: ProviderStatus::Degraded,
-                    message,
-                }
-            }
-            Err(err) => ProviderHealth {
-                status: ProviderStatus::Unconfigured,
-                message: format!("Docker CLI unavailable: {err}"),
-            },
-        }
-    }
-
-    async fn deploy(&self, provider: &ComputeProvider, spec: &DeploySpec) -> Result<DeployOutcome> {
-        self.run_deploy(provider, spec, None).await
-    }
-
-    async fn deploy_with_logs(
+    pub async fn deploy_with_logs(
         &self,
-        provider: &ComputeProvider,
         spec: &DeploySpec,
         log_tx: Option<LogSender>,
     ) -> Result<DeployOutcome> {
-        self.run_deploy(provider, spec, log_tx).await
+        self.run_deploy(spec, log_tx).await
     }
 
-    async fn stop(&self, provider: &ComputeProvider, runtime_id: &str) -> Result<String> {
+    pub async fn stop(&self, runtime_id: &str) -> Result<String> {
         let id = runtime_id.trim();
         if id.is_empty() {
             return Ok("Service had no active container.".to_string());
         }
         validate_runtime_id(id).map_err(AppError::BadRequest)?;
-        let out = Self::command(provider)
-            .args(["rm", "-f", "--", id])
-            .output()
-            .await;
+        let out = Self::command().args(["rm", "-f", "--", id]).output().await;
         match out {
             Ok(res) if res.status.success() => Ok(format!("Stopped Docker container {id}.")),
             Ok(res) => Ok(format!(
@@ -1197,14 +1111,14 @@ impl ComputeDriver for DockerDriver {
         }
     }
 
-    async fn container_logs(&self, provider: &ComputeProvider, runtime_id: &str) -> Option<String> {
+    pub async fn container_logs(&self, runtime_id: &str) -> Option<String> {
         let id = runtime_id.trim();
         if id.is_empty() || validate_runtime_id(id).is_err() {
             return None;
         }
         let out = tokio::time::timeout(
             Duration::from_secs(2),
-            Self::command(provider)
+            Self::command()
                 .args(["logs", "--timestamps", "--tail", "50", "--", id])
                 .output(),
         )
@@ -1224,9 +1138,8 @@ impl ComputeDriver for DockerDriver {
         }
     }
 
-    async fn update_network_alias(
+    pub async fn update_network_alias(
         &self,
-        provider: &ComputeProvider,
         project_slug: &str,
         environment_slug: &str,
         runtime_id: &str,
@@ -1243,7 +1156,7 @@ impl ComputeDriver for DockerDriver {
 
         let _ = tokio::time::timeout(
             Duration::from_secs(5),
-            Self::command(provider)
+            Self::command()
                 .args(["network", "disconnect", &network, id])
                 .output(),
         )
@@ -1251,7 +1164,7 @@ impl ComputeDriver for DockerDriver {
 
         let _ = tokio::time::timeout(
             Duration::from_secs(5),
-            Self::command(provider)
+            Self::command()
                 .args([
                     "network", "connect", "--alias", &new_alias, "--alias", &old_alias, &network,
                     id,
@@ -1262,9 +1175,8 @@ impl ComputeDriver for DockerDriver {
         Ok(())
     }
 
-    async fn cleanup_service_artifacts(
+    pub async fn cleanup_service_artifacts(
         &self,
-        provider: &ComputeProvider,
         project_slug: &str,
         environment_slug: &str,
         service_slug: &str,
@@ -1274,9 +1186,7 @@ impl ComputeDriver for DockerDriver {
         if !id.is_empty() && validate_runtime_id(id).is_ok() {
             let _ = tokio::time::timeout(
                 Duration::from_secs(10),
-                Self::command(provider)
-                    .args(["rm", "-f", "--", id])
-                    .output(),
+                Self::command().args(["rm", "-f", "--", id]).output(),
             )
             .await;
         }
@@ -1284,7 +1194,7 @@ impl ComputeDriver for DockerDriver {
             if candidate != id {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(10),
-                    Self::command(provider)
+                    Self::command()
                         .args(["rm", "-f", "--", &candidate])
                         .output(),
                 )
@@ -1295,7 +1205,7 @@ impl ComputeDriver for DockerDriver {
         let repo_prefix = format!("hb-build/{project_slug}-{environment_slug}-{service_slug}");
         if let Ok(Ok(out)) = tokio::time::timeout(
             Duration::from_secs(5),
-            Self::command(provider)
+            Self::command()
                 .args([
                     "images",
                     "--format",
@@ -1312,9 +1222,7 @@ impl ComputeDriver for DockerDriver {
                 if !tag.is_empty() && tag.starts_with(&repo_prefix) {
                     let _ = tokio::time::timeout(
                         Duration::from_secs(5),
-                        Self::command(provider)
-                            .args(["rmi", "-f", "--", tag])
-                            .output(),
+                        Self::command().args(["rmi", "-f", "--", tag]).output(),
                     )
                     .await;
                 }
@@ -1323,7 +1231,7 @@ impl ComputeDriver for DockerDriver {
         Ok(())
     }
 
-    async fn retire_container(&self, provider: &ComputeProvider, runtime_id: &str) -> Result<()> {
+    pub async fn retire_container(&self, runtime_id: &str) -> Result<()> {
         let id = runtime_id.trim();
         if id.is_empty() || validate_runtime_id(id).is_err() {
             return Ok(());
@@ -1332,32 +1240,25 @@ impl ComputeDriver for DockerDriver {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let _ = tokio::time::timeout(
             Duration::from_secs(15),
-            Self::command(provider)
+            Self::command()
                 .args(["stop", "-t", "10", "--", id])
                 .output(),
         )
         .await;
         let _ = tokio::time::timeout(
             Duration::from_secs(10),
-            Self::command(provider)
-                .args(["rm", "-f", "--", id])
-                .output(),
+            Self::command().args(["rm", "-f", "--", id]).output(),
         )
         .await;
         Ok(())
     }
 
-    async fn remove_network(
-        &self,
-        provider: &ComputeProvider,
-        project_slug: &str,
-        environment_slug: &str,
-    ) -> Result<()> {
+    pub async fn remove_network(&self, project_slug: &str, environment_slug: &str) -> Result<()> {
         let network = format!("homebody-{project_slug}-{environment_slug}");
         detach_self_from_network(&network).await;
         let _ = tokio::time::timeout(
             Duration::from_secs(5),
-            Self::command(provider)
+            Self::command()
                 .args(["network", "rm", "--", &network])
                 .output(),
         )
@@ -1587,9 +1488,9 @@ fn extract_published_container_port(ports_json: &str) -> Option<i32> {
     None
 }
 
-async fn docker_login_ghcr(provider: &ComputeProvider, token: &str) -> bool {
+async fn docker_login_ghcr(token: &str) -> bool {
     use tokio::io::AsyncWriteExt;
-    let mut cmd = DockerDriver::command(provider);
+    let mut cmd = DockerDriver::command();
     cmd.args(["login", "ghcr.io", "-u", "homebody", "--password-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -1775,29 +1676,6 @@ pub fn validate_container_image(image: &str) -> std::result::Result<(), String> 
     {
         return Err(
             "Container image contains invalid characters (allowed: letters, digits, . _ - / : @)."
-                .to_string(),
-        );
-    }
-    Ok(())
-}
-
-/// Validates a Docker daemon endpoint (`unix:///...`, `tcp://...`, `ssh://...`).
-pub fn validate_docker_endpoint(endpoint: &str) -> std::result::Result<(), String> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    if trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) || trimmed.len() > 255 {
-        return Err("Invalid Docker endpoint.".to_string());
-    }
-    if !(trimmed.starts_with("unix://")
-        || trimmed.starts_with("tcp://")
-        || trimmed.starts_with("ssh://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://"))
-    {
-        return Err(
-            "Docker endpoint must start with unix://, tcp://, ssh://, http://, or https://."
                 .to_string(),
         );
     }
@@ -2258,19 +2136,13 @@ mod tests {
     }
 
     #[test]
-    fn validates_docker_images_endpoints_and_runtime_ids() {
+    fn validates_docker_images_and_runtime_ids() {
         assert!(validate_container_image("postgres:17-alpine").is_ok());
         assert!(validate_container_image("ghcr.io/bytebury/homebody:latest").is_ok());
         assert!(validate_container_image("nginx@sha256:abcdef123456").is_ok());
         assert!(validate_container_image("--privileged").is_err());
         assert!(validate_container_image("-v /:/host alpine").is_err());
         assert!(validate_container_image("nginx:alpine; rm -rf /").is_err());
-
-        assert!(validate_docker_endpoint("").is_ok());
-        assert!(validate_docker_endpoint("unix:///var/run/docker.sock").is_ok());
-        assert!(validate_docker_endpoint("tcp://10.0.0.5:2376").is_ok());
-        assert!(validate_docker_endpoint("--config=/tmp").is_err());
-        assert!(validate_docker_endpoint("unix:///var/run/docker.sock --evil").is_err());
 
         assert!(validate_runtime_id("0a9c7e629d0f").is_ok());
         assert!(validate_runtime_id("hb-test-production-web").is_ok());

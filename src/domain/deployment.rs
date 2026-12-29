@@ -1,4 +1,4 @@
-use crate::domain::value_objects::orchestrator::{DeploymentStatus, ProviderKind};
+use crate::domain::value_objects::orchestrator::DeploymentStatus;
 use crate::prelude::*;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -6,7 +6,6 @@ pub struct Deployment {
     pub id: PrimaryKey,
     pub service_id: PrimaryKey,
     pub triggered_by_user_id: Option<PrimaryKey>,
-    pub provider_kind: ProviderKind,
     pub status: DeploymentStatus,
     pub summary: String,
     pub logs: String,
@@ -29,7 +28,6 @@ impl Deployment {
             Deployment,
             r#"
             SELECT id, service_id, triggered_by_user_id,
-                   provider_kind as "provider_kind: ProviderKind",
                    status as "status: DeploymentStatus",
                    summary, logs, runtime_ref, started_at, finished_at, created_at
               FROM deployments
@@ -60,7 +58,6 @@ impl Deployment {
             Deployment,
             r#"
             SELECT id, service_id, triggered_by_user_id,
-                   provider_kind as "provider_kind: ProviderKind",
                    status as "status: DeploymentStatus",
                    summary, logs, runtime_ref, started_at, finished_at, created_at
               FROM deployments
@@ -81,7 +78,6 @@ impl Deployment {
         exec: E,
         service_id: PrimaryKey,
         triggered_by_user_id: Option<PrimaryKey>,
-        provider_kind: ProviderKind,
         status: DeploymentStatus,
         summary: &str,
         logs: &str,
@@ -94,25 +90,24 @@ impl Deployment {
             status,
             DeploymentStatus::Succeeded | DeploymentStatus::Failed
         );
+        let stamped_logs = crate::infra::log_format::stamp_log_lines(logs);
         let row = sqlx::query_as!(
             Deployment,
             r#"
             INSERT INTO deployments (
-                service_id, triggered_by_user_id, provider_kind, status,
+                service_id, triggered_by_user_id, status,
                 summary, logs, runtime_ref, finished_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $8 THEN NOW() ELSE NULL END)
+            VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7 THEN NOW() ELSE NULL END)
             RETURNING id, service_id, triggered_by_user_id,
-                      provider_kind as "provider_kind: ProviderKind",
                       status as "status: DeploymentStatus",
                       summary, logs, runtime_ref, started_at, finished_at, created_at
             "#,
             service_id,
             triggered_by_user_id,
-            provider_kind.as_str(),
             status.as_str(),
             summary,
-            logs,
+            stamped_logs,
             runtime_ref,
             finished,
         )
@@ -129,9 +124,10 @@ impl Deployment {
         if chunk.is_empty() {
             return Ok(());
         }
+        let stamped = crate::infra::log_format::stamp_log_lines(chunk);
         sqlx::query!(
             "UPDATE deployments SET logs = logs || $1 WHERE id = $2",
-            chunk,
+            stamped,
             id
         )
         .execute(exec)
@@ -152,6 +148,7 @@ impl Deployment {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
+        let stamped_logs = crate::infra::log_format::stamp_log_lines(logs);
         sqlx::query!(
             r#"
             UPDATE deployments
@@ -164,7 +161,7 @@ impl Deployment {
             "#,
             status.as_str(),
             summary,
-            logs,
+            stamped_logs,
             runtime_ref,
             id
         )

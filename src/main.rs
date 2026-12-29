@@ -1,13 +1,13 @@
 use axum::Router;
 use axum::response::IntoResponse;
-use homebody::infra::connect;
-use homebody::infra::db::Database;
-use homebody::infra::encryption::Encryption;
-use homebody::infra::{
+use homebody_server::infra::connect;
+use homebody_server::infra::db::Database;
+use homebody_server::infra::encryption::Encryption;
+use homebody_server::infra::{
     alerts, api, app_proxy, assets, bytebury, csrf, monitoring, node, origin, scheduler, security,
-    self_update,
+    self_update, theme,
 };
-use homebody::{AppError, AppState};
+use homebody_server::{AppError, AppState};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::CompressionLevel;
@@ -103,7 +103,7 @@ fn main() {
             .enable_all()
             .build()
             .expect("Failed to start Tokio runtime");
-        if let Err(err) = runtime.block_on(homebody::infra::build_worker::run_worker_cli()) {
+        if let Err(err) = runtime.block_on(homebody_server::infra::build_worker::run_worker_cli()) {
             eprintln!("Error: {err}");
             std::process::exit(1);
         }
@@ -307,7 +307,7 @@ async fn run_server() {
     connect::spawn_edge_error_worker_sync();
     alerts::start_performance_monitor(state.db.clone());
     self_update::start_checker();
-    homebody::infra::project_metrics::warm_caches();
+    homebody_server::infra::project_metrics::warm_caches();
 
     let serve_static = Router::new()
         .nest_service("/assets", ServeDir::new("public"))
@@ -323,6 +323,7 @@ async fn run_server() {
         .layer(axum::middleware::from_fn(csrf::protect))
         .layer(axum::middleware::from_fn(security::headers))
         .layer(axum::middleware::from_fn(origin::capture_request_origin))
+        .layer(axum::middleware::from_fn(theme::capture_request_theme))
         .layer(axum::middleware::from_fn(monitoring::track_requests))
         .with_state(state)
         .layer(CompressionLayer::new().quality(CompressionLevel::Fastest))

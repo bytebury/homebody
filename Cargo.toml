@@ -1,8 +1,22 @@
+[workspace]
+members = [".", "crates/homebody-cli"]
+default-members = [".", "crates/homebody-cli"]
+resolver = "3"
+
 [package]
-name = "homebody"
+name = "homebody-server"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+publish = false
+
+[lib]
+name = "homebody_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "homebody-server"
+path = "src/main.rs"
 
 [dependencies]
 aes-gcm = "0.10.3"
@@ -39,6 +53,7 @@ shima = { version = "0.8.0", features = ["all"] }
 toml = "0.8.23"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 argon2 = "0.6.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = "0.1"

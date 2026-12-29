@@ -85,7 +85,7 @@ jobs:
 
       # GIT_HASH is baked in at compile time and shown on /admin/monitoring.
       - name: Build app (debug)
-        run: cargo build --bin homebody --locked
+        run: cargo build --bin homebody-server --locked
         env:
           GIT_HASH: ${{ github.sha }}
 
@@ -119,7 +119,7 @@ jobs:
       # The app applies its embedded migrations on startup.
       - name: Start app
         run: |
-          ./target/debug/homebody > app.log 2>&1 &
+          ./target/debug/homebody-server > app.log 2>&1 &
           echo $! > app.pid
 
       - name: Wait for app to be ready

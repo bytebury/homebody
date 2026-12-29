@@ -30,10 +30,14 @@ impl SeoConfig {
     pub fn from_env(app_name: &str) -> Self {
         Self {
             site_url: String::new(),
-            default_title: env_non_empty("SEO_DEFAULT_TITLE")
-                .unwrap_or_else(|| app_name.to_string()),
-            default_description: env_non_empty("SEO_DEFAULT_DESCRIPTION")
-                .unwrap_or_else(|| format!("{app_name} is a full-stack Rust web application.")),
+            default_title: env_non_empty("SEO_DEFAULT_TITLE").unwrap_or_else(|| {
+                format!("{app_name} | Self-Hosted Cloud & Railway Alternative")
+            }),
+            default_description: env_non_empty("SEO_DEFAULT_DESCRIPTION").unwrap_or_else(|| {
+                format!(
+                    "{app_name} is a self-hosted Railway alternative in a single Rust binary. Git-to-HTTPS deploys, built-in database viewer, serverless sleep, encrypted backups, and plugins on your own hardware."
+                )
+            }),
             default_image: env_non_empty("SEO_DEFAULT_IMAGE").unwrap_or_default(),
             twitter_handle: env_non_empty("SEO_TWITTER_HANDLE").unwrap_or_default(),
             robots: env_non_empty("SEO_ROBOTS").unwrap_or_else(|| "index,follow".to_string()),
@@ -78,9 +82,9 @@ impl WebAppConfig {
             name: env_non_empty("WEB_APP_NAME").unwrap_or_else(|| app_name.to_string()),
             short_name: env_non_empty("WEB_APP_SHORT_NAME").unwrap_or_else(|| app_name.to_string()),
             theme_color: env_non_empty("WEB_APP_THEME_COLOR")
-                .unwrap_or_else(|| "#0a0a0d".to_string()),
+                .unwrap_or_else(|| "#12100e".to_string()),
             background_color: env_non_empty("WEB_APP_BACKGROUND_COLOR")
-                .unwrap_or_else(|| "#0a0a0d".to_string()),
+                .unwrap_or_else(|| "#12100e".to_string()),
             display,
             service_worker_enabled,
         }

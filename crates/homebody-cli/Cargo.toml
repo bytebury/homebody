@@ -1,0 +1,24 @@
+[package]
+name = "homebody"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "CLI and stdio MCP bridge for Homebody self-hosted cloud servers"
+license = "MIT"
+repository = "https://github.com/bytebury/homebody"
+homepage = "https://homebody.cloud"
+documentation = "https://homebody.cloud/docs/cli"
+readme = "README.md"
+keywords = ["homebody", "self-hosted", "docker", "mcp", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "homebody"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "http2"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros", "io-std", "io-util"] }

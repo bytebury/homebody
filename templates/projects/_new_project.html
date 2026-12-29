@@ -10,7 +10,7 @@
       <span class="label">Project Logo</span>
       <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Project logo">
         {% for choice in logos %}
-          <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+          <label class="radio-tile">
             <input
               type="radio"
               name="logo"
@@ -19,7 +19,7 @@
               {% if choice.slug == "rocket" %}checked{% endif %}
             />
             {% call logos_macro::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
-            <span class="font-mono text-[10px] text-zinc-400">{{ choice.label }}</span>
+            <span class="radio-tile-label font-mono text-[10px]">{{ choice.label }}</span>
           </label>
         {% endfor %}
       </div>
@@ -56,37 +56,6 @@
         </select>
       </label>
     {% endif %}
-
-    <div class="space-y-2">
-      <span class="label">Default Compute Provider</span>
-      {% if providers.is_empty() %}
-        <div class="border border-zinc-800 bg-[#0d0d11] p-3 text-xs text-zinc-400">
-          No compute providers configured yet. <a href="/providers" class="text-emerald-400 underline">Add one in Providers &rarr;</a>
-        </div>
-      {% else %}
-        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3" role="radiogroup" aria-label="Default compute provider">
-          {% for provider in providers %}
-            <label class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
-              <input
-                type="radio"
-                name="default_provider_id"
-                value="{{ provider.id }}"
-                class="sr-only"
-                {% if loop.first %}checked{% endif %}
-                required
-              />
-              <div class="flex h-10 w-10 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
-                {% call logos_macro::provider_logo(provider.kind.as_str(), "h-6 w-6") %}{% endcall %}
-              </div>
-              <div class="w-full min-w-0">
-                <div class="truncate font-mono text-xs font-semibold text-zinc-100">{{ provider.name }}</div>
-                <div class="truncate font-mono text-[10px] text-zinc-400">{{ provider.region }}</div>
-              </div>
-            </label>
-          {% endfor %}
-        </div>
-      {% endif %}
-    </div>
 
     <div class="flex justify-end gap-2 pt-2">
       <button type="button" data-close-modal class="btn-ghost">Cancel</button>

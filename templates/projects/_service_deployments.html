@@ -33,7 +33,7 @@
           refresh logs
         </button>
       </div>
-      <div class="log-viewer max-h-56" data-scroll-bottom role="log" aria-label="Container runtime logs">
+      <div class="log-viewer max-h-56" role="log" aria-label="Container runtime logs">
         {% for line in runtime_log_lines %}
           <div class="{{ line.row_class() }}">
             {% if let Some(ts) = line.timestamp_utc %}
@@ -114,7 +114,7 @@
               </div>
               <div class="flex shrink-0 items-center gap-2 font-mono text-[10px] text-zinc-500">
                 <span>
-                  {% if !service.is_builds_plugin() %}{{ dep.deployment.provider_kind.short_label() }} &middot; {% endif %}<time data-utc="{{ dep.deployment.created_at }}"></time>
+                  <time data-utc="{{ dep.deployment.created_at }}"></time>
                 </span>
                 {% if service.is_builds_plugin() %}
                   <button
@@ -130,7 +130,7 @@
             </summary>
             {% if !dep.log_lines.is_empty() %}
               <div class="border-t border-zinc-800/80 p-2">
-                <div class="log-viewer max-h-48" data-scroll-bottom role="log" aria-label="Deployment logs">
+                <div class="log-viewer max-h-48" role="log" aria-label="Deployment logs">
                   {% for line in dep.log_lines %}
                     <div class="{{ line.row_class() }}">
                       {% if let Some(ts) = line.timestamp_utc %}

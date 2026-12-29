@@ -18,7 +18,7 @@
       <span class="label">Team Logo</span>
       <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Team logo">
         {% for choice in logos %}
-          <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+          <label class="radio-tile">
             <input
               type="radio"
               name="logo"
@@ -27,7 +27,7 @@
               {% if choice.slug == "bolt" %}checked{% endif %}
             />
             {% call logos_macro::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
-            <span class="font-mono text-[10px] text-zinc-400">{{ choice.label }}</span>
+            <span class="radio-tile-label font-mono text-[10px]">{{ choice.label }}</span>
           </label>
         {% endfor %}
       </div>

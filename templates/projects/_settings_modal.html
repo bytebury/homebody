@@ -60,14 +60,14 @@
       <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Project logo">
         {% if project.is_custom_logo() %}
           {% let custom_tile_url = project.custom_logo_url() %}
-          <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+          <label class="radio-tile">
             <input type="radio" name="logo" value="{{ project.logo }}" class="sr-only" checked />
-            <img src="{{ custom_tile_url }}" alt="" class="h-5 w-5 shrink-0 object-cover" />
-            <span class="font-mono text-[10px] text-emerald-300">Custom</span>
+            <img src="{{ custom_tile_url }}" alt="" class="h-5 w-5 shrink-0 rounded-xs object-cover" />
+            <span class="radio-tile-label font-mono text-[10px]">Custom</span>
           </label>
         {% endif %}
         {% for choice in logos %}
-          <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+          <label class="radio-tile">
             <input
               type="radio"
               name="logo"
@@ -76,7 +76,7 @@
               {% if project.logo == choice.slug %}checked{% endif %}
             />
             {% call logos_macro::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
-            <span class="font-mono text-[10px] text-zinc-400">{{ choice.label }}</span>
+            <span class="radio-tile-label font-mono text-[10px]">{{ choice.label }}</span>
           </label>
         {% endfor %}
       </div>
@@ -94,33 +94,6 @@
         <textarea name="description" rows="2" placeholder="API, worker, and Postgres stack" class="input mt-1.5">{{ project.description }}</textarea>
       </label>
     </div>
-
-    {# Default Compute Provider Radio Tiles #}
-    {% if !providers.is_empty() %}
-      <div class="space-y-2">
-        <span class="label">Default Compute Provider</span>
-        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3" role="radiogroup" aria-label="Default compute provider">
-          {% for provider in providers %}
-            <label class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
-              <input
-                type="radio"
-                name="default_provider_id"
-                value="{{ provider.id }}"
-                class="sr-only"
-                {% if project.has_default_provider(provider.id) || (project.default_provider_id.is_none() && loop.first) %}checked{% endif %}
-              />
-              <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
-                {% call logos_macro::provider_logo(provider.kind.as_str(), "h-5 w-5") %}{% endcall %}
-              </div>
-              <div class="w-full min-w-0">
-                <div class="truncate font-mono text-xs font-semibold text-zinc-100">{{ provider.name }}</div>
-                <div class="truncate font-mono text-[10px] text-zinc-400">{{ provider.region }}</div>
-              </div>
-            </label>
-          {% endfor %}
-        </div>
-      </div>
-    {% endif %}
 
     {# Team Assignment #}
     <div class="space-y-1.5">
@@ -145,8 +118,8 @@
     {# Deployments & Edge Toggles #}
     <div class="space-y-2">
       <span class="label">Deployments &amp; Edge</span>
-      <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
-        <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+      <div class="divide-y divide-zinc-800/80 rounded-md border border-zinc-800 bg-[#0d0d11]">
+        <label class="flex cursor-pointer items-center justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
           <div class="min-w-0 space-y-0.5">
             <div class="text-xs font-medium text-zinc-100">Automatic Deployments</div>
             <p class="text-[11px] leading-relaxed text-zinc-400">
@@ -157,12 +130,12 @@
             type="checkbox"
             name="auto_deploy"
             value="true"
-            class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+            class="toggle"
             {% if project.auto_deploy %}checked{% endif %}
           />
         </label>
 
-        <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+        <label class="flex cursor-pointer items-center justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
           <div class="min-w-0 space-y-0.5">
             <div class="text-xs font-medium text-zinc-100">PR Preview Environments</div>
             <p class="text-[11px] leading-relaxed text-zinc-400">
@@ -173,12 +146,12 @@
             type="checkbox"
             name="pr_environments"
             value="true"
-            class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+            class="toggle"
             {% if project.pr_environments %}checked{% endif %}
           />
         </label>
 
-        <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+        <label class="flex cursor-pointer items-center justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
           <div class="min-w-0 space-y-0.5">
             <div class="text-xs font-medium text-zinc-100">CDN &amp; Edge Caching</div>
             <p class="text-[11px] leading-relaxed text-zinc-400">
@@ -189,7 +162,7 @@
             type="checkbox"
             name="cdn_caching"
             value="true"
-            class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+            class="toggle"
             {% if project.cdn_caching %}checked{% endif %}
           />
         </label>

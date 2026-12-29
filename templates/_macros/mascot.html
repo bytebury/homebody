@@ -1,190 +1,230 @@
-{# Animated 14x15 pixel Server Buddy SVG — pure CSS keyframes in tailwind.css, strict CSP safe. #}
+{# Animated 16x16 pixel-art steaming coffee cup logo — theme-aware via CSS variables, stepped pixel steam keyframes, strict CSP safe. #}
 {% macro server_buddy(class = "h-7 w-7") %}
 <svg
   xmlns="http://www.w3.org/2000/svg"
-  viewBox="0 0 14 15"
+  viewBox="0 0 16 16"
   shape-rendering="crispEdges"
-  class="pixel-art buddy-svg {{ class }}"
+  class="pixel-art coffee-svg {{ class }}"
   aria-hidden="true"
 >
-  {# Ground pixel shadow — shrinks when Server Buddy hops #}
-  <rect class="buddy-shadow" x="3" y="14" width="8" height="1" fill="#23232e" />
+  {# Rising staggered pixel steam wisps #}
+  <g class="coffee-steam coffee-steam-1" fill="var(--hb-accent)">
+    <rect x="4" y="4" width="1" height="1" />
+    <rect x="5" y="3" width="1" height="1" />
+    <rect x="4" y="2" width="1" height="1" />
+  </g>
+  <g class="coffee-steam coffee-steam-2" fill="var(--hb-accent)">
+    <rect x="7" y="4" width="1" height="1" />
+    <rect x="8" y="3" width="1" height="1" />
+    <rect x="7" y="2" width="1" height="1" />
+    <rect x="8" y="1" width="1" height="1" />
+  </g>
+  <g class="coffee-steam coffee-steam-3" fill="var(--hb-accent)">
+    <rect x="10" y="4" width="1" height="1" />
+    <rect x="11" y="3" width="1" height="1" />
+    <rect x="10" y="2" width="1" height="1" />
+  </g>
 
-  {# Alternating tippy-tap pixel feet #}
-  <rect class="buddy-foot-l" x="4" y="12" width="2" height="1" fill="#f3f3f6" />
-  <rect class="buddy-foot-r" x="8" y="12" width="2" height="1" fill="#f3f3f6" />
+  {# Ground shadow under saucer #}
+  <rect x="3" y="14" width="9" height="1" fill="var(--hb-buddy-shadow)" />
 
-  {# Bouncing chassis, antenna, visor, eyes, and server LEDs #}
-  <g class="buddy-body">
-    {# Broadcast signal pips above antenna #}
-    <g class="buddy-ping-1" fill="#34d399">
-      <rect x="5" y="1" width="1" height="1" />
-      <rect x="8" y="1" width="1" height="1" />
-    </g>
-    <rect class="buddy-ping-2" x="6" y="0" width="2" height="1" fill="#34d399" />
+  <g class="coffee-cup">
+    {# Pixel C-handle #}
+    <rect x="12" y="7" width="2" height="1" fill="var(--hb-buddy-body)" />
+    <rect x="14" y="8" width="1" height="3" fill="var(--hb-buddy-body)" />
+    <rect x="12" y="11" width="2" height="1" fill="var(--hb-buddy-body)" />
 
-    {# Antenna stem + wagging emerald tip #}
-    <rect x="6" y="3" width="1" height="1" fill="#f3f3f6" />
-    <rect class="buddy-antenna" x="6" y="2" width="2" height="1" fill="#34d399" />
+    {# Mug rim & body #}
+    <rect x="2" y="6" width="11" height="1" fill="var(--hb-buddy-body)" />
+    <rect x="2" y="7" width="1" height="5" fill="var(--hb-buddy-body)" />
+    <rect x="3" y="7" width="9" height="1" fill="var(--hb-accent)" />
+    <rect x="12" y="7" width="1" height="5" fill="var(--hb-buddy-body)" />
+    <rect x="3" y="8" width="9" height="4" fill="var(--hb-buddy-body)" />
+    <rect x="3" y="12" width="9" height="1" fill="var(--hb-buddy-body)" />
 
-    {# Server chassis #}
-    <path fill="#f3f3f6" d="M3 4h8v1h1v6h-1v1H3v-1H2V5h1V4z" />
+    {# Shaded right edge #}
+    <rect x="11" y="8" width="1" height="4" fill="var(--hb-buddy-body-dim)" />
+    <rect x="10" y="12" width="2" height="1" fill="var(--hb-buddy-body-dim)" />
 
-    {# Visor screen #}
-    <rect x="4" y="6" width="6" height="3" fill="#0a0a0d" />
+    {# Cozy pixel heart pip on mug #}
+    <rect x="6" y="9" width="1" height="1" fill="#d96b6b" />
+    <rect x="8" y="9" width="1" height="1" fill="#d96b6b" />
+    <rect x="6" y="10" width="3" height="1" fill="#d96b6b" />
+    <rect x="7" y="11" width="1" height="1" fill="#d96b6b" />
 
-    {# Expressive darting & blinking pixel eyes #}
-    <g class="buddy-eyes">
-      <rect class="buddy-eye" x="5" y="7" width="1" height="1" fill="#f3f3f6" />
-      <rect class="buddy-eye" x="8" y="7" width="1" height="1" fill="#f3f3f6" />
-    </g>
-
-    {# Pixel emerald smile — flashes on hop & hover #}
-    <rect class="buddy-smile" x="6" y="8" width="2" height="1" fill="#34d399" />
-
-    {# Front panel vent + chattering server I/O LEDs #}
-    <rect x="4" y="10" width="2" height="1" fill="#0a0a0d" />
-    <rect class="buddy-led-a" x="7" y="10" width="1" height="1" fill="#34d399" />
-    <rect class="buddy-led-b" x="9" y="10" width="1" height="1" fill="#34d399" />
+    {# Saucer #}
+    <rect x="1" y="13" width="13" height="1" fill="var(--hb-buddy-body)" />
   </g>
 </svg>
 {% endmacro %}
 
-{# Homepage Hero Edition Server Buddy: wearing cozy headphones, waving hello, and morphing into a beating pixel heart! #}
-{% macro hero_buddy(class = "h-16 w-16") %}
+{# Hero Edition 20x20 Pixel Morph Cycle: Steaming Coffee -> Cozy Home -> Fluffy Cloud -> Beating Heart -> Secured Lock #}
+{% macro hero_buddy(class = "h-14 w-14") %}
 <svg
   xmlns="http://www.w3.org/2000/svg"
-  viewBox="0 0 20 17"
+  viewBox="0 0 20 20"
   shape-rendering="crispEdges"
-  class="pixel-art hero-buddy-svg {{ class }}"
+  class="pixel-art coffee-svg hero-buddy-svg {{ class }}"
   aria-hidden="true"
 >
   {# Ground pixel shadow #}
-  <rect class="buddy-shadow" x="6" y="16" width="8" height="1" fill="#23232e" />
+  <rect class="buddy-shadow" x="5" y="18" width="9" height="1" fill="var(--hb-buddy-shadow)" />
 
-  {# Form 1: Cozy Waving Server Buddy with Headphones #}
+  {# Form 1: Steaming Pixel Coffee Cup #}
   <g class="hero-buddy-form">
-    {# Tippy-tap feet #}
-    <rect class="buddy-foot-l" x="7" y="14" width="2" height="1" fill="#f3f3f6" />
-    <rect class="buddy-foot-r" x="11" y="14" width="2" height="1" fill="#f3f3f6" />
+    <g class="coffee-steam coffee-steam-1" fill="var(--hb-accent)">
+      <rect x="5" y="5" width="1" height="1" />
+      <rect x="6" y="4" width="1" height="1" />
+      <rect x="5" y="3" width="1" height="1" />
+      <rect x="6" y="2" width="1" height="1" />
+    </g>
+    <g class="coffee-steam coffee-steam-2" fill="var(--hb-accent)">
+      <rect x="8" y="5" width="1" height="1" />
+      <rect x="9" y="4" width="1" height="1" />
+      <rect x="8" y="3" width="1" height="1" />
+      <rect x="9" y="2" width="1" height="1" />
+      <rect x="8" y="1" width="1" height="1" />
+    </g>
+    <g class="coffee-steam coffee-steam-3" fill="var(--hb-accent)">
+      <rect x="11" y="5" width="1" height="1" />
+      <rect x="12" y="4" width="1" height="1" />
+      <rect x="11" y="3" width="1" height="1" />
+      <rect x="12" y="2" width="1" height="1" />
+    </g>
 
-    <g class="buddy-body">
-      {# Cozy pixel headphones band + earcups #}
-      <rect x="6" y="3" width="8" height="1" fill="#34d399" />
-      <rect x="5" y="4" width="1" height="2" fill="#34d399" />
-      <rect x="14" y="4" width="1" height="2" fill="#34d399" />
-      <rect x="4" y="6" width="1" height="4" fill="#38bdf8" />
-      <rect x="15" y="6" width="1" height="4" fill="#38bdf8" />
+    <g class="coffee-cup">
+      {# Pixel C-handle #}
+      <rect x="14" y="9" width="3" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="16" y="10" width="1" height="3" fill="var(--hb-buddy-body)" />
+      <rect x="14" y="13" width="3" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="17" y="10" width="1" height="3" fill="var(--hb-buddy-body-dim)" />
 
-      {# Little emerald antenna peeking above headphones #}
-      <rect x="9" y="2" width="1" height="1" fill="#f3f3f6" />
-      <rect class="buddy-antenna" x="9" y="1" width="2" height="1" fill="#34d399" />
+      {# Mug rim + warm coffee brew #}
+      <rect x="3" y="7" width="12" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="3" y="8" width="1" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="4" y="8" width="10" height="1" fill="var(--hb-accent)" />
+      <rect x="14" y="8" width="1" height="1" fill="var(--hb-buddy-body)" />
 
-      {# Server chassis #}
-      <path fill="#f3f3f6" d="M6 5h8v1h1v6h-1v1H6v-1H5V6h1V5z" />
+      {# Ceramic mug body #}
+      <rect x="3" y="9" width="12" height="6" fill="var(--hb-buddy-body)" />
+      <rect x="4" y="15" width="10" height="1" fill="var(--hb-buddy-body)" />
 
-      {# Visor screen #}
-      <rect x="7" y="7" width="6" height="3" fill="#0a0a0d" />
+      {# Shaded right bevel #}
+      <rect x="13" y="9" width="2" height="6" fill="var(--hb-buddy-body-dim)" />
+      <rect x="12" y="15" width="2" height="1" fill="var(--hb-buddy-body-dim)" />
 
-      {# Expressive eyes #}
-      <g class="buddy-eyes">
-        <rect class="buddy-eye" x="8" y="8" width="1" height="1" fill="#f3f3f6" />
-        <rect class="buddy-eye" x="11" y="8" width="1" height="1" fill="#f3f3f6" />
-      </g>
+      {# Cozy pixel heart on mug #}
+      <rect x="7" y="11" width="1" height="1" fill="#d96b6b" />
+      <rect x="9" y="11" width="1" height="1" fill="#d96b6b" />
+      <rect x="7" y="12" width="3" height="1" fill="#d96b6b" />
+      <rect x="8" y="13" width="1" height="1" fill="#d96b6b" />
 
-      {# Happy pixel smile #}
-      <rect class="buddy-smile" x="9" y="9" width="2" height="1" fill="#34d399" />
-
-      {# Front vent + chattering I/O LEDs #}
-      <rect x="7" y="11" width="2" height="1" fill="#0a0a0d" />
-      <rect class="buddy-led-a" x="10" y="11" width="1" height="1" fill="#34d399" />
-      <rect class="buddy-led-b" x="12" y="11" width="1" height="1" fill="#38bdf8" />
-
-      {# Cute waving pixel hand #}
-      <g class="hero-wave-arm">
-        <rect x="16" y="9" width="1" height="1" fill="#d4d4de" />
-        <rect x="17" y="7" width="2" height="2" fill="#f3f3f6" />
-        <rect x="17" y="6" width="1" height="1" fill="#34d399" />
-      </g>
+      {# Saucer #}
+      <rect x="2" y="16" width="14" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="4" y="17" width="10" height="1" fill="var(--hb-buddy-body-dim)" />
     </g>
   </g>
 
-  {# Form 2: Cute Fluffy Two-Bump Pixel Cloud #}
+  {# Form 2: Cozy Pixel Cottage with Puffing Chimney #}
+  <g class="hero-house-form">
+    <g class="coffee-steam coffee-steam-2" fill="var(--hb-buddy-body-dim)">
+      <rect x="13" y="3" width="1" height="1" />
+      <rect x="14" y="2" width="1" height="1" />
+      <rect x="13" y="1" width="1" height="1" />
+    </g>
+    {# Chimney #}
+    <rect x="13" y="5" width="2" height="4" fill="var(--hb-buddy-body-dim)" />
+    {# Warm terracotta roof #}
+    <rect x="9" y="4" width="2" height="1" fill="var(--hb-accent)" />
+    <rect x="7" y="5" width="6" height="1" fill="var(--hb-accent)" />
+    <rect x="5" y="6" width="10" height="1" fill="var(--hb-accent)" />
+    <rect x="4" y="7" width="12" height="1" fill="var(--hb-accent)" />
+    <rect x="3" y="8" width="14" height="1" fill="var(--hb-accent)" />
+    {# Cottage walls #}
+    <rect x="4" y="9" width="12" height="8" fill="var(--hb-buddy-body)" />
+    <rect x="14" y="9" width="2" height="8" fill="var(--hb-buddy-body-dim)" />
+    {# Warm lit window #}
+    <rect x="6" y="11" width="3" height="3" fill="var(--hb-amber)" />
+    <rect x="7" y="11" width="1" height="3" fill="var(--hb-buddy-visor)" />
+    <rect x="6" y="12" width="3" height="1" fill="var(--hb-buddy-visor)" />
+    {# Cozy front door #}
+    <rect x="11" y="12" width="3" height="5" fill="var(--hb-accent)" />
+    <rect x="13" y="14" width="1" height="1" fill="var(--hb-amber)" />
+    {# Little sage bush #}
+    <rect x="2" y="15" width="2" height="2" fill="var(--hb-success)" />
+    <rect x="16" y="15" width="2" height="2" fill="var(--hb-success)" />
+  </g>
+
+  {# Form 3: Cozy Fluffy Pixel Cloud #}
   <g class="hero-cloud-form">
     <g class="hero-cloud-float">
-      <rect x="10" y="4" width="4" height="1" fill="#ffffff" />
-      <rect x="9" y="5" width="6" height="1" fill="#f8fafc" />
-      <rect x="5" y="6" width="3" height="1" fill="#f8fafc" />
-      <rect x="8" y="6" width="8" height="1" fill="#f8fafc" />
-      <rect x="4" y="7" width="13" height="1" fill="#f8fafc" />
-      <rect x="3" y="8" width="14" height="2" fill="#f8fafc" />
-      <rect x="3" y="10" width="14" height="1" fill="#e0f2fe" />
-      <rect x="4" y="11" width="12" height="1" fill="#7dd3fc" />
-      {# Cute minimal face with pink pixel blush #}
-      <rect x="8" y="8" width="1" height="1" fill="#0a0a0d" />
-      <rect x="12" y="8" width="1" height="1" fill="#0a0a0d" />
-      <rect x="7" y="9" width="1" height="1" fill="#fda4af" />
-      <rect x="13" y="9" width="1" height="1" fill="#fda4af" />
-      <rect x="10" y="9" width="1" height="1" fill="#0ea5e9" />
-      {# Little mint & sky sparkles #}
-      <rect x="2" y="5" width="1" height="1" fill="#34d399" />
-      <rect x="17" y="4" width="1" height="1" fill="#38bdf8" />
+      <rect x="10" y="5" width="4" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="9" y="6" width="6" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="5" y="7" width="3" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="8" y="7" width="8" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="4" y="8" width="13" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="3" y="9" width="14" height="3" fill="var(--hb-buddy-body)" />
+      <rect x="3" y="12" width="14" height="1" fill="var(--hb-buddy-body-dim)" />
+      <rect x="4" y="13" width="12" height="1" fill="var(--hb-buddy-body-dim)" />
+      {# Minimal smiling face with warm terracotta blush #}
+      <rect x="8" y="10" width="1" height="1" fill="var(--hb-buddy-visor)" />
+      <rect x="12" y="10" width="1" height="1" fill="var(--hb-buddy-visor)" />
+      <rect x="7" y="11" width="1" height="1" fill="var(--hb-accent)" />
+      <rect x="13" y="11" width="1" height="1" fill="var(--hb-accent)" />
+      <rect x="10" y="11" width="1" height="1" fill="var(--hb-success)" />
+      {# Sparkles #}
+      <rect x="2" y="6" width="1" height="1" fill="var(--hb-accent)" />
+      <rect x="17" y="5" width="1" height="1" fill="var(--hb-success)" />
     </g>
   </g>
 
-  {# Form 3: Beating Pixel Heart Transformation #}
+  {# Form 4: Beating Cozy Terracotta-Rose Pixel Heart #}
   <g class="hero-heart-form">
     <g class="hero-heart-beat">
-      {# Top lobes #}
-      <rect x="5" y="4" width="3" height="1" fill="#fb7185" />
-      <rect x="12" y="4" width="3" height="1" fill="#fb7185" />
-      <rect x="4" y="5" width="5" height="1" fill="#f43f5e" />
-      <rect x="11" y="5" width="5" height="1" fill="#f43f5e" />
-      {# Main heart body #}
-      <rect x="4" y="6" width="12" height="2" fill="#f43f5e" />
-      <rect x="5" y="8" width="10" height="1" fill="#e11d48" />
-      <rect x="6" y="9" width="8" height="1" fill="#e11d48" />
-      <rect x="7" y="10" width="6" height="1" fill="#be123c" />
-      <rect x="8" y="11" width="4" height="1" fill="#be123c" />
-      <rect x="9" y="12" width="2" height="1" fill="#9f1239" />
-      {# Cute pixel gloss highlight #}
-      <rect x="6" y="5" width="2" height="1" fill="#fda4af" />
-      <rect x="6" y="6" width="1" height="2" fill="#ffe4e6" />
-      <rect x="7" y="6" width="1" height="1" fill="#fda4af" />
-      {# Little pixel sparkles beside the heart #}
-      <rect x="2" y="3" width="1" height="1" fill="#34d399" />
-      <rect x="17" y="3" width="1" height="1" fill="#34d399" />
-      <rect x="17" y="10" width="1" height="1" fill="#fbbf24" />
+      <rect x="5" y="5" width="3" height="1" fill="#e59355" />
+      <rect x="12" y="5" width="3" height="1" fill="#e59355" />
+      <rect x="4" y="6" width="5" height="1" fill="#d96b6b" />
+      <rect x="11" y="6" width="5" height="1" fill="#d96b6b" />
+      <rect x="4" y="7" width="12" height="3" fill="#d96b6b" />
+      <rect x="5" y="10" width="10" height="1" fill="#c45d3a" />
+      <rect x="6" y="11" width="8" height="1" fill="#c45d3a" />
+      <rect x="7" y="12" width="6" height="1" fill="#a84930" />
+      <rect x="8" y="13" width="4" height="1" fill="#a84930" />
+      <rect x="9" y="14" width="2" height="1" fill="#873824" />
+      <rect x="6" y="6" width="2" height="1" fill="#f5ede3" />
+      <rect x="6" y="7" width="1" height="2" fill="#f5ede3" />
+      <rect x="2" y="4" width="1" height="1" fill="var(--hb-accent)" />
+      <rect x="17" y="4" width="1" height="1" fill="var(--hb-success)" />
+      <rect x="17" y="12" width="1" height="1" fill="var(--hb-amber)" />
     </g>
   </g>
 
-  {# Form 4: Secured Emerald Pixel Padlock (shackle clicks shut!) #}
+  {# Form 5: Secured Sage Pixel Padlock #}
   <g class="hero-lock-form">
     <g class="hero-lock-shackle">
-      <rect x="8" y="2" width="4" height="1" fill="#f3f3f6" />
-      <rect x="7" y="3" width="1" height="4" fill="#d4d4de" />
-      <rect x="12" y="3" width="1" height="4" fill="#d4d4de" />
+      <rect x="8" y="3" width="4" height="1" fill="var(--hb-buddy-body)" />
+      <rect x="7" y="4" width="1" height="4" fill="var(--hb-buddy-body-dim)" />
+      <rect x="12" y="4" width="1" height="4" fill="var(--hb-buddy-body-dim)" />
     </g>
-    <rect x="5" y="7" width="10" height="1" fill="#6ee7b7" />
-    <rect x="5" y="8" width="10" height="5" fill="#10b981" />
-    <rect x="6" y="13" width="8" height="1" fill="#059669" />
-    <rect x="6" y="8" width="1" height="4" fill="#34d399" />
-    <rect x="9" y="9" width="2" height="2" fill="#0a0a0d" />
-    <rect x="9" y="11" width="2" height="1" fill="#064e3b" />
+    <rect x="5" y="8" width="10" height="1" fill="var(--hb-success)" />
+    <rect x="5" y="9" width="10" height="6" fill="var(--hb-success)" />
+    <rect x="6" y="15" width="8" height="1" fill="var(--hb-success)" />
+    <rect x="9" y="10" width="2" height="2" fill="var(--hb-buddy-visor)" />
+    <rect x="9" y="12" width="2" height="1" fill="var(--hb-buddy-visor)" />
     <g class="hero-lock-glint">
-      <rect x="16" y="4" width="1" height="1" fill="#34d399" />
-      <rect x="15" y="5" width="1" height="1" fill="#a7f3d0" />
-      <rect x="3" y="6" width="1" height="1" fill="#38bdf8" />
+      <rect x="16" y="5" width="1" height="1" fill="var(--hb-accent)" />
+      <rect x="15" y="6" width="1" height="1" fill="var(--hb-amber)" />
+      <rect x="3" y="7" width="1" height="1" fill="var(--hb-success)" />
     </g>
   </g>
 
-  {# Pixel sparkle burst during morph frames #}
+  {# Pixel sparkle burst during morph transitions #}
   <g class="hero-morph-poof">
-    <rect x="3" y="2" width="2" height="2" fill="#34d399" />
-    <rect x="15" y="2" width="2" height="2" fill="#fbbf24" />
-    <rect x="2" y="11" width="2" height="2" fill="#38bdf8" />
-    <rect x="16" y="11" width="2" height="2" fill="#fb7185" />
-    <rect x="9" y="7" width="2" height="2" fill="#f3f3f6" />
+    <rect x="3" y="3" width="2" height="2" fill="var(--hb-accent)" />
+    <rect x="15" y="3" width="2" height="2" fill="var(--hb-amber)" />
+    <rect x="2" y="13" width="2" height="2" fill="var(--hb-success)" />
+    <rect x="16" y="13" width="2" height="2" fill="#d96b6b" />
+    <rect x="9" y="9" width="2" height="2" fill="var(--hb-buddy-body)" />
   </g>
 </svg>
 {% endmacro %}

@@ -1,4 +1,3 @@
-use crate::domain::compute_provider::ComputeProvider;
 use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::plugin::Plugin;
@@ -104,6 +103,16 @@ pub fn routes() -> Router<SharedState> {
         .route(
             "/projects/{id}/services/{service_id}/database/query",
             post(run_service_database_query),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/database/dump",
+            get(dump_service_database),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/database/import",
+            post(import_service_database).layer(DefaultBodyLimit::max(
+                crate::infra::db_viewer::MAX_IMPORT_BYTES + (2 * 1024 * 1024),
+            )),
         )
         .route(
             "/projects/{id}/services/{service_id}/deployments",
@@ -214,7 +223,6 @@ pub fn routes() -> Router<SharedState> {
 struct ProjectCard {
     project: Project,
     service_count: i64,
-    provider_label: String,
     team_name: Option<String>,
     usage: crate::infra::project_metrics::ProjectCardUsage,
 }
@@ -224,14 +232,12 @@ struct ProjectCard {
 struct ProjectsIndexTemplate {
     shared: SharedContext,
     projects: Vec<ProjectCard>,
-    providers: Vec<ComputeProvider>,
 }
 
 async fn list_projects(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
-    let providers = state.orchestrator.ensure_default_provider(&user).await?;
     let teams = Team::list_for_user(state.db.as_ref(), &user).await?;
     let raw_projects = Project::list_visible(state.db.as_ref(), &user).await?;
     let project_ids: Vec<PrimaryKey> = raw_projects.iter().map(|p| p.id).collect();
@@ -243,11 +249,6 @@ async fn list_projects(
     for project in raw_projects {
         let usage = usage_map.remove(&project.id).unwrap_or_default();
         let service_count = usage.total_services as i64;
-        let provider_label = project
-            .default_provider_id
-            .and_then(|pid| providers.iter().find(|p| p.id == pid))
-            .map(|p| format!("{} ({})", p.name, p.kind.short_label()))
-            .unwrap_or_else(|| "In-House Docker".to_string());
         let team_name = project
             .team_id
             .and_then(|tid| teams.iter().find(|t| t.id == tid))
@@ -255,7 +256,6 @@ async fn list_projects(
         projects.push(ProjectCard {
             project,
             service_count,
-            provider_label,
             team_name,
             usage,
         });
@@ -268,14 +268,12 @@ async fn list_projects(
             .with_canonical_path("/projects")
             .with_meta(PageMeta::new().title("Projects").robots("noindex,nofollow")),
         projects,
-        providers,
     })
 }
 
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_new_project.html")]
 struct NewProjectModal {
-    providers: Vec<ComputeProvider>,
     teams: Vec<Team>,
     logos: &'static [LogoChoice],
 }
@@ -284,10 +282,8 @@ async fn new_project_modal(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
-    let providers = state.orchestrator.ensure_default_provider(&user).await?;
     let teams = Team::list_for_user(state.db.as_ref(), &user).await?;
     Ok(NewProjectModal {
-        providers,
         teams,
         logos: &PROJECT_LOGOS,
     })
@@ -303,7 +299,6 @@ async fn create_project(
     let mut description = String::new();
     let mut logo = String::new();
     let mut team_id_raw = String::new();
-    let mut provider_id_raw = String::new();
     let mut logo_bytes: Option<Vec<u8>> = None;
 
     while let Some(field) = multipart
@@ -337,7 +332,6 @@ async fn create_project(
                 "description" => description = text,
                 "logo" => logo = text,
                 "team_id" => team_id_raw = text,
-                "default_provider_id" => provider_id_raw = text,
                 _ => {}
             }
         }
@@ -347,11 +341,10 @@ async fn create_project(
         return Err(AppError::BadRequest("Project name is required.".into()));
     }
 
-    let provider_id = provider_id_raw.trim().parse::<PrimaryKey>().ok();
     let team_id = team_id_raw.trim().parse::<PrimaryKey>().ok();
     let project = state
         .orchestrator
-        .create_project_with_options(&user, &name, &description, &logo, team_id, provider_id)
+        .create_project_with_options(&user, &name, &description, &logo, team_id)
         .await?;
 
     if let Some(bytes) = logo_bytes {
@@ -444,7 +437,6 @@ async fn delete_project_logo(
 #[template(path = "projects/_settings_modal.html")]
 struct ProjectSettingsModal {
     project: Project,
-    providers: Vec<ComputeProvider>,
     teams: Vec<Team>,
     logos: &'static [LogoChoice],
     can_create_teams: bool,
@@ -513,7 +505,6 @@ async fn render_project_settings_modal(
     headers: &HeaderMap,
 ) -> Result<ProjectSettingsModal> {
     let db = state.db.as_ref();
-    let providers = state.orchestrator.ensure_default_provider(user).await?;
     let teams = Team::list_for_user(db, user).await?;
     let webhook_secret = Project::ensure_webhook_secret(db, &project).await?;
     let webhook_url = resolve_project_webhook_url(db, project.id, headers).await;
@@ -527,7 +518,6 @@ async fn render_project_settings_modal(
     .await;
     Ok(ProjectSettingsModal {
         project,
-        providers,
         teams,
         logos: &PROJECT_LOGOS,
         can_create_teams: user.can_create_teams(),
@@ -558,8 +548,6 @@ struct UpdateProjectSettingsForm {
     #[serde(default)]
     team_id: String,
     #[serde(default)]
-    default_provider_id: String,
-    #[serde(default)]
     auto_deploy: Option<String>,
     #[serde(default)]
     pr_environments: Option<String>,
@@ -583,7 +571,6 @@ async fn update_project_settings(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<UpdateProjectSettingsForm>,
 ) -> Result<impl IntoResponse> {
-    let provider_id = form.default_provider_id.trim().parse::<PrimaryKey>().ok();
     let team_id = form.team_id.trim().parse::<PrimaryKey>().ok();
     state
         .orchestrator
@@ -595,7 +582,6 @@ async fn update_project_settings(
                 description: form.description,
                 logo: form.logo,
                 team_id,
-                default_provider_id: provider_id,
                 auto_deploy: form.auto_deploy.is_some(),
                 pr_environments: form.pr_environments.is_some(),
                 cdn_caching: form.cdn_caching.is_some(),
@@ -1095,16 +1081,9 @@ async fn project_usage_partial(
         .as_ref()
         .map(|t| t.telemetry_attached_ids().into_iter().collect())
         .unwrap_or_default();
-    let provider = match project.default_provider_id {
-        Some(pid) => ComputeProvider::find_by_id(state.db.as_ref(), pid)
-            .await
-            .ok(),
-        None => None,
-    };
     let usage = project_metrics::collect_project_usage(
         project.id,
         active_env.id,
-        provider.as_ref(),
         &services,
         telemetry_service_id,
         &attached_ids,
@@ -1138,12 +1117,6 @@ async fn service_usage_partial(
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
-    let provider = match service.provider_id.or(project.default_provider_id) {
-        Some(pid) => ComputeProvider::find_by_id(state.db.as_ref(), pid)
-            .await
-            .ok(),
-        None => None,
-    };
     let active_tel =
         Service::find_active_telemetry_for_environment(state.db.as_ref(), service.environment_id)
             .await
@@ -1153,13 +1126,8 @@ async fn service_usage_partial(
     let is_attached = active_tel
         .as_ref()
         .is_some_and(|t| t.telemetry_attached_ids().contains(&service.id));
-    let (usage, host_disk) = project_metrics::collect_service_usage(
-        provider.as_ref(),
-        &service,
-        telemetry_service_id,
-        is_attached,
-    )
-    .await;
+    let (usage, host_disk) =
+        project_metrics::collect_service_usage(&service, telemetry_service_id, is_attached).await;
     Ok(ServiceUsagePartial {
         project,
         service,
@@ -1241,6 +1209,121 @@ async fn run_service_database_query(
     })
 }
 
+#[derive(Deserialize)]
+struct DatabaseDumpQuery {
+    #[serde(default)]
+    format: String,
+}
+
+async fn dump_service_database(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    Query(query): Query<DatabaseDumpQuery>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
+    let gzip = matches!(
+        query.format.trim().to_ascii_lowercase().as_str(),
+        "gz" | "gzip" | "sql.gz"
+    );
+    let dump = crate::infra::db_viewer::dump_database(&project, &env, &service, gzip).await?;
+    let disposition = format!("attachment; filename=\"{}\"", dump.filename);
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                dump.content_type.to_string(),
+            ),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+            (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        dump.bytes,
+    ))
+}
+
+async fn import_service_database(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    mut multipart: axum::extract::Multipart,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    user.ensure_can_write(&project)?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
+
+    let mut file_bytes: Vec<u8> = Vec::new();
+    let mut file_name = String::new();
+    let mut pasted_sql = String::new();
+    let mut reset_schema = false;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Invalid import upload: {e}")))?
+    {
+        match field.name() {
+            Some("dump_file") => {
+                if let Some(name) = field.file_name() {
+                    file_name = name.trim().to_string();
+                }
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("Could not read dump file: {e}")))?;
+                if data.len() > crate::infra::db_viewer::MAX_IMPORT_BYTES {
+                    return Err(AppError::BadRequest(
+                        "Dump file exceeds the 100 MB upload limit.".to_string(),
+                    ));
+                }
+                file_bytes = data.to_vec();
+            }
+            Some("sql_text") => {
+                pasted_sql = field.text().await.unwrap_or_default();
+            }
+            Some("reset_schema") => {
+                let raw = field.text().await.unwrap_or_default();
+                reset_schema = matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let (payload, label) = if !file_bytes.is_empty() {
+        (file_bytes, file_name)
+    } else {
+        (pasted_sql.into_bytes(), "pasted.sql".to_string())
+    };
+
+    let db = crate::infra::db_viewer::import_database(
+        &project,
+        &env,
+        &service,
+        &payload,
+        &label,
+        reset_schema,
+    )
+    .await;
+
+    Ok(ServiceDatabasePartial {
+        project,
+        service,
+        db,
+    })
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_new_environment.html")]
 struct NewEnvironmentModal {
@@ -1305,7 +1388,6 @@ async fn delete_environment(
 struct NewServiceModal {
     project: Project,
     environment_id: PrimaryKey,
-    providers: Vec<ComputeProvider>,
 }
 
 async fn new_service_modal(
@@ -1322,11 +1404,9 @@ async fn new_service_modal(
         .filter(|eid| envs.iter().any(|e| e.id == *eid))
         .or_else(|| envs.first().map(|e| e.id))
         .ok_or_else(|| AppError::NotFound("Environment not found.".into()))?;
-    let providers = state.orchestrator.ensure_default_provider(&user).await?;
     Ok(NewServiceModal {
         project,
         environment_id,
-        providers,
     })
 }
 
@@ -1427,8 +1507,6 @@ async fn github_logout_partial(
 #[derive(Deserialize)]
 struct CreateServiceForm {
     environment_id: PrimaryKey,
-    #[serde(default)]
-    provider_id: String,
     name: String,
     source_kind: String,
     #[serde(default)]
@@ -1465,7 +1543,6 @@ async fn create_service(
     ValidatedForm(form): ValidatedForm<CreateServiceForm>,
 ) -> Result<impl IntoResponse> {
     let source_kind = ServiceSourceKind::parse(&form.source_kind)?;
-    let provider_id = form.provider_id.trim().parse::<PrimaryKey>().ok();
     let internal_port = form.internal_port.trim().parse::<i32>().unwrap_or(8080);
 
     state
@@ -1474,7 +1551,6 @@ async fn create_service(
             &user,
             id,
             form.environment_id,
-            provider_id,
             &form.name,
             source_kind,
             &form.image,
@@ -1531,7 +1607,10 @@ fn format_deployments(
                 .cloned()
                 .unwrap_or_default();
             let builder_label = infer_builder_label(&deployment.logs);
-            let log_lines = log_format::format_log_lines(&deployment.logs);
+            let log_lines = log_format::format_log_lines_with_fallback(
+                &deployment.logs,
+                Some(deployment.started_at),
+            );
             FormattedDeployment {
                 deployment,
                 log_lines,
@@ -1810,6 +1889,7 @@ async fn load_inspect_modal_ext(
     let raw_backups = if service.is_backups_plugin() {
         crate::infra::backups::ServiceBackup::list_for_environment(
             state.db.as_ref(),
+            project.id,
             service.environment_id,
             30,
         )
@@ -1831,7 +1911,7 @@ async fn load_inspect_modal_ext(
             .map(|s| {
                 let last_backup_size = raw_backups
                     .iter()
-                    .find(|b| b.service_id == s.id && b.status == "succeeded")
+                    .find(|b| b.service_id == Some(s.id) && b.status == "succeeded")
                     .map(|b| b.size_label())
                     .unwrap_or_default();
                 BackupsTargetOption {
@@ -1851,7 +1931,8 @@ async fn load_inspect_modal_ext(
     let backups_list: Vec<FormattedBackup> = raw_backups
         .into_iter()
         .map(|backup| {
-            let log_lines = log_format::format_log_lines(&backup.logs);
+            let log_lines =
+                log_format::format_log_lines_with_fallback(&backup.logs, Some(backup.created_at));
             FormattedBackup { backup, log_lines }
         })
         .collect();

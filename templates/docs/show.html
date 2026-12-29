@@ -1,0 +1,121 @@
+{% extends "_layouts/base.html" %}
+
+{% block title %}{{ shared.title_tag() }}{% endblock %}
+
+{% block content %}
+<div class="mx-auto grid max-w-5xl gap-8 lg:grid-cols-[230px_minmax(0,1fr)]">
+  {# Left Navigation Sidebar #}
+  <aside class="space-y-5 lg:sticky lg:top-20 lg:self-start">
+    <div class="card p-3.5">
+      <div class="mb-3 flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+        <div class="flex items-center gap-2">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0 text-emerald-400" aria-hidden="true">
+            <path fill="currentColor" d="M2 1h8v1H2V1zM1 2h1v8H1V2zm2 0h1v6H3V2zm7 0h1v6h-1V2zM5 3h4v1H5V3zm0 2h3v1H5V5zM1 8h10v1H1V8zm8 1h1v1H9V9zm-7 1h8v1H2v-1z" />
+          </svg>
+          <span class="font-mono text-xs font-semibold tracking-tight text-zinc-100">Documentation</span>
+        </div>
+        <span class="badge-neutral text-[10px]">{{ all_pages.len() }}</span>
+      </div>
+
+      <nav aria-label="Documentation sections" class="space-y-4">
+        {% for section_name in ["Getting Started", "Core Platform", "Extending Homebody", "Agents & Automation"] %}
+          <div class="space-y-1">
+            <div class="px-2 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              {{ section_name }}
+            </div>
+            {% for item in all_pages %}
+              {% if item.section == *section_name %}
+                <a
+                  href="/docs/{{ item.slug }}"
+                  aria-current="{% if item.slug == page.slug %}page{% else %}false{% endif %}"
+                  class="flex items-center justify-between gap-2 rounded-sm px-2 py-1.5 font-mono text-xs transition-colors {% if item.slug == page.slug %}bg-zinc-900 font-semibold text-emerald-400 border border-emerald-500/30{% else %}text-zinc-400 hover:bg-zinc-900/60 hover:text-zinc-100{% endif %}"
+                >
+                  <span class="truncate">{{ item.short_title }}</span>
+                  {% if item.slug == page.slug %}
+                    <span class="h-1.5 w-1.5 shrink-0 bg-emerald-400" aria-hidden="true"></span>
+                  {% endif %}
+                </a>
+              {% endif %}
+            {% endfor %}
+          </div>
+        {% endfor %}
+      </nav>
+    </div>
+
+    {# Agent-First Discovery Box #}
+    <div class="card p-3.5 space-y-2.5">
+      <div class="flex items-center gap-2">
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0 text-emerald-400" aria-hidden="true">
+          <path fill="currentColor" d="M5 1h2v1h2v2h1v4H9v2H3V8H2V4h1V2h2V1zM4 5v2h1V5H4zm3 0v2h1V5H7z" />
+        </svg>
+        <span class="font-mono text-[11px] font-semibold text-zinc-200">For AI Agents</span>
+      </div>
+      <p class="text-[11px] leading-relaxed text-zinc-400">
+        Feed Homebody docs straight to your coding agent or connect via MCP.
+      </p>
+      <div class="flex flex-col gap-1.5 font-mono text-[11px]">
+        <a href="/llms.txt" class="btn-secondary justify-between px-2.5 py-1 text-[11px]">
+          <span>/llms.txt</span>
+          <span class="text-[10px] text-zinc-500">index</span>
+        </a>
+        <a href="/llms-full.txt" class="btn-secondary justify-between px-2.5 py-1 text-[11px]">
+          <span>/llms-full.txt</span>
+          <span class="text-[10px] text-zinc-500">all md</span>
+        </a>
+        <a href="/docs/mcp" class="btn-secondary justify-between px-2.5 py-1 text-[11px]">
+          <span>POST /mcp</span>
+          <span class="text-[10px] text-zinc-500">tools</span>
+        </a>
+      </div>
+    </div>
+  </aside>
+
+  {# Main Documentation Article #}
+  <article class="min-w-0 space-y-6">
+    <div class="card p-6 sm:p-8">
+      <div class="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3.5">
+        <div class="flex items-center gap-2 font-mono text-[11px] text-zinc-500">
+          <a href="/docs" class="hover:text-zinc-200">Docs</a>
+          <span>/</span>
+          <span>{{ page.section }}</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <a
+            href="/docs/{{ page.slug }}.md"
+            class="btn-secondary px-2.5 py-1 font-mono text-[11px]"
+            title="View raw Markdown for this page"
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+              <path fill="currentColor" d="M2 1h6l2 2v8H2V1zm1 1v8h6V4H7V2H3zm1 3h4v1H4V5zm0 2h4v1H4V7z" />
+            </svg>
+            <span>Raw .md</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="prose max-w-none">
+        {{ rendered_html|safe }}
+      </div>
+    </div>
+
+    {# Previous / Next Page Navigation #}
+    <nav aria-label="Adjacent documentation pages" class="grid gap-3 sm:grid-cols-2">
+      {% if let Some(prev) = prev_page %}
+        <a href="/docs/{{ prev.slug }}" class="card flex flex-col gap-1 p-4 transition-colors hover:border-emerald-500/40">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">&larr; Previous</span>
+          <span class="text-sm font-semibold text-zinc-100">{{ prev.title }}</span>
+        </a>
+      {% else %}
+        <div></div>
+      {% endif %}
+
+      {% if let Some(next) = next_page %}
+        <a href="/docs/{{ next.slug }}" class="card flex flex-col gap-1 p-4 text-right transition-colors hover:border-emerald-500/40">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Next &rarr;</span>
+          <span class="text-sm font-semibold text-zinc-100">{{ next.title }}</span>
+        </a>
+      {% endif %}
+    </nav>
+  </article>
+</div>
+{% endblock %}

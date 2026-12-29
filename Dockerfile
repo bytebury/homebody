@@ -6,15 +6,21 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
+ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends musl-tools postgresql && rm -rf /var/lib/apt/lists/*
-RUN rustup target add x86_64-unknown-linux-musl
+RUN case "${TARGETARCH:-amd64}" in \
+      arm64) echo "aarch64-unknown-linux-musl" > /tmp/rust-target ;; \
+      *)     echo "x86_64-unknown-linux-musl"  > /tmp/rust-target ;; \
+    esac \
+    && rustup target add "$(cat /tmp/rust-target)"
 RUN cargo install sqlx-cli --version 0.9.1 --no-default-features --features postgres,rustls --locked
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
 
 # Cache dependency builds via cargo-chef. This layer only invalidates when
 # Cargo.toml / Cargo.lock change, so application code edits stay fast.
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --target x86_64-unknown-linux-musl --recipe-path recipe.json
+RUN cargo chef cook --release --package homebody-server --bin homebody-server --target "$(cat /tmp/rust-target)" --recipe-path recipe.json
 
 COPY . .
 # Baked in by `option_env!("GIT_HASH")` and shown on /admin/monitoring.
@@ -33,7 +39,9 @@ RUN set -eu; \
     trap 'su - postgres -c "'"$PG_BIN"'/pg_ctl -D '"'$PGDATA'"' -m immediate stop >/dev/null 2>&1 || true"; rm -rf "'"$PGDATA"'"' EXIT; \
     export DATABASE_URL="postgres://postgres@127.0.0.1:5432/postgres"; \
     sqlx migrate run; \
-    cargo build --release --target x86_64-unknown-linux-musl
+    RUST_TARGET="$(cat /tmp/rust-target)"; \
+    cargo build --release --package homebody-server --bin homebody-server --target "$RUST_TARGET"; \
+    cp "/app/target/$RUST_TARGET/release/homebody-server" /app/homebody
 
 FROM node:22-alpine AS assets-processor
 WORKDIR /app
@@ -71,7 +79,7 @@ WORKDIR /app
 
 # Templates are compiled into the binary by askama, so only the binary and
 # the static files served under /assets ship.
-COPY --from=builder /app/target/x86_64-unknown-linux-musl/release/homebody ./app
+COPY --from=builder /app/homebody ./app
 COPY --from=assets-processor /app/public ./public
 
 USER app

@@ -119,7 +119,6 @@ pub struct Project {
     pub description: String,
     pub logo: String,
     pub team_id: Option<PrimaryKey>,
-    pub default_provider_id: Option<PrimaryKey>,
     pub auto_deploy: bool,
     pub pr_environments: bool,
     pub cdn_caching: bool,
@@ -137,7 +136,6 @@ pub struct CreateProject {
     pub description: String,
     pub logo: String,
     pub team_id: Option<PrimaryKey>,
-    pub default_provider_id: Option<PrimaryKey>,
     pub auto_deploy: bool,
     pub pr_environments: bool,
     pub cdn_caching: bool,
@@ -149,7 +147,6 @@ pub struct UpdateProject {
     pub description: String,
     pub logo: String,
     pub team_id: Option<PrimaryKey>,
-    pub default_provider_id: Option<PrimaryKey>,
     pub auto_deploy: bool,
     pub pr_environments: bool,
     pub cdn_caching: bool,
@@ -170,10 +167,6 @@ impl Project {
             return format!("/projects/{}/logo?v={hash}", self.id);
         }
         String::new()
-    }
-
-    pub fn has_default_provider(&self, id: &PrimaryKey) -> bool {
-        self.default_provider_id == Some(*id)
     }
 
     pub fn has_team(&self, id: &PrimaryKey) -> bool {
@@ -239,7 +232,7 @@ impl Project {
             r#"
             SELECT id, user_id, name,
                    slug as "slug: Slug",
-                   description, logo, team_id, default_provider_id,
+                   description, logo, team_id,
                    auto_deploy, pr_environments, cdn_caching, webhook_secret,
                    created_at, updated_at
               FROM projects
@@ -262,7 +255,7 @@ impl Project {
             r#"
             SELECT id, user_id, name,
                    slug as "slug: Slug",
-                   description, logo, team_id, default_provider_id,
+                   description, logo, team_id,
                    auto_deploy, pr_environments, cdn_caching, webhook_secret,
                    created_at, updated_at
               FROM projects
@@ -285,7 +278,7 @@ impl Project {
             r#"
             SELECT id, user_id, name,
                    slug as "slug: Slug",
-                   description, logo, team_id, default_provider_id,
+                   description, logo, team_id,
                    auto_deploy, pr_environments, cdn_caching, webhook_secret,
                    created_at, updated_at
               FROM projects
@@ -308,7 +301,7 @@ impl Project {
             r#"
             SELECT id, user_id, name,
                    slug as "slug: Slug",
-                   description, logo, team_id, default_provider_id,
+                   description, logo, team_id,
                    auto_deploy, pr_environments, cdn_caching, webhook_secret,
                    created_at, updated_at
               FROM projects
@@ -334,7 +327,7 @@ impl Project {
             r#"
             SELECT DISTINCT p.id, p.user_id, p.name,
                    p.slug as "slug: Slug",
-                   p.description, p.logo, p.team_id, p.default_provider_id,
+                   p.description, p.logo, p.team_id,
                    p.auto_deploy, p.pr_environments, p.cdn_caching, p.webhook_secret,
                    p.created_at, p.updated_at
               FROM projects p
@@ -404,12 +397,12 @@ impl Project {
             r#"
             INSERT INTO projects (
                 user_id, name, slug, description, logo, team_id,
-                default_provider_id, auto_deploy, pr_environments, cdn_caching, webhook_secret
+                auto_deploy, pr_environments, cdn_caching, webhook_secret
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             RETURNING id, user_id, name,
                       slug as "slug: Slug",
-                      description, logo, team_id, default_provider_id,
+                      description, logo, team_id,
                       auto_deploy, pr_environments, cdn_caching, webhook_secret,
                       created_at, updated_at
             "#,
@@ -419,7 +412,6 @@ impl Project {
             req.description,
             logo,
             req.team_id,
-            req.default_provider_id,
             req.auto_deploy,
             req.pr_environments,
             req.cdn_caching,
@@ -443,15 +435,14 @@ impl Project {
                    description = $2,
                    logo = $3,
                    team_id = $4,
-                   default_provider_id = $5,
-                   auto_deploy = $6,
-                   pr_environments = $7,
-                   cdn_caching = $8,
+                   auto_deploy = $5,
+                   pr_environments = $6,
+                   cdn_caching = $7,
                    updated_at = NOW()
-             WHERE id = $9
+             WHERE id = $8
             RETURNING id, user_id, name,
                       slug as "slug: Slug",
-                      description, logo, team_id, default_provider_id,
+                      description, logo, team_id,
                       auto_deploy, pr_environments, cdn_caching, webhook_secret,
                       created_at, updated_at
             "#,
@@ -459,7 +450,6 @@ impl Project {
             req.description,
             logo,
             req.team_id,
-            req.default_provider_id,
             req.auto_deploy,
             req.pr_environments,
             req.cdn_caching,

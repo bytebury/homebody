@@ -7,6 +7,7 @@ use crate::infra::origin;
 use crate::infra::security;
 use crate::infra::seo::{PageMeta, SeoConfig, WebAppConfig};
 use crate::infra::site::SiteSnapshot;
+use crate::infra::theme::{self, Theme};
 use crate::prelude::Result;
 use axum::Router;
 use chrono::Datelike;
@@ -99,13 +100,14 @@ pub mod builds_worker;
 pub mod connect;
 pub mod core;
 pub mod countries;
+pub mod docs;
 pub mod extract;
 pub mod feature_toggles;
+pub mod mcp;
 pub mod node;
 pub mod payments;
 pub mod plugins;
 pub mod projects;
-pub mod providers;
 pub mod releases;
 pub mod settings;
 pub mod teams;
@@ -114,7 +116,6 @@ pub mod users;
 pub fn routes(state: SharedState) -> Router<SharedState> {
     let local_host_routes = Router::new()
         .merge(projects::routes())
-        .merge(providers::routes())
         .merge(node::routes())
         .route_layer(axum::middleware::from_fn_with_state(
             state,
@@ -123,6 +124,8 @@ pub fn routes(state: SharedState) -> Router<SharedState> {
 
     let router = Router::new()
         .merge(core::routes())
+        .merge(docs::routes())
+        .merge(mcp::routes())
         .merge(admin::routes())
         .merge(feature_toggles::routes())
         .merge(auth::routes())
@@ -174,13 +177,13 @@ pub(crate) fn ensure_local_host_admin(user: &User) -> Result<()> {
     }
     if !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Only local administrators can manage projects, providers, and node settings.".into(),
+            "Only local administrators can manage projects and node settings.".into(),
         ));
     }
     Ok(())
 }
 
-/// Guards `/projects`, `/providers`, and `/node`:
+/// Guards `/projects` and `/node`:
 /// - On the hosted `homebody.cloud` hub (`connect::is_relay_enabled()`), GET
 ///   visits to the top-level pages redirect cleanly to `/connect` (the
 ///   in-house setup & connected servers hub), while all sub-routes and
@@ -200,7 +203,7 @@ async fn require_local_host_admin(
     let headers = req.headers().clone();
 
     if crate::infra::connect::is_relay_enabled() {
-        if method == Method::GET && matches!(path.as_str(), "/projects" | "/providers" | "/node") {
+        if method == Method::GET && matches!(path.as_str(), "/projects" | "/node") {
             return redirect!("/connect", &headers).into_response();
         }
         return AppError::Forbidden(
@@ -217,7 +220,7 @@ async fn require_local_host_admin(
                 .await
         }
         Ok(Some(_)) => AppError::Forbidden(
-            "Only local administrators can manage projects, providers, and node settings.".into(),
+            "Only local administrators can manage projects and node settings.".into(),
         )
         .into_response(),
         Ok(None) => AppError::Unauthorized.into_response(),
@@ -243,6 +246,8 @@ pub struct SharedContext {
     pub current_year: i32,
     /// Per-browser CSRF token echoed into `<meta name="csrf-token">`.
     pub csrf_token: String,
+    /// Active UI theme (`dark` = Hearth & Linen, `light` = Daylight Paper).
+    pub theme: Theme,
 }
 
 impl SharedContext {
@@ -264,7 +269,24 @@ impl SharedContext {
             web_app,
             current_year: chrono::Utc::now().year(),
             csrf_token: csrf::current_token(),
+            theme: theme::current(),
         }
+    }
+
+    pub fn theme(&self) -> &'static str {
+        self.theme.as_str()
+    }
+
+    pub fn is_light_theme(&self) -> bool {
+        self.theme == Theme::Light
+    }
+
+    pub fn color_scheme(&self) -> &'static str {
+        self.theme.as_str()
+    }
+
+    pub fn theme_color(&self) -> &'static str {
+        self.theme.theme_color()
     }
 
     pub fn csrf_token(&self) -> &str {
@@ -294,7 +316,7 @@ impl SharedContext {
     }
 
     /// Whether the current visitor can manage local host orchestration
-    /// (`/projects`, `/providers`, `/node`): only true on self-hosted
+    /// (`/projects`, `/node`): only true on self-hosted
     /// installations for signed-in administrators.
     pub fn can_manage_local_host(&self) -> bool {
         !self.is_cloud_hub() && self.user.as_ref().is_some_and(|u| u.is_admin())
@@ -425,6 +447,47 @@ impl SharedContext {
     }
 
     pub fn structured_data_json(&self) -> String {
+        if self.canonical_path.as_deref() == Some("/") && self.page_meta.kind != "article" {
+            let mut app_node = serde_json::json!({
+                "@type": "SoftwareApplication",
+                "name": self.app_name(),
+                "applicationCategory": "DeveloperApplication",
+                "operatingSystem": "Linux, Docker",
+                "description": self.meta_description(),
+                "url": self.canonical_url(),
+                "offers": {
+                    "@type": "Offer",
+                    "price": "0",
+                    "priceCurrency": "USD"
+                },
+                "featureList": [
+                    "GitHub-to-HTTPS Docker deployments",
+                    "Zero-open-port *.homebody.nexus tunnels and 1-click Cloudflare custom domains",
+                    "Built-in PostgreSQL and SQLite database viewer",
+                    "Serverless sleep and automatic wake-on-request",
+                    "AES-256-GCM encrypted secrets and automated database backups",
+                    "Remote Docker build offload via Homebody Builds"
+                ]
+            });
+            let image_url = self.image_url();
+            if !image_url.is_empty() {
+                app_node["image"] = serde_json::json!(image_url);
+            }
+            let graph = serde_json::json!({
+                "@context": "https://schema.org",
+                "@graph": [
+                    {
+                        "@type": "WebSite",
+                        "name": self.app_name(),
+                        "url": self.canonical_url(),
+                        "description": self.meta_description()
+                    },
+                    app_node
+                ]
+            });
+            return script_json(&graph);
+        }
+
         let mut data = serde_json::json!({
             "@context": "https://schema.org",
             "@type": if self.page_meta.kind == "article" { "Article" } else { "WebSite" },

@@ -108,6 +108,7 @@ pub async fn protect(request: Request, next: Next) -> Response {
 
 fn is_exempt_path(path: &str) -> bool {
     path == "/stripe"
+        || path == "/mcp"
         || path.starts_with("/auth/test/")
         || path.starts_with("/api/connect/")
         || path.starts_with("/api/webhooks/")

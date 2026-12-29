@@ -6,6 +6,7 @@ use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::validated_form::ValidatedForm;
+use crate::infra::plugins::audit::PluginAuditReport;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Json;
@@ -26,6 +27,8 @@ pub fn routes() -> Router<SharedState> {
         .route("/plugins/{slug}", get(show_plugin).delete(delete_plugin))
         .route("/plugins/{slug}/edit", get(edit_plugin_modal))
         .route("/plugins/{slug}/update", post(update_official_plugin))
+        .route("/plugins/{slug}/approve", post(approve_plugin))
+        .route("/plugins/{slug}/reject", post(reject_plugin))
         .route("/plugins/{slug}/install", post(install_plugin))
         .route("/plugins/{slug}/toggle", post(toggle_plugin))
 }
@@ -57,6 +60,14 @@ struct PluginFilterQuery {
     synced: Option<u8>,
     updated: Option<usize>,
     upgraded: Option<usize>,
+    approved: Option<String>,
+    rejected: Option<String>,
+    submitted: Option<String>,
+}
+
+struct PendingPluginView {
+    plugin: Plugin,
+    audit: PluginAuditReport,
 }
 
 #[derive(Template, WebTemplate)]
@@ -64,6 +75,7 @@ struct PluginFilterQuery {
 struct PluginsIndexTemplate {
     shared: SharedContext,
     plugins: Vec<Plugin>,
+    pending_plugins: Vec<PendingPluginView>,
     active_category: String,
     search_query: String,
     categories: &'static [PluginCategory],
@@ -75,7 +87,29 @@ async fn list_plugins(
     State(state): State<SharedState>,
     Query(query): Query<PluginFilterQuery>,
 ) -> Result<impl IntoResponse> {
-    let mut plugins = Plugin::list_all(state.db.as_ref()).await?;
+    let is_hub_admin = user
+        .as_ref()
+        .is_some_and(|u| crate::infra::api::ensure_cloud_hub_admin(u).is_ok());
+
+    let mut plugins: Vec<Plugin> = Plugin::list_all(state.db.as_ref())
+        .await?
+        .into_iter()
+        .filter(|p| p.is_approved())
+        .collect();
+
+    let pending_plugins: Vec<PendingPluginView> = if is_hub_admin {
+        Plugin::list_pending(state.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|plugin| {
+                let audit = plugin.audit_report();
+                PendingPluginView { plugin, audit }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let active_category = query
         .category
         .unwrap_or_default()
@@ -116,8 +150,15 @@ async fn list_plugins(
                 "Synced official registry: {updated} plugin update(s) fetched, {upgraded} service(s) auto-upgraded."
             )
         })
+    } else if let Some(slug) = query.approved.filter(|s| !s.trim().is_empty()) {
+        Some(format!("Approved and published plugin `{slug}`."))
+    } else if let Some(slug) = query.rejected.filter(|s| !s.trim().is_empty()) {
+        Some(format!("Rejected plugin `{slug}`."))
     } else {
-        None
+        query
+            .submitted
+            .filter(|s| !s.trim().is_empty())
+            .map(|slug| format!("Submitted plugin `{slug}` to the admin approval queue."))
     };
 
     Ok(PluginsIndexTemplate {
@@ -129,6 +170,7 @@ async fn list_plugins(
                 "Browse built-in and community Homebody plugins for databases, caches, proxies, storage, and custom lifecycle hooks.",
             )),
         plugins,
+        pending_plugins,
         active_category,
         search_query,
         categories: PluginCategory::ALL,
@@ -226,7 +268,6 @@ author = "community"
 description = "Lightning-fast full-text search engine for self-hosted and cloud apps."
 category = "database"
 icon = "search"
-supports_providers = ["self_hosted", "aws", "gcp"]
 
 [runtime]
 image = "getmeili/meilisearch:v1.12"
@@ -266,6 +307,8 @@ struct RegisterPluginForm {
     manifest_toml: String,
     #[serde(default)]
     source_url: String,
+    #[serde(default)]
+    logo_url: String,
 }
 
 impl Validate for RegisterPluginForm {
@@ -282,11 +325,65 @@ async fn register_plugin(
     ValidatedForm(form): ValidatedForm<RegisterPluginForm>,
 ) -> Result<impl IntoResponse> {
     crate::infra::api::ensure_cloud_hub_admin(&user)?;
-    let plugin = state
+    let logo_url = form.logo_url.trim();
+    let (plugin, _logo) = state
         .orchestrator
-        .register_community_plugin(&user, &form.manifest_toml, &form.source_url)
+        .submit_plugin_for_review(
+            &user,
+            &form.manifest_toml,
+            &form.source_url,
+            None,
+            (!logo_url.is_empty()).then_some(logo_url),
+            !user.is_admin(),
+        )
         .await?;
     let url = format!("/plugins/{}", plugin.slug);
+    Ok(redirect!(&url, &headers))
+}
+
+#[derive(Deserialize, Default)]
+struct ReviewPluginForm {
+    #[serde(default)]
+    review_notes: String,
+}
+
+impl Validate for ReviewPluginForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn approve_plugin(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<ReviewPluginForm>,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_cloud_hub_admin(&user)?;
+    let plugin = Plugin::find_by_slug(state.db.as_ref(), &slug).await?;
+    let updated = state
+        .orchestrator
+        .approve_plugin(&user, plugin.id, &form.review_notes)
+        .await?;
+    let url = format!("/plugins?approved={}", updated.slug);
+    Ok(redirect!(&url, &headers))
+}
+
+async fn reject_plugin(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<ReviewPluginForm>,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_cloud_hub_admin(&user)?;
+    let plugin = Plugin::find_by_slug(state.db.as_ref(), &slug).await?;
+    let updated = state
+        .orchestrator
+        .reject_plugin(&user, plugin.id, &form.review_notes)
+        .await?;
+    let url = format!("/plugins?rejected={}", updated.slug);
     Ok(redirect!(&url, &headers))
 }
 
@@ -296,6 +393,8 @@ struct PluginShowTemplate {
     shared: SharedContext,
     plugin: Plugin,
     manifest: PluginManifest,
+    audit: PluginAuditReport,
+    highlighted_manifest_html: String,
     projects: Vec<Project>,
     can_manage: bool,
 }
@@ -306,10 +405,20 @@ async fn show_plugin(
     Path(slug): Path<String>,
 ) -> Result<impl IntoResponse> {
     let plugin = Plugin::find_by_slug(state.db.as_ref(), &slug).await?;
-    let manifest = plugin.parsed_manifest()?;
     let can_manage = user
         .as_ref()
         .is_some_and(|u| crate::infra::api::ensure_cloud_hub_admin(u).is_ok());
+    let is_submitter = user
+        .as_ref()
+        .is_some_and(|u| plugin.owner_user_id == Some(u.id));
+    if !plugin.is_approved() && !can_manage && !is_submitter {
+        return Err(AppError::NotFound("Plugin not found.".into()));
+    }
+
+    let manifest = plugin.parsed_manifest()?;
+    let audit = plugin.audit_report();
+    let highlighted_manifest_html =
+        crate::infra::markdown::highlight_toml_html(&plugin.manifest_toml);
     let projects = match &user {
         Some(u) if crate::infra::api::ensure_local_host_admin(u).is_ok() => {
             Project::list_visible(state.db.as_ref(), u).await?
@@ -329,6 +438,8 @@ async fn show_plugin(
             .with_meta(PageMeta::new().title(title).description(description)),
         plugin,
         manifest,
+        audit,
+        highlighted_manifest_html,
         projects,
         can_manage,
     })

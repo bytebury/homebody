@@ -1,7 +1,7 @@
 use crate::prelude::*;
 
 /// DNS-safe lowercase slug (`a-z`, `0-9`, `-`, 2..=63 chars) used for projects,
-/// environments, services, providers, and plugins.
+/// environments, services, teams, and plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, sqlx::Type)]
 #[sqlx(transparent)]
 pub struct Slug(String);

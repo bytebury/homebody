@@ -66,7 +66,7 @@
       }
 
       const topSpace = Math.min(fy, ty);
-      const laneY = Math.max(4, topSpace - 10 - (pairIndex % 2) * 5);
+      const laneY = Math.max(6, topSpace - 22 - (pairIndex % 2) * 8);
       return `M ${fCx} ${fy - pad} L ${fCx} ${laneY} L ${tCx} ${laneY} L ${tCx} ${ty - pad}`;
     }
 
@@ -93,6 +93,11 @@
     svg.setAttribute("viewBox", `0 0 ${stageRect.width} ${stageRect.height}`);
     svg.replaceChildren();
 
+    const accentColor =
+      getComputedStyle(document.documentElement)
+        .getPropertyValue("--hb-accent")
+        .trim() || "#e59355";
+
     // Minimal crisp chevron arrowhead
     const defs = el("defs");
     const marker = el("marker", {
@@ -108,9 +113,9 @@
       el("path", {
         d: "M 1.5 1.5 L 6 4 L 1.5 6.5",
         fill: "none",
-        stroke: "#34d399",
+        stroke: accentColor,
         "stroke-width": "1.4",
-        "stroke-linecap": "square",
+        "stroke-linecap": "round",
       })
     );
     defs.appendChild(marker);
@@ -194,6 +199,7 @@
   });
   document.addEventListener("htmx:afterSwap", () => requestAnimationFrame(renderAll));
   document.addEventListener("htmx:afterSettle", () => requestAnimationFrame(renderAll));
+  window.addEventListener("hb:themechange", () => requestAnimationFrame(renderAll));
 
   // Immediately flip matching service badges + LEDs to blinking amber `deploying`
   // the instant a Deploy button is clicked (mirrors server-side ServiceStatus::Deploying).

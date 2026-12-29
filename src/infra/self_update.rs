@@ -10,7 +10,7 @@
 //!   across upgrades, and runs `up -d --no-deps --force-recreate` so Postgres is
 //!   never restarted.
 
-use crate::infra::providers::docker;
+use crate::infra::docker;
 use crate::infra::{connect, node};
 use crate::prelude::*;
 use reqwest::Client;

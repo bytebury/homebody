@@ -259,6 +259,7 @@ pub struct BackupsStatusView {
     pub local_dir_display: String,
     pub total_snapshots: i64,
     pub total_size_label: String,
+    pub archived_backups: Vec<ServiceBackup>,
     pub ready: bool,
     pub status_badge: &'static str,
     pub status_badge_class: &'static str,
@@ -269,9 +270,11 @@ pub struct BackupsStatusView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceBackup {
     pub id: PrimaryKey,
-    pub project_id: PrimaryKey,
-    pub environment_id: PrimaryKey,
-    pub service_id: PrimaryKey,
+    pub project_id: Option<PrimaryKey>,
+    pub environment_id: Option<PrimaryKey>,
+    pub service_id: Option<PrimaryKey>,
+    pub project_name: String,
+    pub environment_name: String,
     pub service_name: String,
     pub engine: String,
     pub trigger_kind: String,
@@ -287,6 +290,22 @@ pub struct ServiceBackup {
 }
 
 impl ServiceBackup {
+    pub fn is_service_deleted(&self) -> bool {
+        self.service_id.is_none()
+    }
+
+    pub fn origin_label(&self) -> String {
+        match (
+            self.project_name.trim().is_empty(),
+            self.environment_name.trim().is_empty(),
+        ) {
+            (false, false) => format!("{} / {}", self.project_name, self.environment_name),
+            (false, true) => self.project_name.clone(),
+            (true, false) => self.environment_name.clone(),
+            (true, true) => "archived".to_string(),
+        }
+    }
+
     pub fn engine_label(&self) -> &'static str {
         BackupEngine::parse(&self.engine).label()
     }
@@ -341,7 +360,8 @@ impl ServiceBackup {
         let row = sqlx::query_as!(
             ServiceBackup,
             r#"
-            SELECT id, project_id, environment_id, service_id, service_name,
+            SELECT id, project_id, environment_id, service_id,
+                   project_name, environment_name, service_name,
                    engine, trigger_kind, status, storage_backend, storage_key,
                    size_bytes, encrypted, summary, logs, created_at, completed_at
               FROM service_backups
@@ -356,20 +376,24 @@ impl ServiceBackup {
 
     pub async fn list_for_environment(
         db: &DbPool,
+        project_id: PrimaryKey,
         environment_id: PrimaryKey,
         limit: i64,
     ) -> Result<Vec<Self>> {
         let rows = sqlx::query_as!(
             ServiceBackup,
             r#"
-            SELECT id, project_id, environment_id, service_id, service_name,
+            SELECT id, project_id, environment_id, service_id,
+                   project_name, environment_name, service_name,
                    engine, trigger_kind, status, storage_backend, storage_key,
                    size_bytes, encrypted, summary, logs, created_at, completed_at
               FROM service_backups
-             WHERE environment_id = $1
+             WHERE environment_id = $2
+                OR (project_id = $1 AND environment_id IS NULL)
              ORDER BY created_at DESC, id DESC
-             LIMIT $2
+             LIMIT $3
             "#,
+            project_id,
             environment_id,
             limit
         )
@@ -386,7 +410,8 @@ impl ServiceBackup {
         let rows = sqlx::query_as!(
             ServiceBackup,
             r#"
-            SELECT id, project_id, environment_id, service_id, service_name,
+            SELECT id, project_id, environment_id, service_id,
+                   project_name, environment_name, service_name,
                    engine, trigger_kind, status, storage_backend, storage_key,
                    size_bytes, encrypted, summary, logs, created_at, completed_at
               FROM service_backups
@@ -402,6 +427,28 @@ impl ServiceBackup {
         Ok(rows)
     }
 
+    /// Lists backups whose source service/database (or environment/project) has
+    /// been deleted so admins can still download or prune them from `/node`.
+    pub async fn list_archived(db: &DbPool, limit: i64) -> Result<Vec<Self>> {
+        let rows = sqlx::query_as!(
+            ServiceBackup,
+            r#"
+            SELECT id, project_id, environment_id, service_id,
+                   project_name, environment_name, service_name,
+                   engine, trigger_kind, status, storage_backend, storage_key,
+                   size_bytes, encrypted, summary, logs, created_at, completed_at
+              FROM service_backups
+             WHERE service_id IS NULL
+             ORDER BY created_at DESC, id DESC
+             LIMIT $1
+            "#,
+            limit
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn latest_succeeded_for_service(
         db: &DbPool,
         service_id: PrimaryKey,
@@ -409,7 +456,8 @@ impl ServiceBackup {
         let row = sqlx::query_as!(
             ServiceBackup,
             r#"
-            SELECT id, project_id, environment_id, service_id, service_name,
+            SELECT id, project_id, environment_id, service_id,
+                   project_name, environment_name, service_name,
                    engine, trigger_kind, status, storage_backend, storage_key,
                    size_bytes, encrypted, summary, logs, created_at, completed_at
               FROM service_backups
@@ -535,6 +583,9 @@ pub async fn inspect_status(
 ) -> BackupsStatusView {
     let config = load_config(db).await.unwrap_or_default();
     let (total_snapshots, total_bytes) = ServiceBackup::total_stats(db).await.unwrap_or((0, 0));
+    let archived_backups = ServiceBackup::list_archived(db, 25)
+        .await
+        .unwrap_or_default();
     let local_dir = local_backups_dir();
     let ready = match config.backend {
         BackupStorageBackend::Local => true,
@@ -553,6 +604,7 @@ pub async fn inspect_status(
         local_dir_display: local_dir.display().to_string(),
         total_snapshots,
         total_size_label: format_bytes(total_bytes.max(0) as u64),
+        archived_backups,
         ready,
         status_badge,
         status_badge_class,
@@ -602,15 +654,18 @@ pub async fn run_service_backup(
     let backup_id = sqlx::query_scalar!(
         r#"
         INSERT INTO service_backups (
-            project_id, environment_id, service_id, service_name,
+            project_id, environment_id, service_id,
+            project_name, environment_name, service_name,
             engine, trigger_kind, status, storage_backend, summary
         )
-        VALUES ($1, $2, $3, $4, $5, $6, 'running', $7, 'Taking encrypted snapshot...')
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'running', $9, 'Taking encrypted snapshot...')
         RETURNING id
         "#,
         project.id,
         env.id,
         service.id,
+        project.name,
+        env.name,
         service.name,
         engine.as_str(),
         trigger_kind,
@@ -836,7 +891,8 @@ async fn prune_old_backups_for_service(
     let all = sqlx::query_as!(
         ServiceBackup,
         r#"
-        SELECT id, project_id, environment_id, service_id, service_name,
+        SELECT id, project_id, environment_id, service_id,
+               project_name, environment_name, service_name,
                engine, trigger_kind, status, storage_backend, storage_key,
                size_bytes, encrypted, summary, logs, created_at, completed_at
           FROM service_backups
@@ -925,10 +981,13 @@ pub async fn run_due_scheduled_backups(db: &DbPool) -> Result<usize> {
     Ok(ran)
 }
 
-/// Takes a best-effort final safety snapshot before a service is permanently
-/// purged after its 7-day Scheduled Deletion grace period (only if the service
-/// is attached to an active `Homebody Backups` plugin and `pre_delete_snapshot`
-/// is enabled).
+/// Takes a best-effort final safety snapshot right before a database or service
+/// is permanently destroyed (purge, scheduled-deletion expiry, environment
+/// deletion, or project deletion) whenever the service is attached to an active
+/// `Homebody Backups` plugin and `pre_delete_snapshot` is enabled.
+///
+/// The resulting backup row outlasts the deleted service (`ON DELETE SET NULL`)
+/// so the snapshot remains downloadable even after teardown.
 pub async fn maybe_run_pre_delete_snapshot(
     db: &DbPool,
     project: &Project,

@@ -7,7 +7,11 @@
   <div class="page-header">
     <div class="flex items-start gap-4">
       <div class="mt-1 flex h-12 w-12 shrink-0 items-center justify-center border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399]">
-        {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-8 w-8") %}{% endcall %}
+        {% if plugin.has_custom_pixel_logo() %}
+          <span class="h-8 w-8 block">{{ plugin.pixel_logo_svg|safe }}</span>
+        {% else %}
+          {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-8 w-8") %}{% endcall %}
+        {% endif %}
       </div>
       <div>
         <div class="flex items-center gap-2 font-mono text-xs text-zinc-500">
@@ -17,7 +21,13 @@
         </div>
         <div class="mt-1 flex flex-wrap items-center gap-2.5">
           <h1 class="page-title">{{ plugin.name }}</h1>
-          {% if plugin.is_official %}
+          {% if plugin.is_pending() %}
+            <span class="badge-warning">pending approval</span>
+          {% else if plugin.is_rejected() %}
+            <span class="badge-danger">rejected</span>
+          {% else if plugin.is_deprecated() %}
+            <span class="badge-warning">deprecated</span>
+          {% else if plugin.is_official %}
             <span class="badge-success">official</span>
           {% else %}
             <span class="badge-neutral">community</span>
@@ -58,6 +68,93 @@
       </div>
     {% endif %}
   </div>
+
+  {% if plugin.is_pending() || plugin.is_rejected() %}
+    <div class="rounded-md border {% if plugin.is_rejected() %}border-rose-500/40 bg-rose-500/10{% else %}border-amber-500/40 bg-amber-500/10{% endif %} px-4 py-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          {% if plugin.is_rejected() %}
+            <span class="badge-danger">Rejected</span>
+          {% else %}
+            <span class="badge-warning">Pending Admin Approval</span>
+          {% endif %}
+          <span class="font-mono text-xs text-zinc-300">Not visible in the public Plugin Hub until approved.</span>
+        </div>
+      </div>
+      {% if !plugin.review_notes.is_empty() %}
+        <p class="mt-2 font-mono text-xs text-zinc-300">Review notes: {{ plugin.review_notes }}</p>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {% if can_manage && (!plugin.is_official || !plugin.is_approved()) %}
+    <div class="card">
+      <div class="card-header">
+        <div class="flex items-center gap-2">
+          <h2 class="card-title">Admin Security &amp; Quality Audit</h2>
+          {% if audit.failures > 0 %}
+            <span class="badge-danger">{{ audit.failures }} fail</span>
+          {% else if audit.warnings > 0 %}
+            <span class="badge-warning">{{ audit.warnings }} warn</span>
+          {% else %}
+            <span class="badge-success">all checks passed</span>
+          {% endif %}
+        </div>
+        <span class="font-mono text-[11px] text-zinc-500">{{ audit.summary }}</span>
+      </div>
+      <div class="card-body space-y-4">
+        <div class="grid gap-2 sm:grid-cols-2">
+          {% for check in audit.checks %}
+            <div class="flex items-start gap-2.5 border border-zinc-800/80 px-3 py-2 text-xs">
+              <span class="{{ check.status.badge_class() }} mt-0.5 shrink-0">{{ check.status.label() }}</span>
+              <div class="min-w-0">
+                <div class="font-mono text-[11px] text-zinc-400">{{ check.id }}</div>
+                <div class="mt-0.5 text-zinc-200">{{ check.message }}</div>
+              </div>
+            </div>
+          {% endfor %}
+        </div>
+
+        {% if !plugin.is_approved() %}
+          <div class="grid gap-3 border-t border-zinc-800/80 pt-4 sm:grid-cols-2">
+            <form method="post" action="/plugins/{{ plugin.slug }}/approve" hx-post="/plugins/{{ plugin.slug }}/approve" hx-swap="none" class="space-y-2">
+              <label class="block">
+                <span class="label">Approval Note (optional)</span>
+                <input name="review_notes" type="text" placeholder="Audited image digest, secrets, and pixel logo." class="input mt-1 text-xs" />
+              </label>
+              <button type="submit" class="btn-primary w-full">Approve &amp; Publish Plugin</button>
+            </form>
+            <form method="post" action="/plugins/{{ plugin.slug }}/reject" hx-post="/plugins/{{ plugin.slug }}/reject" hx-swap="none" class="space-y-2">
+              <label class="block">
+                <span class="label">Rejection Reason</span>
+                <input name="review_notes" type="text" placeholder="Explain why this plugin was rejected..." class="input mt-1 text-xs" required />
+              </label>
+              <button type="submit" class="btn-danger w-full">Reject Plugin</button>
+            </form>
+          </div>
+        {% endif %}
+      </div>
+    </div>
+  {% endif %}
+
+  {% if plugin.is_deprecated() %}
+    <div class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3">
+      <div class="space-y-0.5">
+        <div class="flex items-center gap-2">
+          <span class="badge-warning">Deprecated</span>
+          <span class="font-mono text-xs font-medium text-amber-300">Legacy version</span>
+        </div>
+        <p class="text-xs text-zinc-300">
+          Existing {{ plugin.name }} deployments continue running and receiving minor security patches, but new projects should use the latest major release.
+        </p>
+      </div>
+      {% if let Some(replacement) = plugin.deprecated_by() %}
+        <a href="/plugins/{{ replacement }}" class="btn-primary shrink-0">
+          Switch to {{ replacement }} &rarr;
+        </a>
+      {% endif %}
+    </div>
+  {% endif %}
 
   {% if plugin.is_security_update %}
     <div class="flex flex-wrap items-center justify-between gap-3 border border-rose-500/40 bg-rose-500/10 px-4 py-3">
@@ -145,10 +242,19 @@
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">homebody-plugin.toml</h2>
-          <span class="badge-neutral">{{ plugin.source_kind }}</span>
+          <div class="flex items-center gap-2">
+            <span class="badge-neutral">{{ plugin.source_kind }}</span>
+            <button
+              type="button"
+              data-copy-text="{{ plugin.manifest_toml }}"
+              class="btn-ghost px-2 py-0.5 text-[11px]"
+            >
+              Copy
+            </button>
+          </div>
         </div>
         <div class="card-body">
-          <pre class="terminal-box max-h-96 overflow-auto p-4 text-xs leading-relaxed">{{ plugin.manifest_toml }}</pre>
+          <pre class="terminal-box max-h-96 overflow-auto p-4 text-xs leading-relaxed"><code>{{ highlighted_manifest_html|safe }}</code></pre>
         </div>
       </div>
     </div>
@@ -160,7 +266,9 @@
         </div>
         <div class="card-body space-y-4">
           {% if shared.can_manage_local_host() %}
-            {% if projects.is_empty() %}
+            {% if !plugin.is_approved() %}
+              <p class="text-xs text-amber-400">This plugin must be approved by an administrator before it can be installed.</p>
+            {% else if projects.is_empty() %}
               <p class="text-xs leading-relaxed text-zinc-400">
                 Create a project first, then drop <strong class="text-zinc-200">{{ plugin.name }}</strong> onto its canvas in one click.
               </p>

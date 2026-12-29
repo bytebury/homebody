@@ -12,7 +12,7 @@
         href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=settings"
         title="Project settings"
         aria-label="Edit project logo and settings"
-        class="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden border border-zinc-700 bg-[#0a0a0d] shadow-[2px_2px_0_#34d399] transition-colors hover:border-emerald-400"
+        class="cozy-subcard flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden transition-colors hover:border-zinc-500"
       >
         {% let header_custom_logo = project.custom_logo_url() %}
         {% call logos::project_icon(project.logo.as_str(), header_custom_logo.as_str(), "h-7 w-7") %}{% endcall %}
@@ -36,10 +36,16 @@
     <div class="flex flex-wrap items-center gap-2">
       {% let new_service_url = format!("/projects/{}/services/new?env={}", self.project.id, self.active_env.id) %}
       <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary">
-        + Add Service
+        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M5 2h2v3h3v2H7v3H5V7H2V5h3V2z" />
+        </svg>
+        <span>Add Service</span>
       </button>
       <a href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=plugins" class="btn-secondary">
-        + Plugin
+        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
+        </svg>
+        <span>Add Plugin</span>
       </a>
     </div>
   </div>
@@ -48,27 +54,39 @@
   <nav class="-mx-1 flex items-center gap-1 overflow-x-auto border-b border-zinc-800 px-1 font-mono text-xs" aria-label="Project sections">
     <a
       href="/projects/{{ project.id }}?env={{ active_env.id }}"
-      class="shrink-0 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "canvas" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
+      class="inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "canvas" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
     >
-      Canvas
+      <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M1 1h4v4H1V1zm6 0h4v4H7V1zM1 7h4v4H1V7zm6 0h4v4H7V7z" />
+      </svg>
+      <span>Canvas</span>
     </a>
     <a
       href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=usage"
-      class="shrink-0 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "usage" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
+      class="inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "usage" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
     >
-      Usage
+      <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M1 7h2v4H1V7zm4-3h2v7H5V4zm4-3h2v10H9V1z" />
+      </svg>
+      <span>Usage</span>
     </a>
     <a
       href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=plugins"
-      class="shrink-0 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "plugins" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
+      class="inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "plugins" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
     >
-      Plugins
+      <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
+      </svg>
+      <span>Plugins</span>
     </a>
     <a
       href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=settings"
-      class="shrink-0 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "settings" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
+      class="inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2.5 transition-colors {% if active_tab == "settings" %}border-emerald-400 text-zinc-100{% else %}border-transparent text-zinc-400 hover:text-zinc-200{% endif %}"
     >
-      Settings
+      <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+        <path fill="currentColor" d="M5 1h2v2h2v2h2v2H9v2H7v2H5V9H3V7H1V5h2V3h2V1zm0 4v2h2V5H5z" />
+      </svg>
+      <span>Settings</span>
     </a>
   </nav>
 
@@ -136,7 +154,7 @@
           </button>
         </div>
       {% else %}
-        <div class="relative py-6" data-canvas-stage>
+        <div class="relative pt-9 pb-6" data-canvas-stage>
           <svg
             class="pointer-events-none absolute inset-0 z-20 h-full w-full overflow-visible"
             data-canvas-links
@@ -368,7 +386,11 @@
                 <div class="min-w-0">
                   <div class="flex items-center gap-1.5">
                     <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-medium text-zinc-100 hover:underline">{{ plugin.name }}</a>
-                    <span class="badge-neutral shrink-0 text-[10px]">{{ plugin.category.as_str() }}</span>
+                    {% if plugin.is_deprecated() %}
+                      <span class="badge-warning shrink-0 text-[10px]">deprecated</span>
+                    {% else %}
+                      <span class="badge-neutral shrink-0 text-[10px]">{{ plugin.category.as_str() }}</span>
+                    {% endif %}
                     {% if opt.installed_count > 0 %}
                       <span class="badge-success shrink-0 text-[10px]">&times;{{ opt.installed_count }}</span>
                     {% endif %}
@@ -451,14 +473,14 @@
                 <div class="grid grid-cols-4 gap-2 sm:grid-cols-6" role="radiogroup" aria-label="Project logo">
                   {% if project.is_custom_logo() %}
                     {% let custom_tile_url = project.custom_logo_url() %}
-                    <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+                    <label class="radio-tile">
                       <input type="radio" name="logo" value="{{ project.logo }}" class="sr-only" checked />
-                      <img src="{{ custom_tile_url }}" alt="" class="h-5 w-5 shrink-0 object-cover" />
-                      <span class="font-mono text-[10px] text-emerald-300">Custom</span>
+                      <img src="{{ custom_tile_url }}" alt="" class="h-5 w-5 shrink-0 rounded-xs object-cover" />
+                      <span class="radio-tile-label font-mono text-[10px]">Custom</span>
                     </label>
                   {% endif %}
                   {% for choice in s.logos %}
-                    <label class="flex cursor-pointer flex-col items-center gap-1.5 border border-zinc-800 bg-[#0d0d11] p-2 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
+                    <label class="radio-tile">
                       <input
                         type="radio"
                         name="logo"
@@ -467,7 +489,7 @@
                         {% if project.logo == choice.slug %}checked{% endif %}
                       />
                       {% call logos::project_logo(choice.slug, "h-5 w-5") %}{% endcall %}
-                      <span class="font-mono text-[10px] text-zinc-400">{{ choice.label }}</span>
+                      <span class="radio-tile-label font-mono text-[10px]">{{ choice.label }}</span>
                     </label>
                   {% endfor %}
                 </div>
@@ -484,32 +506,6 @@
                   <textarea name="description" rows="2" placeholder="API, worker, and Postgres stack" class="input mt-1.5">{{ project.description }}</textarea>
                 </label>
               </div>
-
-              {% if !s.providers.is_empty() %}
-                <div class="space-y-2">
-                  <span class="label">Default Compute Provider</span>
-                  <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3" role="radiogroup" aria-label="Default compute provider">
-                    {% for provider in s.providers %}
-                      <label class="flex cursor-pointer flex-col items-center gap-2 border border-zinc-800 bg-[#0d0d11] p-3 text-center transition-colors hover:border-zinc-600 has-[:checked]:border-emerald-400 has-[:checked]:bg-emerald-500/10 has-[:checked]:shadow-[2px_2px_0_#34d399]">
-                        <input
-                          type="radio"
-                          name="default_provider_id"
-                          value="{{ provider.id }}"
-                          class="sr-only"
-                          {% if project.has_default_provider(provider.id) || (project.default_provider_id.is_none() && loop.first) %}checked{% endif %}
-                        />
-                        <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
-                          {% call logos::provider_logo(provider.kind.as_str(), "h-5 w-5") %}{% endcall %}
-                        </div>
-                        <div class="w-full min-w-0">
-                          <div class="truncate font-mono text-xs font-semibold text-zinc-100">{{ provider.name }}</div>
-                          <div class="truncate font-mono text-[10px] text-zinc-400">{{ provider.region }}</div>
-                        </div>
-                      </label>
-                    {% endfor %}
-                  </div>
-                </div>
-              {% endif %}
 
               <div class="space-y-1.5">
                 <div class="flex items-center justify-between gap-2">
@@ -532,8 +528,8 @@
 
               <div class="space-y-2">
                 <span class="label">Deployments &amp; Edge</span>
-                <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
-                  <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+                <div class="divide-y divide-zinc-800/80 rounded-md border border-zinc-800 bg-[#0d0d11]">
+                  <label class="flex cursor-pointer items-center justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
                     <div class="min-w-0 space-y-0.5">
                       <div class="text-xs font-medium text-zinc-100">Automatic Deployments</div>
                       <p class="text-[11px] leading-relaxed text-zinc-400">
@@ -544,12 +540,12 @@
                       type="checkbox"
                       name="auto_deploy"
                       value="true"
-                      class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+                      class="toggle"
                       {% if project.auto_deploy %}checked{% endif %}
                     />
                   </label>
 
-                  <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+                  <label class="flex cursor-pointer items-center justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
                     <div class="min-w-0 space-y-0.5">
                       <div class="text-xs font-medium text-zinc-100">PR Preview Environments</div>
                       <p class="text-[11px] leading-relaxed text-zinc-400">
@@ -560,12 +556,12 @@
                       type="checkbox"
                       name="pr_environments"
                       value="true"
-                      class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+                      class="toggle"
                       {% if project.pr_environments %}checked{% endif %}
                     />
                   </label>
 
-                  <label class="flex cursor-pointer items-start justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
+                  <label class="flex cursor-pointer items-center justify-between gap-4 p-3.5 hover:bg-zinc-900/40">
                     <div class="min-w-0 space-y-0.5">
                       <div class="text-xs font-medium text-zinc-100">CDN &amp; Edge Caching</div>
                       <p class="text-[11px] leading-relaxed text-zinc-400">
@@ -576,7 +572,7 @@
                       type="checkbox"
                       name="cdn_caching"
                       value="true"
-                      class="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+                      class="toggle"
                       {% if project.cdn_caching %}checked{% endif %}
                     />
                   </label>

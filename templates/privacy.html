@@ -76,7 +76,7 @@
           </li>
           <li>
             <strong>Infrastructure &amp; Integration Credentials:</strong> On instances
-            where you connect Cloudflare, DigitalOcean, remote build workers, or
+            where you connect Cloudflare, remote build workers, or
             S3-compatible backup storage, we store those API tokens and service
             environment variables encrypted at rest solely to execute deployments, DNS/tunnel
             routing, and backups you request.
@@ -103,7 +103,7 @@
             data and secrets stored in PostgreSQL — including user names, emails, sign-in
             IP addresses, team member emails, Web Push endpoints and keys, notification
             alert titles/bodies and webhook URLs/secrets, service environment variables,
-            GitHub/Cloudflare/DigitalOcean/Connect tokens, webhook secrets, backup
+            GitHub/Cloudflare/Connect tokens, webhook secrets, backup
             configurations, and binary backup snapshots — are encrypted with AES-256-GCM
             using a fresh random 96-bit nonce per write.
           </li>
@@ -154,7 +154,7 @@
           <li><strong>Stripe:</strong> Subscription billing and payment processing for paid plans.</li>
           <li><strong>Google &amp; GitHub:</strong> Only when you choose to sign in via OAuth or link GitHub repositories.</li>
           <li><strong>Bytebury Services:</strong> IP geolocation lookup for sign-in location alerts and transactional email delivery for one-time sign-in codes.</li>
-          <li><strong>User-Configured Destinations:</strong> Discord, Slack, custom webhooks, Web Push gateways, S3 backup buckets, or compute providers that you explicitly configure.</li>
+          <li><strong>User-Configured Destinations:</strong> Discord, Slack, custom webhooks, Web Push gateways, or S3 backup buckets that you explicitly configure.</li>
           <li><strong>Legal Compliance:</strong> If required by valid legal process or to protect the safety, rights, or security of users and our infrastructure.</li>
         </ul>
 

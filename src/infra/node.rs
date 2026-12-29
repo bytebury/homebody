@@ -1996,8 +1996,8 @@ async fn inspect_section_inner(section: &str, posture: NodePosture) -> Option<No
                         },
                     },
                 ],
-                link_url: Some("/providers".to_string()),
-                link_label: Some("Open Compute Providers"),
+                link_url: None,
+                link_label: None,
                 preview_title: Some("Host Containers (docker ps -a)"),
                 preview_text: Some(containers.unwrap_or_else(|| {
                     "No containers running yet (or Docker socket not yet accessible).".to_string()

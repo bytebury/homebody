@@ -1,0 +1,39 @@
+# Plugins & Plugin Hub
+
+Homebody's **Plugin Hub** (`/plugins`) ships 1-click official services and host-native plugins, and supports installing community plugins from declarative `homebody-plugin.toml` manifests.
+
+Want to build and share your own? Read the full [Building Community Plugins](/docs/creating-plugins) guide.
+
+## Built-In Official Plugins
+
+| Slug | Name | Description |
+| --- | --- | --- |
+| `postgres-18` | PostgreSQL 18 | Latest PostgreSQL 18 (`postgres:18-alpine`) with persistent `/var/lib/postgresql` volume |
+| `postgres` | PostgreSQL 17 (Deprecated) | Legacy PostgreSQL 17 (`postgres:17-alpine`); new projects should use `postgres-18` |
+| `redis` | Redis | In-memory cache and queue (`redis:7-alpine`) with AOF persistence |
+| `sqlite` | SQLite | Lightweight embedded SQL database container with persistent `/data` volume |
+| `minio` | MinIO | S3-compatible object storage on your own hardware |
+| `cron` | Cron Job | Scheduled container tasks; install multiple cron services per project |
+| `homebody-telemetry` | Homebody Telemetry | Built-in zero-container HTTP latency, status code, and RPS collector |
+| `homebody-builds` | Homebody Builds | Remote build offloading to a paired builder worker or registry |
+| `homebody-backups` | Homebody Backups | Built-in zero-container AES-256-GCM backup and restore engine |
+
+You can install multiple instances of the same plugin in a single project (for example two separate Cron jobs or two PostgreSQL databases).
+
+## Installing & Syncing Plugins
+
+- Press `/` on `/plugins` to search by name, slug, or category.
+- Click any plugin to inspect its full syntax-highlighted `homebody-plugin.toml` manifest, exported variables, and volumes before installing.
+- Click **Sync Official** on `/plugins` to pull official manifest updates from the Homebody registry (`/api/plugins/registry`).
+
+## Auto-Upgrade Policies
+
+Every plugin-installed service supports an **Auto-Upgrade** policy in its **Settings** tab:
+
+- **Manual**: Only upgrade when you click **Upgrade** in the inspector.
+- **Patch & Minor**: Automatically roll out compatible minor and patch updates.
+- **All (including Major)**: Automatically adopt major version upgrades.
+
+## Next Step
+
+Build your own container or lifecycle-hook plugin in five minutes: [Building Community Plugins](/docs/creating-plugins).

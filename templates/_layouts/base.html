@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="{{ shared.theme() }}">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="{{ shared.color_scheme() }}" />
     <title>{% block title %}{{ shared.title_tag() }}{% endblock %}</title>
     <meta name="description" content="{{ shared.meta_description() }}" />
     <meta name="robots" content="{{ shared.meta_robots() }}" />
@@ -25,7 +25,7 @@
     {% if shared.has_twitter_handle() %}
       <meta name="twitter:site" content="{{ shared.seo.twitter_handle }}" />
     {% endif %}
-    <meta name="theme-color" content="{{ shared.web_app.theme_color }}" />
+    <meta name="theme-color" content="{{ shared.theme_color() }}" />
     <meta name="application-name" content="{{ shared.web_app.name }}" />
     <meta name="apple-mobile-web-app-title" content="{{ shared.web_app.short_name }}" />
     <meta name="apple-mobile-web-app-capable" content="yes" />

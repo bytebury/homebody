@@ -3,10 +3,12 @@ use crate::infra::api::SharedContext;
 use crate::infra::api::extract::admin::Admin;
 use crate::infra::api::extract::image_upload::{ImageUpload, VideoUpload, field_error, unreadable};
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
+use crate::infra::github_releases;
 use crate::infra::images::{ImageSize, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES};
 use crate::infra::pagination::{Paginate, Paginated, PagingInfo};
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
+use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::HeaderMap;
@@ -18,6 +20,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/releases", get(releases))
         .route("/releases", put(create_release).layer(upload_limit()))
         .route("/releases/new", get(new_release_modal))
+        .route("/releases/draft-github", post(draft_from_github))
         .route(
             "/releases/images",
             post(upload_release_image).layer(upload_limit()),
@@ -62,6 +65,7 @@ struct ReleaseTemplate {
 #[template(path = "releases/_new_release.html")]
 struct NewReleaseModal {
     uploads_enabled: bool,
+    default_repo: String,
 }
 
 #[derive(Template, WebTemplate)]
@@ -69,6 +73,7 @@ struct NewReleaseModal {
 struct EditReleaseModal {
     release: Blog,
     uploads_enabled: bool,
+    default_repo: String,
 }
 
 impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
@@ -78,7 +83,8 @@ impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
         let mut multipart = Multipart::from_request(req, state)
             .await
             .map_err(|_| unreadable())?;
-        let (mut title, mut content, mut image_url) = (String::new(), String::new(), String::new());
+        let (mut title, mut content, mut image_url, mut contributors_json) =
+            (String::new(), String::new(), String::new(), String::new());
         let (mut remove_image, mut image) = (false, None);
         while let Some(field) = multipart.next_field().await.map_err(|_| unreadable())? {
             let name = field.name().unwrap_or_default().to_string();
@@ -88,6 +94,7 @@ impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
                 "title" => title = text(),
                 "content" => content = text(),
                 "image_url" => image_url = text(),
+                "contributors_json" => contributors_json = text(),
                 "remove_image" => remove_image = true,
                 "image" if !bytes.is_empty() => image = Some(bytes.to_vec()),
                 _ => {}
@@ -98,6 +105,7 @@ impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
             content: content.into(),
             image_url,
             remove_image,
+            contributors_json,
         };
         form.validate()?;
         Ok(Self { form, image })
@@ -214,7 +222,37 @@ async fn release_video(
 async fn new_release_modal(Admin(_): Admin) -> NewReleaseModal {
     NewReleaseModal {
         uploads_enabled: true,
+        default_repo: github_releases::default_releases_repo(),
     }
+}
+
+#[derive(Deserialize)]
+struct DraftGithubRequest {
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    from_ref: String,
+    #[serde(default)]
+    to_ref: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn draft_from_github(
+    Admin(_): Admin,
+    Json(req): Json<DraftGithubRequest>,
+) -> Result<impl IntoResponse> {
+    let drafted = github_releases::draft_release_from_github(
+        (!req.repo.trim().is_empty()).then_some(req.repo.trim()),
+        (!req.from_ref.trim().is_empty()).then_some(req.from_ref.trim()),
+        (!req.to_ref.trim().is_empty()).then_some(req.to_ref.trim()),
+        (!req.version.trim().is_empty()).then_some(req.version.trim()),
+        req.limit.unwrap_or(30),
+    )
+    .await?;
+    Ok(Json(drafted))
 }
 
 async fn create_release(
@@ -244,6 +282,7 @@ async fn edit_release_modal(
     Ok(EditReleaseModal {
         release,
         uploads_enabled: true,
+        default_repo: github_releases::default_releases_repo(),
     }
     .into_response())
 }

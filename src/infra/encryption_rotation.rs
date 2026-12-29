@@ -152,29 +152,7 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
-    // 4. compute_providers (credentials_encrypted)
-    {
-        let rows = sqlx::query!(
-            "SELECT id, credentials_encrypted FROM compute_providers WHERE $1 OR (credentials_encrypted <> '' AND credentials_encrypted NOT LIKE 'enc:v1:%')",
-            rotating
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        for row in rows {
-            if let Some(enc) = rotate_non_empty(ring, &row.credentials_encrypted)? {
-                sqlx::query!(
-                    "UPDATE compute_providers SET credentials_encrypted = $1 WHERE id = $2",
-                    enc,
-                    row.id
-                )
-                .execute(&mut *tx)
-                .await?;
-                updated += 1;
-            }
-        }
-    }
-
-    // 5. services (env_vars_encrypted)
+    // 4. services (env_vars_encrypted)
     {
         let rows = sqlx::query!(
             "SELECT id, env_vars_encrypted FROM services WHERE $1 OR (env_vars_encrypted <> '' AND env_vars_encrypted NOT LIKE 'enc:v1:%')",

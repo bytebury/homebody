@@ -50,7 +50,37 @@
               </span>
             </div>
             <p class="mt-3 line-clamp-3 text-xs leading-relaxed text-zinc-400">{{ release.excerpt() }}</p>
-            <div class="mt-4 font-mono text-xs text-zinc-300">read release notes &rarr;</div>
+            {% let contributors = release.contributors() %}
+            <div class="mt-4 flex flex-wrap items-center justify-between gap-3">
+              <div class="font-mono text-xs text-zinc-300">read release notes &rarr;</div>
+              {% if !contributors.is_empty() %}
+                <div class="flex items-center gap-2">
+                  <div class="flex -space-x-1.5">
+                    {% for c in &contributors %}
+                      {% if loop.index0 < 6 %}
+                        <img
+                          src="{{ c.avatar_url }}"
+                          alt="@{{ c.login }}"
+                          width="24"
+                          height="24"
+                          data-tooltip="@{{ c.login }} ({{ c.display_commits() }})"
+                          class="h-6 w-6 rounded-sm border border-zinc-800 bg-zinc-900 object-cover"
+                          loading="lazy"
+                          referrerpolicy="no-referrer"
+                        />
+                      {% endif %}
+                    {% endfor %}
+                  </div>
+                  <span class="font-mono text-[11px] text-zinc-500">
+                    {% if contributors.len() == 1 %}
+                      @{{ contributors[0].login }}
+                    {% else %}
+                      {{ contributors.len() }} contributors
+                    {% endif %}
+                  </span>
+                </div>
+              {% endif %}
+            </div>
           </div>
         </a>
       {% endfor %}

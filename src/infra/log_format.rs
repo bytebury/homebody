@@ -136,10 +136,47 @@ fn classify_line(line: &str) -> &'static str {
     }
 }
 
+/// Prefixes each non-empty line in `chunk` that does not already begin with an
+/// RFC3339 timestamp with the current UTC timestamp so deployment & build logs
+/// always carry exact per-line timestamps.
+pub fn stamp_log_lines(chunk: &str) -> String {
+    if chunk.is_empty() {
+        return String::new();
+    }
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut out = String::with_capacity(chunk.len() + 32);
+    for segment in chunk.split_inclusive('\n') {
+        let (line, nl) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        if line.trim().is_empty() || split_leading_rfc3339(line).is_some() {
+            out.push_str(line);
+        } else {
+            out.push_str(&now);
+            out.push(' ');
+            out.push_str(line);
+        }
+        out.push_str(nl);
+    }
+    out
+}
+
 /// Formats raw log output into clean, ANSI-stripped rows with extracted
-/// leading RFC3339 timestamps (for local-timezone gutter display) when present.
+/// leading RFC3339 timestamps (newest first).
 pub fn format_log_lines(raw: &str) -> Vec<FormattedLogLine> {
+    format_log_lines_with_fallback(raw, None)
+}
+
+/// Formats raw log output newest-first, falling back to `fallback_ts` (e.g.
+/// a deployment's `started_at`) for historical lines without per-line timestamps.
+pub fn format_log_lines_with_fallback(
+    raw: &str,
+    fallback_ts: Option<chrono::DateTime<chrono::Utc>>,
+) -> Vec<FormattedLogLine> {
     let clean = strip_ansi(raw);
+    let fallback_rfc = fallback_ts.map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let mut last_ts: Option<String> = None;
     let mut lines: Vec<FormattedLogLine> = Vec::new();
     for (idx, line) in clean.lines().enumerate() {
         let (timestamp_utc, timestamp_fallback, display_text) =
@@ -150,10 +187,17 @@ pub fn format_log_lines(raw: &str) -> Vec<FormattedLogLine> {
                     Some((_, inner)) => inner.trim_start(),
                     None => rest,
                 };
+                last_ts = Some(ts.to_string());
                 (
                     Some(ts.to_string()),
                     short_hms(ts),
                     deduped_rest.to_string(),
+                )
+            } else if let Some(inherited) = last_ts.as_deref().or(fallback_rfc.as_deref()) {
+                (
+                    Some(inherited.to_string()),
+                    short_hms(inherited),
+                    line.to_string(),
                 )
             } else {
                 (None, String::new(), line.to_string())
@@ -171,6 +215,7 @@ pub fn format_log_lines(raw: &str) -> Vec<FormattedLogLine> {
     while lines.last().is_some_and(|l| l.text.trim().is_empty()) {
         lines.pop();
     }
+    lines.reverse();
     lines
 }
 
@@ -179,19 +224,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_ansi_color_codes_extracts_timestamps_and_classifies_levels() {
+    fn strips_ansi_color_codes_extracts_timestamps_and_orders_newest_first() {
         let raw = "\x1b[2m2026-12-28T01:42:09Z\x1b[0m \x1b[32m INFO\x1b[0m homebody::db: connected\n2026-12-28T01:42:10.123456Z 2026-12-28T01:42:10.123456Z  WARN slow query\n\x1b[31mERROR\x1b[0m panic: token invalid\n";
         let rows = format_log_lines(raw);
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].num, 1);
+
+        // Newest line (index 2 -> row 0) inherits the previous timestamp
+        assert_eq!(rows[0].num, 3);
         assert_eq!(
             rows[0].timestamp_utc.as_deref(),
-            Some("2026-12-28T01:42:09Z")
+            Some("2026-12-28T01:42:10.123456Z")
         );
-        assert_eq!(rows[0].timestamp_fallback, "01:42:09");
-        assert_eq!(rows[0].level, "info");
-        assert_eq!(rows[0].text, " INFO homebody::db: connected");
+        assert_eq!(rows[0].level, "error");
 
+        // Middle line
         assert_eq!(rows[1].num, 2);
         assert_eq!(
             rows[1].timestamp_utc.as_deref(),
@@ -200,8 +246,33 @@ mod tests {
         assert_eq!(rows[1].level, "warn");
         assert_eq!(rows[1].text, "WARN slow query");
 
-        assert_eq!(rows[2].num, 3);
-        assert_eq!(rows[2].timestamp_utc, None);
-        assert_eq!(rows[2].level, "error");
+        // Oldest line at bottom
+        assert_eq!(rows[2].num, 1);
+        assert_eq!(
+            rows[2].timestamp_utc.as_deref(),
+            Some("2026-12-28T01:42:09Z")
+        );
+        assert_eq!(rows[2].timestamp_fallback, "01:42:09");
+        assert_eq!(rows[2].level, "info");
+        assert_eq!(rows[2].text, " INFO homebody::db: connected");
+    }
+
+    #[test]
+    fn stamps_and_falls_back_for_deployment_log_lines() {
+        let fallback = chrono::DateTime::parse_from_rfc3339("2026-12-28T19:09:50Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let rows =
+            format_log_lines_with_fallback("[docker] pulling\n[docker] running\n", Some(fallback));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "[docker] running");
+        assert_eq!(rows[0].timestamp_fallback, "19:09:50");
+        assert_eq!(rows[1].text, "[docker] pulling");
+
+        let stamped = stamp_log_lines("[homebody] starting\n2026-12-28T19:09:50Z already\n");
+        let stamped_rows = format_log_lines(&stamped);
+        assert_eq!(stamped_rows.len(), 2);
+        assert!(stamped_rows[0].timestamp_utc.is_some());
+        assert!(stamped_rows[1].timestamp_utc.is_some());
     }
 }

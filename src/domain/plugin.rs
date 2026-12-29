@@ -25,6 +25,11 @@ pub struct Plugin {
     pub install_count: i32,
     pub is_security_update: bool,
     pub security_advisory: String,
+    pub approval_status: String,
+    pub review_notes: String,
+    pub reviewed_by_user_id: Option<PrimaryKey>,
+    pub reviewed_at: Option<DateTime<Utc>>,
+    pub pixel_logo_svg: String,
     pub registry_updated_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -44,6 +49,9 @@ pub struct UpsertPlugin {
     pub icon: String,
     pub manifest_toml: String,
     pub is_official: bool,
+    pub enabled: bool,
+    pub approval_status: String,
+    pub pixel_logo_svg: String,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +135,8 @@ struct CachedManifestSummary {
     runtime_image: String,
     hook_count: usize,
     export_count: usize,
+    deprecated: bool,
+    deprecated_by: String,
 }
 
 static MANIFEST_SUMMARY_CACHE: std::sync::LazyLock<
@@ -134,6 +144,43 @@ static MANIFEST_SUMMARY_CACHE: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 impl Plugin {
+    pub fn is_approved(&self) -> bool {
+        self.approval_status == "approved"
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.approval_status == "pending"
+    }
+
+    pub fn is_rejected(&self) -> bool {
+        self.approval_status == "rejected"
+    }
+
+    pub fn has_custom_pixel_logo(&self) -> bool {
+        !self.pixel_logo_svg.trim().is_empty()
+    }
+
+    pub fn audit_report(&self) -> crate::infra::plugins::audit::PluginAuditReport {
+        match self.parsed_manifest() {
+            Ok(m) => crate::infra::plugins::audit::audit_plugin_manifest(
+                &m,
+                &self.source_url,
+                self.has_custom_pixel_logo() || self.is_official,
+            ),
+            Err(err) => crate::infra::plugins::audit::PluginAuditReport {
+                passed: 0,
+                warnings: 0,
+                failures: 1,
+                summary: "0 pass, 0 warn, 1 fail".to_string(),
+                checks: vec![crate::infra::plugins::audit::AuditCheck {
+                    id: "manifest",
+                    status: crate::infra::plugins::audit::AuditSeverity::Fail,
+                    message: err.to_string(),
+                }],
+            },
+        }
+    }
+
     pub fn parsed_manifest(&self) -> Result<PluginManifest> {
         PluginManifest::parse(&self.manifest_toml)
     }
@@ -155,11 +202,15 @@ impl Plugin {
                     .unwrap_or_else(|| "hooks-only".to_string()),
                 hook_count: m.hooks.len(),
                 export_count: m.exports.len(),
+                deprecated: m.plugin.deprecated,
+                deprecated_by: m.plugin.deprecated_by,
             },
             Err(_) => CachedManifestSummary {
                 runtime_image: "hooks-only".to_string(),
                 hook_count: 0,
                 export_count: 0,
+                deprecated: false,
+                deprecated_by: String::new(),
             },
         };
         let mut guard = MANIFEST_SUMMARY_CACHE
@@ -184,6 +235,19 @@ impl Plugin {
         self.manifest_summary().runtime_image
     }
 
+    pub fn is_deprecated(&self) -> bool {
+        self.manifest_summary().deprecated
+    }
+
+    pub fn deprecated_by(&self) -> Option<String> {
+        let slug = self.manifest_summary().deprecated_by;
+        if slug.trim().is_empty() {
+            None
+        } else {
+            Some(slug)
+        }
+    }
+
     pub fn to_registry_entry(&self) -> RegistryPluginEntry {
         RegistryPluginEntry {
             slug: self.slug.to_string(),
@@ -206,7 +270,7 @@ impl Plugin {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
-        let rows = sqlx::query_as!(
+        let mut rows = sqlx::query_as!(
             Plugin,
             r#"
             SELECT id, owner_user_id,
@@ -216,18 +280,49 @@ impl Plugin {
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
                    is_official, enabled, install_count,
-                   is_security_update, security_advisory, registry_updated_at,
-                   created_at, updated_at
+                   is_security_update, security_advisory,
+                   approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                   registry_updated_at, created_at, updated_at
               FROM plugins
              ORDER BY is_official DESC, install_count DESC, name ASC
             "#
         )
         .fetch_all(exec)
         .await?;
+        rows.sort_by_key(|p| p.is_deprecated());
         Ok(rows)
     }
 
     pub async fn list_enabled<'e, E>(exec: E) -> Result<Vec<Self>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let mut rows = sqlx::query_as!(
+            Plugin,
+            r#"
+            SELECT id, owner_user_id,
+                   slug as "slug: Slug",
+                   name, version, author, description,
+                   category as "category: PluginCategory",
+                   source_kind as "source_kind: PluginSourceKind",
+                   source_url, icon, manifest_toml,
+                   is_official, enabled, install_count,
+                   is_security_update, security_advisory,
+                   approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                   registry_updated_at, created_at, updated_at
+              FROM plugins
+             WHERE enabled = TRUE
+               AND approval_status = 'approved'
+             ORDER BY is_official DESC, install_count DESC, name ASC
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        rows.sort_by_key(|p| p.is_deprecated());
+        Ok(rows)
+    }
+
+    pub async fn list_pending<'e, E>(exec: E) -> Result<Vec<Self>>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
@@ -241,16 +336,67 @@ impl Plugin {
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
                    is_official, enabled, install_count,
-                   is_security_update, security_advisory, registry_updated_at,
-                   created_at, updated_at
+                   is_security_update, security_advisory,
+                   approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                   registry_updated_at, created_at, updated_at
               FROM plugins
-             WHERE enabled = TRUE
-             ORDER BY is_official DESC, install_count DESC, name ASC
+             WHERE approval_status = 'pending'
+             ORDER BY created_at ASC, id ASC
             "#
         )
         .fetch_all(exec)
         .await?;
         Ok(rows)
+    }
+
+    /// Checks whether a candidate plugin duplicates an existing approved or
+    /// pending plugin by slug, normalized name, or container image repository.
+    /// Returns `Some(reason)` explaining why the submission is rejected.
+    pub async fn find_duplicate(
+        db: &PgPool,
+        slug: &str,
+        name: &str,
+        runtime_image: Option<&str>,
+    ) -> Result<Option<String>> {
+        let existing = Self::list_all(db).await?;
+        let cand_slug = slug.trim().to_ascii_lowercase();
+        let cand_name = name.trim().to_ascii_lowercase();
+        let cand_repo = runtime_image
+            .map(crate::infra::plugins::audit::normalize_image_repo)
+            .filter(|r| !r.is_empty());
+
+        for p in existing {
+            if p.is_rejected() {
+                continue;
+            }
+            if p.slug.as_str().eq_ignore_ascii_case(&cand_slug) {
+                return Ok(Some(format!(
+                    "Rejected: a plugin with slug '{}' ({} v{}, status: {}) already exists.",
+                    p.slug, p.name, p.version, p.approval_status
+                )));
+            }
+            if p.name.trim().eq_ignore_ascii_case(&cand_name) {
+                return Ok(Some(format!(
+                    "Rejected: a plugin named '{}' (slug: '{}', status: {}) already exists.",
+                    p.name, p.slug, p.approval_status
+                )));
+            }
+            if !p.is_deprecated()
+                && let Some(ref repo) = cand_repo
+            {
+                let existing_img = p.runtime_image();
+                if existing_img != "hooks-only"
+                    && !existing_img.starts_with("builtin:")
+                    && crate::infra::plugins::audit::normalize_image_repo(&existing_img) == *repo
+                {
+                    return Ok(Some(format!(
+                        "Rejected: existing plugin '{}' (slug: '{}', status: {}) already provides container image '{}'.",
+                        p.name, p.slug, p.approval_status, repo
+                    )));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub async fn list_official_enabled<'e, E>(exec: E) -> Result<Vec<Self>>
@@ -267,10 +413,11 @@ impl Plugin {
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
                    is_official, enabled, install_count,
-                   is_security_update, security_advisory, registry_updated_at,
-                   created_at, updated_at
+                   is_security_update, security_advisory,
+                   approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                   registry_updated_at, created_at, updated_at
               FROM plugins
-             WHERE is_official = TRUE AND enabled = TRUE
+             WHERE is_official = TRUE AND enabled = TRUE AND approval_status = 'approved'
              ORDER BY slug ASC
             "#
         )
@@ -293,8 +440,9 @@ impl Plugin {
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
                    is_official, enabled, install_count,
-                   is_security_update, security_advisory, registry_updated_at,
-                   created_at, updated_at
+                   is_security_update, security_advisory,
+                   approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                   registry_updated_at, created_at, updated_at
               FROM plugins
              WHERE slug = $1
             "#,
@@ -319,8 +467,9 @@ impl Plugin {
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
                    is_official, enabled, install_count,
-                   is_security_update, security_advisory, registry_updated_at,
-                   created_at, updated_at
+                   is_security_update, security_advisory,
+                   approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                   registry_updated_at, created_at, updated_at
               FROM plugins
              WHERE slug = $1
             "#,
@@ -345,8 +494,9 @@ impl Plugin {
                    source_kind as "source_kind: PluginSourceKind",
                    source_url, icon, manifest_toml,
                    is_official, enabled, install_count,
-                   is_security_update, security_advisory, registry_updated_at,
-                   created_at, updated_at
+                   is_security_update, security_advisory,
+                   approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                   registry_updated_at, created_at, updated_at
               FROM plugins
              WHERE id = $1
             "#,
@@ -366,9 +516,10 @@ impl Plugin {
             r#"
             INSERT INTO plugins (
                 owner_user_id, slug, name, version, author, description,
-                category, source_kind, source_url, icon, manifest_toml, is_official
+                category, source_kind, source_url, icon, manifest_toml,
+                is_official, enabled, approval_status, pixel_logo_svg
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             RETURNING id, owner_user_id,
                       slug as "slug: Slug",
                       name, version, author, description,
@@ -376,8 +527,9 @@ impl Plugin {
                       source_kind as "source_kind: PluginSourceKind",
                       source_url, icon, manifest_toml,
                       is_official, enabled, install_count,
-                      is_security_update, security_advisory, registry_updated_at,
-                      created_at, updated_at
+                      is_security_update, security_advisory,
+                      approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                      registry_updated_at, created_at, updated_at
             "#,
             req.owner_user_id,
             req.slug.as_str(),
@@ -391,6 +543,53 @@ impl Plugin {
             req.icon,
             req.manifest_toml,
             req.is_official,
+            req.enabled,
+            req.approval_status,
+            req.pixel_logo_svg,
+        )
+        .fetch_one(exec)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn set_approval<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        status: &str,
+        enabled: bool,
+        reviewer_user_id: PrimaryKey,
+        notes: &str,
+    ) -> Result<Self>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let row = sqlx::query_as!(
+            Plugin,
+            r#"
+            UPDATE plugins
+               SET approval_status = $1,
+                   enabled = $2,
+                   reviewed_by_user_id = $3,
+                   review_notes = $4,
+                   reviewed_at = NOW(),
+                   updated_at = NOW()
+             WHERE id = $5
+            RETURNING id, owner_user_id,
+                      slug as "slug: Slug",
+                      name, version, author, description,
+                      category as "category: PluginCategory",
+                      source_kind as "source_kind: PluginSourceKind",
+                      source_url, icon, manifest_toml,
+                      is_official, enabled, install_count,
+                      is_security_update, security_advisory,
+                      approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                      registry_updated_at, created_at, updated_at
+            "#,
+            status,
+            enabled,
+            reviewer_user_id,
+            notes.trim(),
+            id,
         )
         .fetch_one(exec)
         .await?;
@@ -401,7 +600,15 @@ impl Plugin {
     /// version published by `homebody.cloud` admins or synced from the registry.
     pub async fn seed_official(db: &PgPool, req: &UpsertPlugin) -> Result<()> {
         if let Some(existing) = Self::find_by_slug_optional(db, req.slug.as_str()).await? {
-            if existing.is_official && is_newer_version(&req.version, &existing.version) {
+            let same_version_builtin_changed = existing.source_kind == PluginSourceKind::Builtin
+                && existing.version == req.version
+                && (existing.manifest_toml != req.manifest_toml
+                    || existing.description != req.description
+                    || existing.name != req.name);
+            if existing.is_official
+                && (is_newer_version(&req.version, &existing.version)
+                    || same_version_builtin_changed)
+            {
                 sqlx::query!(
                     r#"
                     UPDATE plugins
@@ -484,8 +691,9 @@ impl Plugin {
                       source_kind as "source_kind: PluginSourceKind",
                       source_url, icon, manifest_toml,
                       is_official, enabled, install_count,
-                      is_security_update, security_advisory, registry_updated_at,
-                      created_at, updated_at
+                      is_security_update, security_advisory,
+                      approval_status, review_notes, reviewed_by_user_id, reviewed_at, pixel_logo_svg,
+                      registry_updated_at, created_at, updated_at
             "#,
             req.name,
             req.version,
@@ -555,7 +763,11 @@ impl Plugin {
                 if is_newer_version(&existing.version, &manifest.plugin.version) {
                     return Ok(false);
                 }
-                let changed = is_newer_version(&manifest.plugin.version, &existing.version)
+                let newer_version = is_newer_version(&manifest.plugin.version, &existing.version);
+                if !newer_version && entry.updated_at <= existing.registry_updated_at {
+                    return Ok(false);
+                }
+                let changed = newer_version
                     || existing.manifest_toml.trim() != manifest_trimmed
                     || existing.is_security_update != entry.is_security_update
                     || existing.security_advisory.trim() != advisory

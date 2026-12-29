@@ -122,6 +122,7 @@ mod db_tests {
                 content: "Body".to_string().into(),
                 image_url: image_url.into(),
                 remove_image,
+                contributors_json: String::new(),
             },
             image,
         }

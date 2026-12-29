@@ -2,16 +2,51 @@
   <div class="flex items-center justify-between gap-4 border-b border-zinc-800 pb-3">
     <div>
       <h2 class="text-base font-semibold text-zinc-100">Publish Release</h2>
-      <p class="mt-0.5 text-xs text-zinc-500">Release notes support Markdown.</p>
+      <p class="mt-0.5 text-xs text-zinc-500">Draft from GitHub commits in one click or write Markdown directly.</p>
     </div>
     <button type="button" class="btn-ghost px-2 py-1 text-base" data-close-modal aria-label="Close">&times;</button>
   </div>
 
+  <div class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5" data-github-draft-box>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <span class="font-mono text-[11px] font-medium uppercase tracking-wider text-emerald-400">Draft from GitHub</span>
+      <span class="font-mono text-[10px] text-zinc-500">Pulls commits + contributor avatars</span>
+    </div>
+    <div class="grid gap-2 sm:grid-cols-3">
+      <input
+        type="text"
+        data-draft-repo
+        value="{{ default_repo }}"
+        placeholder="owner/repo"
+        aria-label="GitHub repository"
+        class="input py-1.5 font-mono text-xs"
+      />
+      <input
+        type="text"
+        data-draft-from
+        placeholder="Since tag / ref (auto)"
+        aria-label="Since tag or commit ref"
+        class="input py-1.5 font-mono text-xs"
+      />
+      <button type="button" data-draft-github class="btn-secondary w-full py-1.5 text-xs">
+        Pull from GitHub
+      </button>
+    </div>
+    <p class="font-mono text-[10px] text-zinc-500" data-draft-status hidden></p>
+  </div>
+
   <form hx-put="/releases" hx-encoding="multipart/form-data" hx-swap="none" class="space-y-4">
+    <input type="hidden" name="contributors_json" value="[]" data-contributors-input />
+
     <label class="block">
       <span class="label">Release Title / Version</span>
-      <input type="text" name="title" placeholder="v0.1.0 — Initial Release" class="input mt-1.5" required maxlength="200" />
+      <input type="text" name="title" placeholder="v0.2.0: What's New" class="input mt-1.5" required maxlength="200" />
     </label>
+
+    <div class="space-y-1.5" data-contributors-wrap hidden>
+      <span class="label">Contributors (GitHub)</span>
+      <div class="flex flex-wrap items-center gap-2 pt-0.5" data-contributors-preview></div>
+    </div>
 
     {% if uploads_enabled %}
       <label class="block">
@@ -22,7 +57,7 @@
 
     <label class="block">
       <span class="label">{% if uploads_enabled %}Or a Banner Image URL{% else %}Banner Image URL{% endif %} <span class="text-[11px] font-normal text-zinc-500">(optional)</span></span>
-      <input type="url" name="image_url" class="input mt-1.5" maxlength="2000" placeholder="https://…" />
+      <input type="url" name="image_url" class="input mt-1.5" maxlength="2000" placeholder="https://..." />
     </label>
 
     <label class="block">

@@ -12,7 +12,6 @@ pub struct Service {
     pub id: PrimaryKey,
     pub project_id: PrimaryKey,
     pub environment_id: PrimaryKey,
-    pub provider_id: Option<PrimaryKey>,
     pub plugin_id: Option<PrimaryKey>,
     pub plugin_version: String,
     pub auto_upgrade: AutoUpgradePolicy,
@@ -45,7 +44,6 @@ struct ServiceRow {
     id: PrimaryKey,
     project_id: PrimaryKey,
     environment_id: PrimaryKey,
-    provider_id: Option<PrimaryKey>,
     plugin_id: Option<PrimaryKey>,
     plugin_version: String,
     auto_upgrade: AutoUpgradePolicy,
@@ -86,7 +84,6 @@ impl ServiceRow {
             id: self.id,
             project_id: self.project_id,
             environment_id: self.environment_id,
-            provider_id: self.provider_id,
             plugin_id: self.plugin_id,
             plugin_version: self.plugin_version,
             auto_upgrade: self.auto_upgrade,
@@ -121,7 +118,6 @@ impl ServiceRow {
 pub struct CreateService {
     pub project_id: PrimaryKey,
     pub environment_id: PrimaryKey,
-    pub provider_id: Option<PrimaryKey>,
     pub plugin_id: Option<PrimaryKey>,
     pub plugin_version: String,
     pub auto_upgrade: AutoUpgradePolicy,
@@ -454,7 +450,7 @@ impl Service {
         let row = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT id, project_id, environment_id, provider_id, plugin_id,
+            SELECT id, project_id, environment_id, plugin_id,
                    plugin_version,
                    auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    name, slug as "slug: Slug",
@@ -486,7 +482,7 @@ impl Service {
         let rows = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT id, project_id, environment_id, provider_id, plugin_id,
+            SELECT id, project_id, environment_id, plugin_id,
                    plugin_version,
                    auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    name, slug as "slug: Slug",
@@ -523,7 +519,7 @@ impl Service {
         let rows = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT id, project_id, environment_id, provider_id, plugin_id,
+            SELECT id, project_id, environment_id, plugin_id,
                    plugin_version,
                    auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    name, slug as "slug: Slug",
@@ -558,7 +554,7 @@ impl Service {
         let rows = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT id, project_id, environment_id, provider_id, plugin_id,
+            SELECT id, project_id, environment_id, plugin_id,
                    plugin_version,
                    auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    name, slug as "slug: Slug",
@@ -591,7 +587,7 @@ impl Service {
         let rows = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT id, project_id, environment_id, provider_id, plugin_id,
+            SELECT id, project_id, environment_id, plugin_id,
                    plugin_version,
                    auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    name, slug as "slug: Slug",
@@ -682,7 +678,7 @@ impl Service {
         let rows = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT id, project_id, environment_id, provider_id, plugin_id,
+            SELECT id, project_id, environment_id, plugin_id,
                    plugin_version,
                    auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    name, slug as "slug: Slug",
@@ -717,7 +713,7 @@ impl Service {
         let row = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+            SELECT s.id, s.project_id, s.environment_id, s.plugin_id,
                    s.plugin_version,
                    s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    s.name, s.slug as "slug: Slug",
@@ -756,7 +752,7 @@ impl Service {
         let row = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+            SELECT s.id, s.project_id, s.environment_id, s.plugin_id,
                    s.plugin_version,
                    s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    s.name, s.slug as "slug: Slug",
@@ -811,7 +807,7 @@ impl Service {
         let row = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+            SELECT s.id, s.project_id, s.environment_id, s.plugin_id,
                    s.plugin_version,
                    s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    s.name, s.slug as "slug: Slug",
@@ -850,7 +846,7 @@ impl Service {
         let row = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+            SELECT s.id, s.project_id, s.environment_id, s.plugin_id,
                    s.plugin_version,
                    s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    s.name, s.slug as "slug: Slug",
@@ -905,7 +901,7 @@ impl Service {
         let row = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+            SELECT s.id, s.project_id, s.environment_id, s.plugin_id,
                    s.plugin_version,
                    s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    s.name, s.slug as "slug: Slug",
@@ -944,7 +940,7 @@ impl Service {
         let row = sqlx::query_as!(
             ServiceRow,
             r#"
-            SELECT s.id, s.project_id, s.environment_id, s.provider_id, s.plugin_id,
+            SELECT s.id, s.project_id, s.environment_id, s.plugin_id,
                    s.plugin_version,
                    s.auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                    s.name, s.slug as "slug: Slug",
@@ -1112,14 +1108,14 @@ impl Service {
             ServiceRow,
             r#"
             INSERT INTO services (
-                project_id, environment_id, provider_id, plugin_id,
+                project_id, environment_id, plugin_id,
                 plugin_version, auto_upgrade,
                 name, slug, source_kind, image, git_repo, git_branch,
                 start_command, internal_port, public_domain,
                 env_vars_encrypted, plugin_config_json
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-            RETURNING id, project_id, environment_id, provider_id, plugin_id,
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            RETURNING id, project_id, environment_id, plugin_id,
                       plugin_version,
                       auto_upgrade as "auto_upgrade: AutoUpgradePolicy",
                       name, slug as "slug: Slug",
@@ -1134,7 +1130,6 @@ impl Service {
             "#,
             req.project_id,
             req.environment_id,
-            req.provider_id,
             req.plugin_id,
             req.plugin_version,
             req.auto_upgrade.as_str(),
@@ -1811,7 +1806,6 @@ mod tests {
             id,
             project_id: 1,
             environment_id: 1,
-            provider_id: None,
             plugin_id: None,
             plugin_version: String::new(),
             auto_upgrade: AutoUpgradePolicy::Security,

@@ -3,262 +3,489 @@
 {% import "_macros/mascot.html" as mascot %}
 
 {% block content %}
-<div class="space-y-16 py-6 sm:py-10">
-  {# Centered Obsidian Mono Hero with Animated Server Buddy #}
-  <section class="mx-auto flex max-w-2xl flex-col items-center text-center">
-    <div class="buddy-stage mb-5 flex h-20 w-20 cursor-pointer items-center justify-center border border-zinc-700 bg-[#111116] shadow-[2px_2px_0_#34d399] transition-colors hover:border-emerald-400">
-      {% call mascot::hero_buddy("h-16 w-16") %}{% endcall %}
+<div class="space-y-14 py-4 sm:py-8">
+  {# 1. Concise Cozy-Stack Hero #}
+  <section class="mx-auto flex max-w-3xl flex-col items-center text-center">
+    <div class="buddy-stage cozy-card mb-5 flex h-18 w-18 cursor-pointer items-center justify-center">
+      {% call mascot::hero_buddy("h-14 w-14") %}{% endcall %}
     </div>
 
-    <div class="inline-flex items-center gap-2 rounded-xs border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-[11px] text-zinc-400">
+    <div class="cozy-pill">
       <span class="led led-running" aria-hidden="true"></span>
-      <span>self-hosted &middot; aws &middot; gcp</span>
+      <span>self-hosted PaaS &middot; single binary</span>
     </div>
 
-    <h1 class="font-mono-dev mt-6 text-3xl font-bold leading-[1.12] tracking-[-0.04em] text-zinc-50 sm:text-5xl">
-      The cloud orchestrator<br />you actually own.<span class="hero-cursor" aria-hidden="true"></span>
+    <h1 class="font-display mt-5 text-4xl font-bold leading-[1.08] sm:text-6xl">
+      Your own cloud,<br />right at home.
     </h1>
 
-    <p class="mt-4 max-w-lg text-base leading-relaxed text-zinc-400">
-      A run-it-yourself Railway built for developers. Host completely in-house on Docker or connect AWS and GCP—extended with community plugins.
+    <p class="cozy-muted mt-4 max-w-xl text-base leading-relaxed">
+      A self-hosted Railway alternative in a single Rust binary. Git deploys, instant HTTPS, a built-in database browser, serverless sleep, and encrypted backups on your own hardware.
     </p>
 
-    <div class="mt-7 flex flex-wrap items-center justify-center gap-3">
+    <div class="mt-6 flex flex-wrap items-center justify-center gap-3">
       {% if shared.can_manage_local_host() %}
-        <a href="/projects" class="btn-primary px-5 py-2">Open projects</a>
-        <a href="/plugins" class="btn-secondary px-4 py-2">Browse plugins</a>
+        <a href="/projects" class="btn-primary px-5 py-2.5 text-xs">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M1 1h4v4H1V1zm6 0h4v4H7V1zM1 7h4v4H1V7zm6 0h4v4H7V7z" />
+          </svg>
+          <span>Open projects</span>
+        </a>
+        <a href="/plugins" class="btn-secondary px-4 py-2.5 text-xs">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
+          </svg>
+          <span>Browse plugins</span>
+        </a>
       {% else if shared.user.is_some() %}
-        <a href="/connect" class="btn-primary px-5 py-2">Set up in-house</a>
-        <a href="/plugins" class="btn-secondary px-4 py-2">Browse plugins</a>
+        <a href="/connect" class="btn-primary px-5 py-2.5 text-xs">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M1 2h10v3H1V2zm1 1v1h1V3H2zM1 7h10v3H1V7zm1 1v1h1V8H2z" />
+          </svg>
+          <span>Open your servers</span>
+        </a>
+        <a href="/plugins" class="btn-secondary px-4 py-2.5 text-xs">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
+          </svg>
+          <span>Browse plugins</span>
+        </a>
       {% else %}
-        <a href="/connect" class="btn-primary px-5 py-2">Self-host for free</a>
-        <a href="/plugins" class="btn-secondary px-4 py-2">Browse plugins</a>
+        <a href="/connect" class="btn-primary px-5 py-2.5 text-xs">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M5 1h2v1h2v2h2v2h-1v5H7V8H5v3H2V6H1V4h2V2h2V1z" />
+          </svg>
+          <span>Self-host for free</span>
+        </a>
+        <a href="/plugins" class="btn-secondary px-4 py-2.5 text-xs">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
+          </svg>
+          <span>Browse plugins</span>
+        </a>
       {% endif %}
+
+      <button
+        type="button"
+        data-pwa-install-btn
+        hidden
+        class="btn-secondary px-4 py-2.5 text-xs"
+      >
+        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M3 1h6v10H3V1zm1 1v7h4V2H4zm1 8h2v1H5v-1zm1-7h1v3h1v1H7v1H5V7H4V6h1V3h1z" />
+        </svg>
+        <span>Install app</span>
+      </button>
     </div>
 
-    <div class="terminal-box mt-6 inline-flex max-w-full items-center gap-2.5 px-3.5 py-2 text-xs text-zinc-300">
-      <span class="select-none text-emerald-400">$</span>
+    <div
+      data-pwa-install-guide
+      hidden
+      class="cozy-subcard mt-3 flex w-full max-w-md items-start justify-between gap-3 px-3.5 py-2.5 text-left font-mono text-[11px] leading-relaxed"
+    >
+      <div class="space-y-1">
+        <div class="font-semibold text-zinc-100">Install Homebody on your phone</div>
+        <p data-pwa-guide-ios class="cozy-muted" hidden>
+          Tap the Safari <strong>Share</strong> button, then choose <strong>Add to Home Screen</strong>.
+        </p>
+        <p data-pwa-guide-generic class="cozy-muted">
+          Open your browser menu and tap <strong>Install app</strong> or <strong>Add to Home Screen</strong>.
+        </p>
+      </div>
+      <button
+        type="button"
+        data-pwa-guide-close
+        aria-label="Close install instructions"
+        class="btn-ghost shrink-0 px-1.5 py-0.5 text-xs"
+      >&times;</button>
+    </div>
+
+    <div class="terminal-box mt-5 inline-flex max-w-full items-center gap-2.5 px-3.5 py-2 text-xs">
+      <span class="cozy-accent select-none font-semibold">$</span>
       <code class="truncate">curl -fsSL https://homebody.cloud/install.sh | sh</code>
       <button
         type="button"
         data-copy-text="curl -fsSL https://homebody.cloud/install.sh | sh"
-        class="btn-ghost shrink-0 px-2 py-0.5 text-[10px]"
+        class="btn-ghost shrink-0 px-2 py-0.5 text-[11px]"
       >
-        Copy
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M2 1h6v2h2v8H4V9H2V1zm1 1v6h4V2H3zm2 7v1h4V4H8v5H5z" />
+        </svg>
+        <span>Copy</span>
       </button>
     </div>
   </section>
 
-  {# Full-Width Railway-Style Obsidian Pixel Canvas #}
-  <section class="pixel-canvas overflow-hidden">
-    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#0f0f14] px-4 py-2.5 font-mono text-xs">
-      <div class="flex items-center gap-3">
+  {# 2. Unified Live Cozy-Stack Canvas Preview + Integrated Proof Bar #}
+  <section class="pixel-canvas">
+    <div class="card-header font-mono text-xs">
+      <div class="flex items-center gap-2.5">
         {% call mascot::server_buddy("h-4.5 w-4.5") %}{% endcall %}
-        <span class="font-medium text-zinc-100">cozy-stack</span>
-        <span class="text-zinc-600">/</span>
-        <div class="inline-flex items-center gap-1 rounded-xs border border-zinc-800 bg-zinc-950 p-0.5 text-[10px]">
-          <span class="rounded-xs bg-zinc-800 px-2 py-0.5 text-zinc-100">production</span>
-          <span class="px-2 py-0.5 text-zinc-500">staging</span>
-        </div>
+        <span class="font-medium">home-stack</span>
+        <span class="cozy-dim">/</span>
+        <span class="badge-neutral">production</span>
       </div>
-      <div class="flex items-center gap-2 text-[11px] text-emerald-400">
+      <div class="cozy-success flex items-center gap-2 text-[11px]">
         <span class="led led-running" aria-hidden="true"></span>
-        <span>in-house docker</span>
+        <span>https://app.homebody.nexus</span>
       </div>
     </div>
 
-    <div class="space-y-5 p-5 sm:p-6">
-      <div class="grid gap-4 md:grid-cols-3">
-        <div class="service-node">
-          <div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="flex items-center gap-2 text-sm font-medium text-zinc-100">
-                <span class="led led-running" aria-hidden="true"></span>
-                <span>caddy-proxy</span>
-              </span>
-              <span class="badge-neutral">plugin</span>
-            </div>
-            <div class="mt-2 font-mono text-xs text-zinc-500">caddy:2-alpine</div>
+    <div class="p-5">
+      <div class="grid items-stretch gap-3 md:grid-cols-[1fr_24px_1fr_24px_1fr] md:gap-0">
+        <div class="service-node gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="flex min-w-0 items-center gap-2 text-sm font-medium">
+              <span class="led led-running" aria-hidden="true"></span>
+              <span class="truncate">web-app</span>
+            </span>
+            <span class="badge-success">running</span>
           </div>
-          <div class="mt-5 flex items-center justify-between border-t border-zinc-800/90 pt-3 font-mono text-[11px] text-zinc-400">
-            <span>auto TLS</span>
-            <span class="text-emerald-400">:443 &rarr; web-api</span>
+          <div class="cozy-subcard space-y-1 px-2.5 py-2 font-mono text-[11px]">
+            <div class="truncate">github.com/you/app</div>
+            <div class="cozy-muted flex items-center justify-between gap-2 text-[10px]">
+              <span>git &middot; :8080</span>
+              <span class="cozy-accent">zero-downtime</span>
+            </div>
           </div>
         </div>
 
-        <div class="service-node border-zinc-600/80">
-          <div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="flex items-center gap-2 text-sm font-medium text-zinc-100">
-                <span class="led led-running" aria-hidden="true"></span>
-                <span>web-api</span>
-              </span>
-              <span class="badge-success">live</span>
-            </div>
-            <div class="mt-2 font-mono text-xs text-zinc-500">ghcr.io/you/api:main</div>
+        <div class="hidden items-center justify-center md:flex" aria-hidden="true">
+          <svg width="24" height="14" viewBox="0 0 24 14">
+            <path d="M2 7 H19" class="demo-wire-line" />
+            <path d="M16 3.5 L21 7 L16 10.5" fill="none" stroke="var(--hb-accent)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+
+        <div class="service-node gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="flex min-w-0 items-center gap-2 text-sm font-medium">
+              {% call logos::plugin_logo("postgres-18", "database", "h-4 w-4 shrink-0") %}{% endcall %}
+              <span class="truncate">postgres-18</span>
+            </span>
+            <span class="badge-success">running</span>
           </div>
-          <div class="mt-5 flex items-center justify-between border-t border-zinc-800/90 pt-3 font-mono text-[11px] text-zinc-400">
-            <span>api.homebody.internal</span>
-            <span class="text-zinc-200">:8080</span>
+          <div class="cozy-subcard space-y-1 px-2.5 py-2 font-mono text-[11px]">
+            <div class="truncate">postgres:18-alpine</div>
+            <div class="cozy-muted flex items-center justify-between gap-2 text-[10px]">
+              <span>table browser</span>
+              <span class="cozy-accent">DATABASE_URL</span>
+            </div>
           </div>
         </div>
 
-        <div class="space-y-3">
-          <div class="service-node py-3">
-            <div class="flex items-center justify-between gap-2">
-              <span class="flex items-center gap-2 text-xs font-medium text-zinc-100">
-                <span class="led led-running" aria-hidden="true"></span>
-                <span>postgres-17</span>
-              </span>
-              <span class="font-mono text-[10px] text-emerald-400">DATABASE_URL</span>
-            </div>
-            <div class="mt-1 font-mono text-[11px] text-zinc-500">pg_isready &middot; :5432</div>
-          </div>
+        <div class="hidden items-center justify-center md:flex" aria-hidden="true">
+          <svg width="24" height="14" viewBox="0 0 24 14">
+            <path d="M2 7 H19" class="demo-wire-line" />
+            <path d="M16 3.5 L21 7 L16 10.5" fill="none" stroke="var(--hb-accent)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
 
-          <div class="service-node py-3">
-            <div class="flex items-center justify-between gap-2">
-              <span class="flex items-center gap-2 text-xs font-medium text-zinc-100">
-                <span class="led led-running" aria-hidden="true"></span>
-                <span>redis-7</span>
-              </span>
-              <span class="font-mono text-[10px] text-zinc-400">REDIS_URL</span>
+        <div class="service-node gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="flex min-w-0 items-center gap-2 text-sm font-medium">
+              {% call logos::plugin_logo("backups", "storage", "h-4 w-4 shrink-0") %}{% endcall %}
+              <span class="truncate">backups</span>
+            </span>
+            <span class="badge-success">running</span>
+          </div>
+          <div class="cozy-subcard space-y-1 px-2.5 py-2 font-mono text-[11px]">
+            <div class="truncate">nightly &rarr; S3 / R2</div>
+            <div class="cozy-muted flex items-center justify-between gap-2 text-[10px]">
+              <span>1-click restore</span>
+              <span class="cozy-success">AES-256</span>
             </div>
-            <div class="mt-1 font-mono text-[11px] text-zinc-500">appendonly &middot; :6379</div>
           </div>
         </div>
       </div>
+    </div>
 
-      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-4 font-mono text-[11px] text-zinc-500">
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="rounded-xs border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-zinc-400">DATABASE_URL &rarr; web-api</span>
-          <span class="rounded-xs border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-zinc-400">REDIS_URL &rarr; web-api</span>
+    <div class="grid grid-cols-2 divide-y divide-zinc-800 border-t border-zinc-800 bg-[#0f0f14] font-mono text-xs sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+      <div class="flex items-center gap-2.5 px-4 py-3">
+        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art cozy-accent shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M2 2h8v8H2V2zm1 1v6h6V3H3zm1 1h4v4H4V4z" />
+        </svg>
+        <div class="min-w-0">
+          <div class="font-semibold">~19 MB RAM</div>
+          <div class="cozy-dim truncate text-[10px]">Runs on a Pi</div>
         </div>
-        <span class="text-emerald-400/90">[ok] homebody-cozy-production &middot; 4/4 healthy</span>
+      </div>
+      <div class="flex items-center gap-2.5 px-4 py-3">
+        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art cozy-success shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M4 1h4v1h1v3h1v6H2V5h1V2h1V1zm1 1v3h2V2H5z" />
+        </svg>
+        <div class="min-w-0">
+          <div class="font-semibold">Zero Open Ports</div>
+          <div class="cozy-dim truncate text-[10px]">Outbound TLS</div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2.5 px-4 py-3">
+        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art cozy-accent shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M6 1l4 2v4c0 2-2 3-4 4-2-1-4-2-4-4V3l4-2zm0 2L4 4v3l2 1 2-1V4L6 3z" />
+        </svg>
+        <div class="min-w-0">
+          <div class="font-semibold">AES-256-GCM</div>
+          <div class="cozy-dim truncate text-[10px]">Encrypted at rest</div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2.5 px-4 py-3">
+        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art cozy-success shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M5 1h2v1h2v2h2v2h-1v5H2V6H1V4h2V2h2V1zm0 5v4h2V6H5z" />
+        </svg>
+        <div class="min-w-0">
+          <div class="font-semibold">$0 Self-Hosted</div>
+          <div class="cozy-dim truncate text-[10px]">Own your box</div>
+        </div>
       </div>
     </div>
   </section>
 
-  {# Hairline 3-column Architecture Grid with 1-bit Pixel Icons #}
-  <section class="grid border-y border-zinc-800/90 md:grid-cols-3">
-    <div class="space-y-2.5 border-b border-zinc-800/90 py-7 md:border-b-0 md:border-r md:pr-7">
-      <div class="flex items-center gap-2.5 font-mono text-[11px] text-zinc-500">
-        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art text-zinc-300" aria-hidden="true">
-          <path fill="currentColor" d="M1 1h10v4H1V1zm1 1v2h8V2H2zM1 7h10v4H1V7zm1 1v2h8V8H2z"/>
-          <rect x="3" y="3" width="1" height="1" fill="#34d399"/>
-          <rect x="3" y="9" width="1" height="1" fill="#34d399"/>
-        </svg>
-        <span>01 / IN-HOUSE</span>
+  {# 3. Scroll-Triggered Animated Feature Demos #}
+  <section class="space-y-8" aria-label="Feature walkthrough">
+    {# Demo 01: Built-in Database Viewer & Encrypted Backups #}
+    <article data-demo-reveal class="demo-reveal cozy-card grid items-center gap-6 p-6 lg:grid-cols-12">
+      <div class="space-y-2.5 lg:col-span-5">
+        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">01 &middot; Data &amp; Backups</div>
+        <h2 class="font-display text-2xl font-bold leading-snug">
+          Browse tables &amp; restore backups in one click.
+        </h2>
+        <p class="cozy-muted text-sm leading-relaxed">
+          Inspect live PostgreSQL and SQLite rows directly inside your project canvas, with automated AES-256-GCM encrypted snapshots to S3 or R2.
+        </p>
       </div>
-      <h2 class="text-sm font-semibold text-zinc-100">Self-hosted first</h2>
-      <p class="text-xs leading-relaxed text-zinc-400">
-        Runs directly on your Docker Engine with isolated bridge networks, Caddy auto-TLS, Postgres, Redis, MinIO, and a private OCI registry.
-      </p>
-    </div>
 
-    <div class="space-y-2.5 border-b border-zinc-800/90 py-7 md:border-b-0 md:border-r md:px-7">
-      <div class="flex items-center gap-2.5 font-mono text-[11px] text-zinc-500">
-        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art text-zinc-300" aria-hidden="true">
-          <path fill="currentColor" d="M4 3h4v1h2v1h1v3h-1v1H2V8H1V5h1V4h2V3z"/>
-        </svg>
-        <span>02 / MULTI-CLOUD</span>
-      </div>
-      <h2 class="text-sm font-semibold text-zinc-100">AWS &amp; GCP ready</h2>
-      <p class="text-xs leading-relaxed text-zinc-400">
-        Attach AES-256-GCM encrypted credentials for AWS ECS or GCP Cloud Run behind the exact same <code class="text-zinc-200">ComputeDriver</code> trait.
-      </p>
-    </div>
-
-    <div class="space-y-2.5 py-7 md:pl-7">
-      <div class="flex items-center gap-2.5 font-mono text-[11px] text-zinc-500">
-        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art text-zinc-300" aria-hidden="true">
-          <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 1v2H2v2h2v2h4V6h2V4H7V2H5z"/>
-        </svg>
-        <span>03 / PLUGINS</span>
-      </div>
-      <h2 class="text-sm font-semibold text-zinc-100">First-class plugins</h2>
-      <p class="text-xs leading-relaxed text-zinc-400">
-        Declarative <code class="text-zinc-200">homebody-plugin.toml</code> blueprints with auto-wired env vars plus hybrid WASM &amp; webhook lifecycle hooks.
-      </p>
-    </div>
-  </section>
-
-  {# Plugin Manifest Spotlight + Starter Plugins Table #}
-  <section class="grid items-start gap-8 lg:grid-cols-12">
-    <div class="min-w-0 space-y-4 lg:col-span-5">
-      <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Plugin specification</div>
-      <h2 class="font-mono-dev text-xl font-bold tracking-[-0.03em] text-zinc-100">
-        One manifest to ship any backing service.
-      </h2>
-      <p class="text-sm leading-relaxed text-zinc-400">
-        Community plugins declare container images, typed configuration fields, exported environment variables, and lifecycle hooks—then snap into any project in one click.
-      </p>
-      <div class="flex flex-wrap items-center gap-3 pt-1">
-        <a href="/plugins" class="btn-secondary">Explore Plugin Hub</a>
-        {% if shared.can_manage_local_host() %}
-          <a href="/providers" class="btn-ghost">Providers &rarr;</a>
-        {% else %}
-          <a href="/connect" class="btn-ghost">Self-host guide &rarr;</a>
-        {% endif %}
-      </div>
-    </div>
-
-    <div class="min-w-0 lg:col-span-7">
-      <div class="terminal-box max-w-full overflow-hidden">
-        <div class="flex items-center justify-between gap-2 border-b border-zinc-800/90 bg-[#0d0d12] px-3.5 py-2 font-mono text-[11px] text-zinc-500">
-          <span class="truncate">homebody-plugin.toml</span>
-          <span class="shrink-0 text-emerald-400">postgres@17.2.0</span>
+      <div class="cozy-subcard overflow-hidden lg:col-span-7">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-3.5 py-2 font-mono text-[11px]">
+          <div class="flex items-center gap-2">
+            <span class="led led-running" aria-hidden="true"></span>
+            <span class="font-medium">postgres-18</span>
+            <span class="cozy-dim">&middot; public.users</span>
+          </div>
+          <span class="badge-success">backup 2m ago</span>
         </div>
-        <pre class="max-w-full overflow-x-auto p-4 text-xs leading-relaxed text-zinc-300"><code><span class="text-zinc-500">[plugin]</span>
-slug = <span class="text-emerald-400">"postgres"</span>
-category = <span class="text-emerald-400">"database"</span>
-
-<span class="text-zinc-500">[runtime]</span>
-image = <span class="text-emerald-400">"postgres:17-alpine"</span>
-internal_port = <span class="text-zinc-100">5432</span>
-
-<span class="text-zinc-500">[[exports]]</span>
-key = <span class="text-emerald-400">"DATABASE_URL"</span>
-template = <span class="text-emerald-400">"postgres://homebody:&#123;&#123;DB_PASSWORD&#125;&#125;@&#123;&#123;INTERNAL_HOST&#125;&#125;:5432/app"</span>
-
-<span class="text-zinc-500">[[hooks]]</span>
-event = <span class="text-emerald-400">"post_deploy"</span>
-runtime = <span class="text-emerald-400">"wasm"</span></code></pre>
+        <div class="divide-y divide-zinc-800 font-mono text-[11px]">
+          <div class="cozy-dim grid grid-cols-[2.2rem_1fr_5.5rem] gap-2 px-3.5 py-1.5 text-[10px] uppercase tracking-wider">
+            <span>id</span>
+            <span>email</span>
+            <span class="text-right">plan</span>
+          </div>
+          <div class="demo-db-row demo-db-row-1 grid grid-cols-[2.2rem_1fr_5.5rem] items-center gap-2 px-3.5 py-2">
+            <span class="cozy-dim">41</span>
+            <span class="truncate">maya@acme.dev</span>
+            <span class="cozy-success text-right">self-host</span>
+          </div>
+          <div class="demo-db-row demo-db-row-2 grid grid-cols-[2.2rem_1fr_5.5rem] items-center gap-2 px-3.5 py-2">
+            <span class="cozy-dim">42</span>
+            <span class="truncate">leo@homelab.sh</span>
+            <span class="cozy-accent text-right">pro team</span>
+          </div>
+          <div class="demo-db-row demo-db-row-3 grid grid-cols-[2.2rem_1fr_5.5rem] items-center gap-2 px-3.5 py-2">
+            <span class="cozy-dim">43</span>
+            <span class="truncate">sam@tinybox.io</span>
+            <span class="cozy-success text-right">self-host</span>
+          </div>
+        </div>
       </div>
-    </div>
+    </article>
+
+    {# Demo 02: Instant HTTPS, Custom Domains & Serverless Sleep #}
+    <article data-demo-reveal class="demo-reveal cozy-card grid items-center gap-6 p-6 lg:grid-cols-12">
+      <div class="space-y-2.5 lg:order-2 lg:col-span-5">
+        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">02 &middot; HTTPS &amp; Serverless</div>
+        <h2 class="font-display text-2xl font-bold leading-snug">
+          Instant domains. Zero-CPU sleep when idle.
+        </h2>
+        <p class="cozy-muted text-sm leading-relaxed">
+          Ship on free <code class="text-xs">*.homebody.nexus</code> URLs or wire your Cloudflare domain in one click. Toggle Serverless on quiet apps to sleep at 0% CPU and wake automatically on traffic.
+        </p>
+      </div>
+
+      <div
+        data-sleep-demo
+        data-demo-phase="sleeping"
+        class="demo-sleep-stage cozy-subcard space-y-3.5 p-4 lg:order-1 lg:col-span-7"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
+          <span class="font-medium">https://api.yourdomain.com</span>
+          <div class="flex items-center gap-1.5">
+            <button type="button" data-sleep-trigger="sleeping" data-step="sleeping" class="demo-step-pill cursor-pointer rounded-md px-2 py-0.5 text-[10px]">
+              Sleep
+            </button>
+            <button type="button" data-sleep-trigger="waking" data-step="waking" class="demo-step-pill cursor-pointer rounded-md px-2 py-0.5 text-[10px]">
+              Request
+            </button>
+            <button type="button" data-sleep-trigger="awake" data-step="awake" class="demo-step-pill cursor-pointer rounded-md px-2 py-0.5 text-[10px]">
+              Awake
+            </button>
+          </div>
+        </div>
+
+        <div data-sleep-view="sleeping" class="flex items-center justify-between gap-3 rounded-md border border-zinc-800 px-3 py-2.5 font-mono text-xs">
+          <span class="flex items-center gap-2">
+            <span class="led led-sleeping" aria-hidden="true"></span>
+            <span>Idle 15m &middot; container paused</span>
+          </span>
+          <span class="badge-indigo">0% CPU</span>
+        </div>
+
+        <div data-sleep-view="waking" class="flex items-center justify-between gap-3 rounded-md border border-zinc-800 px-3 py-2.5 font-mono text-xs">
+          <span class="flex items-center gap-2">
+            <span class="led led-deploying" aria-hidden="true"></span>
+            <span>GET /api/health &rarr; waking container...</span>
+          </span>
+          <span class="badge-warning">starting</span>
+        </div>
+
+        <div data-sleep-view="awake" class="flex items-center justify-between gap-3 rounded-md border border-zinc-800 px-3 py-2.5 font-mono text-xs">
+          <span class="flex items-center gap-2">
+            <span class="led led-running" aria-hidden="true"></span>
+            <span>200 OK &middot; served seamlessly</span>
+          </span>
+          <span class="badge-success">live</span>
+        </div>
+
+        <div class="space-y-1">
+          <div class="cozy-dim flex items-center justify-between font-mono text-[10px]">
+            <span>Container activity</span>
+            <span>Cloudflare &middot; auto-SSL</span>
+          </div>
+          <div class="demo-meter-track">
+            <div class="demo-sleep-bar-fill h-full rounded-full"></div>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    {# Demo 03: Tiny-Box Telemetry, Remote Builds & Team Alerts #}
+    <article data-demo-reveal class="demo-reveal cozy-card grid items-center gap-6 p-6 lg:grid-cols-12">
+      <div class="space-y-2.5 lg:col-span-5">
+        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">03 &middot; Built for Small Boxes</div>
+        <h2 class="font-display text-2xl font-bold leading-snug">
+          Live health, remote builds, and team alerts.
+        </h2>
+        <p class="cozy-muted text-sm leading-relaxed">
+          Watch CPU, RAM, and thermals live, offload heavy Docker builds to a stronger machine with Homebody Builds, and route deploy or latency alerts straight to Discord, Slack, or Push.
+        </p>
+      </div>
+
+      <div class="cozy-subcard space-y-3.5 p-4 lg:col-span-7">
+        <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+          <span class="font-medium">pi-5-home &middot; arm64</span>
+          <span class="badge-success">42&deg;C &middot; healthy</span>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-3">
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between font-mono text-[11px]">
+              <span class="cozy-muted">RAM</span>
+              <span>19 MB</span>
+            </div>
+            <div class="demo-meter-track">
+              <div class="demo-meter-fill demo-meter-ram"></div>
+            </div>
+          </div>
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between font-mono text-[11px]">
+              <span class="cozy-muted">CPU</span>
+              <span>18%</span>
+            </div>
+            <div class="demo-meter-track">
+              <div class="demo-meter-fill demo-meter-cpu"></div>
+            </div>
+          </div>
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between font-mono text-[11px]">
+              <span class="cozy-muted">Thermal</span>
+              <span>42&deg;C</span>
+            </div>
+            <div class="demo-meter-track">
+              <div class="demo-meter-fill demo-meter-temp"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="space-y-2 border-t border-zinc-800 pt-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+            <span class="cozy-muted">Homebody Builds &rarr; worker-amd64</span>
+            <span class="cozy-accent">shipping image</span>
+          </div>
+          <div class="demo-build-progress">
+            <div class="demo-build-progress-fill"></div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 pt-1 font-mono text-[10px]">
+            <span class="badge-neutral">Discord alert</span>
+            <span class="badge-neutral">Slack webhook</span>
+            <span class="badge-neutral">Team shared</span>
+          </div>
+        </div>
+      </div>
+    </article>
   </section>
 
-  {# Built-in Starter Plugins — Crisp Dev Registry Grid #}
+  {# 4. Compact Plugin Strip #}
   <section class="space-y-4">
     <div class="flex flex-wrap items-baseline justify-between gap-2">
       <div>
-        <div class="font-mono text-[11px] uppercase tracking-wider text-zinc-500">Registry</div>
-        <h2 class="font-mono-dev mt-0.5 text-lg font-bold tracking-[-0.03em] text-zinc-100">Built-in starter plugins</h2>
+        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">Plugin Hub</div>
+        <h2 class="font-display mt-0.5 text-2xl font-bold">Snap-in databases, backups &amp; tools.</h2>
       </div>
-      <a href="/plugins" class="btn-link">view all &rarr;</a>
+      <a href="/plugins" class="btn-link">Browse all {{ plugins.len() }} plugins &rarr;</a>
     </div>
 
     <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {% for plugin in plugins %}
-        <a href="/plugins/{{ plugin.slug }}" class="card card-hover flex flex-col justify-between p-4">
-          <div>
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex min-w-0 items-center gap-2.5">
-                <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
-                  {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-5 w-5") %}{% endcall %}
+        {% if loop.index0 < 6 %}
+          <a href="/plugins/{{ plugin.slug }}" class="card card-hover flex flex-col justify-between p-4">
+            <div>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex min-w-0 items-center gap-2.5">
+                  <div class="cozy-subcard flex h-8 w-8 shrink-0 items-center justify-center">
+                    {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-5 w-5") %}{% endcall %}
+                  </div>
+                  <span class="truncate text-sm font-medium">{{ plugin.name }}</span>
                 </div>
-                <span class="truncate text-sm font-medium text-zinc-100">{{ plugin.name }}</span>
+                <span class="badge-neutral shrink-0">{{ plugin.category.as_str() }}</span>
               </div>
-              <span class="badge-neutral shrink-0">{{ plugin.category.as_str() }}</span>
+              <p class="cozy-muted mt-2 line-clamp-2 text-xs leading-relaxed">{{ plugin.description }}</p>
             </div>
-            <p class="mt-2.5 text-xs leading-relaxed text-zinc-400">{{ plugin.description }}</p>
-          </div>
-          <div class="mt-4 flex items-center justify-between border-t border-zinc-800/80 pt-3 font-mono text-[11px] text-zinc-500">
-            <span class="truncate">{{ plugin.runtime_image() }}</span>
-            <span class="shrink-0">v{{ plugin.version }}</span>
-          </div>
-        </a>
+          </a>
+        {% endif %}
       {% endfor %}
     </div>
   </section>
+
+  {# 5. Tight Closing CTA #}
+  <section class="cozy-card flex flex-col items-start justify-between gap-5 p-6 sm:flex-row sm:items-center">
+    <div class="space-y-1">
+      <h2 class="font-display text-2xl font-bold">Ready to move your stack home?</h2>
+      <p class="cozy-muted text-sm">
+        Free to self-host forever. Install on any Linux box or Raspberry Pi in under two minutes.
+      </p>
+    </div>
+    <div class="flex shrink-0 flex-wrap items-center gap-2.5">
+      {% if shared.can_manage_local_host() %}
+        <a href="/projects" class="btn-primary px-4 py-2.5">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M1 1h4v4H1V1zm6 0h4v4H7V1zM1 7h4v4H1V7zm6 0h4v4H7V7z" />
+          </svg>
+          <span>Open projects</span>
+        </a>
+      {% else %}
+        <a href="/connect" class="btn-primary px-4 py-2.5">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M5 1h2v1h2v2h2v2h-1v5H7V8H5v3H2V6H1V4h2V2h2V1z" />
+          </svg>
+          <span>Get started free</span>
+        </a>
+      {% endif %}
+      <a href="/releases" class="btn-secondary px-4 py-2.5">
+        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M2 1h8v10H2V1zm1 1v8h6V2H3zm1 1h4v1H4V3zm0 2h4v1H4V5zm0 2h3v1H4V7z" />
+        </svg>
+        <span>Changelog</span>
+      </a>
+    </div>
+  </section>
 </div>
+<script src="{{ shared.asset("/assets/scripts/pwa_install.js") }}" defer></script>
 {% endblock %}

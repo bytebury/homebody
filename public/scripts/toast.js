@@ -7,13 +7,9 @@
 // AppError responses are always plain-text bodies (see src/error.rs), so the
 // message is assigned via textContent and never interpreted as HTML.
 
-const TOAST_ICON =
-    '<svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">' +
-    '<path fill-rule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM8.28 7.22a.75.75 0 0 0-1.06 1.06L8.94 10l-1.72 1.72a.75.75 0 1 0 1.06 1.06L10 11.06l1.72 1.72a.75.75 0 1 0 1.06-1.06L11.06 10l1.72-1.72a.75.75 0 0 0-1.06-1.06L10 8.94 8.28 7.22z" clip-rule="evenodd" />' +
-    "</svg>";
 const CLOSE_ICON =
-    '<svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">' +
-    '<path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22z" />' +
+    '<svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">' +
+    '<path fill="currentColor" d="M2 2h2v1h1v1h2V3h1V2h2v2H9v1H8v2h1v1h1v2H8V9H7V8H5v1H4v1H2V8h1V7h1V5H3V4H2V2z" />' +
     "</svg>";
 
 // The base layout always renders it; the script is deferred, so it's parsed.
@@ -53,9 +49,9 @@ document.body.addEventListener("htmx:responseError", function (event) {
 });
 
 function showToast(message) {
-    const icon = document.createElement("div");
-    icon.className = "toast-icon";
-    icon.innerHTML = TOAST_ICON;
+    const dot = document.createElement("span");
+    dot.className = "toast-dot";
+    dot.setAttribute("aria-hidden", "true");
 
     const body = document.createElement("div");
     body.className = "toast-body";
@@ -77,7 +73,7 @@ function showToast(message) {
     close.innerHTML = CLOSE_ICON;
     close.addEventListener("click", hideToast);
 
-    toast.replaceChildren(icon, body, close);
+    toast.replaceChildren(dot, body, close);
     // Force a reflow so re-triggering an already-visible toast replays the
     // slide-in transition instead of snapping.
     toast.classList.remove("show");

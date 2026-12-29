@@ -41,6 +41,19 @@
           class="input w-36 py-1 font-mono text-xs sm:w-44"
         />
       {% endif %}
+      {% if db.kind.as_str() != "redis" %}
+        <a
+          href="/projects/{{ project.id }}/services/{{ service.id }}/database/dump?format=sql"
+          download
+          title="Download portable SQL dump"
+          class="btn-secondary px-2.5 py-1 font-mono text-xs"
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M5 1h2v5h2v1H8v1H7v1H5V8H4V7H3V6h2V1zM1 10h10v1H1v-1z" />
+          </svg>
+          <span>Dump .sql</span>
+        </a>
+      {% endif %}
       <button
         type="button"
         hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database{% if let Some(tbl) = db.selected_table %}?table={{ tbl }}&page={{ db.page }}{% endif %}"
@@ -68,6 +81,67 @@
     </details>
 
     {% if db.kind.as_str() != "redis" %}
+      <details class="min-w-0 flex-1 border border-zinc-800 bg-[#0d0d11]">
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
+          <span>Dump &amp; Import</span>
+          <span class="text-[10px] text-zinc-500">.sql / .sql.gz / .dump</span>
+        </summary>
+        <div class="space-y-3 border-t border-zinc-800/80 p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-mono text-[11px] text-zinc-400">Portable export (safe across major versions)</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <a
+                href="/projects/{{ project.id }}/services/{{ service.id }}/database/dump?format=sql"
+                download
+                class="btn-secondary px-2.5 py-1 font-mono text-[11px]"
+              >
+                Download .sql
+              </a>
+              <a
+                href="/projects/{{ project.id }}/services/{{ service.id }}/database/dump?format=gz"
+                download
+                class="btn-secondary px-2.5 py-1 font-mono text-[11px]"
+              >
+                Download .sql.gz
+              </a>
+            </div>
+          </div>
+
+          <form
+            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/database/import"
+            hx-encoding="multipart/form-data"
+            hx-target="#service-database-panel"
+            hx-swap="outerHTML"
+            hx-disabled-elt="find button"
+            class="space-y-2.5 border-t border-zinc-800/80 pt-3"
+          >
+            <div class="space-y-1">
+              <label for="db-import-file-{{ service.id }}" class="label">Import Dump File (.sql, .sql.gz, .dump, or .db &middot; max 100 MB)</label>
+              <input
+                id="db-import-file-{{ service.id }}"
+                type="file"
+                name="dump_file"
+                accept=".sql,.gz,.dump,.db,.sqlite,.sqlite3,application/sql,application/gzip,text/plain"
+                class="input py-1.5 font-mono text-xs file:mr-2.5 file:cursor-pointer file:rounded-sm file:border file:border-zinc-700 file:bg-zinc-900 file:px-2.5 file:py-0.5 file:font-mono file:text-[11px]"
+              />
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <label class="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                <input type="checkbox" name="reset_schema" value="1" class="toggle" />
+                <span>Reset database before import</span>
+              </label>
+              <button type="submit" class="btn-primary px-3 py-1.5 text-xs">
+                <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                  <path fill="currentColor" d="M5 9h2V4h2V3H8V2H7V1H5v1H4v1H3v1h2v5zM1 10h10v1H1v-1z" />
+                </svg>
+                <span>Import Dump</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </details>
+
       <details class="min-w-0 flex-1 border border-zinc-800 bg-[#0d0d11]">
         <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
           <span>+ New Table</span>

@@ -13,7 +13,6 @@ description = "Automated AES-256-GCM encrypted snapshots and 1-click restores fo
 category = "storage"
 icon = "archive"
 repository = "https://github.com/bytebury/homebody"
-supports_providers = ["self_hosted", "digitalocean", "aws", "gcp"]
 
 [[hooks]]
 event = "on_provision"
@@ -36,7 +35,6 @@ description = "Offload Docker image builds to serverless GitHub Actions runners 
 category = "runtime"
 icon = "hammer"
 repository = "https://github.com/bytebury/homebody"
-supports_providers = ["self_hosted", "digitalocean", "aws", "gcp"]
 
 [[hooks]]
 event = "on_provision"
@@ -59,7 +57,6 @@ description = "Attach real-time HTTP latency (avg & p95), requests/min, and 2xx/
 category = "observability"
 icon = "activity"
 repository = "https://github.com/bytebury/homebody"
-supports_providers = ["self_hosted", "digitalocean", "aws", "gcp"]
 
 [[hooks]]
 event = "on_provision"
@@ -74,15 +71,69 @@ target = "builtin://homebody/telemetry-proxy"
 timeout_secs = 5
 "#,
     r#"[plugin]
-slug = "postgres"
-name = "PostgreSQL 17"
-version = "17.2.0"
+slug = "postgres-18"
+name = "PostgreSQL 18"
+version = "18.7.0"
 author = "homebody"
-description = "Managed PostgreSQL relational database with automatic credentials and persistent volume for in-house or cloud stacks."
+description = "Recommended PostgreSQL 18 relational database with automatic credentials, persistent versioned storage, built-in table browser, and encrypted backups."
 category = "database"
 icon = "database"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted", "aws", "gcp"]
+
+[runtime]
+image = "postgres:18-alpine"
+internal_port = 5432
+volumes = ["/var/lib/postgresql"]
+healthcheck = "pg_isready -U homebody"
+
+[runtime.default_env]
+POSTGRES_DB = "{{DB_NAME}}"
+POSTGRES_USER = "homebody"
+POSTGRES_PASSWORD = "{{DB_PASSWORD}}"
+
+[[config]]
+key = "DB_NAME"
+label = "Database Name"
+field_type = "string"
+default = "app"
+required = true
+description = "Initial database created on first boot."
+
+[[config]]
+key = "DB_PASSWORD"
+label = "Database Password"
+field_type = "secret"
+default = ""
+required = false
+description = "Auto-generated securely if left blank."
+
+[[exports]]
+key = "DATABASE_URL"
+template = "postgres://homebody:{{DB_PASSWORD}}@{{INTERNAL_HOST}}:{{PORT}}/{{DB_NAME}}"
+description = "Full PostgreSQL connection string wired into sibling services."
+
+[[exports]]
+key = "PGHOST"
+template = "{{INTERNAL_HOST}}"
+description = "Internal DNS hostname inside the environment network."
+
+[[hooks]]
+event = "post_deploy"
+runtime = "wasm"
+target = "oci://ghcr.io/homebody-sh/hooks/pg-readiness:0.1.0"
+timeout_secs = 20
+"#,
+    r#"[plugin]
+slug = "postgres"
+name = "PostgreSQL 17"
+version = "17.2.1"
+author = "homebody"
+description = "Legacy PostgreSQL 17 database. Existing deployments keep receiving 17.x patches safely; use PostgreSQL 18 for new projects."
+category = "database"
+icon = "database"
+repository = "https://github.com/homebody-sh/plugins"
+deprecated = true
+deprecated_by = "postgres-18"
 
 [runtime]
 image = "postgres:17-alpine"
@@ -136,7 +187,6 @@ description = "Fast in-memory cache, pub/sub broker, and job queue with append-o
 category = "cache"
 icon = "bolt"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted", "aws", "gcp"]
 
 [runtime]
 image = "redis:7-alpine"
@@ -170,7 +220,6 @@ description = "Zero-config reverse proxy with automatic Let's Encrypt HTTPS and 
 category = "networking"
 icon = "globe"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted"]
 
 [runtime]
 image = "caddy:2-alpine"
@@ -210,7 +259,6 @@ description = "S3-compatible object storage bucket server so self-hosted apps ne
 category = "storage"
 icon = "archive"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted", "aws", "gcp"]
 
 [runtime]
 image = "minio/minio:latest"
@@ -259,7 +307,6 @@ description = "In-house Docker/OCI container image registry for storing builds l
 category = "runtime"
 icon = "layers"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted"]
 
 [runtime]
 image = "registry:2"
@@ -283,7 +330,6 @@ description = "Lightweight in-house cron runner that invokes internal service en
 category = "runtime"
 icon = "clock"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted", "aws", "gcp"]
 
 [runtime]
 image = "crazymax/yacron:latest"
@@ -318,7 +364,6 @@ description = "Zero-port private HTTPS remote access to your home server and pro
 category = "networking"
 icon = "shield"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted", "aws", "gcp"]
 
 [runtime]
 image = "tailscale/tailscale:stable"
@@ -361,7 +406,6 @@ description = "Zero-overhead embedded SQLite database volume with WAL mode and o
 category = "database"
 icon = "database"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted", "aws", "gcp"]
 
 [runtime]
 image = "litestream/litestream:0.3"
@@ -422,7 +466,6 @@ description = "100% self-hosted $0 WireGuard VPN with built-in QR code pairing f
 category = "networking"
 icon = "shield"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted", "aws", "gcp"]
 
 [runtime]
 image = "ghcr.io/wg-easy/wg-easy:14"
@@ -465,7 +508,6 @@ description = "$0 zero-port outbound HTTPS tunnel to your home server—automati
 category = "networking"
 icon = "globe"
 repository = "https://github.com/homebody-sh/plugins"
-supports_providers = ["self_hosted", "aws", "gcp"]
 
 [runtime]
 image = "cloudflare/cloudflared:latest"
@@ -509,6 +551,9 @@ pub fn catalog() -> Vec<UpsertPlugin> {
                 icon: manifest.plugin.icon,
                 manifest_toml: (*raw).to_string(),
                 is_official: true,
+                enabled: true,
+                approval_status: "approved".to_string(),
+                pixel_logo_svg: String::new(),
             }
         })
         .collect()
@@ -521,11 +566,19 @@ mod tests {
     #[test]
     fn all_builtin_plugins_parse_cleanly() {
         let items = catalog();
-        assert_eq!(items.len(), 13);
+        assert_eq!(items.len(), 14);
         assert!(items.iter().any(|p| p.slug.as_str() == "homebody-backups"));
         assert!(items.iter().any(|p| p.slug.as_str() == "homebody-builds"));
         assert!(items.iter().any(|p| p.slug.as_str() == "telemetry"));
+        assert!(items.iter().any(|p| p.slug.as_str() == "postgres-18"));
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres"));
+        let pg17 = items
+            .iter()
+            .find(|p| p.slug.as_str() == "postgres")
+            .unwrap();
+        let pg17_manifest = PluginManifest::parse(&pg17.manifest_toml).unwrap();
+        assert!(pg17_manifest.plugin.deprecated);
+        assert_eq!(pg17_manifest.plugin.deprecated_by, "postgres-18");
         assert!(items.iter().any(|p| p.slug.as_str() == "sqlite"));
         assert!(items.iter().any(|p| p.slug.as_str() == "caddy-proxy"));
         assert!(items.iter().any(|p| p.slug.as_str() == "oci-registry"));
