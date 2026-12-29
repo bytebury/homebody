@@ -18,7 +18,7 @@ use crate::domain::service::Service;
 use crate::domain::user::User;
 use crate::domain::value_objects::markdown::Markdown;
 use crate::domain::value_objects::orchestrator::ServiceSourceKind;
-use crate::infra::{backups, connect, db_viewer, docs, log_format, node, origin};
+use crate::infra::{backups, connect, db_viewer, docs, log_format, node, origin, self_update};
 use crate::prelude::*;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -30,7 +30,12 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn server_version() -> String {
+    self_update::current_release_version()
+        .trim_start_matches(['v', 'V'])
+        .to_string()
+}
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
@@ -179,7 +184,7 @@ async fn mcp_discovery(headers: HeaderMap) -> impl IntoResponse {
         ],
         Json(json!({
             "name": "homebody",
-            "version": SERVER_VERSION,
+            "version": server_version(),
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "transport": "streamable-http",
             "endpoint": format!("{base}/mcp"),
@@ -249,7 +254,7 @@ async fn mcp_rpc(
                 },
                 "serverInfo": {
                     "name": "homebody",
-                    "version": SERVER_VERSION
+                    "version": server_version()
                 },
                 "instructions": "Homebody self-hosted cloud MCP. All project/service tools enforce IDOR/team permissions; releases and plugin approvals require admin. Submit community plugins via submit_plugin (goes to admin approval bucket with duplicate check and pixel logo)."
             }),
@@ -641,6 +646,12 @@ fn tool_definitions() -> Value {
             "annotations": { "readOnlyHint": false }
         },
         {
+            "name": "list_self_hosts",
+            "description": "List linked self-hosted Homebody servers (Connect nodes) accessible to the user, including dashboard URLs, MCP endpoints, app routes, and team sharing.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
             "name": "get_node_status",
             "description": "[Admin] Host CPU, RAM, disk, Docker, and Backups posture.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
@@ -781,6 +792,7 @@ async fn dispatch_tool(
         "draft_release_from_github" => tool_draft_release_from_github(state, user, args).await,
         "create_release" => tool_create_release(state, token, user, args).await,
         "update_release" => tool_update_release(state, token, user, args).await,
+        "list_self_hosts" => tool_list_self_hosts(state, user).await,
         "get_node_status" => tool_get_node_status(state, user).await,
         "search_docs" => tool_search_docs(args),
         other => tool_err(format!("Unknown tool: {other}")),
@@ -2061,6 +2073,87 @@ async fn build_node_status(state: &SharedState) -> Value {
     })
 }
 
+async fn tool_list_self_hosts(state: &SharedState, user: &User) -> Value {
+    if connect::is_relay_enabled() {
+        let nodes = match connect::relay_list_user_nodes(state.db.as_ref(), user).await {
+            Ok(n) => n,
+            Err(err) => return tool_err(err.to_string()),
+        };
+        let max_nodes = connect::max_nodes_for_user(user);
+        let items: Vec<Value> = nodes
+            .into_iter()
+            .map(|n| {
+                let routes: Vec<Value> = n
+                    .routes
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "url": format!("https://{}", r.hostname),
+                            "hostname": r.hostname,
+                            "local_target": r.local_target,
+                        })
+                    })
+                    .collect();
+                let mcp_endpoint = format!("{}/mcp", n.dashboard_url.trim_end_matches('/'));
+                json!({
+                    "id": n.id,
+                    "name": n.name,
+                    "slug": n.slug,
+                    "dashboard_url": n.dashboard_url,
+                    "dashboard_hostname": n.dashboard_hostname,
+                    "mcp_endpoint": mcp_endpoint,
+                    "route_count": n.route_count,
+                    "routes": routes,
+                    "team_id": n.team_id,
+                    "team_name": n.team_name,
+                    "is_owner": n.is_owner,
+                    "can_manage": n.can_manage,
+                    "last_seen_at": n.last_seen_at.to_rfc3339(),
+                    "created_at": n.created_at.to_rfc3339(),
+                })
+            })
+            .collect();
+        return tool_ok(json!({
+            "mode": "relay",
+            "count": items.len(),
+            "max_nodes": max_nodes,
+            "self_hosts": items,
+        }));
+    }
+
+    if !user.is_admin() {
+        return tool_ok(json!({
+            "mode": "self_hosted",
+            "count": 0,
+            "note": "This MCP endpoint is a self-hosted node. Connect to homebody.cloud/mcp to list all linked self-hosted servers across your account.",
+        }));
+    }
+
+    match connect::load_client(state.db.as_ref()).await {
+        Ok(Some(cfg)) => {
+            let mcp_endpoint = format!("{}/mcp", cfg.dashboard_url.trim_end_matches('/'));
+            tool_ok(json!({
+                "mode": "self_hosted",
+                "count": 1,
+                "self_hosts": [{
+                    "id": cfg.node_id,
+                    "slug": cfg.node_slug,
+                    "dashboard_url": cfg.dashboard_url,
+                    "mcp_endpoint": mcp_endpoint,
+                    "relay_url": cfg.relay_url,
+                    "linked_to_cloud": cfg.is_linked_to_cloud(),
+                }],
+            }))
+        }
+        Ok(None) => tool_ok(json!({
+            "mode": "self_hosted",
+            "count": 0,
+            "note": "This self-hosted node is not connected to Homebody Connect yet.",
+        })),
+        Err(err) => tool_err(err.to_string()),
+    }
+}
+
 async fn tool_get_node_status(state: &SharedState, user: &User) -> Value {
     if !can_access_node(user) {
         return tool_err("Admin privileges on a self-hosted Homebody server are required.");
@@ -2220,7 +2313,8 @@ mod tests {
     fn mcp_tool_catalog_has_expected_tools_and_resources() {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
-        assert_eq!(arr.len(), 28);
+        assert_eq!(arr.len(), 29);
+        assert!(arr.iter().any(|t| t["name"] == "list_self_hosts"));
         assert!(arr.iter().any(|t| t["name"] == "draft_release_from_github"));
         let resources = resource_definitions();
         assert!(resources.as_array().unwrap().len() > docs::all_pages().len());

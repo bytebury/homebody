@@ -63,7 +63,7 @@ curl -sS https://your-server.homebody.nexus/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'
 ```
 
-## Available MCP Tools (28 Tools)
+## Available MCP Tools (29 Tools)
 
 ### Projects, Environments & Services
 
@@ -117,10 +117,11 @@ When `submit_plugin` runs:
 | `create_release` | Admin + Write | Publish a new Markdown release note with optional GitHub contributor credits |
 | `update_release` | Admin + Write | Update an existing release note and its contributors |
 
-### Node & Docs
+### Self-Hosts, Node & Docs
 
 | Tool | Scope | Description |
 | --- | --- | --- |
+| `list_self_hosts` | Read | List linked self-hosted Homebody servers (Connect nodes), dashboard URLs, MCP endpoints, and app routes |
 | `get_node_status` | Admin | Inspect host CPU, RAM, disk, Docker health, Connect, and Backups status |
 | `search_docs` | Read | Search Homebody documentation and return matching Markdown sections |
 

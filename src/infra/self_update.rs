@@ -23,7 +23,7 @@ const GHCR_REPO: &str = "bytebury/homebody";
 const GITHUB_MAIN_COMMIT_URL: &str = "https://api.github.com/repos/bytebury/homebody/commits/main";
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/bytebury/homebody/releases/latest";
-const GITHUB_TAGS_URL: &str = "https://api.github.com/repos/bytebury/homebody/tags?per_page=1";
+const GITHUB_TAGS_URL: &str = "https://api.github.com/repos/bytebury/homebody/tags?per_page=30";
 const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone)]
@@ -131,18 +131,38 @@ pub fn current_short_version() -> String {
         .unwrap_or_else(|| "dev".to_string())
 }
 
-/// Human-facing version string for this build (`APP_VERSION` tag when built
-/// from a release tag, otherwise `v{CARGO_PKG_VERSION}`).
-pub fn current_release_version() -> String {
-    let raw = option_env!("APP_VERSION")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(env!("CARGO_PKG_VERSION"));
-    if raw.starts_with('v') || raw.starts_with('V') {
-        raw.to_string()
-    } else {
-        format!("v{raw}")
+/// Normalizes a release tag or semver string into lowercase `vX.Y.Z` form.
+fn normalize_release_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(format!("v{stripped}"))
+}
+
+/// Human-facing version string for this build (`APP_VERSION` build arg when set,
+/// then Git tag baked by `build.rs`, then runtime `APP_VERSION` env var, then
+/// `v{CARGO_PKG_VERSION}`).
+pub fn current_release_version() -> String {
+    let from_build_arg = option_env!("APP_VERSION").and_then(normalize_release_tag);
+    let from_git_tag = option_env!("HOMEBODY_GIT_TAG").and_then(normalize_release_tag);
+    let from_runtime_env = std::env::var("APP_VERSION")
+        .ok()
+        .as_deref()
+        .and_then(normalize_release_tag);
+
+    from_build_arg
+        .or(from_git_tag)
+        .or(from_runtime_env)
+        .or_else(|| normalize_release_tag(env!("CARGO_PKG_VERSION")))
+        .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")))
 }
 
 /// Fast in-memory snapshot for layout banners and `/node` initial render.
@@ -700,26 +720,62 @@ async fn fetch_latest_github_version() -> Option<String> {
         && let Some(tag) = body
             .get("tag_name")
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(normalize_release_tag)
     {
-        return Some(tag.to_string());
+        return Some(tag);
     }
 
     if let Ok(resp) = client.get(GITHUB_TAGS_URL).send().await
         && resp.status().is_success()
         && let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await
-        && let Some(tag) = arr
-            .first()
-            .and_then(|t| t.get("name"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
     {
-        return Some(tag.to_string());
+        let names = arr
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|v| v.as_str()));
+        if let Some(best) = pick_highest_semver_tag(names) {
+            return Some(best);
+        }
     }
 
     None
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| raw.trim().strip_prefix('V'))
+        .unwrap_or(raw.trim());
+    let core = cleaned.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn pick_highest_semver_tag<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut best_semver: Option<((u64, u64, u64), String)> = None;
+    let mut first_raw: Option<String> = None;
+
+    for raw in tags {
+        let Some(norm) = normalize_release_tag(raw) else {
+            continue;
+        };
+        if first_raw.is_none() {
+            first_raw = Some(norm.clone());
+        }
+        if let Some(ver) = parse_semver_tuple(&norm)
+            && best_semver.as_ref().is_none_or(|(cur, _)| ver > *cur)
+        {
+            best_semver = Some((ver, norm));
+        }
+    }
+
+    best_semver.map(|(_, tag)| tag).or(first_raw)
 }
 
 #[cfg(test)]
@@ -810,6 +866,22 @@ mod tests {
         assert_eq!(
             parse_ghcr_repo_and_tag("ghcr.io/bytebury/homebody:sha-4deb0d7"),
             ("bytebury/homebody".to_string(), "sha-4deb0d7".to_string())
+        );
+    }
+
+    #[test]
+    fn normalizes_and_picks_highest_semver_tag() {
+        assert_eq!(normalize_release_tag("V0.0.4").as_deref(), Some("v0.0.4"));
+        assert_eq!(normalize_release_tag("0.0.5").as_deref(), Some("v0.0.5"));
+        assert_eq!(normalize_release_tag("  ").as_deref(), None);
+
+        assert_eq!(
+            pick_highest_semver_tag(["v0.0.9", "v0.0.10", "V0.0.4", "v0.0.5"]).as_deref(),
+            Some("v0.0.10")
+        );
+        assert_eq!(
+            pick_highest_semver_tag(["V0.0.4", "v0.0.5"]).as_deref(),
+            Some("v0.0.5")
         );
     }
 }
