@@ -56,7 +56,7 @@
       {% endif %}
       <button
         type="button"
-        hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database{% if let Some(tbl) = db.selected_table %}?table={{ tbl }}&page={{ db.page }}{% endif %}"
+        hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database{% if let Some(tbl) = db.encoded_selected_table() %}?table={{ tbl }}&page={{ db.page }}{% endif %}"
         hx-target="#service-database-panel"
         hx-swap="outerHTML"
         hx-disabled-elt="this"
@@ -222,7 +222,7 @@
             {% endif %}
           </div>
 
-          {% if let Some(tbl) = db.selected_table %}
+          {% if let Some(tbl) = db.encoded_selected_table() %}
             {% if db.has_prev || db.has_next %}
               <div class="flex items-center gap-1.5">
                 {% if db.has_prev %}
@@ -308,7 +308,7 @@
         {% for tbl in db.tables %}
           <button
             type="button"
-            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database?table={{ tbl.qualified_id() }}"
+            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database?table={{ tbl.encoded_qualified_id() }}"
             hx-target="#service-database-panel"
             hx-swap="outerHTML"
             data-plugin-search="{{ tbl.qualified_id() }} {{ tbl.schema }} {{ tbl.kind_badge }}"

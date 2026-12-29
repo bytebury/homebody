@@ -14,6 +14,7 @@ use sqlx::PgPool;
 pub struct Team {
     pub id: PrimaryKey,
     pub owner_user_id: PrimaryKey,
+    pub cloud_team_id: Option<PrimaryKey>,
     pub name: String,
     pub slug: Slug,
     pub logo: String,
@@ -99,7 +100,7 @@ impl Team {
         let row = sqlx::query_as!(
             Team,
             r#"
-            SELECT id, owner_user_id, name,
+            SELECT id, owner_user_id, cloud_team_id, name,
                    slug as "slug: Slug",
                    logo, created_at, updated_at
               FROM teams
@@ -148,7 +149,7 @@ impl Team {
             r#"
             INSERT INTO teams (owner_user_id, name, slug, logo)
             VALUES ($1, $2, $3, $4)
-            RETURNING id, owner_user_id, name,
+            RETURNING id, owner_user_id, cloud_team_id, name,
                       slug as "slug: Slug",
                       logo, created_at, updated_at
             "#,
@@ -205,7 +206,7 @@ impl Team {
                    logo = $2,
                    updated_at = NOW()
              WHERE id = $3
-            RETURNING id, owner_user_id, name,
+            RETURNING id, owner_user_id, cloud_team_id, name,
                       slug as "slug: Slug",
                       logo, created_at, updated_at
             "#,
@@ -321,12 +322,12 @@ impl Team {
         let rows = sqlx::query_as!(
             Team,
             r#"
-            SELECT DISTINCT t.id, t.owner_user_id, t.name,
+            SELECT DISTINCT t.id, t.owner_user_id, t.cloud_team_id, t.name,
                    t.slug as "slug: Slug",
                    t.logo, t.created_at, t.updated_at
               FROM teams t
               LEFT JOIN team_members m ON m.team_id = t.id
-             WHERE t.owner_user_id = $1
+             WHERE (t.cloud_team_id IS NULL AND t.owner_user_id = $1)
                 OR m.user_id = $1
                 OR m.email_hash = $2
              ORDER BY t.updated_at DESC, t.id DESC
@@ -353,6 +354,7 @@ impl Team {
             r#"
             SELECT t.id,
                    t.owner_user_id,
+                   t.cloud_team_id,
                    t.name,
                    t.slug as "slug: Slug",
                    t.logo,
@@ -361,7 +363,7 @@ impl Team {
                    (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS "member_count!",
                    (SELECT COUNT(*) FROM projects p WHERE p.team_id = t.id) AS "project_count!",
                    COALESCE(
-                       CASE WHEN t.owner_user_id = $1 THEN 'owner' ELSE NULL END,
+                       CASE WHEN t.cloud_team_id IS NULL AND t.owner_user_id = $1 THEN 'owner' ELSE NULL END,
                        (SELECT tm.role FROM team_members tm
                          WHERE tm.team_id = t.id
                            AND (tm.user_id = $1 OR tm.email_hash = $2)
@@ -369,7 +371,7 @@ impl Team {
                        'member'
                    ) AS "my_role!"
               FROM teams t
-             WHERE t.owner_user_id = $1
+             WHERE (t.cloud_team_id IS NULL AND t.owner_user_id = $1)
                 OR EXISTS (
                     SELECT 1 FROM team_members m
                      WHERE m.team_id = t.id
@@ -389,6 +391,7 @@ impl Team {
                 team: Team {
                     id: r.id,
                     owner_user_id: r.owner_user_id,
+                    cloud_team_id: r.cloud_team_id,
                     name: r.name,
                     slug: r.slug,
                     logo: r.logo,
@@ -497,6 +500,20 @@ impl Team {
                 }
             };
 
+            let cloud_owner_uid = match ct
+                .members
+                .iter()
+                .find(|m| m.role == "owner")
+                .map(|m| m.email.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+            {
+                Some(owner_email) => User::find_by_email(db, &owner_email)
+                    .await
+                    .ok()
+                    .map(|u| u.id),
+                None => None,
+            };
+
             let local_team_id = if let Some(tid) = existing_id {
                 sqlx::query!(
                     r#"
@@ -504,6 +521,7 @@ impl Team {
                        SET name = $1,
                            logo = CASE WHEN logo LIKE 'custom:%' THEN logo ELSE $2 END,
                            cloud_team_id = $3,
+                           owner_user_id = COALESCE($5, owner_user_id),
                            updated_at = NOW()
                      WHERE id = $4
                     "#,
@@ -511,6 +529,7 @@ impl Team {
                     safe_logo,
                     ct.cloud_id,
                     tid,
+                    cloud_owner_uid,
                 )
                 .execute(db)
                 .await?;
@@ -531,6 +550,19 @@ impl Team {
                 } else {
                     desired_slug.to_string()
                 };
+                // Prefer the cloud team's real owner (if present locally), then
+                // a local admin, rather than elevating a non-owner member to
+                // `owner_user_id`. Cloud-synced teams also enforce membership
+                // strictly via `team_members` rather than `owner_user_id`.
+                let initial_owner_uid = match cloud_owner_uid {
+                    Some(uid) => uid,
+                    None => sqlx::query_scalar!(
+                        "SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1"
+                    )
+                    .fetch_optional(db)
+                    .await?
+                    .unwrap_or(acting_user.id),
+                };
 
                 sqlx::query_scalar!(
                     r#"
@@ -538,7 +570,7 @@ impl Team {
                     VALUES ($1, $2, $3, $4, $5)
                     RETURNING id
                     "#,
-                    acting_user.id,
+                    initial_owner_uid,
                     name,
                     final_slug,
                     safe_logo,
@@ -600,7 +632,7 @@ impl Team {
     }
 
     pub async fn role_for_user(db: &PgPool, team: &Team, user: &User) -> Result<Option<String>> {
-        if team.owner_user_id == user.id {
+        if team.cloud_team_id.is_none() && team.owner_user_id == user.id {
             return Ok(Some("owner".to_string()));
         }
         let email_hash = crate::infra::encryption::email_hash(&user.email);
@@ -629,7 +661,11 @@ impl Team {
                 SELECT 1 FROM teams t
                 LEFT JOIN team_members m ON m.team_id = t.id
                 WHERE t.id = $1
-                  AND (t.owner_user_id = $2 OR m.user_id = $2 OR m.email_hash = $3)
+                  AND (
+                      (t.cloud_team_id IS NULL AND t.owner_user_id = $2)
+                      OR m.user_id = $2
+                      OR m.email_hash = $3
+                  )
             )
             "#,
             team_id,
@@ -642,8 +678,15 @@ impl Team {
         Ok(exists)
     }
 
+    pub async fn is_owner(db: &PgPool, team: &Team, user: &User) -> Result<bool> {
+        if team.cloud_team_id.is_none() && team.owner_user_id == user.id {
+            return Ok(true);
+        }
+        Ok(Self::role_for_user(db, team, user).await?.as_deref() == Some("owner"))
+    }
+
     pub async fn can_manage(db: &PgPool, team: &Team, user: &User) -> Result<bool> {
-        if team.owner_user_id == user.id {
+        if team.cloud_team_id.is_none() && team.owner_user_id == user.id {
             return Ok(true);
         }
         Ok(matches!(

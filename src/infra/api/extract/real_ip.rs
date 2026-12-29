@@ -27,11 +27,27 @@ where
             .map_err(|err| AppError::Internal(format!("Unable to get IP Address: {err}")))?;
         let peer_ip = connect_info.ip();
         let ip = if is_trusted_proxy_peer(peer_ip) {
-            parts
-                .headers
-                .get("x-real-ip")
-                .and_then(|value| value.to_str().ok())
-                .and_then(parse_ip)
+            // Behind Cloudflare Tunnel (`homebody-cloudflared`), Cloudflare sets
+            // `CF-Connecting-IP` + `CF-Ray` and passes client `X-Real-IP` through
+            // unmodified. Prefer `CF-Connecting-IP` whenever `CF-Ray` is present
+            // so remote callers cannot spoof `X-Real-IP` to bypass rate limits.
+            let cf_ip = if parts.headers.contains_key("cf-ray") {
+                parts
+                    .headers
+                    .get("cf-connecting-ip")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(parse_ip)
+            } else {
+                None
+            };
+            cf_ip
+                .or_else(|| {
+                    parts
+                        .headers
+                        .get("x-real-ip")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_ip)
+                })
                 .unwrap_or(peer_ip)
         } else {
             peer_ip

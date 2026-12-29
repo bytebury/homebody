@@ -501,21 +501,8 @@ fn lookup_target(host: &str) -> Option<ProxyTarget> {
     map.get(host).cloned()
 }
 
-fn extract_request_host(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| {
-            headers
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-        })?;
-    let host = raw
-        .split(',')
-        .next()
-        .unwrap_or(raw)
-        .trim()
-        .trim_end_matches('.');
+fn normalize_host_candidate(raw: &str) -> Option<String> {
+    let host = raw.trim().trim_end_matches('.');
     // Strip optional :port (safe for hostnames; IPv6 brackets ignored since registered
     // routes are always DNS hostnames).
     let host_no_port = if host.starts_with('[') {
@@ -535,6 +522,56 @@ fn extract_request_host(headers: &HeaderMap) -> Option<String> {
     Some(lower)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ExtractedHost {
+    Matched(String),
+    None,
+    Ambiguous,
+}
+
+/// Extracts the target hostname from HTTP/1.1 `Host`, HTTP/2 `:authority`
+/// (`request.uri().host()`), or rightmost `X-Forwarded-Host`. Returns
+/// `Ambiguous` if both `Host` and `:authority` are present and disagree.
+fn extract_request_host(request: &Request) -> ExtractedHost {
+    let headers = request.headers();
+    let header_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let authority_host = request
+        .uri()
+        .host()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let primary = match (header_host, authority_host) {
+        (Some(h), Some(a)) => {
+            let hn = h.trim_end_matches('.').split(':').next().unwrap_or(h);
+            let an = a.trim_end_matches('.');
+            if !hn.eq_ignore_ascii_case(an) {
+                return ExtractedHost::Ambiguous;
+            }
+            Some(h)
+        }
+        (Some(h), None) => Some(h),
+        (None, Some(a)) => Some(a),
+        (None, None) => headers
+            .get_all("x-forwarded-host")
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next_back())
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    };
+
+    match primary.and_then(normalize_host_candidate) {
+        Some(h) => ExtractedHost::Matched(h),
+        None => ExtractedHost::None,
+    }
+}
+
 fn is_hop_by_hop(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -550,11 +587,16 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
-/// Outermost Axum middleware: transparently proxies requests whose `Host`
-/// matches a published Homebody service and records real user latency & traffic.
+/// Outermost Axum middleware: transparently proxies requests whose `Host` or
+/// HTTP/2 `:authority` matches a published Homebody service and records real
+/// user latency & traffic.
 pub async fn middleware(request: Request, next: Next) -> Response {
-    let Some(host) = extract_request_host(request.headers()) else {
-        return next.run(request).await;
+    let host = match extract_request_host(&request) {
+        ExtractedHost::Matched(h) => h,
+        ExtractedHost::None => return next.run(request).await,
+        ExtractedHost::Ambiguous => {
+            return (StatusCode::BAD_REQUEST, "Mismatched Host and :authority.").into_response();
+        }
     };
     let Some(target) = lookup_target(&host) else {
         return next.run(request).await;
@@ -1462,34 +1504,42 @@ mod tests {
 
     #[test]
     fn extracts_host_and_skips_reserved_hosts() {
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, "bytebury.homebody.nexus".parse().unwrap());
+        let req_with_host = |host: &str| {
+            axum::http::Request::builder()
+                .uri("/")
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap()
+        };
+
         assert_eq!(
-            extract_request_host(&h).as_deref(),
-            Some("bytebury.homebody.nexus")
+            extract_request_host(&req_with_host("bytebury.homebody.nexus")),
+            ExtractedHost::Matched("bytebury.homebody.nexus".to_string())
         );
 
-        h.insert(header::HOST, "bytebury.homebody.nexus:443".parse().unwrap());
         assert_eq!(
-            extract_request_host(&h).as_deref(),
-            Some("bytebury.homebody.nexus")
+            extract_request_host(&req_with_host("bytebury.homebody.nexus:443")),
+            ExtractedHost::Matched("bytebury.homebody.nexus".to_string())
         );
 
-        h.insert(header::HOST, "localhost:9090".parse().unwrap());
-        assert_eq!(extract_request_host(&h), None);
+        assert_eq!(
+            extract_request_host(&req_with_host("localhost:9090")),
+            ExtractedHost::None
+        );
 
-        h.insert(header::HOST, "127.0.0.1:9090".parse().unwrap());
-        assert_eq!(extract_request_host(&h), None);
+        assert_eq!(
+            extract_request_host(&req_with_host("127.0.0.1:9090")),
+            ExtractedHost::None
+        );
 
-        h.insert(header::HOST, "homebody.cloud".parse().unwrap());
         // On non-relay self-hosted boxes, `homebody.cloud` may be routed to a
         // deployed container (self-hosting Homebody on Homebody).
         assert_eq!(
-            extract_request_host(&h).as_deref(),
+            extract_request_host(&req_with_host("homebody.cloud")),
             if crate::infra::connect::is_relay_enabled() {
-                None
+                ExtractedHost::None
             } else {
-                Some("homebody.cloud")
+                ExtractedHost::Matched("homebody.cloud".to_string())
             }
         );
     }
@@ -1565,5 +1615,37 @@ mod tests {
         assert!(html.contains("Waking up this serverless app"));
         assert!(html.contains("sleepy&lt;script&gt;.homebody.nexus"));
         assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn extracts_request_host_from_h2_authority_and_rejects_mismatched_host() {
+        let req_h2 = axum::http::Request::builder()
+            .uri("https://app.homebody.nexus/hello")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_host(&req_h2),
+            ExtractedHost::Matched("app.homebody.nexus".to_string())
+        );
+
+        let req_mismatch = axum::http::Request::builder()
+            .uri("https://evil.homebody.nexus/admin")
+            .header(header::HOST, "web.homebody.nexus")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_host(&req_mismatch),
+            ExtractedHost::Ambiguous
+        );
+
+        let req_xfh = axum::http::Request::builder()
+            .uri("/path")
+            .header("x-forwarded-host", "spoofed.example, real.homebody.nexus")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_host(&req_xfh),
+            ExtractedHost::Matched("real.homebody.nexus".to_string())
+        );
     }
 }

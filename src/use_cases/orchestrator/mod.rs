@@ -1722,9 +1722,18 @@ impl OrchestratorUseCases {
             ));
         }
 
-        // Atomically claim the in-progress deploy lock so overlapping deploys
-        // (double-click, webhook + manual, concurrent MCP calls) cannot race on
-        // the same container slot.
+        let initial_summary = if prebuilt_image_override.is_some() {
+            "Pulling prebuilt image from Homebody Builds..."
+        } else if reuse_cached_image {
+            "Restarting with updated env vars..."
+        } else {
+            "Building & deploying..."
+        };
+
+        // Atomically claim the in-progress deploy lock and insert the deployment
+        // row in the same transaction so a failure in `Deployment::create` rolls
+        // back the `'deploying'` status instead of stranding the service.
+        let mut tx = self.db.begin().await?;
         let claimed = sqlx::query_scalar!(
             r#"
             UPDATE services
@@ -1736,7 +1745,7 @@ impl OrchestratorUseCases {
             "#,
             service.id,
         )
-        .fetch_optional(self.db.as_ref())
+        .fetch_optional(&mut *tx)
         .await?;
         if claimed.is_none() {
             return Err(AppError::Conflict(
@@ -1745,16 +1754,8 @@ impl OrchestratorUseCases {
             ));
         }
 
-        let initial_summary = if prebuilt_image_override.is_some() {
-            "Pulling prebuilt image from Homebody Builds..."
-        } else if reuse_cached_image {
-            "Restarting with updated env vars..."
-        } else {
-            "Building & deploying..."
-        };
-
         let deployment = Deployment::create(
-            self.db.as_ref(),
+            &mut *tx,
             service.id,
             Some(user.id),
             DeploymentStatus::Deploying,
@@ -1763,6 +1764,7 @@ impl OrchestratorUseCases {
             "",
         )
         .await?;
+        tx.commit().await?;
 
         let expose_loopback = service.source_kind != ServiceSourceKind::Plugin;
         let mut spec = DeploySpec {

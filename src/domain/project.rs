@@ -340,7 +340,7 @@ impl Project {
               LEFT JOIN teams t ON t.id = p.team_id
               LEFT JOIN team_members m ON m.team_id = p.team_id
              WHERE p.user_id = $1
-                OR t.owner_user_id = $1
+                OR (t.cloud_team_id IS NULL AND t.owner_user_id = $1)
                 OR m.user_id = $1
                 OR m.email_hash = $2
              ORDER BY p.updated_at DESC, p.id DESC

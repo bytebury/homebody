@@ -1671,7 +1671,7 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
             n.id, n.user_id, n.team_id, n.slug, n.name, n.tunnel_id, n.tunnel_name,
             n.dashboard_hostname, n.routes_json, n.local_port, n.last_seen_at, n.created_at,
             t.name AS "team_name?",
-            t.owner_user_id AS "team_owner_user_id?",
+            CASE WHEN t.cloud_team_id IS NULL THEN t.owner_user_id ELSE NULL END AS "team_owner_user_id?",
             BOOL_OR(
                 (m.user_id = $1 OR m.email_hash = $2)
                 AND LOWER(m.role) IN ('owner', 'admin')
@@ -1682,9 +1682,9 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
                ON m.team_id = n.team_id
               AND (m.user_id = $1 OR m.email_hash = $2)
         WHERE n.user_id = $1
-           OR t.owner_user_id = $1
+           OR (t.cloud_team_id IS NULL AND t.owner_user_id = $1)
            OR m.id IS NOT NULL
-        GROUP BY n.id, t.name, t.owner_user_id
+        GROUP BY n.id, t.name, t.cloud_team_id, t.owner_user_id
         ORDER BY n.created_at DESC
         "#,
         user.id,

@@ -960,10 +960,88 @@ impl DockerDriver {
             }
         }
 
-        // Pass values via process environment (`-e KEY` + `Command::env`) so
-        // service secrets never appear in `/proc/<pid>/cmdline`.
-        for (k, v) in &spec.env_vars {
-            run.arg("-e").arg(k).env(k, v);
+        // Write single-line service env vars to a mode-0600 temp `--env-file`
+        // (cleaned up immediately on drop) so secrets never appear in
+        // `/proc/<pid>/cmdline` AND user-controlled keys like `DOCKER_HOST`,
+        // `LD_PRELOAD`, or `PATH` can never pollute the host `docker` CLI env.
+        struct TempEnvFile(PathBuf);
+        impl Drop for TempEnvFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        fn is_host_sensitive_env_key(key: &str) -> bool {
+            let u = key.to_ascii_uppercase();
+            u.starts_with("DOCKER_")
+                || u.starts_with("LD_")
+                || u.starts_with("XDG_")
+                || u.starts_with("SSL_")
+                || u.starts_with("GO")
+                || matches!(
+                    u.as_str(),
+                    "PATH"
+                        | "HOME"
+                        | "TMPDIR"
+                        | "USER"
+                        | "SHELL"
+                        | "HTTP_PROXY"
+                        | "HTTPS_PROXY"
+                        | "NO_PROXY"
+                        | "ALL_PROXY"
+                )
+        }
+
+        let mut env_file_guard: Option<TempEnvFile> = None;
+        if !spec.env_vars.is_empty() {
+            let env_dir =
+                std::env::temp_dir().join(format!("homebody-docker-env-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&env_dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let env_path = env_dir.join(format!("env-{}.list", uuid::Uuid::new_v4()));
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let mut file = open_opts
+                .open(&env_path)
+                .map_err(|e| AppError::Internal(format!("Failed creating temp env-file: {e}")))?;
+            let guard = TempEnvFile(env_path.clone());
+            let mut wrote_any = false;
+            for (k, v) in &spec.env_vars {
+                if !v.contains(['\n', '\r', '\0']) {
+                    use std::io::Write;
+                    writeln!(file, "{k}={v}").map_err(|e| {
+                        AppError::Internal(format!("Failed writing temp env-file: {e}"))
+                    })?;
+                    wrote_any = true;
+                } else if !is_host_sensitive_env_key(k) {
+                    // Multiline values cannot use Docker's line-delimited `--env-file`;
+                    // pass via inherited env only when the key cannot affect host `docker`.
+                    run.arg("-e").arg(k).env(k, v);
+                } else {
+                    return Ok(DeployOutcome {
+                        succeeded: false,
+                        runtime_ref: String::new(),
+                        summary: format!("Environment variable '{k}' cannot contain newlines."),
+                        logs,
+                        access_url: None,
+                        retiring_runtime_id: None,
+                        preserve_existing_on_failure: active_existing.is_some(),
+                    });
+                }
+            }
+            drop(file);
+            if wrote_any {
+                run.arg("--env-file").arg(&env_path);
+                env_file_guard = Some(guard);
+            }
         }
 
         run.arg("--").arg(&image_to_run);
@@ -998,6 +1076,7 @@ impl DockerDriver {
                 }),
             Err(e) => Err(e),
         };
+        drop(env_file_guard);
         match run_res {
             Ok(out) if out.status.success() => {
                 let id = String::from_utf8_lossy(&out.stdout).trim().to_string();

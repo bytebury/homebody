@@ -122,6 +122,11 @@ impl TableInfo {
             format!("{}.{}", self.schema, self.name)
         }
     }
+
+    pub fn encoded_qualified_id(&self) -> String {
+        let id = self.qualified_id();
+        url::form_urlencoded::byte_serialize(id.as_bytes()).collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +153,14 @@ pub struct DatabaseView {
     pub sql_query: String,
     pub result: Option<QueryResult>,
     pub error: Option<String>,
+}
+
+impl DatabaseView {
+    pub fn encoded_selected_table(&self) -> Option<String> {
+        self.selected_table
+            .as_deref()
+            .map(|tbl| url::form_urlencoded::byte_serialize(tbl.as_bytes()).collect())
+    }
 }
 
 /// Loads the database overview (table list, and optionally a browsed table's rows).
@@ -414,6 +427,12 @@ pub fn is_safe_read_only_query(kind: DatabaseKind, query: &str) -> bool {
                 "VACUUM",
                 "REINDEX",
                 "LOAD_EXTENSION",
+                "READFILE",
+                "WRITEFILE",
+                "EDIT",
+                "FSDIR",
+                "LSDIR",
+                "FTS3_TOKENIZER",
             ];
             for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
                 if forbidden.contains(&token) {
@@ -854,7 +873,7 @@ if ! command -v sqlite3 >/dev/null 2>&1; then
   echo "sqlite3 CLI is not installed in this container image." >&2
   exit 1
 fi
-exec sqlite3 -readonly -header -csv -nullvalue NULL "$DB" "$SQL"
+exec sqlite3 --safe -readonly -header -csv -nullvalue NULL "$DB" "$SQL"
 "#;
         cmd.args(["exec", container, "sh", "-c", script, "--", db_path, sql]);
         let child = match cmd.spawn() {
@@ -1715,5 +1734,29 @@ mod tests {
             quote_pg_table("analytics", "weird\"name"),
             "\"analytics\".\"weird\"\"name\""
         );
+    }
+
+    #[test]
+    fn read_only_query_guard_blocks_sqlite_fileio_and_pg_io_functions() {
+        assert!(is_safe_read_only_query(
+            DatabaseKind::Sqlite,
+            "SELECT id, name FROM users LIMIT 10"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Sqlite,
+            "SELECT readfile('/etc/passwd')"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Sqlite,
+            "SELECT writefile('/tmp/pwn', 'x')"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Sqlite,
+            "SELECT fts3_tokenizer('simple')"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT pg_read_file('/etc/passwd')"
+        ));
     }
 }

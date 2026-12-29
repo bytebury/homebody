@@ -234,14 +234,28 @@ fn has_proxy_forwarding_headers(headers: &HeaderMap) -> bool {
 /// Combined with `!has_proxy_forwarding_headers` and a strict `localhost` Host
 /// check, this allows Docker-hosted localhost sign-in while still blocking
 /// remote or Cloudflare-Tunneled spoofing.
-fn is_local_or_docker_peer(ip: IpAddr) -> bool {
+fn is_local_or_docker_peer_for_mode(ip: IpAddr, container_mode: bool) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    if let IpAddr::V6(v6) = ip
+        && let Some(v4) = v6.to_ipv4_mapped()
+        && v4.is_loopback()
+    {
+        return true;
+    }
+    // Only trust private Docker bridge peers when Homebody itself runs inside
+    // Docker (`HOMEBODY_CONTAINER=1`); bare-metal hosts require true loopback.
+    if !container_mode {
+        return false;
+    }
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                v4.is_private() || v4.is_link_local()
             } else {
-                v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                (v6.segments()[0] & 0xfe00) == 0xfc00
             }
         }
     }
@@ -283,7 +297,17 @@ fn extract_local_return_params(
     headers: &HeaderMap,
     peer: SocketAddr,
 ) -> Option<(&'static str, u16)> {
-    if !is_local_or_docker_peer(peer.ip()) || has_proxy_forwarding_headers(headers) {
+    extract_local_return_params_for_mode(headers, peer, crate::infra::node::is_container_mode())
+}
+
+fn extract_local_return_params_for_mode(
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    container_mode: bool,
+) -> Option<(&'static str, u16)> {
+    if !is_local_or_docker_peer_for_mode(peer.ip(), container_mode)
+        || has_proxy_forwarding_headers(headers)
+    {
         return None;
     }
     let host = headers
@@ -1221,7 +1245,10 @@ async fn sign_out(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_local_return_params, is_local_dev_sign_in_allowed, is_local_path};
+    use super::{
+        extract_local_return_params, extract_local_return_params_for_mode,
+        is_local_dev_sign_in_allowed, is_local_path,
+    };
     use axum::http::HeaderMap;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -1246,32 +1273,45 @@ mod tests {
             extract_local_return_params(&headers(&[("host", "127.0.0.1:8080")]), local_peer),
             Some(("127.0.0.1", 8080))
         );
-        // Docker bridge peer forwarding 127.0.0.1:4480->8080/tcp is allowed when no proxy headers are present
+        // Bare-metal hosts reject non-loopback LAN/Docker peers even with a localhost Host header
         assert_eq!(
-            extract_local_return_params(
+            extract_local_return_params_for_mode(
                 &headers(&[("host", "localhost:4480")]),
-                docker_bridge_peer
+                docker_bridge_peer,
+                false,
+            ),
+            None
+        );
+        // Inside Docker (`HOMEBODY_CONTAINER=1`), bridge peer forwarding 127.0.0.1:4480->8080/tcp
+        // is allowed when no proxy headers are present
+        assert_eq!(
+            extract_local_return_params_for_mode(
+                &headers(&[("host", "localhost:4480")]),
+                docker_bridge_peer,
+                true,
             ),
             Some(("localhost", 4480))
         );
         // Cloudflare Tunnel inside Docker is still rejected via proxy headers
         assert_eq!(
-            extract_local_return_params(
+            extract_local_return_params_for_mode(
                 &headers(&[
                     ("host", "localhost:4480"),
                     ("cf-connecting-ip", "203.0.113.5"),
                 ]),
                 docker_bridge_peer,
+                true,
             ),
             None
         );
         assert_eq!(
-            extract_local_return_params(
+            extract_local_return_params_for_mode(
                 &headers(&[
                     ("host", "localhost:4480"),
                     ("x-forwarded-for", "203.0.113.5"),
                 ]),
                 docker_bridge_peer,
+                true,
             ),
             None
         );

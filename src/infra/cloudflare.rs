@@ -661,12 +661,18 @@ pub async fn sync_hostname_target(
     Ok(true)
 }
 
+static TUNNEL_INGRESS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 async fn upsert_tunnel_ingress(
     client: &Client,
     config: &CloudflareConfig,
     hostname: &str,
     target_service: Option<&str>,
 ) -> Result<()> {
+    // Serialize GET -> modify -> PUT so concurrent deploys or domain publishes
+    // cannot overwrite each other's ingress rules.
+    let _guard = TUNNEL_INGRESS_LOCK.lock().await;
     let cfg_path = format!(
         "/accounts/{}/cfd_tunnel/{}/configurations",
         config.account_id, config.tunnel_id

@@ -18,6 +18,7 @@ use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_SYNCED_RELEASES: usize = 50;
 
@@ -92,6 +93,9 @@ struct CachedFeed {
 
 static RELEASE_FEED_CACHE: LazyLock<RwLock<Option<CachedFeed>>> =
     LazyLock::new(|| RwLock::new(None));
+static LAST_FETCH_FAILURE: LazyLock<RwLock<Option<Instant>>> = LazyLock::new(|| RwLock::new(None));
+static FETCH_SINGLEFLIGHT: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn absolutize_media_url(url: &str, base_origin: &str) -> String {
     let trimmed = url.trim();
@@ -121,10 +125,27 @@ pub fn rewrite_relative_media_urls(raw: &str, base_origin: &str) -> String {
         .replace("](/releases/videos/", &format!("]({base}/releases/videos/"))
 }
 
+fn cached_releases_or_empty() -> std::sync::Arc<Vec<Blog>> {
+    if let Ok(guard) = RELEASE_FEED_CACHE.read()
+        && let Some(cached) = guard.as_ref()
+    {
+        return std::sync::Arc::clone(&cached.releases);
+    }
+    std::sync::Arc::new(Vec::new())
+}
+
+fn in_failure_backoff() -> bool {
+    LAST_FETCH_FAILURE
+        .read()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|t| t.elapsed() < FAILURE_BACKOFF)
+}
+
 /// Fetches releases from the configured hub (`HOMEBODY_CONNECT_URL`, defaulting
 /// to `https://homebody.cloud`), using the in-memory 5-minute cache when fresh.
-/// Returns an empty `Vec` only when the hub has no releases and no stale cache
-/// is available.
+/// Coalesces concurrent refreshes via a singleflight lock and backs off for 60s
+/// after a failed fetch so offline nodes do not stall every request.
 pub async fn synced_releases() -> std::sync::Arc<Vec<Blog>> {
     if let Ok(guard) = RELEASE_FEED_CACHE.read()
         && let Some(cached) = guard.as_ref()
@@ -132,9 +153,26 @@ pub async fn synced_releases() -> std::sync::Arc<Vec<Blog>> {
     {
         return std::sync::Arc::clone(&cached.releases);
     }
+    if in_failure_backoff() {
+        return cached_releases_or_empty();
+    }
+
+    let _guard = FETCH_SINGLEFLIGHT.lock().await;
+    if let Ok(guard) = RELEASE_FEED_CACHE.read()
+        && let Some(cached) = guard.as_ref()
+        && cached.fetched_at.elapsed() < CACHE_TTL
+    {
+        return std::sync::Arc::clone(&cached.releases);
+    }
+    if in_failure_backoff() {
+        return cached_releases_or_empty();
+    }
 
     match fetch_from_hub().await {
         Ok(releases) => {
+            if let Ok(mut fail_guard) = LAST_FETCH_FAILURE.write() {
+                *fail_guard = None;
+            }
             let shared = std::sync::Arc::new(releases);
             if let Ok(mut guard) = RELEASE_FEED_CACHE.write() {
                 *guard = Some(CachedFeed {
@@ -146,12 +184,10 @@ pub async fn synced_releases() -> std::sync::Arc<Vec<Blog>> {
         }
         Err(err) => {
             warn!(%err, "failed to sync releases from main site");
-            if let Ok(guard) = RELEASE_FEED_CACHE.read()
-                && let Some(cached) = guard.as_ref()
-            {
-                return std::sync::Arc::clone(&cached.releases);
+            if let Ok(mut fail_guard) = LAST_FETCH_FAILURE.write() {
+                *fail_guard = Some(Instant::now());
             }
-            std::sync::Arc::new(Vec::new())
+            cached_releases_or_empty()
         }
     }
 }

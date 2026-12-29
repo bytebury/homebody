@@ -435,9 +435,17 @@ pub async fn write_job_artifact_chunk(
             "Build job not found or not owned by this worker.".into(),
         ));
     }
+    if bytes.is_empty() {
+        return Err(AppError::BadRequest("Artifact chunk is empty.".into()));
+    }
     if bytes.len() > MAX_CHUNK_BYTES {
         return Err(AppError::BadRequest(
             "Artifact chunk exceeds 16 MB limit.".into(),
+        ));
+    }
+    if part >= 256 {
+        return Err(AppError::BadRequest(
+            "Artifact chunk index exceeds maximum allowed parts.".into(),
         ));
     }
 
@@ -511,6 +519,188 @@ pub async fn write_job_artifact_chunk(
     Ok(())
 }
 
+const MAX_MANIFEST_JSON_BYTES: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+struct DockerArchiveManifest {
+    #[serde(rename = "RepoTags", default)]
+    repo_tags: Option<Vec<String>>,
+}
+
+async fn mark_job_failed(
+    db: &PgPool,
+    worker_id: PrimaryKey,
+    job_id: PrimaryKey,
+    job_dir: &Path,
+    err: &str,
+) {
+    let _ = tokio::fs::remove_dir_all(job_dir).await;
+    let err_clean: String = err.trim().chars().take(500).collect();
+    let _ = sqlx::query!(
+        r#"
+        UPDATE homebody_build_jobs
+           SET status = 'failed',
+               error_message = $3,
+               github_token_encrypted = '',
+               updated_at = NOW()
+         WHERE id = $1 AND worker_id = $2
+        "#,
+        job_id,
+        worker_id,
+        err_clean,
+    )
+    .execute(db)
+    .await;
+}
+
+async fn extract_tar_member_bounded(
+    archive_path: &Path,
+    member: &str,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let mut child = Command::new("tar")
+        .args(["-xOzf"])
+        .arg(archive_path)
+        .arg("--")
+        .arg(member)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed inspecting build archive with tar: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed reading tar stdout while inspecting build archive.".to_string())?;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take((MAX_MANIFEST_JSON_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("Failed reading {member} from build archive: {e}"))?;
+        drop(limited);
+        if buf.len() > MAX_MANIFEST_JSON_BYTES {
+            let _ = child.kill().await;
+            return Err(format!(
+                "Build archive {member} exceeds {} KiB limit.",
+                MAX_MANIFEST_JSON_BYTES / 1024
+            ));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed waiting for tar inspection: {e}"))?;
+        if status.success() && !buf.is_empty() {
+            Ok(Some(buf))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|_| format!("Timed out inspecting {member} in build archive."))?
+}
+
+fn validate_manifest_json_bytes(
+    bytes: &[u8],
+    expected_tag: &str,
+) -> std::result::Result<(), String> {
+    let manifests: Vec<DockerArchiveManifest> = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid manifest.json in uploaded image archive: {e}"))?;
+    if manifests.is_empty() {
+        return Err("Uploaded image archive manifest.json has no image entries.".to_string());
+    }
+    let mut saw_expected = false;
+    for entry in &manifests {
+        let Some(tags) = entry.repo_tags.as_ref() else {
+            return Err("Uploaded image archive contains an untagged image entry.".to_string());
+        };
+        if tags.is_empty() {
+            return Err("Uploaded image archive contains an empty RepoTags list.".to_string());
+        }
+        for tag in tags {
+            if tag != expected_tag {
+                return Err(format!(
+                    "Uploaded image archive targets unexpected tag '{tag}' (expected '{expected_tag}')."
+                ));
+            }
+            saw_expected = true;
+        }
+    }
+    if !saw_expected {
+        return Err(format!(
+            "Uploaded image archive manifest.json did not contain expected tag '{expected_tag}'."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_oci_index_json_bytes(
+    bytes: &[u8],
+    expected_tag: &str,
+) -> std::result::Result<(), String> {
+    let val: Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid index.json in uploaded image archive: {e}"))?;
+    let Some(manifests) = val.get("manifests").and_then(Value::as_array) else {
+        return Err("Uploaded image archive index.json is missing manifests array.".to_string());
+    };
+    let docker_lib_tag = format!("docker.io/library/{expected_tag}");
+    let tag_suffix = expected_tag.rsplit_once(':').map(|(_, t)| t);
+
+    for desc in manifests {
+        let Some(annotations) = desc.get("annotations").and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(val) = annotations.get("io.containerd.image.name") {
+            let Some(name) = val.as_str() else {
+                return Err("Uploaded image archive has invalid io.containerd.image.name.".into());
+            };
+            if name != expected_tag && name != docker_lib_tag {
+                return Err(format!(
+                    "Uploaded image archive OCI index targets unexpected image '{name}' (expected '{expected_tag}')."
+                ));
+            }
+        }
+        if let Some(val) = annotations.get("org.opencontainers.image.ref.name") {
+            let Some(ref_name) = val.as_str() else {
+                return Err(
+                    "Uploaded image archive has invalid org.opencontainers.image.ref.name.".into(),
+                );
+            };
+            let matches_tag = ref_name == expected_tag
+                || ref_name == docker_lib_tag
+                || tag_suffix.is_some_and(|t| ref_name == t);
+            if !matches_tag {
+                return Err(format!(
+                    "Uploaded image archive OCI ref targets unexpected tag '{ref_name}' (expected '{expected_tag}')."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn verify_archive_manifest_tags(
+    archive_path: &Path,
+    expected_tag: &str,
+) -> std::result::Result<(), String> {
+    let manifest_bytes = extract_tar_member_bounded(archive_path, "manifest.json")
+        .await?
+        .ok_or_else(|| {
+            "Uploaded image archive is missing manifest.json or is not a valid .tar.gz archive."
+                .to_string()
+        })?;
+    validate_manifest_json_bytes(&manifest_bytes, expected_tag)?;
+
+    for index_member in ["index.json", "./index.json"] {
+        if let Some(index_bytes) = extract_tar_member_bounded(archive_path, index_member).await? {
+            validate_oci_index_json_bytes(&index_bytes, expected_tag)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn complete_job(
     db: &PgPool,
     worker_id: PrimaryKey,
@@ -568,25 +758,28 @@ pub async fn complete_job(
     .execute(db)
     .await?;
 
-    // Reassemble chunks in deterministic part order inside the private 0700 dir.
+    // Reassemble chunks in deterministic numeric part order inside the private 0700 dir.
     let artifact_path = job_dir.join("image.tar.gz");
-    let mut part_files = Vec::new();
+    let mut part_files: Vec<(u32, PathBuf)> = Vec::new();
     if let Ok(mut entries) = tokio::fs::read_dir(&job_dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("part-") && name.ends_with(".bin") {
-                part_files.push(entry.path());
+            if let Some(num_str) = name
+                .strip_prefix("part-")
+                .and_then(|s| s.strip_suffix(".bin"))
+                && let Ok(part_num) = num_str.parse::<u32>()
+            {
+                part_files.push((part_num, entry.path()));
             }
         }
     }
-    part_files.sort();
+    part_files.sort_by_key(|(num, _)| *num);
     if part_files.is_empty() {
-        let _ = tokio::fs::remove_dir_all(&job_dir).await;
-        return Err(AppError::BadRequest(
-            "No uploaded build artifact chunks found for this job.".into(),
-        ));
+        let err = "No uploaded build artifact chunks found for this job.";
+        mark_job_failed(db, worker_id, job_id, &job_dir, err).await;
+        return Err(AppError::BadRequest(err.into()));
     }
-    {
+    let reassemble_res: Result<()> = async {
         let mut out_opts = tokio::fs::OpenOptions::new();
         out_opts.create(true).write(true).truncate(true);
         #[cfg(unix)]
@@ -595,7 +788,7 @@ pub async fn complete_job(
             .open(&artifact_path)
             .await
             .map_err(|e| AppError::Internal(format!("Failed assembling build artifact: {e}")))?;
-        for part_path in &part_files {
+        for (_, part_path) in &part_files {
             let mut src = tokio::fs::File::open(part_path)
                 .await
                 .map_err(|e| AppError::Internal(format!("Failed reading artifact chunk: {e}")))?;
@@ -607,6 +800,19 @@ pub async fn complete_job(
             .flush()
             .await
             .map_err(|e| AppError::Internal(format!("Failed flushing assembled artifact: {e}")))?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = reassemble_res {
+        mark_job_failed(db, worker_id, job_id, &job_dir, &err.to_string()).await;
+        return Err(err);
+    }
+
+    // Verify archive manifest tags BEFORE invoking `docker load` so a compromised
+    // worker can never overwrite or delete legitimate host image tags.
+    if let Err(err) = verify_archive_manifest_tags(&artifact_path, &job.image_tag).await {
+        mark_job_failed(db, worker_id, job_id, &job_dir, &err).await;
+        return Err(AppError::Forbidden(err));
     }
 
     // Stream the compressed tarball into local Docker Engine with kill_on_drop.
@@ -625,8 +831,7 @@ pub async fn complete_job(
 
     match load_out {
         Ok(Ok(out)) if out.status.success() => {
-            // Verify the loaded archive only tagged the expected job.image_tag so
-            // a compromised worker cannot overwrite unrelated host images.
+            // Defense-in-depth post-load check: confirm Docker only loaded job.image_tag.
             let stdout = String::from_utf8_lossy(&out.stdout);
             let mut loaded_tags = Vec::new();
             for line in stdout.lines() {
@@ -645,7 +850,7 @@ pub async fn complete_job(
             if !unexpected.is_empty() || !loaded_tags.iter().any(|t| t == &job.image_tag) {
                 for bad in &unexpected {
                     let _ = Command::new("docker")
-                        .args(["rmi", "-f", bad])
+                        .args(["rmi", "-f", "--", bad])
                         .output()
                         .await;
                 }
@@ -922,6 +1127,7 @@ pub async fn run_paired_worker_build(
                     }
                 }
                 if started.elapsed() > WORKER_BUILD_MAX_WAIT {
+                    let _ = tokio::fs::remove_dir_all(artifact_job_dir(job_id)).await;
                     let _ = sqlx::query!(
                         "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
                         job_id
@@ -934,6 +1140,7 @@ pub async fn run_paired_worker_build(
             "building" | "uploading"
                 if (Utc::now() - r.updated_at).num_seconds() > WORKER_ACTIVE_STALE_SECS =>
             {
+                let _ = tokio::fs::remove_dir_all(artifact_job_dir(job_id)).await;
                 let _ = sqlx::query!(
                     "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Lost connection to Build Machine mid-build', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
                     job_id
@@ -946,6 +1153,7 @@ pub async fn run_paired_worker_build(
                 );
             }
             _ if started.elapsed() > WORKER_BUILD_MAX_WAIT => {
+                let _ = tokio::fs::remove_dir_all(artifact_job_dir(job_id)).await;
                 let _ = sqlx::query!(
                     "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
                     job_id
@@ -1727,6 +1935,7 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
 
     let pipe_res = tokio::time::timeout(Duration::from_secs(180), async {
         let copy_res = tokio::io::copy(&mut save_stdout, &mut gzip_stdin).await;
+        drop(save_stdout);
         drop(gzip_stdin);
         let (save_res, gzip_res) =
             tokio::join!(save_child.wait_with_output(), gzip_child.wait_with_output());
@@ -1922,5 +2131,26 @@ mod tests {
         assert!(is_valid_resolved_https_url("https://web.homebody.nexus"));
         assert!(!is_valid_resolved_https_url("http://web.homebody.nexus"));
         assert!(!is_valid_resolved_https_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn validates_archive_manifest_and_oci_index_tags() {
+        let expected = "homebody-svc-42:build-99";
+        let ok_manifest = format!(r#"[{{"RepoTags":["{expected}"]}}]"#);
+        assert!(validate_manifest_json_bytes(ok_manifest.as_bytes(), expected).is_ok());
+
+        let rogue_manifest = format!(r#"[{{"RepoTags":["{expected}","postgres:18-alpine"]}}]"#);
+        assert!(validate_manifest_json_bytes(rogue_manifest.as_bytes(), expected).is_err());
+
+        let untagged = r#"[{"RepoTags":null}]"#;
+        assert!(validate_manifest_json_bytes(untagged.as_bytes(), expected).is_err());
+
+        let ok_oci = format!(
+            r#"{{"manifests":[{{"annotations":{{"io.containerd.image.name":"docker.io/library/{expected}","org.opencontainers.image.ref.name":"build-99"}}}}]}}"#
+        );
+        assert!(validate_oci_index_json_bytes(ok_oci.as_bytes(), expected).is_ok());
+
+        let rogue_oci = r#"{"manifests":[{"annotations":{"io.containerd.image.name":"docker.io/library/postgres:18-alpine"}}]}"#;
+        assert!(validate_oci_index_json_bytes(rogue_oci.as_bytes(), expected).is_err());
     }
 }

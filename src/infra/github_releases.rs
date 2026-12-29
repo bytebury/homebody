@@ -796,8 +796,10 @@ fn extract_coauthor_logins(message: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in message.lines() {
         let trimmed = line.trim();
-        if trimmed.len() > 15
-            && trimmed[..15].eq_ignore_ascii_case("co-authored-by:")
+        if trimmed
+            .as_bytes()
+            .get(..15)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"co-authored-by:"))
             && let Some(start) = trimmed.find('<')
             && let Some(end) = trimmed[start + 1..].find('>')
         {
@@ -939,5 +941,12 @@ mod tests {
         assert!(validate_repo_slug("invalid").is_err());
         assert!(validate_repo_slug("a/b/c").is_err());
         assert!(validate_repo_slug("../etc").is_err());
+    }
+
+    #[test]
+    fn extract_coauthor_logins_handles_multibyte_utf8_without_panicking() {
+        let msg = "feat: ship update\n\n日本語テスト文字列がここにあります\nCo-authored-by: Alice <12345+alice-dev@users.noreply.github.com>";
+        let logins = extract_coauthor_logins(msg);
+        assert_eq!(logins, vec!["alice-dev".to_string()]);
     }
 }

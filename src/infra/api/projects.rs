@@ -4115,7 +4115,10 @@ async fn poll_service_connect(
     }
     let err = match connect::poll_client_connect(state.db.as_ref()).await {
         Ok(ClientPollOutcome::Connected { tunnel_warning, .. }) => tunnel_warning,
-        Ok(ClientPollOutcome::Pending(_)) | Ok(ClientPollOutcome::None) => None,
+        Ok(ClientPollOutcome::Pending(_)) => {
+            return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+        }
+        Ok(ClientPollOutcome::None) => None,
         Ok(ClientPollOutcome::Expired) => {
             Some("Connect code expired. Click Connect again.".to_string())
         }
@@ -4125,7 +4128,8 @@ async fn poll_service_connect(
     Ok((
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
-    ))
+    )
+        .into_response())
 }
 
 async fn connect_service_cloudflare(

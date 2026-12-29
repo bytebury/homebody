@@ -1145,6 +1145,8 @@ async fn execute_action_inner(action: NodeAction, input: ActionInput<'_>) -> Act
         }
     }
 
+    let mut temp_cleanup_file: Option<std::path::PathBuf> = None;
+
     let (program, args): (&str, Vec<String>) = match action {
         NodeAction::RunFullSetup => {
             let unit = render_systemd_unit(&port, &configured_bind_host());
@@ -1257,6 +1259,7 @@ fi
                 let _ = writeln!(f, "TUNNEL_TOKEN={token}");
             }
             let env_path = env_file.to_string_lossy().to_string();
+            temp_cleanup_file = Some(env_file);
             (
                 "bash",
                 vec![
@@ -1392,6 +1395,9 @@ systemctl enable docker.service homebody.service
     };
 
     let outcome = run_elevated(program, &args, sudo_password, action.timeout()).await;
+    if let Some(path) = temp_cleanup_file {
+        let _ = std::fs::remove_file(path);
+    }
     if action == NodeAction::ConnectTailscale
         && let ActionOutcome::Succeeded(ref raw_out) = outcome
     {

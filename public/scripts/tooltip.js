@@ -67,7 +67,7 @@ function showTooltip(target) {
     const fitsBelow = rect.bottom + 4 + tooltipRect.height + margin <= window.innerHeight;
     const finalTop = fitsBelow
         ? rect.bottom + window.scrollY + 4
-        : Math.max(margin, rect.top + window.scrollY - tooltipRect.height - 4);
+        : Math.max(window.scrollY + margin, rect.top + window.scrollY - tooltipRect.height - 4);
     // Centred under (or above) the element, kept `margin` px inside the window.
     const centred = rect.left + rect.width / 2 - tooltipRect.width / 2;
     const widest = window.innerWidth - tooltipRect.width - margin;

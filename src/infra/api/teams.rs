@@ -295,7 +295,7 @@ async fn show_team(
     let members = Team::list_members(db, team.id).await?;
     let projects = Project::list_for_team(db, team.id).await?;
     let can_manage = Team::can_manage(db, &team, &user).await?;
-    let is_owner = team.owner_user_id == user.id;
+    let is_owner = Team::is_owner(db, &team, &user).await?;
     let current_user_id = user.id;
     let current_user_email = user.email.clone();
 
@@ -342,7 +342,7 @@ async fn delete_team(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let team = Team::find_by_id(db, id).await?;
-    if team.owner_user_id != user.id {
+    if !Team::is_owner(db, &team, &user).await? {
         return Err(AppError::Forbidden(
             "Only the team owner can delete this team.".to_string(),
         ));

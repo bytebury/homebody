@@ -22,7 +22,9 @@
           <button
             type="button"
             hx-post="/auth/cloud-sso/start"
-            hx-swap="none"
+            hx-target="#main"
+            hx-select="#main"
+            hx-swap="outerHTML"
             hx-disabled-elt="this"
             class="btn-mint w-full justify-center py-2.5"
           >

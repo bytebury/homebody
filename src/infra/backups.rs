@@ -545,19 +545,35 @@ fn validate_s3_endpoint(raw: &str) -> Result<()> {
             }
         }
         url::Host::Ipv6(ip) => {
-            let seg0 = ip.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            if is_link_local || ip.is_unspecified() || ip.is_multicast() {
-                return Err(AppError::BadRequest(
-                    "S3 endpoint cannot target link-local or cloud metadata IP addresses.".into(),
-                ));
-            }
-            if scheme == "http" && !(ip.is_loopback() || is_ula) {
-                return Err(AppError::BadRequest(
-                    "Remote S3 endpoints must use https:// (http:// is only allowed for loopback/LAN MinIO)."
-                        .into(),
-                ));
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                if v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() {
+                    return Err(AppError::BadRequest(
+                        "S3 endpoint cannot target link-local or cloud metadata IP addresses."
+                            .into(),
+                    ));
+                }
+                if scheme == "http" && !(v4.is_private() || v4.is_loopback()) {
+                    return Err(AppError::BadRequest(
+                        "Remote S3 endpoints must use https:// (http:// is only allowed for loopback/LAN MinIO)."
+                            .into(),
+                    ));
+                }
+            } else {
+                let seg0 = ip.segments()[0];
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                if is_link_local || ip.is_unspecified() || ip.is_multicast() {
+                    return Err(AppError::BadRequest(
+                        "S3 endpoint cannot target link-local or cloud metadata IP addresses."
+                            .into(),
+                    ));
+                }
+                if scheme == "http" && !(ip.is_loopback() || is_ula) {
+                    return Err(AppError::BadRequest(
+                        "Remote S3 endpoints must use https:// (http:// is only allowed for loopback/LAN MinIO)."
+                            .into(),
+                    ));
+                }
             }
         }
         url::Host::Domain(domain) => {
@@ -1258,25 +1274,45 @@ async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8])
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr_lower = stderr.to_ascii_lowercase();
         // pg_restore exits 1 for benign `--clean --if-exists` notices on fresh
-        // databases, so surface every real error line while skipping benign drops.
+        // databases, ending with "errors ignored on restore". Fatal/connection
+        // errors are NEVER filtered even if they contain "does not exist"
+        // (e.g. `FATAL: database "..." does not exist`).
         let real_errors: Vec<&str> = stderr
             .lines()
             .filter(|l| {
                 let lower = l.to_ascii_lowercase();
-                (lower.contains("fatal:")
+                if lower.contains("fatal:")
                     || lower.contains("could not connect")
-                    || lower.contains("pg_restore: error:")
-                    || lower.contains("error:"))
+                    || lower.contains("connection refused")
+                {
+                    return true;
+                }
+                (lower.contains("pg_restore: error:") || lower.contains("error:"))
                     && !lower.contains("does not exist")
             })
             .take(5)
             .collect();
-        if !real_errors.is_empty() {
-            return Err(AppError::Internal(format!(
-                "pg_restore failed: {}",
+        let completed_with_ignored = stderr_lower.contains("errors ignored on restore");
+        if !real_errors.is_empty() || !completed_with_ignored {
+            let detail = if !real_errors.is_empty() {
                 real_errors.join(" | ")
-            )));
+            } else {
+                let tail: Vec<&str> = stderr
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .rev()
+                    .take(5)
+                    .collect();
+                if tail.is_empty() {
+                    format!("exit status {}", out.status)
+                } else {
+                    tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+                }
+            };
+            return Err(AppError::Internal(format!("pg_restore failed: {detail}")));
         }
     }
     Ok(())
@@ -1417,8 +1453,17 @@ async fn dump_redis(
 }
 
 async fn restore_redis(container: &str, rdb_bytes: &[u8]) -> Result<()> {
+    // Stage into a sibling temp file first so a mid-stream error or timeout
+    // never truncates or corrupts the live `/data/dump.rdb`.
     let mut child = Command::new("docker")
-        .args(["exec", "-i", container, "sh", "-c", "cat > /data/dump.rdb"])
+        .args([
+            "exec",
+            "-i",
+            container,
+            "sh",
+            "-c",
+            "cat > /data/dump.rdb.hb-restore",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1426,23 +1471,68 @@ async fn restore_redis(container: &str, rdb_bytes: &[u8]) -> Result<()> {
         .spawn()
         .map_err(|e| AppError::Internal(format!("Failed writing Redis dump.rdb: {e}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(rdb_bytes)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed streaming dump.rdb: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(rdb_bytes).await
+    {
+        let _ = Command::new("docker")
+            .args(["exec", container, "rm", "-f", "/data/dump.rdb.hb-restore"])
+            .output()
+            .await;
+        return Err(AppError::Internal(format!(
+            "Failed streaming dump.rdb: {e}"
+        )));
     }
-    let out = tokio::time::timeout(
+    let out = match tokio::time::timeout(
         std::time::Duration::from_secs(120),
         child.wait_with_output(),
     )
     .await
-    .map_err(|_| AppError::Internal("Redis restore timed out after 2 minutes.".into()))?
-    .map_err(|e| AppError::Internal(format!("Redis restore failed: {e}")))?;
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            let _ = Command::new("docker")
+                .args(["exec", container, "rm", "-f", "/data/dump.rdb.hb-restore"])
+                .output()
+                .await;
+            return Err(AppError::Internal(format!("Redis restore failed: {e}")));
+        }
+        Err(_) => {
+            let _ = Command::new("docker")
+                .args(["exec", container, "rm", "-f", "/data/dump.rdb.hb-restore"])
+                .output()
+                .await;
+            return Err(AppError::Internal(
+                "Redis restore timed out after 2 minutes.".into(),
+            ));
+        }
+    };
     if !out.status.success() {
+        let _ = Command::new("docker")
+            .args(["exec", container, "rm", "-f", "/data/dump.rdb.hb-restore"])
+            .output()
+            .await;
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(AppError::Internal(format!(
             "Redis restore failed: {}",
+            stderr.trim()
+        )));
+    }
+    let mv_out = Command::new("docker")
+        .args([
+            "exec",
+            container,
+            "mv",
+            "-f",
+            "/data/dump.rdb.hb-restore",
+            "/data/dump.rdb",
+        ])
+        .output()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed moving staged Redis dump.rdb: {e}")))?;
+    if !mv_out.status.success() {
+        let stderr = String::from_utf8_lossy(&mv_out.stderr);
+        return Err(AppError::Internal(format!(
+            "Failed moving staged Redis dump.rdb: {}",
             stderr.trim()
         )));
     }
@@ -1858,5 +1948,14 @@ mod tests {
         assert!(safe_local_path("../escape").is_err());
         assert!(safe_local_path("/etc/passwd").is_err());
         assert!(safe_local_path("p1-e1-s2/postgres-2026.dump.hbbk").is_ok());
+    }
+
+    #[test]
+    fn s3_endpoint_rejects_ipv4_mapped_metadata_and_plain_http_public() {
+        assert!(validate_s3_endpoint("https://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_s3_endpoint("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_s3_endpoint("http://[::ffff:8.8.8.8]/").is_err());
+        assert!(validate_s3_endpoint("http://127.0.0.1:9000").is_ok());
+        assert!(validate_s3_endpoint("https://example.r2.cloudflarestorage.com").is_ok());
     }
 }
