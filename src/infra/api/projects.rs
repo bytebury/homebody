@@ -222,6 +222,22 @@ pub fn routes() -> Router<SharedState> {
             post(update_service_serverless),
         )
         .route(
+            "/projects/{id}/services/{service_id}/replicas",
+            post(update_service_replicas),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/load-balancer/config",
+            post(update_load_balancer_config_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/load-balancer/backends",
+            post(add_load_balancer_backend_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/load-balancer/backends/{backend_id}",
+            post(update_load_balancer_backend_handler).delete(delete_load_balancer_backend_handler),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/rename",
             post(rename_service),
         )
@@ -1115,6 +1131,8 @@ async fn show_project(
                 "backup"
             } else if s.is_status_page_plugin() {
                 "status monitor"
+            } else if s.is_load_balancer_plugin() {
+                "load balancer"
             } else {
                 return None;
             };
@@ -2041,6 +2059,13 @@ struct StatusTargetOption {
     paths: Vec<StatusPathMonitorOption>,
 }
 
+struct LbBackendView {
+    backend: crate::domain::load_balancer::LoadBalancerBackend,
+    display_name: String,
+    target_summary: String,
+    live: crate::infra::load_balancer::BackendLiveStatus,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_inspect_service.html")]
 struct InspectServiceModal {
@@ -2077,6 +2102,12 @@ struct InspectServiceModal {
     status_incidents: Vec<crate::domain::status_page::StatusIncident>,
     status_notice: Option<String>,
     status_error: Option<String>,
+    lb_config: Option<crate::domain::load_balancer::LoadBalancerConfig>,
+    lb_backends: Vec<LbBackendView>,
+    lb_eligible_services: Vec<Service>,
+    lb_algorithms: &'static [crate::domain::load_balancer::LbAlgorithm],
+    lb_notice: Option<String>,
+    lb_error: Option<String>,
     deployments: Vec<FormattedDeployment>,
     has_active_deployments: bool,
     active_build_count: usize,
@@ -2535,6 +2566,84 @@ async fn load_inspect_modal_ext(
             Vec::new(),
         )
     };
+    let (lb_config, lb_backends, lb_eligible_services) = if service.is_load_balancer_plugin() {
+        let cfg = crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+            state.db.as_ref(),
+            service.id,
+            project.id,
+            service.environment_id,
+        )
+        .await
+        .ok();
+        let eligible: Vec<Service> = siblings
+            .iter()
+            .filter(|s| s.id != service.id && s.is_status_page_eligible())
+            .cloned()
+            .collect();
+        let mut views = Vec::new();
+        if let Some(ref c) = cfg {
+            let backends = crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
+                state.db.as_ref(),
+                c.id,
+            )
+            .await
+            .unwrap_or_default();
+            let env_slug = Environment::find_by_id(state.db.as_ref(), service.environment_id)
+                .await
+                .map(|e| e.slug.to_string())
+                .unwrap_or_else(|_| "production".to_string());
+            let live_ports = crate::infra::docker::batch_inspect_live_loopback_urls().await;
+            let svc_map: std::collections::HashMap<PrimaryKey, Service> =
+                siblings.iter().map(|s| (s.id, s.clone())).collect();
+            for b in backends {
+                let live = crate::infra::load_balancer::snapshot_backend_status(
+                    state.db.as_ref(),
+                    &b,
+                    &svc_map,
+                    project.slug.as_str(),
+                    &env_slug,
+                    &live_ports,
+                )
+                .await;
+                let (display_name, target_summary) = if let Some(tid) = b.target_service_id {
+                    let target = svc_map.get(&tid);
+                    let name = if !b.label.trim().is_empty() {
+                        b.label.clone()
+                    } else {
+                        target
+                            .map(|s| s.name.clone())
+                            .unwrap_or_else(|| format!("service #{tid}"))
+                    };
+                    let summary = target
+                        .map(|s| {
+                            if !s.local_url.is_empty() {
+                                s.local_url.clone()
+                            } else {
+                                format!("{}:{}", s.internal_hostname(), s.internal_port)
+                            }
+                        })
+                        .unwrap_or_else(|| "deleted service".to_string());
+                    (name, summary)
+                } else {
+                    let name = if !b.label.trim().is_empty() {
+                        b.label.clone()
+                    } else {
+                        b.external_url.clone()
+                    };
+                    (name, b.external_url.clone())
+                };
+                views.push(LbBackendView {
+                    backend: b,
+                    display_name,
+                    target_summary,
+                    live,
+                });
+            }
+        }
+        (cfg, views, eligible)
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
     let env_text = service.env_vars_text();
     Ok(InspectServiceModal {
         project,
@@ -2570,6 +2679,12 @@ async fn load_inspect_modal_ext(
         status_incidents,
         status_notice: None,
         status_error: None,
+        lb_config,
+        lb_backends,
+        lb_eligible_services,
+        lb_algorithms: crate::domain::load_balancer::LbAlgorithm::ALL,
+        lb_notice: None,
+        lb_error: None,
         deployments,
         has_active_deployments,
         active_build_count,
@@ -3752,6 +3867,240 @@ async fn update_service_serverless(
     ))
 }
 
+#[derive(Deserialize)]
+struct UpdateReplicasForm {
+    replicas: i32,
+}
+
+async fn update_service_replicas(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<UpdateReplicasForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let rolled_out = state
+        .orchestrator
+        .scale_service_replicas(&user, project.id, service_id, form.replicas)
+        .await?;
+    let target_tab = if rolled_out.is_some() {
+        "logs"
+    } else {
+        "settings"
+    };
+    let modal = load_inspect_modal(&state, &user, project, service_id, target_tab, None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateLoadBalancerConfigForm {
+    algorithm: String,
+    health_path: String,
+    health_interval_secs: i32,
+    unhealthy_threshold: i32,
+    #[serde(default)]
+    sticky_sessions: Option<String>,
+}
+
+async fn update_load_balancer_config_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<UpdateLoadBalancerConfigForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .update_load_balancer_config(
+            &user,
+            project.id,
+            service_id,
+            crate::use_cases::orchestrator::UpdateLoadBalancerConfigInput {
+                algorithm: crate::domain::load_balancer::LbAlgorithm::parse(&form.algorithm),
+                health_path: &form.health_path,
+                health_interval_secs: form.health_interval_secs,
+                unhealthy_threshold: form.unhealthy_threshold,
+                sticky_sessions: form.sticky_sessions.is_some(),
+            },
+        )
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(_) => modal.lb_notice = Some("Load balancer routing settings saved.".to_string()),
+        Err(err) => modal.lb_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct AddLoadBalancerBackendForm {
+    #[serde(default)]
+    target_service_id: String,
+    #[serde(default)]
+    external_url: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    path_prefix: String,
+    #[serde(default = "default_lb_weight")]
+    weight: i32,
+    #[serde(default)]
+    is_backup: Option<String>,
+}
+
+fn default_lb_weight() -> i32 {
+    100
+}
+
+async fn add_load_balancer_backend_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<AddLoadBalancerBackendForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let target_service_id = form
+        .target_service_id
+        .trim()
+        .parse::<PrimaryKey>()
+        .ok()
+        .filter(|&id| id > 0);
+    let res = state
+        .orchestrator
+        .add_load_balancer_backend(
+            &user,
+            project.id,
+            service_id,
+            crate::use_cases::orchestrator::AddLoadBalancerBackendInput {
+                target_service_id,
+                external_url: &form.external_url,
+                label: &form.label,
+                region: &form.region,
+                path_prefix: if form.path_prefix.trim().is_empty() {
+                    "/"
+                } else {
+                    form.path_prefix.as_str()
+                },
+                weight: form.weight,
+                is_backup: form.is_backup.is_some(),
+            },
+        )
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(_) => modal.lb_notice = Some("Backend added and live routes updated.".to_string()),
+        Err(err) => modal.lb_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateLoadBalancerBackendForm {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    path_prefix: String,
+    #[serde(default = "default_lb_weight")]
+    weight: i32,
+    #[serde(default)]
+    enabled: Option<String>,
+    #[serde(default)]
+    is_backup: Option<String>,
+}
+
+async fn update_load_balancer_backend_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, backend_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<UpdateLoadBalancerBackendForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .update_load_balancer_backend(
+            &user,
+            project.id,
+            service_id,
+            backend_id,
+            crate::use_cases::orchestrator::UpdateLoadBalancerBackendInput {
+                label: &form.label,
+                region: &form.region,
+                path_prefix: if form.path_prefix.trim().is_empty() {
+                    "/"
+                } else {
+                    form.path_prefix.as_str()
+                },
+                weight: form.weight,
+                enabled: form.enabled.is_some(),
+                is_backup: form.is_backup.is_some(),
+            },
+        )
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(_) => modal.lb_notice = Some("Backend rule updated.".to_string()),
+        Err(err) => modal.lb_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+async fn delete_load_balancer_backend_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, backend_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .remove_load_balancer_backend(&user, project.id, service_id, backend_id)
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(_) => modal.lb_notice = Some("Backend removed.".to_string()),
+        Err(err) => modal.lb_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
 async fn wake_service_handler(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
@@ -4265,7 +4614,8 @@ async fn publish_custom_domain(
     )
     .await
     .unwrap_or(false);
-    let use_app_proxy = cloudflare::is_valid_loopback_target(&service.local_url);
+    let use_app_proxy = service.is_load_balancer_plugin()
+        || cloudflare::is_valid_loopback_target(&service.local_url);
     let tunnel_target = if use_app_proxy {
         crate::infra::app_proxy::proxy_target_url()
     } else {
@@ -4310,20 +4660,26 @@ async fn publish_custom_domain(
                                     &zone.id,
                                 )
                                 .await?;
-                                if use_app_proxy {
-                                    let upstream =
-                                        crate::infra::app_proxy::resolve_upstream_for_service(
+                                if service.is_load_balancer_plugin() {
+                                    crate::infra::load_balancer::sync_environment_routes(
+                                        state.db.as_ref(),
+                                        service.environment_id,
+                                    )
+                                    .await;
+                                } else if use_app_proxy {
+                                    let upstreams =
+                                        crate::infra::app_proxy::resolve_upstreams_for_service(
                                             state.db.as_ref(),
                                             service.id,
                                             &service.local_url,
                                         )
                                         .await;
-                                    crate::infra::app_proxy::register_route(
+                                    crate::infra::app_proxy::register_replica_route(
                                         &https_url,
                                         service.id,
                                         project.id,
                                         service.environment_id,
-                                        &upstream,
+                                        &upstreams,
                                         telemetry_active,
                                     );
                                 }
@@ -4374,7 +4730,8 @@ async fn publish_service_domain(
     )
     .await
     .unwrap_or(false);
-    let use_app_proxy = cloudflare::is_valid_loopback_target(&service.local_url);
+    let use_app_proxy = service.is_load_balancer_plugin()
+        || cloudflare::is_valid_loopback_target(&service.local_url);
     let tunnel_target = if use_app_proxy {
         crate::infra::app_proxy::proxy_target_url()
     } else {
@@ -4419,19 +4776,25 @@ async fn publish_service_domain(
                         Service::update_public_domain(state.db.as_ref(), service.id, &https_url)
                             .await?;
                     }
-                    if use_app_proxy {
-                        let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
+                    if service.is_load_balancer_plugin() {
+                        crate::infra::load_balancer::sync_environment_routes(
+                            state.db.as_ref(),
+                            service.environment_id,
+                        )
+                        .await;
+                    } else if use_app_proxy {
+                        let upstreams = crate::infra::app_proxy::resolve_upstreams_for_service(
                             state.db.as_ref(),
                             service.id,
                             &service.local_url,
                         )
                         .await;
-                        crate::infra::app_proxy::register_route(
+                        crate::infra::app_proxy::register_replica_route(
                             &https_url,
                             service.id,
                             project.id,
                             service.environment_id,
-                            &upstream,
+                            &upstreams,
                             telemetry_active,
                         );
                     }

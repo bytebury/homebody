@@ -21,6 +21,7 @@ pub mod encryption_rotation;
 pub mod geolocation;
 pub mod github_releases;
 pub mod images;
+pub mod load_balancer;
 pub mod log_format;
 pub mod markdown;
 pub mod monitoring;

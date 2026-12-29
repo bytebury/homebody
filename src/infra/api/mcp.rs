@@ -833,6 +833,59 @@ fn tool_definitions() -> Value {
             "annotations": { "readOnlyHint": false }
         },
         {
+            "name": "scale_service_replicas",
+            "description": "Scale a stateless application service between 1 and 8 load-balanced replicas. Triggers a zero-downtime rollout if already running.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "replicas": { "type": "integer", "minimum": 1, "maximum": 8 }
+                },
+                "required": ["service_id", "replicas"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
+            "name": "get_load_balancer",
+            "description": "Inspect a native Load Balancer plugin service: algorithm, health checks, sticky sessions, domains, and live backend health/connection stats.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "service_id": { "type": "integer" } },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "configure_load_balancer",
+            "description": "Configure a native Load Balancer plugin: update routing settings or add/update/remove a local or external HTTPS backend.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "action": { "type": "string", "enum": ["update_config", "add_backend", "update_backend", "remove_backend"] },
+                    "algorithm": { "type": "string", "enum": ["round_robin", "least_connections", "ip_hash", "weighted"] },
+                    "health_path": { "type": "string" },
+                    "health_interval_secs": { "type": "integer", "minimum": 5, "maximum": 300 },
+                    "unhealthy_threshold": { "type": "integer", "minimum": 1, "maximum": 10 },
+                    "sticky_sessions": { "type": "boolean" },
+                    "backend_id": { "type": "integer" },
+                    "target_service_id": { "type": "integer" },
+                    "external_url": { "type": "string" },
+                    "label": { "type": "string" },
+                    "region": { "type": "string" },
+                    "path_prefix": { "type": "string" },
+                    "weight": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                    "enabled": { "type": "boolean" },
+                    "is_backup": { "type": "boolean" }
+                },
+                "required": ["service_id", "action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false }
+        },
+        {
             "name": "get_node_status",
             "description": "[Admin] Host CPU, RAM, disk, Docker, and Backups posture.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
@@ -973,6 +1026,9 @@ async fn dispatch_tool(
             | "restore_service_backup"
             | "get_status_page"
             | "manage_status_incident"
+            | "scale_service_replicas"
+            | "get_load_balancer"
+            | "configure_load_balancer"
             | "create_project_from_template"
             | "apply_template"
             | "get_node_status"
@@ -1022,6 +1078,9 @@ async fn dispatch_tool(
         "list_self_hosts" => tool_list_self_hosts(state, user).await,
         "get_status_page" => tool_get_status_page(state, user, args).await,
         "manage_status_incident" => tool_manage_status_incident(state, token, user, args).await,
+        "scale_service_replicas" => tool_scale_service_replicas(state, token, user, args).await,
+        "get_load_balancer" => tool_get_load_balancer(state, user, args).await,
+        "configure_load_balancer" => tool_configure_load_balancer(state, token, user, args).await,
         "get_node_status" => tool_get_node_status(state, user).await,
         "search_docs" => tool_search_docs(args),
         other => tool_err(format!("Unknown tool: {other}")),
@@ -3051,6 +3110,390 @@ async fn tool_manage_status_incident(
     }
 }
 
+async fn tool_scale_service_replicas(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let replicas = match arg_i32(args, "replicas") {
+        Ok(n) => n,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    match state
+        .orchestrator
+        .scale_service_replicas(user, service.project_id, service.id, replicas)
+        .await
+    {
+        Ok(deployment) => tool_ok(json!({
+            "service_id": service.id,
+            "replicas": replicas.clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS),
+            "rollout_started": deployment.is_some(),
+            "deployment_id": deployment.map(|d| d.id),
+        })),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_get_load_balancer(state: &SharedState, user: &User, args: &Value) -> Value {
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+    if !service.is_load_balancer_plugin() {
+        return tool_err("Service is not a Load Balancer plugin.");
+    }
+    let cfg = match crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+        state.db.as_ref(),
+        service.id,
+        project.id,
+        service.environment_id,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let backends = crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
+        state.db.as_ref(),
+        cfg.id,
+    )
+    .await
+    .unwrap_or_default();
+    let siblings = Service::list_for_environment(state.db.as_ref(), service.environment_id)
+        .await
+        .unwrap_or_default();
+    let env_slug = Environment::find_by_id(state.db.as_ref(), service.environment_id)
+        .await
+        .map(|e| e.slug.to_string())
+        .unwrap_or_else(|_| "production".to_string());
+    let live_ports = crate::infra::docker::batch_inspect_live_loopback_urls().await;
+    let svc_map: std::collections::HashMap<PrimaryKey, Service> =
+        siblings.into_iter().map(|s| (s.id, s)).collect();
+
+    let mut backend_rows = Vec::with_capacity(backends.len());
+    for b in backends {
+        let live = crate::infra::load_balancer::snapshot_backend_status(
+            state.db.as_ref(),
+            &b,
+            &svc_map,
+            project.slug.as_str(),
+            &env_slug,
+            &live_ports,
+        )
+        .await;
+        backend_rows.push(json!({
+            "id": b.id,
+            "target_service_id": b.target_service_id,
+            "external_url": b.external_url,
+            "label": b.label,
+            "region": b.region,
+            "path_prefix": b.path_prefix,
+            "weight": b.weight,
+            "enabled": b.enabled,
+            "is_backup": b.is_backup,
+            "healthy": live.healthy,
+            "sleeping": live.sleeping,
+            "replica_count": live.replica_count,
+            "healthy_replicas": live.healthy_replicas,
+            "active_connections": live.active_connections,
+            "total_requests": live.total_requests,
+            "last_latency_ms": live.last_latency_ms,
+        }));
+    }
+    let domains: Vec<String> = Service::list_domains(state.db.as_ref(), service.id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.url)
+        .collect();
+
+    tool_ok(json!({
+        "service_id": service.id,
+        "status": service.status.as_str(),
+        "public_domain": service.public_domain,
+        "domains": domains,
+        "algorithm": cfg.algorithm,
+        "health_path": cfg.health_path,
+        "health_interval_secs": cfg.health_interval_secs,
+        "unhealthy_threshold": cfg.unhealthy_threshold,
+        "sticky_sessions": cfg.sticky_sessions,
+        "backends": backend_rows,
+    }))
+}
+
+async fn tool_configure_load_balancer(
+    state: &SharedState,
+    token: &ApiToken,
+    user: &User,
+    args: &Value,
+) -> Value {
+    if let Err(e) = require_write_scope(token) {
+        return tool_err(e);
+    }
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let action = match arg_str(args, "action") {
+        Ok(a) => a,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if !service.is_load_balancer_plugin() {
+        return tool_err("Service is not a Load Balancer plugin.");
+    }
+
+    match action {
+        "update_config" => {
+            let current = crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+                state.db.as_ref(),
+                service.id,
+                service.project_id,
+                service.environment_id,
+            )
+            .await;
+            let current = match current {
+                Ok(c) => c,
+                Err(e) => return tool_err(e.to_string()),
+            };
+            let algorithm = args
+                .get("algorithm")
+                .and_then(Value::as_str)
+                .map(crate::domain::load_balancer::LbAlgorithm::parse)
+                .unwrap_or_else(|| current.parsed_algorithm());
+            let health_path = args
+                .get("health_path")
+                .and_then(Value::as_str)
+                .unwrap_or(&current.health_path);
+            let health_interval_secs = args
+                .get("health_interval_secs")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32)
+                .unwrap_or(current.health_interval_secs);
+            let unhealthy_threshold = args
+                .get("unhealthy_threshold")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32)
+                .unwrap_or(current.unhealthy_threshold);
+            let sticky_sessions = args
+                .get("sticky_sessions")
+                .and_then(Value::as_bool)
+                .unwrap_or(current.sticky_sessions);
+
+            match state
+                .orchestrator
+                .update_load_balancer_config(
+                    user,
+                    service.project_id,
+                    service.id,
+                    crate::use_cases::orchestrator::UpdateLoadBalancerConfigInput {
+                        algorithm,
+                        health_path,
+                        health_interval_secs,
+                        unhealthy_threshold,
+                        sticky_sessions,
+                    },
+                )
+                .await
+            {
+                Ok(cfg) => tool_ok(json!({
+                    "service_id": service.id,
+                    "algorithm": cfg.algorithm,
+                    "health_path": cfg.health_path,
+                    "health_interval_secs": cfg.health_interval_secs,
+                    "unhealthy_threshold": cfg.unhealthy_threshold,
+                    "sticky_sessions": cfg.sticky_sessions,
+                })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        "add_backend" => {
+            let target_service_id = args
+                .get("target_service_id")
+                .and_then(Value::as_i64)
+                .and_then(|n| PrimaryKey::try_from(n).ok());
+            let external_url = args
+                .get("external_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let label = args.get("label").and_then(Value::as_str).unwrap_or("");
+            let region = args.get("region").and_then(Value::as_str).unwrap_or("");
+            let path_prefix = args
+                .get("path_prefix")
+                .and_then(Value::as_str)
+                .unwrap_or("/");
+            let weight = args
+                .get("weight")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32)
+                .unwrap_or(100);
+            let is_backup = args
+                .get("is_backup")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match state
+                .orchestrator
+                .add_load_balancer_backend(
+                    user,
+                    service.project_id,
+                    service.id,
+                    crate::use_cases::orchestrator::AddLoadBalancerBackendInput {
+                        target_service_id,
+                        external_url,
+                        label,
+                        region,
+                        path_prefix,
+                        weight,
+                        is_backup,
+                    },
+                )
+                .await
+            {
+                Ok(b) => tool_ok(json!({
+                    "id": b.id,
+                    "target_service_id": b.target_service_id,
+                    "external_url": b.external_url,
+                    "label": b.label,
+                    "region": b.region,
+                    "path_prefix": b.path_prefix,
+                    "weight": b.weight,
+                    "is_backup": b.is_backup,
+                })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        "update_backend" => {
+            let backend_id = match arg_i32(args, "backend_id") {
+                Ok(id) => id,
+                Err(e) => return tool_err(e),
+            };
+            let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+                Ok(p) => p,
+                Err(e) => return tool_err(e.to_string()),
+            };
+            if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await
+            {
+                return tool_err(e.to_string());
+            }
+            let cfg = match crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+                state.db.as_ref(),
+                service.id,
+                project.id,
+                service.environment_id,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => return tool_err(e.to_string()),
+            };
+            let existing = match crate::domain::load_balancer::LoadBalancerBackend::find_by_id(
+                state.db.as_ref(),
+                backend_id,
+            )
+            .await
+            {
+                Ok(b) if b.config_id == cfg.id => b,
+                _ => return tool_err("Load balancer backend not found."),
+            };
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(&existing.label);
+            let region = args
+                .get("region")
+                .and_then(Value::as_str)
+                .unwrap_or(&existing.region);
+            let path_prefix = args
+                .get("path_prefix")
+                .and_then(Value::as_str)
+                .unwrap_or(&existing.path_prefix);
+            let weight = args
+                .get("weight")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32)
+                .unwrap_or(existing.weight);
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(existing.enabled);
+            let is_backup = args
+                .get("is_backup")
+                .and_then(Value::as_bool)
+                .unwrap_or(existing.is_backup);
+            match state
+                .orchestrator
+                .update_load_balancer_backend(
+                    user,
+                    service.project_id,
+                    service.id,
+                    backend_id,
+                    crate::use_cases::orchestrator::UpdateLoadBalancerBackendInput {
+                        label,
+                        region,
+                        path_prefix,
+                        weight,
+                        enabled,
+                        is_backup,
+                    },
+                )
+                .await
+            {
+                Ok(b) => tool_ok(json!({
+                    "id": b.id,
+                    "label": b.label,
+                    "region": b.region,
+                    "path_prefix": b.path_prefix,
+                    "weight": b.weight,
+                    "enabled": b.enabled,
+                    "is_backup": b.is_backup,
+                })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        "remove_backend" => {
+            let backend_id = match arg_i32(args, "backend_id") {
+                Ok(id) => id,
+                Err(e) => return tool_err(e),
+            };
+            match state
+                .orchestrator
+                .remove_load_balancer_backend(user, service.project_id, service.id, backend_id)
+                .await
+            {
+                Ok(()) => tool_ok(json!({ "deleted": true, "backend_id": backend_id })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        other => tool_err(format!("Unknown load balancer action `{other}`.")),
+    }
+}
+
 async fn tool_get_node_status(state: &SharedState, user: &User) -> Value {
     if !can_access_node(user) {
         return tool_err("Admin privileges on a self-hosted Homebody server are required.");
@@ -3172,10 +3615,13 @@ mod tests {
     fn mcp_tool_catalog_has_expected_tools_and_resources() {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
-        assert_eq!(arr.len(), 40);
+        assert_eq!(arr.len(), 43);
         assert!(arr.iter().any(|t| t["name"] == "list_self_hosts"));
         assert!(arr.iter().any(|t| t["name"] == "get_status_page"));
         assert!(arr.iter().any(|t| t["name"] == "manage_status_incident"));
+        assert!(arr.iter().any(|t| t["name"] == "scale_service_replicas"));
+        assert!(arr.iter().any(|t| t["name"] == "get_load_balancer"));
+        assert!(arr.iter().any(|t| t["name"] == "configure_load_balancer"));
         assert!(arr.iter().any(|t| t["name"] == "draft_release_from_github"));
         assert!(arr.iter().any(|t| t["name"] == "list_templates"));
         assert!(

@@ -27,12 +27,29 @@ pub struct DeployOutcome {
     pub summary: String,
     pub logs: String,
     pub access_url: Option<String>,
-    /// Previous healthy container/revision to gracefully drain and remove
-    /// AFTER live traffic has atomically switched to the new deployment.
-    pub retiring_runtime_id: Option<String>,
+    /// All live replica loopback URLs (`r1..=rN`) for horizontally scaled services.
+    pub access_urls: Vec<String>,
+    /// Previous healthy container(s) to gracefully drain and remove AFTER live
+    /// traffic has atomically switched to the new deployment.
+    pub retiring_runtime_ids: Vec<String>,
     /// True when a blue/green rollout failed its readiness check and rolled
     /// back automatically, leaving the previously running slot healthy & live.
     pub preserve_existing_on_failure: bool,
+}
+
+impl DeployOutcome {
+    fn failed(summary: impl Into<String>, logs: String, preserve_existing: bool) -> Self {
+        Self {
+            succeeded: false,
+            runtime_ref: String::new(),
+            summary: summary.into(),
+            logs,
+            access_url: None,
+            access_urls: Vec::new(),
+            retiring_runtime_ids: Vec::new(),
+            preserve_existing_on_failure: preserve_existing,
+        }
+    }
 }
 
 pub type LogSender = tokio::sync::mpsc::UnboundedSender<String>;
@@ -100,24 +117,58 @@ impl DockerDriver {
         )
     }
 
-    fn slot_names(project_slug: &str, env_slug: &str, service_slug: &str) -> [String; 3] {
+    fn slot_names(project_slug: &str, env_slug: &str, service_slug: &str) -> Vec<String> {
         let base = format!("hb-{project_slug}-{env_slug}-{service_slug}");
-        [format!("{base}-blue"), format!("{base}-green"), base]
+        let mut names = vec![
+            format!("{base}-blue"),
+            format!("{base}-green"),
+            base.clone(),
+        ];
+        for idx in 2..=crate::domain::service::MAX_SERVICE_REPLICAS {
+            names.push(format!("{base}-r{idx}-blue"));
+            names.push(format!("{base}-r{idx}-green"));
+        }
+        names
     }
 
-    fn pick_next_slot(base: &str, active: Option<&str>) -> String {
-        match active {
-            Some(name) if name.ends_with("-blue") => format!("{base}-green"),
-            _ => format!("{base}-blue"),
+    fn replica_slot_name(base: &str, replica_idx: i32, color: &str) -> String {
+        if replica_idx <= 1 {
+            format!("{base}-{color}")
+        } else {
+            format!("{base}-r{replica_idx}-{color}")
         }
     }
 
-    async fn find_running_service_container(
+    fn pick_next_color(active_slots: &[String]) -> &'static str {
+        if active_slots.iter().any(|name| name.ends_with("-blue")) {
+            "green"
+        } else {
+            "blue"
+        }
+    }
+
+    #[cfg(test)]
+    fn pick_next_slot(base: &str, active: Option<&str>) -> String {
+        let slice: Vec<String> = active.map(|s| vec![s.to_string()]).unwrap_or_default();
+        Self::replica_slot_name(base, 1, Self::pick_next_color(&slice))
+    }
+
+    async fn find_running_service_containers(
         project_slug: &str,
         env_slug: &str,
         service_slug: &str,
-    ) -> Option<String> {
-        for candidate in Self::slot_names(project_slug, env_slug, service_slug) {
+    ) -> Vec<String> {
+        let mut found = Vec::new();
+        let candidates = Self::slot_names(project_slug, env_slug, service_slug);
+        if let Some(running) = list_running_container_refs().await {
+            for candidate in candidates {
+                if running.contains(&candidate) {
+                    found.push(candidate);
+                }
+            }
+            return found;
+        }
+        for candidate in candidates.into_iter().take(3) {
             if let Ok(Ok(out)) = tokio::time::timeout(
                 Duration::from_secs(3),
                 Self::command()
@@ -128,10 +179,10 @@ impl DockerDriver {
                 && out.status.success()
                 && String::from_utf8_lossy(&out.stdout).trim() == "true"
             {
-                return Some(candidate);
+                found.push(candidate);
             }
         }
-        None
+        found
     }
 
     /// Waits for a newly launched blue/green app container to bind its listening
@@ -696,17 +747,32 @@ impl DockerDriver {
     ) -> Result<DeployOutcome> {
         let base_container = Self::container_name(spec);
         let network = Self::network_name(spec);
-        let active_existing = Self::find_running_service_container(
+        let active_existing = Self::find_running_service_containers(
             &spec.project_slug,
             &spec.environment_slug,
             &spec.service_slug,
         )
         .await;
+        let has_existing = !active_existing.is_empty();
         let blue_green = spec.expose_loopback;
-        let container = if blue_green {
-            Self::pick_next_slot(&base_container, active_existing.as_deref())
+        let desired_replicas = if blue_green {
+            spec.replicas
+                .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS)
         } else {
-            base_container.clone()
+            1
+        };
+        let target_color = Self::pick_next_color(&active_existing);
+        let target_containers: Vec<(i32, String)> = if blue_green {
+            (1..=desired_replicas)
+                .map(|idx| {
+                    (
+                        idx,
+                        Self::replica_slot_name(&base_container, idx, target_color),
+                    )
+                })
+                .collect()
+        } else {
+            vec![(1, base_container.clone())]
         };
         let mut logs = String::new();
         emit(&mut logs, &log_tx, "[homebody] runtime=docker");
@@ -715,15 +781,7 @@ impl DockerDriver {
             let img = spec.image.trim();
             if let Err(err) = validate_container_image(img) {
                 emit(&mut logs, &log_tx, &format!("[homebody] {err}"));
-                return Ok(DeployOutcome {
-                    succeeded: false,
-                    runtime_ref: String::new(),
-                    summary: err,
-                    logs,
-                    access_url: None,
-                    retiring_runtime_id: None,
-                    preserve_existing_on_failure: active_existing.is_some(),
-                });
+                return Ok(DeployOutcome::failed(err, logs, has_existing));
             }
             if img.starts_with("hb-remote/") && Self::image_exists_locally(img).await {
                 emit(
@@ -774,21 +832,20 @@ impl DockerDriver {
                         &log_tx,
                         &format!("[docker] pull failed: {first}"),
                     );
-                    return Ok(DeployOutcome {
-                        succeeded: false,
-                        runtime_ref: String::new(),
-                        summary: format!("Failed to pull image: {first}"),
+                    return Ok(DeployOutcome::failed(
+                        format!("Failed to pull image: {first}"),
                         logs,
-                        access_url: None,
-                        retiring_runtime_id: None,
-                        preserve_existing_on_failure: active_existing.is_some(),
-                    });
+                        has_existing,
+                    ));
                 }
             }
             img.to_string()
         } else if !spec.git_repo.trim().is_empty() {
             let latest_tag = Self::latest_image_tag(spec);
-            let cache_probe = active_existing.as_deref().unwrap_or(&base_container);
+            let cache_probe = active_existing
+                .first()
+                .map(String::as_str)
+                .unwrap_or(&base_container);
             if spec.reuse_cached_image
                 && let Some(cached) = Self::find_cached_image(cache_probe, &latest_tag).await
             {
@@ -796,7 +853,7 @@ impl DockerDriver {
                     &mut logs,
                     &log_tx,
                     &format!(
-                        "[docker] env-only update — reusing cached image '{cached}' (skipping build)"
+                        "[docker] env/scale update: reusing cached image '{cached}' (skipping build)"
                     ),
                 );
                 cached
@@ -804,15 +861,7 @@ impl DockerDriver {
                 match Self::build_from_git(spec, &mut logs, &log_tx).await {
                     Ok(built_tag) => built_tag,
                     Err(summary) => {
-                        return Ok(DeployOutcome {
-                            succeeded: false,
-                            runtime_ref: String::new(),
-                            summary,
-                            logs,
-                            access_url: None,
-                            retiring_runtime_id: None,
-                            preserve_existing_on_failure: active_existing.is_some(),
-                        });
+                        return Ok(DeployOutcome::failed(summary, logs, has_existing));
                     }
                 }
             }
@@ -822,15 +871,11 @@ impl DockerDriver {
                 &log_tx,
                 "[homebody] neither a container image nor a Git repository URL is configured.",
             );
-            return Ok(DeployOutcome {
-                succeeded: false,
-                runtime_ref: String::new(),
-                summary: "No container image or Git repo configured".to_string(),
+            return Ok(DeployOutcome::failed(
+                "No container image or Git repo configured",
                 logs,
-                access_url: None,
-                retiring_runtime_id: None,
-                preserve_existing_on_failure: active_existing.is_some(),
-            });
+                has_existing,
+            ));
         };
 
         let net_out = Self::command()
@@ -859,15 +904,11 @@ impl DockerDriver {
                         &log_tx,
                         &format!("[docker] network check failed: {}", stderr.trim()),
                     );
-                    return Ok(DeployOutcome {
-                        succeeded: false,
-                        runtime_ref: String::new(),
-                        summary: "Docker daemon unreachable".to_string(),
+                    return Ok(DeployOutcome::failed(
+                        "Docker daemon unreachable",
                         logs,
-                        access_url: None,
-                        retiring_runtime_id: None,
-                        preserve_existing_on_failure: active_existing.is_some(),
-                    });
+                        has_existing,
+                    ));
                 }
             }
             Err(err) => {
@@ -876,70 +917,30 @@ impl DockerDriver {
                     &log_tx,
                     &format!("[docker] failed to invoke docker: {err}"),
                 );
-                return Ok(DeployOutcome {
-                    succeeded: false,
-                    runtime_ref: String::new(),
-                    summary: "Docker CLI unavailable".to_string(),
+                return Ok(DeployOutcome::failed(
+                    "Docker CLI unavailable",
                     logs,
-                    access_url: None,
-                    retiring_runtime_id: None,
-                    preserve_existing_on_failure: active_existing.is_some(),
-                });
+                    has_existing,
+                ));
             }
         }
 
-        if blue_green && let Some(ref old) = active_existing {
+        if blue_green && has_existing {
             emit(
                 &mut logs,
                 &log_tx,
                 &format!(
-                    "[homebody] zero-downtime rollout: keeping '{old}' live while starting '{container}'"
+                    "[homebody] zero-downtime rollout: keeping {} existing container(s) live while starting {} target replica(s)",
+                    active_existing.len(),
+                    desired_replicas
                 ),
             );
         }
 
-        // Only clear the TARGET slot — never stop `active_existing` before the
-        // new container passes its readiness health check!
-        let _ = Self::command()
-            .args(["rm", "-f", &container])
-            .output()
-            .await;
-        // For non-blue/green services (`expose_loopback == false`, e.g. plugins
-        // and databases), `container == base_container == active_existing`, so
-        // the `docker rm -f` above has already removed the previous container.
-        let preserve_existing = blue_green && active_existing.is_some();
+        let preserve_existing = blue_green && has_existing;
 
-        // Security-first container defaults:
-        // - NEVER publish on 0.0.0.0 (zero public internet or LAN exposure)
-        // - For app services (`expose_loopback`), publish ONLY on 127.0.0.1::<port> so
-        //   the owner can open the app locally in their browser without exposing it
-        // - Isolated per-environment bridge network + no-new-privileges + auto-restart
-        let mut run = Self::command();
-        run.args([
-            "run",
-            "-d",
-            "--restart",
-            "unless-stopped",
-            "--security-opt",
-            "no-new-privileges:true",
-            "--name",
-            &container,
-            "--network",
-            &network,
-            "--network-alias",
-            &format!("{}.homebody.internal", spec.service_slug),
-            "--label",
-            "managed-by=homebody",
-            "--label",
-            &format!("homebody.project={}", spec.project_slug),
-            "--label",
-            &format!("homebody.environment={}", spec.environment_slug),
-            "--label",
-            &format!("homebody.service={}", spec.service_slug),
-        ]);
-
-        // Mount persistent named Docker volumes for stateful plugins/databases
-        // so redeploys, env updates, and auto-upgrades never lose stored data.
+        // Validate persistent named Docker volumes once for stateful plugins/databases.
+        let mut valid_volumes: Vec<(String, String)> = Vec::new();
         for (idx, mount) in spec.volumes.iter().enumerate() {
             let mount = mount.trim();
             if !mount.starts_with('/')
@@ -961,7 +962,7 @@ impl DockerDriver {
                 &log_tx,
                 &format!("[docker] mounting persistent volume '{vol_name}' -> '{mount}'"),
             );
-            run.arg("-v").arg(format!("{vol_name}:{mount}"));
+            valid_volumes.push((vol_name, mount.to_string()));
         }
 
         let effective_port = if spec.expose_loopback && !spec.env_vars.contains_key("PORT") {
@@ -982,22 +983,6 @@ impl DockerDriver {
         } else {
             spec.internal_port
         };
-
-        if spec.expose_loopback {
-            run.arg("-p").arg(format!("127.0.0.1::{}", effective_port));
-            // Host side stays strictly locked to 127.0.0.1, while inside the isolated
-            // container the app must listen on all container interfaces (0.0.0.0) so
-            // Docker's loopback port forwarder can reach it.
-            if !spec.env_vars.contains_key("PORT") {
-                run.arg("-e").arg(format!("PORT={}", effective_port));
-            }
-            if !spec.env_vars.contains_key("HOST") {
-                run.arg("-e").arg("HOST=0.0.0.0");
-            }
-            if !spec.env_vars.contains_key("HOMEBODY_BIND") {
-                run.arg("-e").arg("HOMEBODY_BIND=0.0.0.0");
-            }
-        }
 
         // Write single-line service env vars to a mode-0600 temp `--env-file`
         // (cleaned up immediately on drop) so secrets never appear in
@@ -1052,6 +1037,7 @@ impl DockerDriver {
         }
 
         let mut env_file_guard: Option<TempEnvFile> = None;
+        let mut multiline_envs: Vec<(&str, &str)> = Vec::new();
         if !spec.env_vars.is_empty() {
             let env_dir =
                 std::env::temp_dir().join(format!("homebody-docker-env-{}", std::process::id()));
@@ -1076,26 +1062,18 @@ impl DockerDriver {
             let mut wrote_any = false;
             for (k, v) in &spec.env_vars {
                 if !is_valid_env_key(k) {
-                    return Ok(DeployOutcome {
-                        succeeded: false,
-                        runtime_ref: String::new(),
-                        summary: format!("Invalid environment variable name '{k}'."),
+                    return Ok(DeployOutcome::failed(
+                        format!("Invalid environment variable name '{k}'."),
                         logs,
-                        access_url: None,
-                        retiring_runtime_id: None,
-                        preserve_existing_on_failure: preserve_existing,
-                    });
+                        preserve_existing,
+                    ));
                 }
                 if v.contains('\0') {
-                    return Ok(DeployOutcome {
-                        succeeded: false,
-                        runtime_ref: String::new(),
-                        summary: format!("Environment variable '{k}' cannot contain NUL bytes."),
+                    return Ok(DeployOutcome::failed(
+                        format!("Environment variable '{k}' cannot contain NUL bytes."),
                         logs,
-                        access_url: None,
-                        retiring_runtime_id: None,
-                        preserve_existing_on_failure: preserve_existing,
-                    });
+                        preserve_existing,
+                    ));
                 }
                 if !v.contains(['\n', '\r']) {
                     use std::io::Write;
@@ -1104,35 +1082,23 @@ impl DockerDriver {
                     })?;
                     wrote_any = true;
                 } else if !is_host_sensitive_env_key(k) {
-                    // Multiline values cannot use Docker's line-delimited `--env-file`;
-                    // pass via inherited env only when the key cannot affect host `docker`.
-                    run.arg("-e").arg(k).env(k, v);
+                    multiline_envs.push((k.as_str(), v.as_str()));
                 } else {
-                    return Ok(DeployOutcome {
-                        succeeded: false,
-                        runtime_ref: String::new(),
-                        summary: format!("Environment variable '{k}' cannot contain newlines."),
+                    return Ok(DeployOutcome::failed(
+                        format!("Environment variable '{k}' cannot contain newlines."),
                         logs,
-                        access_url: None,
-                        retiring_runtime_id: None,
-                        preserve_existing_on_failure: preserve_existing,
-                    });
+                        preserve_existing,
+                    ));
                 }
             }
             drop(file);
             if wrote_any {
-                run.arg("--env-file").arg(&env_path);
                 env_file_guard = Some(guard);
             }
         }
 
-        run.arg("--").arg(&image_to_run);
-        if !spec.start_command.trim().is_empty() {
-            // Self-heal legacy built-in Redis installs that stored the literal
-            // `{{REDIS_PASSWORD}}` placeholder in `start_command` by invoking
-            // `docker-entrypoint.sh redis-server` (preserving non-root `redis`
-            // privilege drop) and expanding `$REDIS_PASSWORD` from container env.
-            let cmd_args = if spec.start_command.contains("{{REDIS_PASSWORD}}") {
+        let cmd_args: Vec<String> = if !spec.start_command.trim().is_empty() {
+            if spec.start_command.contains("{{REDIS_PASSWORD}}") {
                 vec![
                     "sh".to_string(),
                     "-c".to_string(),
@@ -1140,182 +1106,263 @@ impl DockerDriver {
                 ]
             } else {
                 split_command_args(&spec.start_command)
-            };
-            for part in cmd_args {
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut launched_containers: Vec<String> = Vec::new();
+        let mut first_short_id = String::new();
+        let mut access_urls: Vec<String> = Vec::new();
+
+        for (replica_idx, container) in &target_containers {
+            let _ = Self::command().args(["rm", "-f", container]).output().await;
+
+            let mut run = Self::command();
+            run.args([
+                "run",
+                "-d",
+                "--restart",
+                "unless-stopped",
+                "--security-opt",
+                "no-new-privileges:true",
+                "--name",
+                container,
+                "--network",
+                &network,
+                "--network-alias",
+                &format!("{}.homebody.internal", spec.service_slug),
+                "--label",
+                "managed-by=homebody",
+                "--label",
+                &format!("homebody.project={}", spec.project_slug),
+                "--label",
+                &format!("homebody.environment={}", spec.environment_slug),
+                "--label",
+                &format!("homebody.service={}", spec.service_slug),
+                "--label",
+                &format!("homebody.replica={replica_idx}"),
+            ]);
+
+            for (vol_name, mount) in &valid_volumes {
+                run.arg("-v").arg(format!("{vol_name}:{mount}"));
+            }
+
+            if spec.expose_loopback {
+                run.arg("-p").arg(format!("127.0.0.1::{}", effective_port));
+                if !spec.env_vars.contains_key("PORT") {
+                    run.arg("-e").arg(format!("PORT={}", effective_port));
+                }
+                if !spec.env_vars.contains_key("HOST") {
+                    run.arg("-e").arg("HOST=0.0.0.0");
+                }
+                if !spec.env_vars.contains_key("HOMEBODY_BIND") {
+                    run.arg("-e").arg("HOMEBODY_BIND=0.0.0.0");
+                }
+                run.arg("-e")
+                    .arg(format!("HOMEBODY_REPLICA_INDEX={replica_idx}"));
+            }
+
+            if let Some(ref guard) = env_file_guard {
+                run.arg("--env-file").arg(&guard.0);
+            }
+            for (k, v) in &multiline_envs {
+                run.arg("-e").arg(k).env(k, v);
+            }
+
+            run.arg("--").arg(&image_to_run);
+            for part in &cmd_args {
                 run.arg(part);
             }
-        }
 
-        emit(
-            &mut logs,
-            &log_tx,
-            &format!(
-                "[docker] launching '{}' from image '{}' on internal port {}",
-                container, image_to_run, effective_port
-            ),
-        );
+            emit(
+                &mut logs,
+                &log_tx,
+                &format!(
+                    "[docker] launching '{container}' ({replica_idx}/{desired_replicas}) from '{image_to_run}' on port {effective_port}"
+                ),
+            );
 
-        let run_child = run
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
-        let run_res = match run_child {
-            Ok(child) => tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
-                .await
-                .unwrap_or_else(|_| {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "docker run timed out after 120s",
-                    ))
-                }),
-            Err(e) => Err(e),
-        };
-        drop(env_file_guard);
-        match run_res {
-            Ok(out) if out.status.success() => {
-                let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let short_id = id.chars().take(12).collect::<String>();
-                emit(
-                    &mut logs,
-                    &log_tx,
-                    &format!("[docker] container running: {short_id}"),
-                );
-
-                let access_url = if spec.expose_loopback {
-                    let url = Self::resolve_loopback_url(&container, effective_port).await;
-                    if let Some(ref u) = url {
-                        emit(
-                            &mut logs,
-                            &log_tx,
-                            &format!("[homebody] local loopback URL: {u}"),
-                        );
-                    }
-                    url
-                } else {
-                    None
-                };
-
-                if blue_green {
-                    emit(
-                        &mut logs,
-                        &log_tx,
-                        &format!(
-                            "[homebody] waiting for '{container}' to accept connections on port {effective_port}..."
-                        ),
-                    );
-                    if let Err(reason) = Self::wait_until_container_ready(
-                        &container,
-                        &network,
-                        effective_port,
-                        access_url.as_deref(),
-                    )
-                    .await
-                    {
-                        emit(
-                            &mut logs,
-                            &log_tx,
-                            &format!("[homebody] readiness check failed: {reason}"),
-                        );
-                        if let Some(crash_logs) = self.container_logs(&container).await {
-                            emit(
-                                &mut logs,
-                                &log_tx,
-                                &format!("[docker] new slot startup logs:\n{crash_logs}"),
-                            );
-                        }
-                        let _ = Self::command()
-                            .args(["rm", "-f", &container])
-                            .output()
-                            .await;
-                        if let Some(ref old) = active_existing {
-                            emit(
-                                &mut logs,
-                                &log_tx,
-                                &format!(
-                                    "[homebody] rolled back automatically — previous slot '{old}' is still serving live traffic with zero downtime"
-                                ),
-                            );
-                        }
-                        return Ok(DeployOutcome {
-                            succeeded: false,
-                            runtime_ref: String::new(),
-                            summary: if preserve_existing {
-                                format!(
-                                    "Health check failed ({reason}) — kept previous container live"
-                                )
-                            } else {
-                                format!("Container failed readiness check: {reason}")
-                            },
-                            logs,
-                            access_url: None,
-                            retiring_runtime_id: None,
-                            preserve_existing_on_failure: preserve_existing,
-                        });
-                    }
-                    emit(
-                        &mut logs,
-                        &log_tx,
-                        &format!(
-                            "[homebody] '{container}' is healthy — switching traffic with zero downtime"
-                        ),
-                    );
+            let run_child = run
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn();
+            let run_res = match run_child {
+                Ok(child) => {
+                    tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "docker run timed out after 120s",
+                            ))
+                        })
                 }
+                Err(e) => Err(e),
+            };
 
-                let retiring_runtime_id = if blue_green {
-                    active_existing.filter(|old| old != &container)
-                } else {
-                    None
-                };
+            let out = match run_res {
+                Ok(out) if out.status.success() => out,
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!("[docker] run failed on '{container}':\n{stderr}"),
+                    );
+                    for created in &launched_containers {
+                        let _ = Self::command().args(["rm", "-f", created]).output().await;
+                    }
+                    drop(env_file_guard);
+                    return Ok(DeployOutcome::failed(
+                        "Docker container failed to start",
+                        logs,
+                        preserve_existing,
+                    ));
+                }
+                Err(err) => {
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!("[docker] execution error on '{container}': {err}"),
+                    );
+                    for created in &launched_containers {
+                        let _ = Self::command().args(["rm", "-f", created]).output().await;
+                    }
+                    drop(env_file_guard);
+                    return Ok(DeployOutcome::failed(
+                        "Docker execution error",
+                        logs,
+                        preserve_existing,
+                    ));
+                }
+            };
 
-                Ok(DeployOutcome {
-                    succeeded: true,
-                    runtime_ref: short_id,
-                    summary: if retiring_runtime_id.is_some() {
-                        format!("Zero-downtime deploy of {image_to_run} on Docker Engine")
-                    } else {
-                        format!("Deployed {image_to_run} on Docker Engine")
-                    },
-                    logs,
-                    access_url,
-                    retiring_runtime_id,
-                    preserve_existing_on_failure: false,
-                })
+            launched_containers.push(container.clone());
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let short_id = id.chars().take(12).collect::<String>();
+            if first_short_id.is_empty() {
+                first_short_id = short_id.clone();
             }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            emit(
+                &mut logs,
+                &log_tx,
+                &format!("[docker] container running: {short_id}"),
+            );
+
+            let replica_url = if spec.expose_loopback {
+                let url = Self::resolve_loopback_url(container, effective_port).await;
+                if let Some(ref u) = url {
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!("[homebody] replica {replica_idx} loopback URL: {u}"),
+                    );
+                    access_urls.push(u.clone());
+                }
+                url
+            } else {
+                None
+            };
+
+            if blue_green {
                 emit(
                     &mut logs,
                     &log_tx,
-                    &format!("[docker] run failed:\n{stderr}"),
+                    &format!(
+                        "[homebody] waiting for '{container}' to accept connections on port {effective_port}..."
+                    ),
                 );
-                Ok(DeployOutcome {
-                    succeeded: false,
-                    runtime_ref: String::new(),
-                    summary: "Docker container failed to start".to_string(),
-                    logs,
-                    access_url: None,
-                    retiring_runtime_id: None,
-                    preserve_existing_on_failure: preserve_existing,
-                })
-            }
-            Err(err) => {
-                emit(
-                    &mut logs,
-                    &log_tx,
-                    &format!("[docker] execution error: {err}"),
-                );
-                Ok(DeployOutcome {
-                    succeeded: false,
-                    runtime_ref: String::new(),
-                    summary: "Docker execution error".to_string(),
-                    logs,
-                    access_url: None,
-                    retiring_runtime_id: None,
-                    preserve_existing_on_failure: preserve_existing,
-                })
+                if let Err(reason) = Self::wait_until_container_ready(
+                    container,
+                    &network,
+                    effective_port,
+                    replica_url.as_deref(),
+                )
+                .await
+                {
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!("[homebody] readiness check failed on '{container}': {reason}"),
+                    );
+                    if let Some(crash_logs) = self.container_logs(container).await {
+                        emit(
+                            &mut logs,
+                            &log_tx,
+                            &format!("[docker] new slot startup logs:\n{crash_logs}"),
+                        );
+                    }
+                    for created in &launched_containers {
+                        let _ = Self::command().args(["rm", "-f", created]).output().await;
+                    }
+                    drop(env_file_guard);
+                    if preserve_existing {
+                        emit(
+                            &mut logs,
+                            &log_tx,
+                            "[homebody] rolled back automatically: previous healthy slot(s) remain live with zero downtime",
+                        );
+                    }
+                    return Ok(DeployOutcome::failed(
+                        if preserve_existing {
+                            format!("Health check failed ({reason}); kept previous container live")
+                        } else {
+                            format!("Container failed readiness check: {reason}")
+                        },
+                        logs,
+                        preserve_existing,
+                    ));
+                }
             }
         }
+        drop(env_file_guard);
+
+        if blue_green {
+            emit(
+                &mut logs,
+                &log_tx,
+                &format!(
+                    "[homebody] all {desired_replicas} replica(s) healthy: switching traffic with zero downtime"
+                ),
+            );
+        }
+
+        let retiring_runtime_ids: Vec<String> = if blue_green {
+            active_existing
+                .into_iter()
+                .filter(|old| !launched_containers.contains(old))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let access_url = access_urls.first().cloned();
+        let summary = if !retiring_runtime_ids.is_empty() {
+            if desired_replicas > 1 {
+                format!(
+                    "Zero-downtime deploy of {image_to_run} ({desired_replicas} replicas) on Docker Engine"
+                )
+            } else {
+                format!("Zero-downtime deploy of {image_to_run} on Docker Engine")
+            }
+        } else if desired_replicas > 1 {
+            format!("Deployed {image_to_run} ({desired_replicas} replicas) on Docker Engine")
+        } else {
+            format!("Deployed {image_to_run} on Docker Engine")
+        };
+
+        Ok(DeployOutcome {
+            succeeded: true,
+            runtime_ref: first_short_id,
+            summary,
+            logs,
+            access_url,
+            access_urls,
+            retiring_runtime_ids,
+            preserve_existing_on_failure: false,
+        })
     }
 
     pub async fn deploy_with_logs(
@@ -1341,6 +1388,29 @@ impl DockerDriver {
             )),
             Err(err) => Ok(format!("Docker CLI unavailable while stopping: {err}")),
         }
+    }
+
+    /// Stops and removes all running replica slots for a service.
+    pub async fn stop_all_slots(
+        &self,
+        project_slug: &str,
+        environment_slug: &str,
+        service_slug: &str,
+        runtime_id: &str,
+    ) -> Result<()> {
+        let mut targets = Self::slot_names(project_slug, environment_slug, service_slug);
+        let id = runtime_id.trim();
+        if !id.is_empty() && validate_runtime_id(id).is_ok() && !targets.iter().any(|t| t == id) {
+            targets.push(id.to_string());
+        }
+        for target in targets {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                Self::command().args(["rm", "-f", "--", &target]).output(),
+            )
+            .await;
+        }
+        Ok(())
     }
 
     pub async fn container_logs(&self, runtime_id: &str) -> Option<String> {
@@ -1637,6 +1707,94 @@ pub async fn resolve_container_proxy_target(
         })
         .unwrap_or(8080);
     Some(format!("http://{container}:{port}"))
+}
+
+/// Collects all live loopback URLs (`r1..=rN`) for a service from the batched
+/// `docker ps` map, preserving deterministic replica ordering.
+pub fn collect_service_replica_urls(
+    live_ports: &std::collections::HashMap<String, String>,
+    project_slug: &str,
+    env_slug: &str,
+    service_slug: &str,
+    runtime_ref: Option<&str>,
+) -> Vec<String> {
+    let base = format!("hb-{project_slug}-{env_slug}-{service_slug}");
+    let mut urls = Vec::new();
+    let mut push_unique = |url: &String| {
+        if !urls.contains(url) {
+            urls.push(url.clone());
+        }
+    };
+    if let Some(rt) = runtime_ref.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(u) = live_ports.get(rt)
+    {
+        push_unique(u);
+    }
+    for name in DockerDriver::slot_names(project_slug, env_slug, service_slug) {
+        if let Some(u) = live_ports.get(&name) {
+            push_unique(u);
+        }
+    }
+    if urls.is_empty()
+        && let Some(u) = live_ports.get(&base)
+    {
+        urls.push(u.clone());
+    }
+    urls
+}
+
+/// Resolves all in-Docker HTTP upstream URLs (`http://<container>:<port>`)
+/// across every running replica slot of a service when Homebody runs inside
+/// Docker.
+pub async fn resolve_container_replica_proxy_targets(
+    project_slug: &str,
+    env_slug: &str,
+    service_slug: &str,
+    fallback_port: i32,
+    runtime_ref: Option<&str>,
+) -> Vec<String> {
+    if !crate::infra::node::is_container_mode() {
+        return Vec::new();
+    }
+    let network = format!("homebody-{project_slug}-{env_slug}");
+    attach_self_to_network(&network).await;
+
+    let running = list_running_container_refs().await.unwrap_or_default();
+    let mut matching_names: Vec<String> = Vec::new();
+    for candidate in DockerDriver::slot_names(project_slug, env_slug, service_slug) {
+        if running.contains(&candidate) && !matching_names.contains(&candidate) {
+            matching_names.push(candidate);
+        }
+    }
+    if matching_names.is_empty() {
+        return resolve_container_proxy_target(
+            project_slug,
+            env_slug,
+            service_slug,
+            fallback_port,
+            runtime_ref,
+        )
+        .await
+        .into_iter()
+        .collect();
+    }
+
+    let detected_port =
+        inspect_active_slot_for_service(project_slug, env_slug, service_slug, runtime_ref)
+            .await
+            .and_then(|(_, ports_json)| extract_published_container_port(&ports_json));
+    let port = detected_port
+        .or_else(|| {
+            (1..=65535)
+                .contains(&fallback_port)
+                .then_some(fallback_port)
+        })
+        .unwrap_or(8080);
+
+    matching_names
+        .into_iter()
+        .map(|name| format!("http://{name}:{port}"))
+        .collect()
 }
 
 /// Fetches live `http://127.0.0.1:<HostPort>` mappings for all running

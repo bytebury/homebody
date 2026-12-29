@@ -691,6 +691,310 @@
     </div>
   {% endif %}
 
+  {% if service.is_load_balancer_plugin() %}
+    <div class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-w-0 items-center gap-2.5">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+            {% call logos::plugin_logo("load-balancer", "networking", "h-5 w-5") %}{% endcall %}
+          </div>
+          <div class="min-w-0">
+            <div class="font-mono text-[11px] font-medium uppercase tracking-wider text-emerald-400">
+              Native L7 Load Balancer
+            </div>
+            <div class="truncate font-mono text-[11px] text-zinc-400">
+              {% if let Some(cfg) = lb_config %}
+                {{ cfg.parsed_algorithm().label() }} &middot; health {{ cfg.health_path }} every {{ cfg.health_interval_secs }}s{% if cfg.sticky_sessions %} &middot; sticky cookies{% endif %}
+              {% else %}
+                Zero-container traffic router
+              {% endif %}
+            </div>
+          </div>
+        </div>
+        {% if !service.public_domain.is_empty() %}
+          <a
+            href="{{ service.public_domain }}"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn-secondary shrink-0 px-2.5 py-1 font-mono text-[11px]"
+          >
+            {{ service.public_domain }} &nearr;
+          </a>
+        {% else %}
+          <span class="badge-warning text-[10px]">Publish a domain on the Domains tab</span>
+        {% endif %}
+      </div>
+
+      {% if let Some(msg) = lb_notice %}
+        <div role="status" class="border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 font-mono text-[11px] text-emerald-300">
+          {{ msg }}
+        </div>
+      {% endif %}
+      {% if let Some(err) = lb_error %}
+        <div role="alert" class="border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-300">
+          {{ err }}
+        </div>
+      {% endif %}
+
+      <div class="space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+            Backends &amp; Path Rules ({{ lb_backends.len() }})
+          </span>
+          <span class="font-mono text-[10px] text-zinc-500">
+            longest path prefix wins &middot; auto failover
+          </span>
+        </div>
+
+        {% if lb_backends.is_empty() %}
+          <div class="border border-dashed border-zinc-800 px-3 py-3 text-center font-mono text-[11px] text-zinc-500">
+            No backends added yet. Add a service in this environment or an external HTTPS endpoint below.
+          </div>
+        {% else %}
+          <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0a0a0d]">
+            {% for row in &lb_backends %}
+              <div class="space-y-2 p-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex min-w-0 items-center gap-2">
+                    <span
+                      class="led {% if !row.backend.enabled %}led-stopped{% else if row.live.sleeping %}led-sleeping{% else if row.live.healthy %}led-running{% else %}led-failed{% endif %}"
+                      aria-hidden="true"
+                    ></span>
+                    <div class="min-w-0">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="truncate text-xs font-medium text-zinc-100">{{ row.display_name }}</span>
+                        <span class="badge-neutral font-mono text-[10px]">{{ row.backend.path_prefix }}</span>
+                        <span class="badge-info font-mono text-[10px]">w:{{ row.backend.weight }}</span>
+                        {% if !row.backend.region.is_empty() %}
+                          <span class="badge-neutral font-mono text-[10px]">{{ row.backend.region }}</span>
+                        {% endif %}
+                        {% if row.backend.is_backup %}
+                          <span class="badge-warning font-mono text-[10px]">backup</span>
+                        {% endif %}
+                        {% if !row.backend.enabled %}
+                          <span class="badge-neutral font-mono text-[10px]">paused</span>
+                        {% endif %}
+                      </div>
+                      <div class="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
+                        <span class="truncate">{{ row.target_summary }}</span>
+                        {% if row.live.replica_count > 1 %}
+                          <span>&middot; {{ row.live.healthy_replicas }}/{{ row.live.replica_count }} replicas up</span>
+                        {% else if row.live.sleeping %}
+                          <span>&middot; sleeping</span>
+                        {% else if !row.live.healthy %}
+                          <span>&middot; unhealthy / ejected</span>
+                        {% endif %}
+                        <span>&middot; {{ row.live.active_connections }} active</span>
+                        <span>&middot; {{ row.live.total_requests }} reqs</span>
+                        {% if let Some(ms) = row.live.last_latency_ms %}
+                          <span>&middot; {{ ms }}ms</span>
+                        {% endif %}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    hx-delete="/projects/{{ project.id }}/services/{{ service.id }}/load-balancer/backends/{{ row.backend.id }}"
+                    hx-target="#modal"
+                    hx-swap="innerHTML"
+                    hx-disabled-elt="this"
+                    class="btn-danger shrink-0 px-2 py-1 text-[10px]"
+                  >
+                    Remove
+                  </button>
+                </div>
+
+                <form
+                  hx-post="/projects/{{ project.id }}/services/{{ service.id }}/load-balancer/backends/{{ row.backend.id }}"
+                  hx-target="#modal"
+                  hx-swap="innerHTML"
+                  hx-disabled-elt="find button"
+                  class="flex flex-wrap items-center gap-2 border-t border-zinc-800/70 pt-2"
+                >
+                  <input type="hidden" name="label" value="{{ row.backend.label }}" />
+                  <input
+                    type="text"
+                    name="path_prefix"
+                    value="{{ row.backend.path_prefix }}"
+                    placeholder="/"
+                    aria-label="Path prefix"
+                    class="input w-24 py-1 font-mono text-[11px]"
+                  />
+                  <input
+                    type="number"
+                    name="weight"
+                    min="1"
+                    max="1000"
+                    value="{{ row.backend.weight }}"
+                    aria-label="Weight"
+                    class="input w-20 py-1 font-mono text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    name="region"
+                    value="{{ row.backend.region }}"
+                    placeholder="region"
+                    aria-label="Region"
+                    class="input w-24 py-1 font-mono text-[11px]"
+                  />
+                  <label class="flex cursor-pointer items-center gap-1 font-mono text-[10px] text-zinc-300">
+                    <input type="checkbox" name="enabled" value="1" {% if row.backend.enabled %}checked{% endif %} />
+                    <span>active</span>
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-1 font-mono text-[10px] text-zinc-300">
+                    <input type="checkbox" name="is_backup" value="1" {% if row.backend.is_backup %}checked{% endif %} />
+                    <span>backup</span>
+                  </label>
+                  <button type="submit" class="btn-secondary ml-auto px-2.5 py-1 text-[10px]">
+                    Update
+                  </button>
+                </form>
+              </div>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </div>
+
+      <details class="border border-zinc-800 bg-[#0a0a0d]">
+        <summary class="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-zinc-200">
+          <span>Add Backend Rule</span>
+          <span class="font-mono text-[10px] text-zinc-500">local service or external HTTPS</span>
+        </summary>
+        <form
+          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/load-balancer/backends"
+          hx-target="#modal"
+          hx-swap="innerHTML"
+          hx-disabled-elt="find button"
+          class="space-y-2.5 border-t border-zinc-800 p-3"
+        >
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div>
+              <label for="lb-target-service" class="label">Service in this Environment</label>
+              <select id="lb-target-service" name="target_service_id" class="input w-full py-1.5 font-mono text-xs">
+                <option value="">External HTTPS URL instead...</option>
+                {% for opt in &lb_eligible_services %}
+                  <option value="{{ opt.id }}">{{ opt.name }} ({{ opt.replicas }}x)</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div>
+              <label for="lb-external-url" class="label">Or External HTTPS URL</label>
+              <input
+                id="lb-external-url"
+                type="url"
+                name="external_url"
+                placeholder="https://eu-node.example.com"
+                class="input w-full py-1.5 font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-4">
+            <div>
+              <label for="lb-path-prefix" class="label">Path Prefix</label>
+              <input id="lb-path-prefix" type="text" name="path_prefix" value="/" placeholder="/api" class="input w-full py-1.5 font-mono text-xs" />
+            </div>
+            <div>
+              <label for="lb-weight" class="label">Weight (1-1000)</label>
+              <input id="lb-weight" type="number" name="weight" min="1" max="1000" value="100" class="input w-full py-1.5 font-mono text-xs" />
+            </div>
+            <div>
+              <label for="lb-label" class="label">Label (optional)</label>
+              <input id="lb-label" type="text" name="label" placeholder="api-canary" class="input w-full py-1.5 font-mono text-xs" />
+            </div>
+            <div>
+              <label for="lb-region" class="label">Region (optional)</label>
+              <input id="lb-region" type="text" name="region" placeholder="us-east" class="input w-full py-1.5 font-mono text-xs" />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <label class="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+              <input type="checkbox" name="is_backup" value="1" class="toggle" />
+              <span>Use as backup failover only (traffic shifts here when primaries fail)</span>
+            </label>
+            <button type="submit" class="btn-primary px-3 py-1.5 text-xs">Add Backend</button>
+          </div>
+        </form>
+      </details>
+
+      {% if let Some(cfg) = lb_config %}
+        <details class="border border-zinc-800 bg-[#0a0a0d]">
+          <summary class="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-zinc-200">
+            <span>Algorithm &amp; Health Checks</span>
+            <span class="font-mono text-[10px] text-zinc-500">{{ cfg.parsed_algorithm().label() }} &middot; {{ cfg.health_path }}</span>
+          </summary>
+          <form
+            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/load-balancer/config"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+            hx-disabled-elt="find button"
+            class="space-y-3 border-t border-zinc-800 p-3"
+          >
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div>
+                <label for="lb-algorithm" class="label">Balancing Algorithm</label>
+                <select id="lb-algorithm" name="algorithm" class="input w-full py-1.5 font-mono text-xs">
+                  {% for alg in lb_algorithms %}
+                    <option value="{{ alg.as_str() }}" {% if cfg.parsed_algorithm() == *alg %}selected{% endif %}>
+                      {{ alg.label() }}
+                    </option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div>
+                <label for="lb-health-path" class="label">Health Check Path</label>
+                <input
+                  id="lb-health-path"
+                  type="text"
+                  name="health_path"
+                  value="{{ cfg.health_path }}"
+                  placeholder="/healthz"
+                  class="input w-full py-1.5 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div>
+                <label for="lb-health-interval" class="label">Check Interval (seconds)</label>
+                <input
+                  id="lb-health-interval"
+                  type="number"
+                  name="health_interval_secs"
+                  min="5"
+                  max="300"
+                  value="{{ cfg.health_interval_secs }}"
+                  class="input w-full py-1.5 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label for="lb-unhealthy-threshold" class="label">Eject After Failures</label>
+                <input
+                  id="lb-unhealthy-threshold"
+                  type="number"
+                  name="unhealthy_threshold"
+                  min="1"
+                  max="10"
+                  value="{{ cfg.unhealthy_threshold }}"
+                  class="input w-full py-1.5 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <label class="flex cursor-pointer items-center gap-2 text-xs text-zinc-300">
+                <input type="checkbox" name="sticky_sessions" value="1" class="toggle" {% if cfg.sticky_sessions %}checked{% endif %} />
+                <span>Sticky sessions (pin browser via HttpOnly cookie)</span>
+              </label>
+              <button type="submit" class="btn-primary px-3 py-1.5 text-xs">Save Settings</button>
+            </div>
+          </form>
+        </details>
+      {% endif %}
+    </div>
+  {% endif %}
+
   {% if let Some(notice) = update_notice %}
     <div class="flex flex-wrap items-center justify-between gap-3 border {% if notice.is_security_update %}border-rose-500/40 bg-rose-500/10{% else %}border-amber-500/35 bg-amber-500/10{% endif %} px-3.5 py-2.5">
       <div class="min-w-0 space-y-0.5">
@@ -1014,6 +1318,8 @@
           <a href="{{ service.local_url }}" target="_blank" rel="noopener noreferrer" class="text-emerald-400 hover:underline">
             {{ service.local_url }} &nearr;
           </a>
+        {% else if service.is_load_balancer_plugin() %}
+          <span class="text-emerald-400">Homebody native L7 proxy (ready for domains)</span>
         {% else %}
           <span class="text-zinc-500">Deploy this service to assign a loopback port</span>
         {% endif %}
@@ -1262,6 +1568,52 @@
       />
       <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Rename</button>
     </form>
+
+    {% if service.supports_replicas() %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/replicas"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button"
+        class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-zinc-100">Replicas (Horizontal Scaling)</div>
+            <p class="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+              Runs multiple container instances behind Homebody's built-in proxy with automatic round-robin pooling and zero-downtime rollouts.
+            </p>
+          </div>
+          <span class="{% if service.replicas > 1 %}badge-info{% else %}badge-neutral{% endif %} shrink-0 text-[10px]">
+            {{ service.effective_replicas() }} replica{% if service.effective_replicas() != 1 %}s{% endif %}
+          </span>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+          <div class="flex items-center gap-2">
+            <label for="service-replicas" class="font-mono text-[11px] text-zinc-400">Instances</label>
+            <select id="service-replicas" name="replicas" class="input py-1 font-mono text-xs">
+              <option value="1" {% if service.effective_replicas() == 1 %}selected{% endif %}>1 (single instance)</option>
+              <option value="2" {% if service.effective_replicas() == 2 %}selected{% endif %}>2 replicas</option>
+              <option value="3" {% if service.effective_replicas() == 3 %}selected{% endif %}>3 replicas</option>
+              <option value="4" {% if service.effective_replicas() == 4 %}selected{% endif %}>4 replicas</option>
+              <option value="5" {% if service.effective_replicas() == 5 %}selected{% endif %}>5 replicas</option>
+              <option value="6" {% if service.effective_replicas() == 6 %}selected{% endif %}>6 replicas</option>
+              <option value="8" {% if service.effective_replicas() == 8 %}selected{% endif %}>8 replicas</option>
+            </select>
+          </div>
+          <button type="submit" class="btn-secondary px-3 py-1 text-xs">
+            {% if service.status.as_str() == "running" %}Apply &amp; Roll Out{% else %}Save Replicas{% endif %}
+          </button>
+        </div>
+
+        {% if service.serverless %}
+          <div class="font-mono text-[10px] text-zinc-400">
+            Note: Scaling above 1 replica automatically turns off serverless scale-to-zero so all replicas stay warm.
+          </div>
+        {% endif %}
+      </form>
+    {% endif %}
 
     {% if service.supports_serverless() %}
       <form

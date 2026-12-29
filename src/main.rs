@@ -312,6 +312,7 @@ async fn run_server() {
     connect::spawn_edge_error_worker_sync();
     alerts::start_performance_monitor(state.db.clone());
     homebody_server::infra::status_monitor::start(state.db.clone());
+    homebody_server::infra::load_balancer::start_health_prober(state.db.clone());
     self_update::start_checker();
     homebody_server::infra::project_metrics::warm_caches();
 

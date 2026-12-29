@@ -7,6 +7,8 @@ use crate::infra::encryption;
 use crate::prelude::*;
 use std::collections::BTreeMap;
 
+pub const MAX_SERVICE_REPLICAS: i32 = 8;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Service {
     pub id: PrimaryKey,
@@ -286,16 +288,40 @@ impl Service {
                 && self.slug.as_str().contains("status-page"))
     }
 
+    pub fn is_load_balancer_plugin(&self) -> bool {
+        self.runtime_id == "builtin:load-balancer"
+            || (self.source_kind == ServiceSourceKind::Plugin
+                && self.image.trim().is_empty()
+                && self.slug.as_str().contains("load-balancer"))
+    }
+
     pub fn is_native_builtin_plugin(&self) -> bool {
         self.is_telemetry_plugin()
             || self.is_builds_plugin()
             || self.is_backups_plugin()
             || self.is_status_page_plugin()
+            || self.is_load_balancer_plugin()
     }
 
     pub fn is_database_service(&self) -> bool {
         !self.is_native_builtin_plugin()
             && crate::infra::db_viewer::DatabaseKind::detect(self).is_some()
+    }
+
+    /// True if this service is a stateless application service that can be
+    /// horizontally scaled to multiple replicas (excludes databases and plugins).
+    pub fn supports_replicas(&self) -> bool {
+        !self.is_native_builtin_plugin()
+            && !self.is_database_service()
+            && self.source_kind != ServiceSourceKind::Plugin
+    }
+
+    pub fn effective_replicas(&self) -> i32 {
+        if self.supports_replicas() {
+            self.replicas.clamp(1, MAX_SERVICE_REPLICAS)
+        } else {
+            1
+        }
     }
 
     /// True if this service is an application service eligible for Status Page
@@ -307,7 +333,7 @@ impl Service {
     }
 
     /// Returns the list of sibling service IDs explicitly attached to this
-    /// Telemetry, Homebody Builds, or Homebody Backups plugin service.
+    /// Telemetry, Homebody Builds, Homebody Backups, Status Page, or Load Balancer plugin.
     pub fn telemetry_attached_ids(&self) -> Vec<PrimaryKey> {
         self.attached_service_ids()
     }
@@ -321,6 +347,10 @@ impl Service {
     }
 
     pub fn status_page_attached_ids(&self) -> Vec<PrimaryKey> {
+        self.attached_service_ids()
+    }
+
+    pub fn load_balancer_attached_ids(&self) -> Vec<PrimaryKey> {
         self.attached_service_ids()
     }
 
@@ -400,6 +430,8 @@ impl Service {
             "homebody-backups"
         } else if slug.contains("status-page") || self.runtime_id == "builtin:status-page" {
             "status-page"
+        } else if slug.contains("load-balancer") || self.runtime_id == "builtin:load-balancer" {
+            "load-balancer"
         } else {
             ""
         }
@@ -756,15 +788,38 @@ impl Service {
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         let clamped = idle_timeout_minutes.clamp(1, 1440);
+        // Scale-to-zero operates on a single container; reset replicas to 1 when enabling.
         sqlx::query!(
             r#"
             UPDATE services
                SET serverless = $2,
-                   idle_timeout_minutes = $3
+                   idle_timeout_minutes = $3,
+                   replicas = CASE WHEN $2 THEN 1 ELSE replicas END
              WHERE id = $1
             "#,
             id,
             serverless,
+            clamped,
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_replicas<'e, E>(exec: E, id: PrimaryKey, replicas: i32) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let clamped = replicas.clamp(1, MAX_SERVICE_REPLICAS);
+        // Multi-replica pools stay always-on (disables scale-to-zero automatically).
+        sqlx::query!(
+            r#"
+            UPDATE services
+               SET replicas = $2,
+                   serverless = CASE WHEN $2 > 1 THEN FALSE ELSE serverless END
+             WHERE id = $1
+            "#,
+            id,
             clamped,
         )
         .execute(exec)

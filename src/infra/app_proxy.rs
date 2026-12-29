@@ -15,6 +15,7 @@
 //! compression layers so proxied apps keep their own cookies, headers,
 //! compression, and `Cache-Control` / `CDN-Cache-Control` untouched.
 
+use crate::domain::load_balancer::{LbAlgorithm, validate_external_backend_url};
 use crate::domain::service::Service;
 use crate::infra::{cloudflare, node, project_metrics};
 use crate::prelude::*;
@@ -26,6 +27,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -33,6 +35,10 @@ use tokio::process::Command;
 const MAX_RETRY_BUFFER_BYTES: usize = 1024 * 1024;
 const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const LOOP_GUARD_HEADER: &str = "x-homebody-proxy";
+const EXTERNAL_HOP_HEADER: &str = "x-homebody-lb-hop";
+const MAX_EXTERNAL_LB_HOPS: u8 = 3;
+const STICKY_COOKIE_NAME: &str = "hb_lb_node";
+const MAX_TRACKED_UPSTREAMS: usize = 2048;
 const WAKE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Per-process random secret stamped on internal reverse-proxy hops so external
@@ -63,16 +69,353 @@ fn has_valid_loop_guard(headers: &HeaderMap) -> bool {
 }
 
 #[derive(Debug, Clone)]
+pub struct ProxyBackend {
+    pub service_id: PrimaryKey,
+    pub upstream_url: String,
+    pub weight: u32,
+    pub is_backup: bool,
+    pub label: String,
+    pub region: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProxyRouteRule {
+    pub path_prefix: String,
+    pub backends: Vec<ProxyBackend>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ProxyTarget {
     pub service_id: PrimaryKey,
     pub project_id: PrimaryKey,
     pub environment_id: PrimaryKey,
     pub upstream_url: String,
     pub telemetry_enabled: bool,
+    pub is_load_balancer: bool,
+    pub algorithm: LbAlgorithm,
+    pub sticky_sessions: bool,
+    pub unhealthy_threshold: u32,
+    pub rules: Vec<ProxyRouteRule>,
+}
+
+#[derive(Debug, Clone)]
+struct UpstreamRuntimeState {
+    healthy: bool,
+    consecutive_failures: u32,
+    active_connections: Arc<AtomicUsize>,
+    total_requests: Arc<AtomicU64>,
+    last_latency_ms: Option<u64>,
+    last_status: Option<u16>,
+    last_seen_at: Instant,
+}
+
+impl Default for UpstreamRuntimeState {
+    fn default() -> Self {
+        Self {
+            healthy: true,
+            consecutive_failures: 0,
+            active_connections: Arc::new(AtomicUsize::new(0)),
+            total_requests: Arc::new(AtomicU64::new(0)),
+            last_latency_ms: None,
+            last_status: None,
+            last_seen_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpstreamHealthSnapshot {
+    pub healthy: bool,
+    pub consecutive_failures: u32,
+    pub active_connections: usize,
+    pub total_requests: u64,
+    pub last_latency_ms: Option<u64>,
+    pub last_status: Option<u16>,
+}
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 static ROUTES: LazyLock<RwLock<HashMap<String, ProxyTarget>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+static UPSTREAM_HEALTH: LazyLock<RwLock<HashMap<String, UpstreamRuntimeState>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+static RR_COUNTERS: LazyLock<Mutex<HashMap<String, Arc<AtomicU64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn rr_counter_for(key: &str) -> Arc<AtomicU64> {
+    let mut map = RR_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > MAX_TRACKED_UPSTREAMS {
+        map.clear();
+    }
+    map.entry(key.to_string())
+        .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+        .clone()
+}
+
+fn ensure_upstream_state(upstream_url: &str) -> (Arc<AtomicUsize>, Arc<AtomicU64>) {
+    {
+        let map = UPSTREAM_HEALTH.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = map.get(upstream_url) {
+            return (
+                Arc::clone(&st.active_connections),
+                Arc::clone(&st.total_requests),
+            );
+        }
+    }
+    let mut map = UPSTREAM_HEALTH.write().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_TRACKED_UPSTREAMS {
+        let now = Instant::now();
+        map.retain(|_, v| {
+            v.active_connections.load(Ordering::Acquire) > 0
+                || now.saturating_duration_since(v.last_seen_at) < Duration::from_secs(3600)
+        });
+    }
+    let st = map.entry(upstream_url.to_string()).or_default();
+    st.last_seen_at = Instant::now();
+    (
+        Arc::clone(&st.active_connections),
+        Arc::clone(&st.total_requests),
+    )
+}
+
+fn acquire_connection_guard(upstream_url: &str) -> ActiveConnectionGuard {
+    let (active, total) = ensure_upstream_state(upstream_url);
+    active.fetch_add(1, Ordering::AcqRel);
+    total.fetch_add(1, Ordering::Relaxed);
+    ActiveConnectionGuard(active)
+}
+
+fn is_upstream_healthy(upstream_url: &str) -> bool {
+    let map = UPSTREAM_HEALTH.read().unwrap_or_else(|e| e.into_inner());
+    map.get(upstream_url).is_none_or(|st| st.healthy)
+}
+
+fn upstream_active_connections(upstream_url: &str) -> usize {
+    let map = UPSTREAM_HEALTH.read().unwrap_or_else(|e| e.into_inner());
+    map.get(upstream_url)
+        .map(|st| st.active_connections.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+pub fn record_upstream_probe_result(
+    upstream_url: &str,
+    ok: bool,
+    status: Option<u16>,
+    latency_ms: Option<u64>,
+    unhealthy_threshold: u32,
+) {
+    let threshold = unhealthy_threshold.clamp(1, 10);
+    let key = upstream_url.trim().trim_end_matches('/').to_string();
+    let mut map = UPSTREAM_HEALTH.write().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_TRACKED_UPSTREAMS {
+        let now = Instant::now();
+        map.retain(|_, v| {
+            now.saturating_duration_since(v.last_seen_at) < Duration::from_secs(3600)
+        });
+    }
+    let st = map.entry(key).or_default();
+    st.last_seen_at = Instant::now();
+    st.last_status = status;
+    st.last_latency_ms = latency_ms;
+    if ok {
+        st.healthy = true;
+        st.consecutive_failures = 0;
+    } else {
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        if st.consecutive_failures >= threshold {
+            st.healthy = false;
+        }
+    }
+}
+
+pub fn snapshot_upstream_health(upstream_url: &str) -> UpstreamHealthSnapshot {
+    let key = upstream_url.trim().trim_end_matches('/');
+    let map = UPSTREAM_HEALTH.read().unwrap_or_else(|e| e.into_inner());
+    match map.get(key) {
+        Some(st) => UpstreamHealthSnapshot {
+            healthy: st.healthy,
+            consecutive_failures: st.consecutive_failures,
+            active_connections: st.active_connections.load(Ordering::Acquire),
+            total_requests: st.total_requests.load(Ordering::Relaxed),
+            last_latency_ms: st.last_latency_ms,
+            last_status: st.last_status,
+        },
+        None => UpstreamHealthSnapshot {
+            healthy: true,
+            ..Default::default()
+        },
+    }
+}
+
+fn fnv1a_hash(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn sticky_node_token(upstream_url: &str) -> String {
+    format!("{:016x}", fnv1a_hash(upstream_url))
+}
+
+fn extract_sticky_cookie(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some(v) = trimmed.strip_prefix(&format!("{STICKY_COOKIE_NAME}=")) {
+                let tok = v.trim();
+                if tok.len() == 16 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(tok.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn match_rule<'a>(rules: &'a [ProxyRouteRule], path: &str) -> Option<&'a ProxyRouteRule> {
+    for rule in rules {
+        let p = rule.path_prefix.as_str();
+        if p == "/" {
+            return Some(rule);
+        }
+        if path == p
+            || path
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Some(rule);
+        }
+    }
+    rules.first()
+}
+
+fn select_backend_candidates(
+    rule: &ProxyRouteRule,
+    algorithm: LbAlgorithm,
+    sticky_token: Option<&str>,
+    client_ip: Option<std::net::IpAddr>,
+    counter_key: &str,
+) -> Vec<ProxyBackend> {
+    if rule.backends.is_empty() {
+        return Vec::new();
+    }
+    if rule.backends.len() == 1 {
+        return vec![rule.backends[0].clone()];
+    }
+
+    let healthy_primary: Vec<&ProxyBackend> = rule
+        .backends
+        .iter()
+        .filter(|b| !b.is_backup && is_upstream_healthy(&b.upstream_url))
+        .collect();
+    let healthy_backup: Vec<&ProxyBackend> = rule
+        .backends
+        .iter()
+        .filter(|b| b.is_backup && is_upstream_healthy(&b.upstream_url))
+        .collect();
+
+    let primary_pool: Vec<&ProxyBackend> = if !healthy_primary.is_empty() {
+        healthy_primary
+    } else if !healthy_backup.is_empty() {
+        healthy_backup
+    } else {
+        // Fail-open to primaries if every backend was transiently marked unhealthy.
+        let all_primaries: Vec<&ProxyBackend> =
+            rule.backends.iter().filter(|b| !b.is_backup).collect();
+        if !all_primaries.is_empty() {
+            all_primaries
+        } else {
+            rule.backends.iter().collect()
+        }
+    };
+
+    let chosen_idx = if let Some(tok) = sticky_token
+        && let Some(pos) = primary_pool
+            .iter()
+            .position(|b| sticky_node_token(&b.upstream_url) == tok)
+    {
+        pos
+    } else {
+        match algorithm {
+            LbAlgorithm::RoundRobin => {
+                let tick = rr_counter_for(counter_key).fetch_add(1, Ordering::Relaxed);
+                (tick as usize) % primary_pool.len()
+            }
+            LbAlgorithm::LeastConnections => {
+                let tick = rr_counter_for(counter_key).fetch_add(1, Ordering::Relaxed) as usize;
+                let start = tick % primary_pool.len();
+                let mut best_idx = start;
+                let mut best_conns = upstream_active_connections(&primary_pool[start].upstream_url);
+                for offset in 1..primary_pool.len() {
+                    let idx = (start + offset) % primary_pool.len();
+                    let conns = upstream_active_connections(&primary_pool[idx].upstream_url);
+                    if conns < best_conns {
+                        best_conns = conns;
+                        best_idx = idx;
+                    }
+                }
+                best_idx
+            }
+            LbAlgorithm::IpHash => {
+                let key = client_ip
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                (fnv1a_hash(&key) as usize) % primary_pool.len()
+            }
+            LbAlgorithm::Weighted => {
+                let total_weight: u64 = primary_pool.iter().map(|b| b.weight.max(1) as u64).sum();
+                if total_weight == 0 {
+                    0
+                } else {
+                    let tick = rr_counter_for(counter_key).fetch_add(1, Ordering::Relaxed);
+                    let mut slot = tick % total_weight;
+                    let mut picked = 0;
+                    for (idx, b) in primary_pool.iter().enumerate() {
+                        let w = b.weight.max(1) as u64;
+                        if slot < w {
+                            picked = idx;
+                            break;
+                        }
+                        slot -= w;
+                    }
+                    picked
+                }
+            }
+        }
+    };
+
+    // Build ordered failover list: chosen first, then remaining healthy primaries,
+    // then healthy backups so connect retries land on a fresh replica/backend.
+    let mut ordered: Vec<ProxyBackend> = Vec::with_capacity(rule.backends.len());
+    ordered.push(primary_pool[chosen_idx].clone());
+    for (idx, b) in primary_pool.iter().enumerate() {
+        if idx != chosen_idx {
+            ordered.push((*b).clone());
+        }
+    }
+    for b in &rule.backends {
+        if !ordered
+            .iter()
+            .any(|existing| existing.upstream_url == b.upstream_url)
+            && is_upstream_healthy(&b.upstream_url)
+        {
+            ordered.push(b.clone());
+        }
+    }
+    ordered
+}
 
 static PROJECT_CDN_CACHING: LazyLock<RwLock<HashMap<PrimaryKey, bool>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -248,26 +591,25 @@ fn is_valid_upstream_target(raw: &str) -> bool {
         && port_str.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
-/// Resolves the best HTTP upstream for proxying a published service:
-/// - Bare-metal host: `local_url` (`http://127.0.0.1:<host_port>`).
-/// - Inside Docker (`HOMEBODY_CONTAINER=1`): attaches Homebody to the
-///   service's Docker bridge network and routes to `http://hb-...:<port>`
-///   directly so `127.0.0.1` container-namespace isolation never causes 502s.
-pub async fn resolve_upstream_for_service(
+fn is_valid_lb_upstream_target(raw: &str) -> bool {
+    is_valid_upstream_target(raw) || validate_external_backend_url(raw).is_ok()
+}
+
+/// Resolves all live HTTP upstreams for proxying a published service (including
+/// all active replicas `1..=8`).
+pub async fn resolve_upstreams_for_service(
     db: &PgPool,
     service_id: PrimaryKey,
     local_url: &str,
-) -> String {
-    if !node::is_container_mode() {
-        return local_url.to_string();
-    }
+) -> Vec<String> {
     let row = sqlx::query!(
         r#"
         SELECT p.slug AS project_slug,
                e.slug AS env_slug,
                s.slug AS service_slug,
                s.internal_port,
-               s.runtime_id
+               s.runtime_id,
+               s.replicas
           FROM services s
           JOIN projects p ON p.id = s.project_id
           JOIN environments e ON e.id = s.environment_id
@@ -281,25 +623,56 @@ pub async fn resolve_upstream_for_service(
     .flatten();
 
     if let Some(r) = row {
-        let network = format!("homebody-{}-{}", r.project_slug, r.env_slug);
-        SERVICE_NETWORKS
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(service_id, network);
         let runtime_id = (!r.runtime_id.trim().is_empty()).then_some(r.runtime_id.as_str());
-        if let Some(target) = crate::infra::docker::resolve_container_proxy_target(
-            &r.project_slug,
-            &r.env_slug,
-            &r.service_slug,
-            r.internal_port,
-            runtime_id,
-        )
-        .await
-        {
-            return target;
+        if node::is_container_mode() {
+            let network = format!("homebody-{}-{}", r.project_slug, r.env_slug);
+            SERVICE_NETWORKS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(service_id, network);
+            let targets = crate::infra::docker::resolve_container_replica_proxy_targets(
+                &r.project_slug,
+                &r.env_slug,
+                &r.service_slug,
+                r.internal_port,
+                runtime_id,
+            )
+            .await;
+            if !targets.is_empty() {
+                return targets;
+            }
+        } else if r.replicas > 1 {
+            let live_map = crate::infra::docker::batch_inspect_live_loopback_urls().await;
+            let urls = crate::infra::docker::collect_service_replica_urls(
+                &live_map,
+                &r.project_slug,
+                &r.env_slug,
+                &r.service_slug,
+                runtime_id,
+            );
+            if !urls.is_empty() {
+                return urls;
+            }
         }
     }
-    local_url.to_string()
+    vec![local_url.to_string()]
+}
+
+/// Resolves the best HTTP upstream for proxying a published service:
+/// - Bare-metal host: `local_url` (`http://127.0.0.1:<host_port>`).
+/// - Inside Docker (`HOMEBODY_CONTAINER=1`): attaches Homebody to the
+///   service's Docker bridge network and routes to `http://hb-...:<port>`
+///   directly so `127.0.0.1` container-namespace isolation never causes 502s.
+pub async fn resolve_upstream_for_service(
+    db: &PgPool,
+    service_id: PrimaryKey,
+    local_url: &str,
+) -> String {
+    resolve_upstreams_for_service(db, service_id, local_url)
+        .await
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| local_url.to_string())
 }
 
 /// Registers or updates a published service route in memory.
@@ -311,17 +684,57 @@ pub fn register_route(
     upstream_url: &str,
     telemetry_enabled: bool,
 ) {
+    register_replica_route(
+        public_domain,
+        service_id,
+        project_id,
+        environment_id,
+        &[upstream_url.to_string()],
+        telemetry_enabled,
+    );
+}
+
+/// Registers or updates a published multi-replica service route in memory with
+/// automatic round-robin pooling across all live replicas.
+pub fn register_replica_route(
+    public_domain: &str,
+    service_id: PrimaryKey,
+    project_id: PrimaryKey,
+    environment_id: PrimaryKey,
+    upstream_urls: &[String],
+    telemetry_enabled: bool,
+) {
     let Some(host) = cloudflare::hostname_from_url(public_domain) else {
         return;
     };
-    if !is_valid_upstream_target(upstream_url) {
-        return;
+    let self_proxy = proxy_target_url();
+    let mut backends = Vec::new();
+    for raw in upstream_urls {
+        if !is_valid_upstream_target(raw) {
+            continue;
+        }
+        let clean = raw.trim().trim_end_matches('/').to_string();
+        if clean == self_proxy {
+            continue;
+        }
+        if backends
+            .iter()
+            .any(|b: &ProxyBackend| b.upstream_url == clean)
+        {
+            continue;
+        }
+        backends.push(ProxyBackend {
+            service_id,
+            upstream_url: clean,
+            weight: 100,
+            is_backup: false,
+            label: String::new(),
+            region: String::new(),
+        });
     }
-    let clean_upstream = upstream_url.trim().trim_end_matches('/').to_string();
-    // Guard against accidentally proxying Homebody to itself.
-    if clean_upstream == proxy_target_url() {
+    let Some(first_url) = backends.first().map(|b| b.upstream_url.clone()) else {
         return;
-    }
+    };
     let mut map = ROUTES.write().unwrap_or_else(|e| e.into_inner());
     map.insert(
         host,
@@ -329,8 +742,89 @@ pub fn register_route(
             service_id,
             project_id,
             environment_id,
-            upstream_url: clean_upstream,
+            upstream_url: first_url,
             telemetry_enabled,
+            is_load_balancer: false,
+            algorithm: LbAlgorithm::RoundRobin,
+            sticky_sessions: false,
+            unhealthy_threshold: 3,
+            rules: vec![ProxyRouteRule {
+                path_prefix: "/".to_string(),
+                backends,
+            }],
+        },
+    );
+}
+
+pub struct LoadBalancerRouteRegistration<'a> {
+    pub public_domain: &'a str,
+    pub lb_service_id: PrimaryKey,
+    pub project_id: PrimaryKey,
+    pub environment_id: PrimaryKey,
+    pub algorithm: LbAlgorithm,
+    pub sticky_sessions: bool,
+    pub unhealthy_threshold: u32,
+    pub rules: Vec<ProxyRouteRule>,
+    pub telemetry_enabled: bool,
+}
+
+/// Registers or updates a native Load Balancer plugin route with L7
+/// path-prefix rules, weighted/least-connections/IP-hash balancing, sticky
+/// sessions, and active-passive failover.
+pub fn register_load_balancer_route(reg: LoadBalancerRouteRegistration<'_>) {
+    let Some(host) = cloudflare::hostname_from_url(reg.public_domain) else {
+        return;
+    };
+    let self_proxy = proxy_target_url();
+    let mut clean_rules: Vec<ProxyRouteRule> = Vec::new();
+    for rule in reg.rules {
+        let mut clean_backends = Vec::new();
+        for mut b in rule.backends {
+            if !is_valid_lb_upstream_target(&b.upstream_url) {
+                continue;
+            }
+            let clean = b.upstream_url.trim().trim_end_matches('/').to_string();
+            if clean == self_proxy {
+                continue;
+            }
+            b.upstream_url = clean;
+            b.weight = b.weight.max(1);
+            clean_backends.push(b);
+        }
+        if !clean_backends.is_empty() {
+            clean_rules.push(ProxyRouteRule {
+                path_prefix: rule.path_prefix,
+                backends: clean_backends,
+            });
+        }
+    }
+    clean_rules.sort_by(|a, b| {
+        b.path_prefix
+            .len()
+            .cmp(&a.path_prefix.len())
+            .then_with(|| a.path_prefix.cmp(&b.path_prefix))
+    });
+    let Some(first_url) = clean_rules
+        .first()
+        .and_then(|r| r.backends.first())
+        .map(|b| b.upstream_url.clone())
+    else {
+        return;
+    };
+    let mut map = ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        host,
+        ProxyTarget {
+            service_id: reg.lb_service_id,
+            project_id: reg.project_id,
+            environment_id: reg.environment_id,
+            upstream_url: first_url,
+            telemetry_enabled: reg.telemetry_enabled,
+            is_load_balancer: true,
+            algorithm: reg.algorithm,
+            sticky_sessions: reg.sticky_sessions,
+            unhealthy_threshold: reg.unhealthy_threshold.clamp(1, 10),
+            rules: clean_rules,
         },
     );
 }
@@ -430,17 +924,21 @@ pub async fn init_from_db(db: &PgPool) {
         let Some(local_url) = row.local_url else {
             continue;
         };
-        let upstream = resolve_upstream_for_service(db, service_id, &local_url).await;
-        register_route(
+        let upstreams = resolve_upstreams_for_service(db, service_id, &local_url).await;
+        register_replica_route(
             &domain_url,
             service_id,
             project_id,
             environment_id,
-            &upstream,
+            &upstreams,
             telemetry_attached.contains(&service_id),
         );
         domains.push(domain_url);
     }
+
+    // Hydrate all active native Load Balancer plugin routes after service
+    // routes so multi-replica local targets and external HTTPS backends are live.
+    crate::infra::load_balancer::sync_all_routes(db).await;
 
     if !domains.is_empty() && !crate::infra::connect::is_relay_enabled() {
         let db = db.clone();
@@ -485,19 +983,21 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
         if urls.is_empty() {
             continue;
         }
-        let upstream = resolve_upstream_for_service(db, svc.id, &svc.local_url).await;
+        let upstreams = resolve_upstreams_for_service(db, svc.id, &svc.local_url).await;
         for url in urls {
-            register_route(
+            register_replica_route(
                 &url,
                 svc.id,
                 svc.project_id,
                 svc.environment_id,
-                &upstream,
+                &upstreams,
                 attached.contains(&svc.id),
             );
             let _ = cloudflare::sync_hostname_target(db, &url, &proxy_target).await;
         }
     }
+
+    crate::infra::load_balancer::sync_environment_routes(db, environment_id).await;
 }
 
 fn lookup_target(host: &str) -> Option<ProxyTarget> {
@@ -654,11 +1154,29 @@ pub async fn middleware(request: Request, next: Next) -> Response {
         )
             .into_response();
     }
+    let incoming_ext_hops = request
+        .headers()
+        .get(EXTERNAL_HOP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+    if incoming_ext_hops >= MAX_EXTERNAL_LB_HOPS {
+        return (
+            StatusCode::LOOP_DETECTED,
+            "Load balancer hop limit exceeded for this domain.",
+        )
+            .into_response();
+    }
 
-    forward_request(request, host, target).await
+    forward_request(request, host, target, incoming_ext_hops).await
 }
 
-async fn forward_request(request: Request, host: String, mut target: ProxyTarget) -> Response {
+async fn forward_request(
+    request: Request,
+    host: String,
+    target: ProxyTarget,
+    incoming_ext_hops: u8,
+) -> Response {
     let started = Instant::now();
     let (parts, body) = request.into_parts();
 
@@ -668,52 +1186,94 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    // Transparently wake serverless containers that have scaled to zero.
-    if is_service_sleeping(target.service_id) {
-        if let Some(db) = PROXY_DB.get() {
-            match wake_service(db, target.service_id).await {
-                Ok(Some(fresh_upstream)) => {
-                    target.upstream_url = fresh_upstream;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(
-                        service_id = target.service_id,
-                        host = %host,
-                        error = %err,
-                        "failed to wake sleeping serverless service"
-                    );
-                    return branded_waking_response(&host, accept_header.as_deref());
-                }
-            }
-        }
-    } else {
-        // Avoid acquiring the global write lock on every single HTTP request:
-        // check under a shared read lock first and only stamp once every 5s.
-        let needs_stamp = LAST_ACTIVITY
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&target.service_id)
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-        if needs_stamp {
-            LAST_ACTIVITY
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(target.service_id, Instant::now());
-        }
-    }
+    let req_method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    };
 
     let path_and_query = parts
         .uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let upstream_uri = format!("{}{}", target.upstream_url, path_and_query);
+    let req_path = parts.uri.path();
 
-    let req_method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
-        Ok(m) => m,
-        Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    let peer_ip = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let peer_is_trusted_proxy =
+        peer_ip.is_some_and(crate::infra::api::extract::real_ip::is_trusted_proxy_peer);
+    let client_ip = peer_ip
+        .map(|ip| crate::infra::api::extract::real_ip::resolve_client_ip(ip, &parts.headers));
+
+    let sticky_token = if target.sticky_sessions {
+        extract_sticky_cookie(&parts.headers)
+    } else {
+        None
     };
+
+    let mut candidates = if let Some(rule) = match_rule(&target.rules, req_path) {
+        let counter_key = format!("{host}:{}", rule.path_prefix);
+        select_backend_candidates(
+            rule,
+            target.algorithm,
+            sticky_token.as_deref(),
+            client_ip,
+            &counter_key,
+        )
+    } else {
+        vec![ProxyBackend {
+            service_id: target.service_id,
+            upstream_url: target.upstream_url.clone(),
+            weight: 100,
+            is_backup: false,
+            label: String::new(),
+            region: String::new(),
+        }]
+    };
+
+    if candidates.is_empty() {
+        return branded_502_response(&host, accept_header.as_deref());
+    }
+
+    // Transparently wake serverless containers that have scaled to zero.
+    let primary_sid = candidates[0].service_id;
+    if primary_sid > 0 {
+        if is_service_sleeping(primary_sid) {
+            if let Some(db) = PROXY_DB.get() {
+                match wake_service(db, primary_sid).await {
+                    Ok(Some(fresh_upstream)) => {
+                        candidates[0].upstream_url = fresh_upstream;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(
+                            service_id = primary_sid,
+                            host = %host,
+                            error = %err,
+                            "failed to wake sleeping serverless service"
+                        );
+                        return branded_waking_response(&host, accept_header.as_deref());
+                    }
+                }
+            }
+        } else {
+            // Avoid acquiring the global write lock on every single HTTP request:
+            // check under a shared read lock first and only stamp once every 5s.
+            let needs_stamp = LAST_ACTIVITY
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&primary_sid)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if needs_stamp {
+                LAST_ACTIVITY
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(primary_sid, Instant::now());
+            }
+        }
+    }
 
     let content_len = parts
         .headers
@@ -734,14 +1294,6 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
             None => !body_bearing_method,
         };
 
-    let peer_ip = parts
-        .extensions
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip());
-    let peer_is_trusted_proxy =
-        peer_ip.is_some_and(crate::infra::api::extract::real_ip::is_trusted_proxy_peer);
-    let client_ip = peer_ip
-        .map(|ip| crate::infra::api::extract::real_ip::resolve_client_ip(ip, &parts.headers));
     let forwarded_proto = if peer_is_trusted_proxy {
         parts
             .headers
@@ -784,12 +1336,15 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
     });
     let req_nominated_hop = connection_nominated_headers(&parts.headers);
 
-    let build_base_request = |force_close: bool| {
+    let build_base_request = |upstream_base: &str, force_close: bool| {
+        let is_external = upstream_base.starts_with("https://");
+        let upstream_uri = format!("{upstream_base}{path_and_query}");
         let mut req_builder = PROXY_CLIENT.request(req_method.clone(), &upstream_uri);
         for (name, value) in &parts.headers {
             if is_nominated_hop_by_hop(name, &req_nominated_hop)
                 || name == header::HOST
                 || name.as_str().eq_ignore_ascii_case(LOOP_GUARD_HEADER)
+                || name.as_str().eq_ignore_ascii_case(EXTERNAL_HOP_HEADER)
                 || name.as_str().eq_ignore_ascii_case("x-forwarded-host")
                 || name.as_str().eq_ignore_ascii_case("x-forwarded-proto")
                 || name.as_str().eq_ignore_ascii_case("x-forwarded-for")
@@ -800,9 +1355,26 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
             }
             req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
+        if is_external {
+            if let Ok(parsed) = url::Url::parse(upstream_base)
+                && let Some(ext_host) = parsed.host_str()
+            {
+                let host_header = match parsed.port() {
+                    Some(p) => format!("{ext_host}:{p}"),
+                    None => ext_host.to_string(),
+                };
+                req_builder = req_builder.header(header::HOST, host_header);
+            }
+            req_builder = req_builder.header(
+                EXTERNAL_HOP_HEADER,
+                incoming_ext_hops.saturating_add(1).to_string(),
+            );
+        } else {
+            req_builder = req_builder
+                .header(header::HOST, &host)
+                .header(LOOP_GUARD_HEADER, LOOP_GUARD_TOKEN.as_str());
+        }
         req_builder = req_builder
-            .header(header::HOST, &host)
-            .header(LOOP_GUARD_HEADER, LOOP_GUARD_TOKEN.as_str())
             .header("x-forwarded-host", &host)
             .header("x-forwarded-proto", &forwarded_proto);
         if let Some(ip) = client_ip {
@@ -817,41 +1389,76 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
         req_builder
     };
 
+    let mut chosen_backend = candidates[0].clone();
     let upstream_resp = if can_buffer_for_retry {
         let body_bytes = match axum::body::to_bytes(body, MAX_RETRY_BUFFER_BYTES).await {
             Ok(b) => b,
             Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         };
 
-        let send_buffered = |force_close: bool| {
-            let mut rb = build_base_request(force_close);
+        let send_buffered = |upstream_base: &str, force_close: bool| {
+            let mut rb = build_base_request(upstream_base, force_close);
             if !body_bytes.is_empty() {
                 rb = rb.body(body_bytes.clone());
             }
             rb.send()
         };
 
-        match send_buffered(false).await {
+        let first_attempt = {
+            let _conn_guard = acquire_connection_guard(&chosen_backend.upstream_url);
+            send_buffered(&chosen_backend.upstream_url, false).await
+        };
+
+        match first_attempt {
             Ok(r) => r,
             Err(first_err)
                 if first_err.is_connect() || first_err.is_request() || first_err.is_body() =>
             {
-                if node::is_container_mode() {
+                let first_ms = started.elapsed().as_millis() as u64;
+                record_upstream_probe_result(
+                    &chosen_backend.upstream_url,
+                    false,
+                    None,
+                    Some(first_ms),
+                    target.unhealthy_threshold,
+                );
+                if node::is_container_mode() && chosen_backend.service_id > 0 {
                     let net = SERVICE_NETWORKS
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get(&target.service_id)
+                        .get(&chosen_backend.service_id)
                         .cloned();
                     if let Some(network) = net {
                         crate::infra::docker::attach_self_to_network(&network).await;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                match send_buffered(true).await {
+
+                // Prefer failing over immediately to a different healthy replica
+                // or backup backend if available; otherwise retry after 120ms.
+                let retry_backend = if candidates.len() > 1 {
+                    candidates[1].clone()
+                } else {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    chosen_backend.clone()
+                };
+                chosen_backend = retry_backend;
+
+                let retry_attempt = {
+                    let _conn_guard = acquire_connection_guard(&chosen_backend.upstream_url);
+                    send_buffered(&chosen_backend.upstream_url, true).await
+                };
+                match retry_attempt {
                     Ok(r) => r,
                     Err(err) => {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        record_upstream_probe_result(
+                            &chosen_backend.upstream_url,
+                            false,
+                            None,
+                            Some(latency_ms),
+                            target.unhealthy_threshold,
+                        );
                         if target.telemetry_enabled {
-                            let latency_ms = started.elapsed().as_millis() as u64;
                             project_metrics::record_user_request(
                                 target.project_id,
                                 target.environment_id,
@@ -871,8 +1478,15 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
                 }
             }
             Err(err) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                record_upstream_probe_result(
+                    &chosen_backend.upstream_url,
+                    false,
+                    None,
+                    Some(latency_ms),
+                    target.unhealthy_threshold,
+                );
                 if target.telemetry_enabled {
-                    let latency_ms = started.elapsed().as_millis() as u64;
                     project_metrics::record_user_request(
                         target.project_id,
                         target.environment_id,
@@ -893,13 +1507,21 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
     } else {
         // Large or chunked request body (>1 MiB): stream straight to upstream
         // without buffering multi-megabyte uploads in RAM on small hosts.
-        let req_builder =
-            build_base_request(false).body(reqwest::Body::wrap_stream(body.into_data_stream()));
+        let _conn_guard = acquire_connection_guard(&chosen_backend.upstream_url);
+        let req_builder = build_base_request(&chosen_backend.upstream_url, false)
+            .body(reqwest::Body::wrap_stream(body.into_data_stream()));
         match req_builder.send().await {
             Ok(r) => r,
             Err(err) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                record_upstream_probe_result(
+                    &chosen_backend.upstream_url,
+                    false,
+                    None,
+                    Some(latency_ms),
+                    target.unhealthy_threshold,
+                );
                 if target.telemetry_enabled {
-                    let latency_ms = started.elapsed().as_millis() as u64;
                     project_metrics::record_user_request(
                         target.project_id,
                         target.environment_id,
@@ -920,8 +1542,15 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
     };
 
     let status_u16 = upstream_resp.status().as_u16();
+    let latency_ms = started.elapsed().as_millis() as u64;
+    record_upstream_probe_result(
+        &chosen_backend.upstream_url,
+        status_u16 < 502,
+        Some(status_u16),
+        Some(latency_ms),
+        target.unhealthy_threshold,
+    );
     if target.telemetry_enabled {
-        let latency_ms = started.elapsed().as_millis() as u64;
         project_metrics::record_user_request(
             target.project_id,
             target.environment_id,
@@ -952,6 +1581,20 @@ async fn forward_request(request: Request, host: String, mut target: ProxyTarget
             axum::http::HeaderValue::from_bytes(value.as_bytes()),
         ) {
             builder = builder.header(hname, hval);
+        }
+    }
+    if target.sticky_sessions {
+        let token = sticky_node_token(&chosen_backend.upstream_url);
+        let secure = if forwarded_proto == "https" {
+            "; Secure"
+        } else {
+            ""
+        };
+        let cookie_val = format!(
+            "{STICKY_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600{secure}"
+        );
+        if let Ok(hval) = axum::http::HeaderValue::from_str(&cookie_val) {
+            builder = builder.header(header::SET_COOKIE, hval);
         }
     }
     if !cdn_caching {
@@ -1724,14 +2367,14 @@ async fn reconcile_published_service_ports(db: &PgPool) {
             .execute(db)
             .await;
 
-            let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
+            let upstreams = resolve_upstreams_for_service(db, row.id, &live_url).await;
             for u in urls {
-                register_route(
+                register_replica_route(
                     &u,
                     row.id,
                     row.project_id,
                     row.environment_id,
-                    &upstream,
+                    &upstreams,
                     is_telemetry,
                 );
             }
@@ -1740,20 +2383,23 @@ async fn reconcile_published_service_ports(db: &PgPool) {
                 cloudflare::hostname_from_url(u).is_some_and(|h| lookup_target(&h).is_none())
             });
             if needs_any {
-                let upstream = resolve_upstream_for_service(db, row.id, &live_url).await;
+                let upstreams = resolve_upstreams_for_service(db, row.id, &live_url).await;
                 for u in urls {
-                    register_route(
+                    register_replica_route(
                         &u,
                         row.id,
                         row.project_id,
                         row.environment_id,
-                        &upstream,
+                        &upstreams,
                         is_telemetry,
                     );
                 }
             }
         }
     }
+
+    // Re-sync Load Balancer plugin routes after reconciling service container ports.
+    crate::infra::load_balancer::sync_all_routes(db).await;
 }
 
 #[cfg(test)]
@@ -1946,5 +2592,128 @@ mod tests {
         health.mark_healthy();
         assert_eq!(health.consecutive_restarts, 0);
         assert!(health.can_restart_now());
+    }
+
+    #[test]
+    fn load_balancer_matches_longest_path_prefix_cleanly() {
+        let mk_rule = |prefix: &str, url: &str| ProxyRouteRule {
+            path_prefix: prefix.to_string(),
+            backends: vec![ProxyBackend {
+                service_id: 1,
+                upstream_url: url.to_string(),
+                weight: 100,
+                is_backup: false,
+                label: prefix.to_string(),
+                region: String::new(),
+            }],
+        };
+        let rules = vec![
+            mk_rule("/api/v2", "http://127.0.0.1:40002"),
+            mk_rule("/api", "http://127.0.0.1:40001"),
+            mk_rule("/", "http://127.0.0.1:40000"),
+        ];
+
+        assert_eq!(
+            match_rule(&rules, "/api/v2/users").unwrap().path_prefix,
+            "/api/v2"
+        );
+        assert_eq!(
+            match_rule(&rules, "/api/health").unwrap().path_prefix,
+            "/api"
+        );
+        // `/apiv2` must NOT match `/api` — only segment boundary or exact match.
+        assert_eq!(match_rule(&rules, "/apiv2").unwrap().path_prefix, "/");
+        assert_eq!(match_rule(&rules, "/").unwrap().path_prefix, "/");
+    }
+
+    #[test]
+    fn load_balancer_supports_weighted_ip_hash_least_conn_and_failover() {
+        let mk = |url: &str, weight: u32, is_backup: bool| ProxyBackend {
+            service_id: 10,
+            upstream_url: url.to_string(),
+            weight,
+            is_backup,
+            label: url.to_string(),
+            region: String::new(),
+        };
+        let u1 = "http://127.0.0.1:41001";
+        let u2 = "http://127.0.0.1:41002";
+        let ub = "http://127.0.0.1:41003";
+
+        // Reset health
+        record_upstream_probe_result(u1, true, Some(200), Some(5), 2);
+        record_upstream_probe_result(u2, true, Some(200), Some(5), 2);
+        record_upstream_probe_result(ub, true, Some(200), Some(5), 2);
+
+        let rule = ProxyRouteRule {
+            path_prefix: "/".to_string(),
+            backends: vec![mk(u1, 9, false), mk(u2, 1, false), mk(ub, 10, true)],
+        };
+
+        // Weighted 9:1 distribution across 20 picks (backup excluded while primaries healthy)
+        let mut c1 = 0;
+        let mut c2 = 0;
+        let mut cb = 0;
+        for _ in 0..20 {
+            let picked = select_backend_candidates(
+                &rule,
+                LbAlgorithm::Weighted,
+                None,
+                None,
+                "test-weighted-pool",
+            );
+            match picked[0].upstream_url.as_str() {
+                x if x == u1 => c1 += 1,
+                x if x == u2 => c2 += 1,
+                x if x == ub => cb += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(c1, 18);
+        assert_eq!(c2, 2);
+        assert_eq!(cb, 0);
+
+        // IP Hash determinism
+        let ip: std::net::IpAddr = "203.0.113.42".parse().unwrap();
+        let first_ip =
+            select_backend_candidates(&rule, LbAlgorithm::IpHash, None, Some(ip), "test-ip")[0]
+                .upstream_url
+                .clone();
+        for _ in 0..5 {
+            assert_eq!(
+                select_backend_candidates(&rule, LbAlgorithm::IpHash, None, Some(ip), "test-ip")[0]
+                    .upstream_url,
+                first_ip
+            );
+        }
+
+        // Least connections picks idle backend when one is busy
+        let _busy_guard = acquire_connection_guard(u1);
+        let picked_lc =
+            select_backend_candidates(&rule, LbAlgorithm::LeastConnections, None, None, "test-lc");
+        assert_eq!(picked_lc[0].upstream_url, u2);
+        drop(_busy_guard);
+
+        // Sticky token pins to u2
+        let tok_u2 = sticky_node_token(u2);
+        let picked_sticky = select_backend_candidates(
+            &rule,
+            LbAlgorithm::RoundRobin,
+            Some(&tok_u2),
+            None,
+            "test-sticky",
+        );
+        assert_eq!(picked_sticky[0].upstream_url, u2);
+
+        // Eject both primaries -> automatic failover to backup ub!
+        record_upstream_probe_result(u1, false, Some(503), Some(5), 2);
+        record_upstream_probe_result(u1, false, Some(503), Some(5), 2);
+        record_upstream_probe_result(u2, false, Some(503), Some(5), 2);
+        record_upstream_probe_result(u2, false, Some(503), Some(5), 2);
+        assert!(!is_upstream_healthy(u1));
+        assert!(!is_upstream_healthy(u2));
+        let failover =
+            select_backend_candidates(&rule, LbAlgorithm::RoundRobin, None, None, "test-failover");
+        assert_eq!(failover[0].upstream_url, ub);
     }
 }

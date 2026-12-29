@@ -93,6 +93,28 @@ target = "builtin://homebody/status-page"
 timeout_secs = 5
 "#,
     r#"[plugin]
+slug = "load-balancer"
+name = "Load Balancer"
+version = "1.0.0"
+author = "homebody"
+description = "Zero-container native L7 load balancer. Split traffic across replicas or canary services, route by path prefix (/api vs /), run active health checks with automatic ejection, and fail over to backup backends."
+category = "networking"
+icon = "scale"
+repository = "https://github.com/bytebury/homebody"
+
+[[hooks]]
+event = "on_provision"
+runtime = "wasm"
+target = "builtin://homebody/load-balancer"
+timeout_secs = 5
+
+[[hooks]]
+event = "on_teardown"
+runtime = "wasm"
+target = "builtin://homebody/load-balancer"
+timeout_secs = 5
+"#,
+    r#"[plugin]
 slug = "postgres-18"
 name = "PostgreSQL 18"
 version = "18.7.0"
@@ -588,11 +610,12 @@ mod tests {
     #[test]
     fn all_builtin_plugins_parse_cleanly() {
         let items = catalog();
-        assert_eq!(items.len(), 15);
+        assert_eq!(items.len(), 16);
         assert!(items.iter().any(|p| p.slug.as_str() == "homebody-backups"));
         assert!(items.iter().any(|p| p.slug.as_str() == "homebody-builds"));
         assert!(items.iter().any(|p| p.slug.as_str() == "telemetry"));
         assert!(items.iter().any(|p| p.slug.as_str() == "status-page"));
+        assert!(items.iter().any(|p| p.slug.as_str() == "load-balancer"));
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres-18"));
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres"));
         let pg17 = items
