@@ -15,6 +15,7 @@ use crate::infra::plugins::hooks;
 use crate::prelude::*;
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 pub const MAX_TEMPLATE_SERVICES: usize = 15;
 pub const MAX_TEMPLATE_TOML_BYTES: usize = 64 * 1024;
@@ -522,7 +523,7 @@ impl TemplateManifest {
 
 /// True only when the entire value is composed solely of `${{service.KEY}}`
 /// references (no embedded literal passwords or tokens mixed in).
-fn is_pure_sibling_ref_expression(raw: &str) -> bool {
+pub(crate) fn is_pure_sibling_ref_expression(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.contains("${{") {
         return false;
@@ -663,14 +664,14 @@ pub struct RegistryTemplateEntry {
     pub manifest_toml: String,
 }
 
-#[derive(Clone)]
 struct CachedTemplateSummary {
     service_names: Vec<String>,
 }
 
-static TEMPLATE_SUMMARY_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<(PrimaryKey, i64), CachedTemplateSummary>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+type TemplateSummaryCacheMap = HashMap<(PrimaryKey, i64), Arc<CachedTemplateSummary>>;
+
+static TEMPLATE_SUMMARY_CACHE: std::sync::LazyLock<std::sync::Mutex<TemplateSummaryCacheMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 impl ProjectTemplate {
     pub fn is_official(&self) -> bool {
@@ -693,28 +694,28 @@ impl ProjectTemplate {
         TemplateManifest::parse(&self.manifest_toml)
     }
 
-    fn cached_summary(&self) -> CachedTemplateSummary {
+    fn cached_summary(&self) -> Arc<CachedTemplateSummary> {
         let key = (self.id, self.updated_at.timestamp_micros());
         {
             let guard = TEMPLATE_SUMMARY_CACHE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.get(&key) {
-                return cached.clone();
+                return Arc::clone(cached);
             }
         }
         let service_names = self
             .parsed_manifest()
             .map(|m| m.services.into_iter().map(|s| s.name).collect())
             .unwrap_or_default();
-        let summary = CachedTemplateSummary { service_names };
+        let summary = Arc::new(CachedTemplateSummary { service_names });
         let mut guard = TEMPLATE_SUMMARY_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 256 {
             guard.clear();
         }
-        guard.insert(key, summary.clone());
+        guard.insert(key, Arc::clone(&summary));
         summary
     }
 
@@ -723,7 +724,7 @@ impl ProjectTemplate {
     }
 
     pub fn service_badges(&self) -> Vec<String> {
-        self.cached_summary().service_names
+        self.cached_summary().service_names.clone()
     }
 
     pub fn to_registry_entry(&self) -> RegistryTemplateEntry {
@@ -898,7 +899,12 @@ impl ProjectTemplate {
         Ok(row)
     }
 
-    pub async fn update(db: &PgPool, slug: &str, raw_toml: &str) -> Result<Self> {
+    pub async fn update(
+        db: &PgPool,
+        slug: &str,
+        raw_toml: &str,
+        reset_approval: bool,
+    ) -> Result<Self> {
         let parsed_slug = Slug::parse(slug)?;
         let manifest = TemplateManifest::parse(raw_toml)?;
         if manifest.template.slug != parsed_slug.as_str() {
@@ -908,6 +914,29 @@ impl ProjectTemplate {
                 parsed_slug.as_str()
             )));
         }
+
+        let clean_name = manifest.template.name.trim().to_ascii_lowercase();
+        let conflict = sqlx::query!(
+            r#"
+            SELECT slug, name
+              FROM project_templates
+             WHERE slug != $1
+               AND approval_status != 'rejected'
+               AND LOWER(name) = $2
+             LIMIT 1
+            "#,
+            parsed_slug.as_str(),
+            clean_name,
+        )
+        .fetch_optional(db)
+        .await?;
+        if let Some(existing) = conflict {
+            return Err(AppError::BadRequest(format!(
+                "Another template named '{}' (slug '{}') already exists.",
+                existing.name, existing.slug
+            )));
+        }
+
         let clean_toml = toml::to_string_pretty(&manifest)
             .map_err(|e| AppError::Internal(format!("Failed to format template TOML: {e}")))?;
 
@@ -922,6 +951,11 @@ impl ProjectTemplate {
                    version = $6,
                    author = $7,
                    manifest_toml = $8,
+                   approval_status = CASE WHEN $9 THEN 'pending' ELSE approval_status END,
+                   enabled = CASE WHEN $9 THEN FALSE ELSE enabled END,
+                   rejection_reason = CASE WHEN $9 THEN '' ELSE rejection_reason END,
+                   approved_by_user_id = CASE WHEN $9 THEN NULL ELSE approved_by_user_id END,
+                   approved_at = CASE WHEN $9 THEN NULL ELSE approved_at END,
                    updated_at = NOW()
              WHERE slug = $1
                AND source_kind = 'community'
@@ -938,6 +972,7 @@ impl ProjectTemplate {
             manifest.template.version,
             manifest.template.author,
             clean_toml,
+            reset_approval,
         )
         .fetch_optional(db)
         .await?
@@ -988,6 +1023,7 @@ impl ProjectTemplate {
                    enabled = FALSE,
                    updated_at = NOW()
              WHERE slug = $1
+               AND source_kind = 'community'
             RETURNING id, slug as "slug: Slug", name, description, category, logo,
                       version, author, source_kind, approval_status, rejection_reason,
                       submitted_by_user_id, approved_by_user_id, approved_at,
@@ -998,7 +1034,7 @@ impl ProjectTemplate {
         )
         .fetch_optional(db)
         .await?
-        .ok_or_else(|| AppError::NotFound("Project template not found.".into()))?;
+        .ok_or_else(|| AppError::BadRequest("Only community templates can be rejected.".into()))?;
         Ok(row)
     }
 
@@ -1339,5 +1375,22 @@ plugin = "status-page"
             .unwrap();
         assert!(approved_tpl.is_approved());
         assert_eq!(ProjectTemplate::list_approved(&db).await.unwrap().len(), 6);
+
+        // Non-admin edits on relay mode reset approval back to pending so
+        // post-approval tampering cannot bypass moderation.
+        let edited_raw = raw.replace("Postgres + Redis + Status Page", "Updated Description");
+        let re_pending = ProjectTemplate::update(&db, "my-custom-stack", &edited_raw, true)
+            .await
+            .unwrap();
+        assert!(re_pending.is_pending());
+        assert!(!re_pending.enabled);
+        assert_eq!(ProjectTemplate::list_approved(&db).await.unwrap().len(), 5);
+
+        // Official built-in templates cannot be rejected or disabled.
+        assert!(
+            ProjectTemplate::reject(&db, "postgres-redis-monitor", "nope")
+                .await
+                .is_err()
+        );
     }
 }

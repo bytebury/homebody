@@ -2,10 +2,11 @@ use crate::domain::environment::Environment;
 use crate::domain::plugin::Plugin;
 use crate::domain::project::Project;
 use crate::domain::project_template::{
-    ProjectTemplate, RegistryTemplateEntry, TEMPLATE_CATEGORIES, TemplateManifest,
-    normalize_template_category,
+    MAX_TEMPLATE_ENV_VALUE_LEN, ProjectTemplate, RegistryTemplateEntry, TEMPLATE_CATEGORIES,
+    TemplateManifest, normalize_template_category,
 };
 use crate::domain::team::Team;
+use crate::domain::user::User;
 use crate::domain::value_objects::slug::Slug;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
@@ -15,21 +16,40 @@ use crate::infra::connect;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const REGISTRY_CACHE_TTL: Duration = Duration::from_secs(60);
 
-type RegistryFeedCacheEntry = Option<(Instant, Vec<u8>)>;
+type RegistryFeedCacheEntry = Option<(Instant, Bytes)>;
 
 static REGISTRY_FEED_CACHE: LazyLock<Mutex<RegistryFeedCacheEntry>> =
     LazyLock::new(|| Mutex::new(None));
+
+/// Returns whether `template` should be visible to `user`.
+/// - Unapproved templates are visible only to cloud hub admins, local host admins,
+///   or the original submitter.
+/// - Locally created self-hosted templates (`!is_relay_enabled() && submitted_by_user_id.is_some()`)
+///   stay private to signed-in local admins and their submitters.
+pub(crate) fn is_visible_to_user(template: &ProjectTemplate, user: Option<&User>) -> bool {
+    let is_private_local = !connect::is_relay_enabled() && template.submitted_by_user_id.is_some();
+    if template.is_approved() && !is_private_local {
+        return true;
+    }
+    let Some(u) = user else {
+        return false;
+    };
+    crate::infra::api::ensure_cloud_hub_admin(u).is_ok()
+        || crate::infra::api::ensure_local_host_admin(u).is_ok()
+        || template.submitted_by_user_id == Some(u.id)
+}
 
 pub fn invalidate_registry_cache() {
     let mut guard = REGISTRY_FEED_CACHE
@@ -98,8 +118,10 @@ async fn registry_feed(State(state): State<SharedState>) -> Result<impl IntoResp
         .into_iter()
         .map(|t| t.to_registry_entry())
         .collect();
-    let bytes = serde_json::to_vec(&TemplateRegistryFeedBody { templates })
-        .map_err(|e| AppError::Internal(format!("Failed serializing template feed: {e}")))?;
+    let bytes = Bytes::from(
+        serde_json::to_vec(&TemplateRegistryFeedBody { templates })
+            .map_err(|e| AppError::Internal(format!("Failed serializing template feed: {e}")))?,
+    );
 
     {
         let mut guard = REGISTRY_FEED_CACHE
@@ -175,6 +197,7 @@ async fn list_templates(
         SharedContext::new(&state),
     );
     let mut templates = approved_res?;
+    templates.retain(|t| is_visible_to_user(t, user.as_ref()));
     let pending_raw = pending_res?;
 
     let pending_templates: Vec<PendingTemplateView> = if !pending_raw.is_empty() {
@@ -392,16 +415,27 @@ async fn update_template(
 ) -> Result<impl IntoResponse> {
     let existing = ProjectTemplate::find_by_slug(state.db.as_ref(), &slug).await?;
     ensure_can_edit_template(&user, &existing)?;
-    let updated = ProjectTemplate::update(state.db.as_ref(), &slug, &form.manifest_toml).await?;
+    // On homebody.cloud, non-admin edits must re-enter the approval queue so
+    // an author cannot bypass moderation after initial approval.
+    let reset_approval =
+        connect::is_relay_enabled() && crate::infra::api::ensure_cloud_hub_admin(&user).is_err();
+    let updated = ProjectTemplate::update(
+        state.db.as_ref(),
+        &slug,
+        &form.manifest_toml,
+        reset_approval,
+    )
+    .await?;
     invalidate_registry_cache();
-    let url = format!("/templates/{}", updated.slug);
+    let url = if updated.is_approved() {
+        format!("/templates/{}", updated.slug)
+    } else {
+        format!("/templates?submitted={}", updated.slug)
+    };
     Ok(redirect!(&url, &headers))
 }
 
-fn ensure_can_edit_template(
-    user: &crate::domain::user::User,
-    template: &ProjectTemplate,
-) -> Result<()> {
+fn ensure_can_edit_template(user: &User, template: &ProjectTemplate) -> Result<()> {
     if template.is_official() {
         return Err(AppError::BadRequest(
             "Official built-in templates cannot be edited directly.".into(),
@@ -424,21 +458,7 @@ async fn download_template_toml(
     Path(slug): Path<String>,
 ) -> Result<impl IntoResponse> {
     let template = ProjectTemplate::find_by_slug(state.db.as_ref(), &slug).await?;
-    let can_review = user
-        .as_ref()
-        .is_some_and(|u| crate::infra::api::ensure_cloud_hub_admin(u).is_ok());
-    let is_local_admin = user
-        .as_ref()
-        .is_some_and(|u| crate::infra::api::ensure_local_host_admin(u).is_ok());
-    let is_submitter = user
-        .as_ref()
-        .is_some_and(|u| template.submitted_by_user_id == Some(u.id));
-    if (!template.is_approved()
-        || (!connect::is_relay_enabled() && template.submitted_by_user_id.is_some()))
-        && !can_review
-        && !is_local_admin
-        && !is_submitter
-    {
+    if !is_visible_to_user(&template, user.as_ref()) {
         return Err(AppError::NotFound("Project template not found.".into()));
     }
     let disposition = format!(
@@ -496,13 +516,7 @@ async fn show_template(
         .as_ref()
         .is_some_and(|u| template.submitted_by_user_id == Some(u.id));
 
-    // Locally created self-hosted templates stay private to signed-in local admins/submitters.
-    let is_private_local = !connect::is_relay_enabled() && template.submitted_by_user_id.is_some();
-    if (!template.is_approved() || is_private_local)
-        && !can_review
-        && !is_local_admin
-        && !is_submitter
-    {
+    if !is_visible_to_user(&template, user.as_ref()) {
         return Err(AppError::NotFound("Project template not found.".into()));
     }
 
@@ -523,23 +537,24 @@ async fn show_template(
                 && is_local_admin
             {
                 let projects = Project::list_visible(db, u).await.unwrap_or_default();
-                let mut opts = Vec::new();
-                for p in projects {
-                    let envs = Environment::list_for_project(db, p.id)
-                        .await
-                        .unwrap_or_default();
-                    for e in envs {
-                        if !e.is_pr_preview() {
-                            opts.push(TargetProjectEnvOption {
-                                project_id: p.id,
-                                project_name: p.name.clone(),
-                                env_id: e.id,
-                                env_name: e.name,
-                            });
-                        }
-                    }
-                }
-                opts
+                let project_ids: Vec<PrimaryKey> = projects.iter().map(|p| p.id).collect();
+                let project_names: HashMap<PrimaryKey, String> =
+                    projects.into_iter().map(|p| (p.id, p.name)).collect();
+                let envs = Environment::list_for_projects(db, &project_ids)
+                    .await
+                    .unwrap_or_default();
+                envs.into_iter()
+                    .filter(|e| !e.is_pr_preview())
+                    .filter_map(|e| {
+                        let project_name = project_names.get(&e.project_id)?.clone();
+                        Some(TargetProjectEnvOption {
+                            project_id: e.project_id,
+                            project_name,
+                            env_id: e.id,
+                            env_name: e.name,
+                        })
+                    })
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -591,18 +606,31 @@ async fn show_template(
 fn parse_env_override_fields(
     pairs: &[(String, String)],
     blank_keys: &[(String, String)],
-) -> BTreeMap<(String, String), String> {
+) -> Result<BTreeMap<(String, String), String>> {
     let mut map = BTreeMap::new();
     for (k, v) in pairs {
         if let Some(idx_str) = k.strip_prefix("env_override_")
             && let Ok(idx) = idx_str.parse::<usize>()
             && let Some((svc_name, env_key)) = blank_keys.get(idx)
-            && !v.trim().is_empty()
         {
-            map.insert((svc_name.clone(), env_key.clone()), v.trim().to_string());
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\0') {
+                return Err(AppError::BadRequest(format!(
+                    "Environment variable '{env_key}' for '{svc_name}' must be a single line."
+                )));
+            }
+            if trimmed.len() > MAX_TEMPLATE_ENV_VALUE_LEN {
+                return Err(AppError::BadRequest(format!(
+                    "Environment variable '{env_key}' for '{svc_name}' exceeds {MAX_TEMPLATE_ENV_VALUE_LEN} bytes."
+                )));
+            }
+            map.insert((svc_name.clone(), env_key.clone()), trimmed.to_string());
         }
     }
-    map
+    Ok(map)
 }
 
 async fn use_template(
@@ -633,7 +661,7 @@ async fn use_template(
         .parsed_manifest()
         .map(|m| m.blank_env_keys())
         .unwrap_or_default();
-    let env_overrides = parse_env_override_fields(&pairs, &blank_keys);
+    let env_overrides = parse_env_override_fields(&pairs, &blank_keys)?;
 
     let (project, _service_count) = state
         .orchestrator
@@ -693,7 +721,7 @@ async fn apply_template(
         .parsed_manifest()
         .map(|m| m.blank_env_keys())
         .unwrap_or_default();
-    let env_overrides = parse_env_override_fields(&pairs, &blank_keys);
+    let env_overrides = parse_env_override_fields(&pairs, &blank_keys)?;
 
     let _count = state
         .orchestrator

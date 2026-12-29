@@ -12,6 +12,8 @@ use crate::prelude::*;
 use chrono::{Duration, NaiveDate};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 
 pub const HISTORY_DAYS: i64 = 30;
 pub const MIN_CHECK_INTERVAL_SECS: i32 = 30;
@@ -230,9 +232,6 @@ pub fn normalize_incident_impact(raw: &str) -> Result<&'static str> {
         ))),
     }
 }
-
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration as StdDuration, Instant};
 
 const STATUS_VIEW_CACHE_TTL: StdDuration = StdDuration::from_secs(15);
 
@@ -1154,6 +1153,7 @@ impl StatusMonitor {
         if res.rows_affected() == 0 {
             return Err(AppError::NotFound("Custom monitor not found.".into()));
         }
+        StatusPage::invalidate_cache(status_service_id);
         Ok(())
     }
 

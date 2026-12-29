@@ -21,6 +21,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
+use std::sync::Arc;
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
@@ -29,8 +30,6 @@ pub fn routes() -> Router<SharedState> {
         .route("/status/{slug}/logo", get(show_status_logo))
         .route("/status/{slug}/badge.svg", get(show_status_badge))
 }
-
-use std::sync::Arc;
 
 #[derive(Deserialize, Default)]
 struct BadgeQuery {

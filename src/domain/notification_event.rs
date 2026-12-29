@@ -6,7 +6,7 @@ use crate::infra::encryption;
 use crate::prelude::*;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use url::{Host, Url};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -687,35 +687,7 @@ impl NotificationChannelView {
 /// Returns `true` if `ip` is loopback, private, link-local, CGNAT, metadata,
 /// multicast, or otherwise unsafe for outbound user-supplied webhook delivery.
 pub fn is_disallowed_webhook_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_ipv4(mapped);
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
-                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        }
-    }
-}
-
-fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        || a == 0
-        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT 100.64.0.0/10
-        || (a == 192 && b == 0) // 192.0.0.0/24 & TEST-NET-1
-        || (a == 198 && (b == 18 || b == 19)) // benchmarking
+    !crate::infra::plugins::hooks::is_public_ip(ip)
 }
 
 /// Validates and normalizes a user-supplied webhook URL for `kind`, blocking

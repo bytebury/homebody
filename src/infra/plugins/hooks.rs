@@ -85,6 +85,7 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_ietf_protocol = a == 192 && b == 0;
     let is_benchmark = a == 198 && (b == 18 || b == 19);
     !ip.is_private()
         && !ip.is_loopback()
@@ -95,6 +96,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_unspecified()
         && a != 0
         && !is_cgnat
+        && !is_ietf_protocol
         && !is_benchmark
 }
 
@@ -102,10 +104,36 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
-    let is_ula = (seg0 & 0xfe00) == 0xfc00;
-    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_ula && !is_link_local
+    let seg = ip.segments();
+    // IPv4-compatible (::/96)
+    if seg[0..6] == [0; 6] {
+        return false;
+    }
+    // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+    let is_nat64 =
+        seg[0] == 0x0064 && seg[1] == 0xff9b && (seg[2..6] == [0; 4] || seg[2] == 0x0001);
+    // 6to4 (2002::/16), Teredo (2001:0000::/32), Documentation (2001:db8::/32),
+    // Benchmarking (2001:2::/48), Discard (100::/64)
+    let is_6to4 = seg[0] == 0x2002;
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+    let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+    let is_benchmark = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
+    let is_discard = seg[0] == 0x0100 && seg[1..4] == [0; 3];
+    let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_nat64
+        && !is_6to4
+        && !is_teredo
+        && !is_doc
+        && !is_benchmark
+        && !is_discard
+        && !is_ula
+        && !is_link_local
+        && !is_site_local
 }
 
 /// Custom DNS resolver for SSRF-guarded outbound HTTP calls: validates every
@@ -296,9 +324,23 @@ mod tests {
         assert!(validate_webhook_url("https://user:pass@hooks.example.com/hook").is_err());
 
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1))));
         assert!(!is_public_ip(IpAddr::V6(
             "::ffff:127.0.0.1".parse().unwrap()
         )));
+        // IPv6 transition & special ranges (NAT64, 6to4, Teredo, doc, IPv4-compatible)
+        assert!(!is_public_ip(IpAddr::V6(
+            "64:ff9b::127.0.0.1".parse().unwrap()
+        )));
+        assert!(!is_public_ip(IpAddr::V6(
+            "2002:7f00:0001::".parse().unwrap()
+        )));
+        assert!(!is_public_ip(IpAddr::V6("2001:0::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("2001:db8::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("::127.0.0.1".parse().unwrap())));
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(is_public_ip(IpAddr::V6(
+            "2606:4700:4700::1111".parse().unwrap()
+        )));
     }
 }

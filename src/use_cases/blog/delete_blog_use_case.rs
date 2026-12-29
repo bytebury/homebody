@@ -22,7 +22,7 @@ impl DeleteBlogUseCase {
     pub async fn execute(&self, blog: &Blog) -> Result<()> {
         let mut tx = self.db.begin().await?;
         let locked_cover: Option<Option<String>> =
-            sqlx::query_scalar("SELECT image_id FROM blogs WHERE id = $1 FOR UPDATE")
+            sqlx::query_scalar("SELECT image_id FROM release_notes WHERE id = $1 FOR UPDATE")
                 .bind(blog.id)
                 .fetch_optional(&mut *tx)
                 .await?;

@@ -8,7 +8,7 @@
   <form hx-post="/users/{{ user.id }}/notes" hx-target="#notes" class="space-y-2">
     <label for="note_body" class="sr-only">New note</label>
     <textarea id="note_body" name="body" rows="3" required maxlength="2000" class="input"
-              placeholder="e.g. Refunded on 9/3 — duplicate subscription"></textarea>
+              placeholder="e.g. Refunded on 9/3: duplicate subscription"></textarea>
     <button type="submit" class="btn-primary">Add note</button>
   </form>
   {% if notes.is_empty() %}

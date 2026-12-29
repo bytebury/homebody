@@ -344,7 +344,7 @@ impl Blog {
                 commit_sha,
                 created_at,
                 updated_at
-            FROM blogs
+            FROM release_notes
             ORDER BY created_at DESC, id DESC
             LIMIT 1
             "#
@@ -363,7 +363,7 @@ impl Blog {
         let sha = sqlx::query_scalar!(
             r#"
             SELECT commit_sha
-            FROM blogs
+            FROM release_notes
             WHERE commit_sha <> ''
             ORDER BY created_at DESC, id DESC
             LIMIT 1
@@ -390,7 +390,7 @@ impl Blog {
         let blog = sqlx::query_as!(
             Blog,
             r#"
-            INSERT INTO blogs (user_id, title, content, image_url, image_id, contributors_json, commit_sha)
+            INSERT INTO release_notes (user_id, title, content, image_url, image_id, contributors_json, commit_sha)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING
                 id,
@@ -435,7 +435,7 @@ impl Blog {
                 commit_sha,
                 created_at,
                 updated_at
-            FROM blogs WHERE id = $1
+            FROM release_notes WHERE id = $1
             "#,
             id,
         )
@@ -462,7 +462,7 @@ impl Blog {
                 commit_sha,
                 created_at,
                 updated_at
-            FROM blogs
+            FROM release_notes
             ORDER BY updated_at DESC, id DESC
             "#
         )
@@ -486,7 +486,7 @@ impl Blog {
                 commit_sha,
                 created_at,
                 updated_at
-            FROM blogs
+            FROM release_notes
             ORDER BY created_at DESC, id DESC
             LIMIT $1
             "#,
@@ -510,7 +510,7 @@ impl Blog {
         let commit_sha = sanitize_commit_sha(&request.commit_sha);
         let blog = sqlx::query_as(
             r#"
-            UPDATE blogs
+            UPDATE release_notes
             SET title = $1, content = $2, image_url = $3, image_id = $4, contributors_json = $5, commit_sha = $6
             WHERE id = $7
             RETURNING
@@ -542,7 +542,7 @@ impl Blog {
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
-        sqlx::query("DELETE FROM blogs WHERE id = $1")
+        sqlx::query("DELETE FROM release_notes WHERE id = $1")
             .bind(id)
             .execute(exec)
             .await?;
@@ -558,9 +558,9 @@ impl Blog {
     {
         let ids = sqlx::query_scalar!(
             r#"
-            SELECT image_id AS "image_id!" FROM blogs WHERE user_id = $1 AND image_id IS NOT NULL
+            SELECT image_id AS "image_id!" FROM release_notes WHERE user_id = $1 AND image_id IS NOT NULL
             UNION ALL
-            SELECT i.image_id FROM blog_images i JOIN blogs b ON b.id = i.blog_id WHERE b.user_id = $1
+            SELECT i.image_id FROM release_note_images i JOIN release_notes r ON r.id = i.release_note_id WHERE r.user_id = $1
             "#,
             user_id,
         )
@@ -572,7 +572,7 @@ impl Blog {
 
 impl Paginate for Blog {
     fn table_name() -> &'static str {
-        "blogs"
+        "release_notes"
     }
 }
 

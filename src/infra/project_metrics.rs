@@ -224,7 +224,10 @@ pub fn record_user_request(
     {
         let mut guard = PROJECT_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 256 {
-            guard.retain(|_, b| !b.samples.is_empty());
+            guard.retain(|_, b| {
+                b.prune(sample.at);
+                !b.samples.is_empty()
+            });
         }
         guard
             .entry((project_id, environment_id))
@@ -234,7 +237,10 @@ pub fn record_user_request(
     {
         let mut guard = SERVICE_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 512 {
-            guard.retain(|_, b| !b.samples.is_empty());
+            guard.retain(|_, b| {
+                b.prune(sample.at);
+                !b.samples.is_empty()
+            });
         }
         guard.entry(service_id).or_default().push(sample);
     }
@@ -1214,6 +1220,13 @@ fn record_and_charts_project(
     point: SamplePoint,
 ) -> (MetricChart, MetricChart, MetricChart) {
     let mut guard = PROJECT_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, buf| {
+            buf.back().is_some_and(|s| {
+                point.at.saturating_duration_since(s.at) <= Duration::from_secs(3600)
+            })
+        });
+    }
     let buf = guard
         .entry(key)
         .or_insert_with(|| VecDeque::with_capacity(HISTORY_CAPACITY));
@@ -1229,6 +1242,13 @@ fn record_and_charts_service(
     point: SamplePoint,
 ) -> (MetricChart, MetricChart, MetricChart) {
     let mut guard = SERVICE_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 512 {
+        guard.retain(|_, buf| {
+            buf.back().is_some_and(|s| {
+                point.at.saturating_duration_since(s.at) <= Duration::from_secs(3600)
+            })
+        });
+    }
     let buf = guard
         .entry(service_id)
         .or_insert_with(|| VecDeque::with_capacity(HISTORY_CAPACITY));

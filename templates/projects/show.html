@@ -33,21 +33,23 @@
       </div>
     </div>
 
-    <div class="flex flex-wrap items-center gap-2">
-      {% let new_service_url = format!("/projects/{}/services/new?env={}", self.project.id, self.active_env.id) %}
-      <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary">
-        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-          <path fill="currentColor" d="M5 2h2v3h3v2H7v3H5V7H2V5h3V2z" />
-        </svg>
-        <span>Add Service</span>
-      </button>
-      <a href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=plugins" class="btn-secondary">
-        <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-          <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
-        </svg>
-        <span>Add Plugin</span>
-      </a>
-    </div>
+    {% if can_write %}
+      <div class="flex flex-wrap items-center gap-2">
+        {% let new_service_url = format!("/projects/{}/services/new?env={}", self.project.id, self.active_env.id) %}
+        <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M5 2h2v3h3v2H7v3H5V7H2V5h3V2z" />
+          </svg>
+          <span>Add Service</span>
+        </button>
+        <a href="/projects/{{ project.id }}?env={{ active_env.id }}&tab=plugins" class="btn-secondary">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
+          </svg>
+          <span>Add Plugin</span>
+        </a>
+      </div>
+    {% endif %}
   </div>
 
   {# Project Navigation Tabs #}
@@ -105,7 +107,7 @@
             {% if env.is_pr_preview() %}
               <span class="badge-warning text-[9px] px-1 py-0">PR</span>
             {% else if self.is_pr_base_env(env.id) %}
-              <span class="font-mono text-[9px] text-emerald-400" data-tooltip="Base environment for GitHub PR previews">PR base</span>
+              <span class="font-mono text-[9px] {% if env.id == active_env.id %}opacity-80{% else %}text-emerald-400{% endif %}" data-tooltip="Base environment for GitHub PR previews">PR base</span>
             {% endif %}
           </a>
         {% endfor %}
@@ -123,20 +125,20 @@
           <button type="button" hx-get="{{ save_tpl_url }}" hx-target="#modal" class="btn-ghost text-xs">
             Save as Template
           </button>
-        {% endif %}
-        {% if !active_env.is_production && environments.len() > 1 %}
-          {% let delete_env_url = format!("/projects/{}/environments/{}", self.project.id, self.active_env.id) %}
-          {% let delete_env_confirm = format!("Delete '{}' and tear down all of its services, domains, and network?", self.active_env.name) %}
-          <button
-            type="button"
-            hx-delete="{{ delete_env_url }}"
-            hx-swap="none"
-            hx-disabled-elt="this"
-            hx-confirm="{{ delete_env_confirm }}"
-            class="btn-danger px-2.5 py-1 text-xs"
-          >
-            Delete {{ active_env.name }}
-          </button>
+          {% if !active_env.is_production && environments.len() > 1 %}
+            {% let delete_env_url = format!("/projects/{}/environments/{}", self.project.id, self.active_env.id) %}
+            {% let delete_env_confirm = format!("Delete '{}' and tear down all of its services, domains, and network?", self.active_env.name) %}
+            <button
+              type="button"
+              hx-delete="{{ delete_env_url }}"
+              hx-swap="none"
+              hx-disabled-elt="this"
+              hx-confirm="{{ delete_env_confirm }}"
+              class="btn-danger px-2.5 py-1 text-xs"
+            >
+              Delete {{ active_env.name }}
+            </button>
+          {% endif %}
         {% endif %}
       </div>
 
@@ -174,14 +176,17 @@
           <p class="mt-1.5 max-w-md text-sm text-zinc-400">
             Add a container image or Git repository service, drop in a built-in plugin, or apply a ready-made template stack.
           </p>
-          <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
-            <button type="button" hx-get="{{ new_service_url }}" hx-target="#modal" class="btn-primary">
-              + Add First Service
-            </button>
-            <a href="/templates" class="btn-secondary">
-              Apply Template
-            </a>
-          </div>
+          {% if can_write %}
+            {% let empty_new_service_url = format!("/projects/{}/services/new?env={}", self.project.id, self.active_env.id) %}
+            <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
+              <button type="button" hx-get="{{ empty_new_service_url }}" hx-target="#modal" class="btn-primary">
+                + Add First Service
+              </button>
+              <a href="/templates" class="btn-secondary">
+                Apply Template
+              </a>
+            </div>
+          {% endif %}
         </div>
       {% else %}
         <div class="relative pt-9 pb-6" data-canvas-stage>
@@ -266,19 +271,21 @@
 
               <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3">
                 <div class="flex items-center gap-1.5">
-                  {% if svc.status.is_in_progress() %}
-                    <button type="button" class="btn-mint py-1 px-2.5 text-xs opacity-60" disabled>Deploying...</button>
-                  {% else if svc.is_sleeping() %}
-                    {% let wake_url = format!("/projects/{}/services/{}/wake", self.project.id, svc.id) %}
-                    {% call ui::spinner_button("post", wake_url.as_str(), "Wake", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
-                  {% else %}
-                    {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
-                    {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
-                  {% endif %}
+                  {% if can_write %}
+                    {% if svc.status.is_in_progress() %}
+                      <button type="button" class="btn-mint py-1 px-2.5 text-xs opacity-60" disabled>Deploying...</button>
+                    {% else if svc.is_sleeping() %}
+                      {% let wake_url = format!("/projects/{}/services/{}/wake", self.project.id, svc.id) %}
+                      {% call ui::spinner_button("post", wake_url.as_str(), "Wake", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+                    {% else %}
+                      {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
+                      {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+                    {% endif %}
 
-                  {% if svc.status.as_str() == "running" %}
-                    {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, svc.id) %}
-                    {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-2.5 text-xs") %}{% endcall %}
+                    {% if svc.status.as_str() == "running" %}
+                      {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, svc.id) %}
+                      {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-2.5 text-xs") %}{% endcall %}
+                    {% endif %}
                   {% endif %}
                 </div>
 
@@ -345,12 +352,14 @@
                     Inspect
                   </button>
 
-                  {% let restore_url = format!("/projects/{}/services/{}/restore", self.project.id, svc.id) %}
-                  {% call ui::spinner_button("post", restore_url.as_str(), "Restore", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+                  {% if can_write %}
+                    {% let restore_url = format!("/projects/{}/services/{}/restore", self.project.id, svc.id) %}
+                    {% call ui::spinner_button("post", restore_url.as_str(), "Restore", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
 
-                  {% let purge_url = format!("/projects/{}/services/{}/purge", self.project.id, svc.id) %}
-                  {% let purge_confirm = format!("Permanently delete {} right now? This immediately stops the container, removes its domains, and cannot be undone.", svc.name) %}
-                  {% call ui::spinner_button("delete", purge_url.as_str(), "Delete Immediately", "btn-danger py-1 px-2.5 text-xs", purge_confirm.as_str()) %}{% endcall %}
+                    {% let purge_url = format!("/projects/{}/services/{}/purge", self.project.id, svc.id) %}
+                    {% let purge_confirm = format!("Permanently delete {} right now? This immediately stops the container, removes its domains, and cannot be undone.", svc.name) %}
+                    {% call ui::spinner_button("delete", purge_url.as_str(), "Delete Immediately", "btn-danger py-1 px-2.5 text-xs", purge_confirm.as_str()) %}{% endcall %}
+                  {% endif %}
                 </div>
               </div>
             {% endfor %}

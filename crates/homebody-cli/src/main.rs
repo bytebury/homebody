@@ -822,8 +822,14 @@ async fn dispatch_command(
                     str_field(&data, "overall_state"),
                     str_field(&data, "overall_uptime_30d")
                 );
-                if !str_field(&data, "public_url").is_empty() {
-                    println!("URL: {}", str_field(&data, "public_url"));
+                let public_path = str_field(&data, "public_path");
+                let public_url = if public_path.is_empty() {
+                    str_field(&data, "public_url")
+                } else {
+                    public_path
+                };
+                if !public_url.is_empty() {
+                    println!("URL: {public_url}");
                 }
                 if let Some(monitors) = data["monitors"].as_array() {
                     let rows: Vec<Vec<String>> = monitors
@@ -906,10 +912,14 @@ async fn dispatch_command(
             if json_out {
                 print_json(&data);
             } else {
-                println!(
-                    "Installed plugin '{plugin_slug}' as '{}' (#{}) in project #{project_id}.",
-                    str_field(&data, "name"),
+                let svc_id = if !data["service_id"].is_null() {
+                    val_str(&data["service_id"])
+                } else {
                     val_str(&data["id"])
+                };
+                println!(
+                    "Installed plugin '{plugin_slug}' as '{}' (#{svc_id}) in project #{project_id}.",
+                    str_field(&data, "name"),
                 );
             }
             Ok(())

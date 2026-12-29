@@ -876,7 +876,9 @@ async fn github_webhook(
                     Json(json!({ "error": "Missing pull request number." })),
                 );
             }
-            // Block untrusted fork PRs from deploying with project secrets.
+            // Block untrusted cross-repo (fork) PRs from deploying with project secrets.
+            // Compare head and base repo full_name directly (do not check `head.repo.fork`,
+            // which is `true` even for same-repo PRs when the repository itself is a fork).
             let base_repo_full = payload
                 .get("repository")
                 .and_then(|r| r.get("full_name"))
@@ -889,17 +891,10 @@ async fn github_webhook(
                 .and_then(|r| r.get("full_name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let is_fork = payload
-                .get("pull_request")
-                .and_then(|p| p.get("head"))
-                .and_then(|h| h.get("repo"))
-                .and_then(|r| r.get("fork"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             if action != "closed"
-                && (is_fork
-                    || (!base_repo_full.is_empty()
-                        && !head_repo_full.eq_ignore_ascii_case(base_repo_full)))
+                && (base_repo_full.is_empty()
+                    || head_repo_full.is_empty()
+                    || !head_repo_full.eq_ignore_ascii_case(base_repo_full))
             {
                 return (
                     StatusCode::OK,
@@ -1017,17 +1012,11 @@ async fn show_project(
         SharedContext::new(&state),
     );
     let environments = environments?;
-    let active_env = match query.env {
-        Some(env_id) => environments
-            .iter()
-            .find(|e| e.id == env_id)
-            .cloned()
-            .unwrap_or_else(|| environments[0].clone()),
-        None => environments
-            .first()
-            .cloned()
-            .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?,
-    };
+    let active_env = query
+        .env
+        .and_then(|env_id| environments.iter().find(|e| e.id == env_id).cloned())
+        .or_else(|| environments.first().cloned())
+        .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?;
     let active_env_base_name = active_env
         .base_environment_id
         .and_then(|bid| environments.iter().find(|e| e.id == bid))
@@ -1109,70 +1098,34 @@ async fn show_project(
         }
     }
 
-    let active_telemetry: Vec<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
-        raw_services
-            .iter()
-            .filter(|s| {
-                s.is_telemetry_plugin()
-                    && s.status
-                        == crate::domain::value_objects::orchestrator::ServiceStatus::Running
-            })
-            .map(|s| {
-                (
-                    s.id,
-                    s.slug.to_string(),
-                    s.telemetry_attached_ids().into_iter().collect(),
-                )
-            })
-            .collect();
-    let active_builds: Vec<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
-        raw_services
-            .iter()
-            .filter(|s| {
-                s.is_builds_plugin()
-                    && s.status
-                        == crate::domain::value_objects::orchestrator::ServiceStatus::Running
-            })
-            .map(|s| {
-                (
-                    s.id,
-                    s.slug.to_string(),
-                    s.builds_attached_ids().into_iter().collect(),
-                )
-            })
-            .collect();
-    let active_backups: Vec<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
-        raw_services
-            .iter()
-            .filter(|s| {
-                s.is_backups_plugin()
-                    && s.status
-                        == crate::domain::value_objects::orchestrator::ServiceStatus::Running
-            })
-            .map(|s| {
-                (
-                    s.id,
-                    s.slug.to_string(),
-                    s.backups_attached_ids().into_iter().collect(),
-                )
-            })
-            .collect();
-    let active_status_pages: Vec<(PrimaryKey, String, std::collections::HashSet<PrimaryKey>)> =
-        raw_services
-            .iter()
-            .filter(|s| {
-                s.is_status_page_plugin()
-                    && s.status
-                        == crate::domain::value_objects::orchestrator::ServiceStatus::Running
-            })
-            .map(|s| {
-                (
-                    s.id,
-                    s.slug.to_string(),
-                    s.status_page_attached_ids().into_iter().collect(),
-                )
-            })
-            .collect();
+    let active_native_links: Vec<(
+        PrimaryKey,
+        String,
+        &'static str,
+        std::collections::HashSet<PrimaryKey>,
+    )> = raw_services
+        .iter()
+        .filter(|s| s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running)
+        .filter_map(|s| {
+            let label = if s.is_telemetry_plugin() {
+                "HTTP telemetry"
+            } else if s.is_builds_plugin() {
+                "serverless build"
+            } else if s.is_backups_plugin() {
+                "backup"
+            } else if s.is_status_page_plugin() {
+                "status monitor"
+            } else {
+                return None;
+            };
+            Some((
+                s.id,
+                s.slug.to_string(),
+                label,
+                s.attached_service_ids().into_iter().collect(),
+            ))
+        })
+        .collect();
 
     let services: Vec<CanvasServiceCard> = raw_services
         .into_iter()
@@ -1183,59 +1136,17 @@ async fn show_project(
                 .and_then(|plugin| service.update_notice(plugin));
             let mut link_labels = service.linked_summary_pairs();
             let mut linked_slugs = service.linked_service_slugs();
-            for (tel_id, tel_slug, attached_ids) in &active_telemetry {
-                if service.id != *tel_id && attached_ids.contains(&service.id) {
-                    let pair = format!("{tel_slug}:HTTP telemetry");
+            for (plugin_svc_id, plugin_slug, kind_label, attached_ids) in &active_native_links {
+                if service.id != *plugin_svc_id && attached_ids.contains(&service.id) {
+                    let pair = format!("{plugin_slug}:{kind_label}");
                     if link_labels.is_empty() {
                         link_labels = pair;
                     } else {
                         link_labels.push(';');
                         link_labels.push_str(&pair);
                     }
-                    if !linked_slugs.iter().any(|s| s == tel_slug) {
-                        linked_slugs.push(tel_slug.clone());
-                    }
-                }
-            }
-            for (builds_id, builds_slug, attached_ids) in &active_builds {
-                if service.id != *builds_id && attached_ids.contains(&service.id) {
-                    let pair = format!("{builds_slug}:serverless build");
-                    if link_labels.is_empty() {
-                        link_labels = pair;
-                    } else {
-                        link_labels.push(';');
-                        link_labels.push_str(&pair);
-                    }
-                    if !linked_slugs.iter().any(|s| s == builds_slug) {
-                        linked_slugs.push(builds_slug.clone());
-                    }
-                }
-            }
-            for (backups_id, backups_slug, attached_ids) in &active_backups {
-                if service.id != *backups_id && attached_ids.contains(&service.id) {
-                    let pair = format!("{backups_slug}:backup");
-                    if link_labels.is_empty() {
-                        link_labels = pair;
-                    } else {
-                        link_labels.push(';');
-                        link_labels.push_str(&pair);
-                    }
-                    if !linked_slugs.iter().any(|s| s == backups_slug) {
-                        linked_slugs.push(backups_slug.clone());
-                    }
-                }
-            }
-            for (status_id, status_slug, attached_ids) in &active_status_pages {
-                if service.id != *status_id && attached_ids.contains(&service.id) {
-                    let pair = format!("{status_slug}:status monitor");
-                    if link_labels.is_empty() {
-                        link_labels = pair;
-                    } else {
-                        link_labels.push(';');
-                        link_labels.push_str(&pair);
-                    }
-                    if !linked_slugs.iter().any(|s| s == status_slug) {
-                        linked_slugs.push(status_slug.clone());
+                    if !linked_slugs.iter().any(|s| s == plugin_slug) {
+                        linked_slugs.push(plugin_slug.clone());
                     }
                 }
             }
@@ -1314,17 +1225,11 @@ async fn project_usage_partial(
     Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
 
     let environments = Environment::list_for_project(state.db.as_ref(), project.id).await?;
-    let active_env = match query.env {
-        Some(env_id) => environments
-            .iter()
-            .find(|e| e.id == env_id)
-            .cloned()
-            .unwrap_or_else(|| environments[0].clone()),
-        None => environments
-            .first()
-            .cloned()
-            .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?,
-    };
+    let active_env = query
+        .env
+        .and_then(|env_id| environments.iter().find(|e| e.id == env_id).cloned())
+        .or_else(|| environments.first().cloned())
+        .ok_or_else(|| AppError::NotFound("Project has no environments.".into()))?;
 
     let services = Service::list_for_environment(state.db.as_ref(), active_env.id).await?;
     let active_tel =
@@ -1451,7 +1356,7 @@ async fn run_service_database_query(
     ValidatedForm(form): ValidatedForm<DatabaseSqlForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -1511,7 +1416,7 @@ async fn import_service_database(
     mut multipart: axum::extract::Multipart,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -1789,10 +1694,14 @@ async fn save_project_as_template(
         &plugins_by_id,
     )?;
 
-    let auto_approve = !connect::is_relay_enabled();
+    let auto_approve = !connect::is_relay_enabled() || user.is_admin();
     let template = ProjectTemplate::submit(db, &manifest_toml, user.id, auto_approve).await?;
     crate::infra::api::templates::invalidate_registry_cache();
-    let url = format!("/templates/{}", template.slug);
+    let url = if template.is_approved() {
+        format!("/templates/{}", template.slug)
+    } else {
+        format!("/templates?submitted={}", template.slug)
+    };
     Ok(redirect!(&url, &headers))
 }
 
@@ -2756,7 +2665,7 @@ async fn deploy_service(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project_id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -2785,7 +2694,7 @@ async fn upgrade_service_plugin(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project_id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -2828,7 +2737,7 @@ async fn update_service_auto_upgrade(
     ValidatedForm(form): ValidatedForm<AutoUpgradeForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -2867,14 +2776,16 @@ impl Validate for ToggleTelemetryForm {
     }
 }
 
-async fn toggle_service_telemetry(
-    CurrentUser(user): CurrentUser,
-    State(state): State<SharedState>,
-    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
-    ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
+async fn toggle_native_plugin_attachment(
+    user: crate::domain::user::User,
+    state: SharedState,
+    project_id: PrimaryKey,
+    service_id: PrimaryKey,
+    form: ToggleTelemetryForm,
+    plugin_kind: &'static str,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -2883,58 +2794,48 @@ async fn toggle_service_telemetry(
         form.attached.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "on" | "yes"
     );
-    state
-        .orchestrator
-        .set_telemetry_attachment(
-            &user,
-            project.id,
-            service.environment_id,
-            form.target_service_id,
-            attach,
-        )
-        .await?;
-    let tab = if form.return_tab == "usage" {
+    match plugin_kind {
+        "telemetry" => {
+            state
+                .orchestrator
+                .set_telemetry_attachment(
+                    &user,
+                    project.id,
+                    service.environment_id,
+                    form.target_service_id,
+                    attach,
+                )
+                .await?;
+        }
+        "builds" => {
+            state
+                .orchestrator
+                .set_builds_attachment(
+                    &user,
+                    project.id,
+                    service.environment_id,
+                    form.target_service_id,
+                    attach,
+                )
+                .await?;
+        }
+        "backups" => {
+            state
+                .orchestrator
+                .set_backups_attachment(
+                    &user,
+                    project.id,
+                    service.environment_id,
+                    form.target_service_id,
+                    attach,
+                )
+                .await?;
+        }
+        _ => {}
+    }
+    let tab = if plugin_kind == "telemetry" && form.return_tab == "usage" {
         "usage"
-    } else {
-        "logs"
-    };
-    let modal = load_inspect_modal(&state, &user, project, service.id, tab, None).await?;
-    Ok((
-        [
-            ("HX-Retarget", "#modal"),
-            ("HX-Reswap", "innerHTML"),
-            ("HX-Trigger", "canvasUpdated"),
-        ],
-        modal,
-    ))
-}
-async fn toggle_service_builds(
-    CurrentUser(user): CurrentUser,
-    State(state): State<SharedState>,
-    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
-    ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
-) -> Result<impl IntoResponse> {
-    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
-    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
-    if service.project_id != project.id {
-        return Err(AppError::NotFound("Service not found.".into()));
-    }
-    let attach = matches!(
-        form.attached.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "on" | "yes"
-    );
-    state
-        .orchestrator
-        .set_builds_attachment(
-            &user,
-            project.id,
-            service.environment_id,
-            form.target_service_id,
-            attach,
-        )
-        .await?;
-    let tab = if form.return_tab == "settings" {
+    } else if plugin_kind != "telemetry" && form.return_tab == "settings" {
         "settings"
     } else {
         "logs"
@@ -2950,46 +2851,31 @@ async fn toggle_service_builds(
     ))
 }
 
+async fn toggle_service_telemetry(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
+) -> Result<impl IntoResponse> {
+    toggle_native_plugin_attachment(user, state, project_id, service_id, form, "telemetry").await
+}
+
+async fn toggle_service_builds(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
+) -> Result<impl IntoResponse> {
+    toggle_native_plugin_attachment(user, state, project_id, service_id, form, "builds").await
+}
+
 async fn toggle_service_backups(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
     ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
 ) -> Result<impl IntoResponse> {
-    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
-    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
-    if service.project_id != project.id {
-        return Err(AppError::NotFound("Service not found.".into()));
-    }
-    let attach = matches!(
-        form.attached.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "on" | "yes"
-    );
-    state
-        .orchestrator
-        .set_backups_attachment(
-            &user,
-            project.id,
-            service.environment_id,
-            form.target_service_id,
-            attach,
-        )
-        .await?;
-    let tab = if form.return_tab == "settings" {
-        "settings"
-    } else {
-        "logs"
-    };
-    let modal = load_inspect_modal(&state, &user, project, service.id, tab, None).await?;
-    Ok((
-        [
-            ("HX-Retarget", "#modal"),
-            ("HX-Reswap", "innerHTML"),
-            ("HX-Trigger", "canvasUpdated"),
-        ],
-        modal,
-    ))
+    toggle_native_plugin_attachment(user, state, project_id, service_id, form, "backups").await
 }
 
 #[derive(Deserialize, Default)]
@@ -3822,7 +3708,7 @@ async fn update_service_serverless(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let project = Project::find_by_id(db, project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(db, service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -3865,7 +3751,7 @@ async fn wake_service_handler(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let project = Project::find_by_id(db, project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(db, service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -3898,7 +3784,7 @@ async fn rename_service(
     ValidatedForm(form): ValidatedForm<RenameServiceForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -3948,7 +3834,7 @@ async fn update_service_source(
     ValidatedForm(form): ValidatedForm<UpdateSourceForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -3983,7 +3869,7 @@ async fn update_service_env(
     ValidatedForm(form): ValidatedForm<UpdateEnvForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project_id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -4032,7 +3918,7 @@ async fn link_service_env(
     ValidatedForm(form): ValidatedForm<LinkEnvForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -4093,7 +3979,7 @@ async fn unlink_service_env(
     ValidatedForm(form): ValidatedForm<UnlinkEnvForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -4194,7 +4080,7 @@ async fn start_service_connect(
         ));
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -4221,7 +4107,7 @@ async fn poll_service_connect(
         ));
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -4253,7 +4139,7 @@ async fn connect_service_cloudflare(
         ));
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -4280,7 +4166,7 @@ async fn disconnect_service_cloudflare(
         ));
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -4353,7 +4239,7 @@ async fn publish_custom_domain(
         ));
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -4459,7 +4345,7 @@ async fn publish_service_domain(
         ));
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -4568,7 +4454,7 @@ async fn remove_service_domain(
         ));
     }
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    user.ensure_can_write(&project)?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));

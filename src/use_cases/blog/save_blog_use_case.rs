@@ -67,11 +67,12 @@ impl SaveBlogUseCase {
         let mut tx = self.db.begin().await?;
         let (blog, replaced_cover) = match existing {
             Some(blog) => {
-                let current_image_id: Option<String> =
-                    sqlx::query_scalar("SELECT image_id FROM blogs WHERE id = $1 FOR UPDATE")
-                        .bind(blog.id)
-                        .fetch_one(&mut *tx)
-                        .await?;
+                let current_image_id: Option<String> = sqlx::query_scalar(
+                    "SELECT image_id FROM release_notes WHERE id = $1 FOR UPDATE",
+                )
+                .bind(blog.id)
+                .fetch_one(&mut *tx)
+                .await?;
                 let cover = Cover::resolve(
                     current_image_id.as_deref(),
                     uploaded_id.map(str::to_string),

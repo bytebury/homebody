@@ -2383,6 +2383,7 @@
     background-color: var(--hb-surface-2);
 }
 :root .border-zinc-800,
+:root .border-zinc-800\/70,
 :root .border-zinc-800\/80,
 :root .border-zinc-800\/90,
 :root .border-zinc-700,
@@ -2390,7 +2391,8 @@
 :root .border-zinc-600\/80 {
     border-color: var(--hb-border);
 }
-:root .divide-zinc-800 > :not(:last-child) {
+:root .divide-zinc-800 > :not(:last-child),
+:root .divide-zinc-800\/80 > :not(:last-child) {
     border-color: var(--hb-border);
 }
 :root .text-emerald-200,
@@ -2563,8 +2565,8 @@
     background-color: var(--hb-surface);
 }
 .status-banner-ok {
-    border-color: rgba(52, 211, 153, 0.35);
-    background-color: var(--hb-accent-soft);
+    border-color: var(--hb-success-border);
+    background-color: var(--hb-success-soft);
 }
 .status-banner-degraded {
     border-color: rgba(245, 158, 11, 0.4);
@@ -2601,7 +2603,7 @@
     opacity: 0.75;
 }
 .uptime-bar-ok {
-    background-color: var(--hb-sage, #34d399);
+    background-color: var(--hb-success);
 }
 .uptime-bar-degraded {
     background-color: var(--hb-amber, #f59e0b);

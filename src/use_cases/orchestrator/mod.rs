@@ -355,37 +355,44 @@ impl OrchestratorUseCases {
         ))
     }
 
+    async fn teardown_environment_runtime(&self, project: &Project, env: &Environment) {
+        let services =
+            Service::list_all_for_environment_including_scheduled(self.db.as_ref(), env.id)
+                .await
+                .unwrap_or_default();
+        for svc in &services {
+            if !svc.is_native_builtin_plugin() {
+                crate::infra::backups::maybe_run_pre_delete_snapshot(
+                    self.db.as_ref(),
+                    project,
+                    env,
+                    svc,
+                )
+                .await;
+            }
+            self.teardown_service_runtime(project, env, svc).await;
+            crate::infra::project_metrics::evict_service(svc.id);
+            crate::infra::app_proxy::evict_service(svc.id);
+        }
+        crate::infra::project_metrics::evict_environment(project.id, env.id);
+        let _ = self
+            .docker
+            .remove_network(project.slug.as_str(), env.slug.as_str())
+            .await;
+    }
+
     pub async fn delete_project(&self, user: &User, project_id: PrimaryKey) -> Result<()> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        // Irreversible whole-project deletion stays restricted to the project owner or site admin.
         user.ensure_can_write(&project)?;
 
         // Tear down every service container, published domain, build image, and
         // isolated Docker bridge network BEFORE removing the DB records.
         let envs = Environment::list_for_project(self.db.as_ref(), project.id).await?;
-
         for env in &envs {
-            let services =
-                Service::list_all_for_environment_including_scheduled(self.db.as_ref(), env.id)
-                    .await?;
-            for svc in &services {
-                if !svc.is_native_builtin_plugin() {
-                    crate::infra::backups::maybe_run_pre_delete_snapshot(
-                        self.db.as_ref(),
-                        &project,
-                        env,
-                        svc,
-                    )
-                    .await;
-                }
-                self.teardown_service_runtime(&project, env, svc).await;
-                crate::infra::project_metrics::evict_service(svc.id);
-            }
-            crate::infra::project_metrics::evict_environment(project.id, env.id);
-            let _ = self
-                .docker
-                .remove_network(project.slug.as_str(), env.slug.as_str())
-                .await;
+            self.teardown_environment_runtime(&project, env).await;
         }
+        crate::infra::app_proxy::evict_project(project.id);
 
         Project::delete(self.db.as_ref(), project.id).await
     }
@@ -507,7 +514,7 @@ impl OrchestratorUseCases {
                 src.env_vars
                     .iter()
                     .map(|(k, v)| {
-                        if !v.contains("${{")
+                        if !crate::domain::project_template::is_pure_sibling_ref_expression(v)
                             && crate::domain::project_template::is_sensitive_env_key(k)
                         {
                             (k.clone(), String::new())
@@ -715,25 +722,13 @@ impl OrchestratorUseCases {
         Ok(started)
     }
 
-    /// Applies an approved `ProjectTemplate` onto an existing project environment.
-    /// Pre-flights every referenced plugin before mutating the environment.
-    pub async fn apply_template_to_environment(
+    async fn load_and_preflight_template(
         &self,
-        user: &User,
         template_slug: &str,
-        project_id: PrimaryKey,
-        environment_id: PrimaryKey,
-        env_overrides: &BTreeMap<(String, String), String>,
-    ) -> Result<usize> {
-        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
-        let env = Environment::find_by_id(self.db.as_ref(), environment_id).await?;
-        if env.project_id != project.id {
-            return Err(AppError::Forbidden(
-                "Environment does not belong to this project.".to_string(),
-            ));
-        }
-
+    ) -> Result<(
+        crate::domain::project_template::ProjectTemplate,
+        crate::domain::project_template::TemplateManifest,
+    )> {
         let template = crate::domain::project_template::ProjectTemplate::find_by_slug(
             self.db.as_ref(),
             template_slug,
@@ -765,6 +760,29 @@ impl OrchestratorUseCases {
                 }
             }
         }
+        Ok((template, manifest))
+    }
+
+    /// Applies an approved `ProjectTemplate` onto an existing project environment.
+    /// Pre-flights every referenced plugin before mutating the environment.
+    pub async fn apply_template_to_environment(
+        &self,
+        user: &User,
+        template_slug: &str,
+        project_id: PrimaryKey,
+        environment_id: PrimaryKey,
+        env_overrides: &BTreeMap<(String, String), String>,
+    ) -> Result<usize> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let env = Environment::find_by_id(self.db.as_ref(), environment_id).await?;
+        if env.project_id != project.id {
+            return Err(AppError::Forbidden(
+                "Environment does not belong to this project.".to_string(),
+            ));
+        }
+
+        let (template, manifest) = self.load_and_preflight_template(template_slug).await?;
 
         let provisioned = self
             .provision_template_manifest(user, &project, &env, &manifest, env_overrides)
@@ -994,37 +1012,7 @@ impl OrchestratorUseCases {
         let logo = req.logo;
         let team_id = req.team_id;
         let env_overrides = req.env_overrides;
-        let template = crate::domain::project_template::ProjectTemplate::find_by_slug(
-            self.db.as_ref(),
-            template_slug,
-        )
-        .await?;
-        if !template.is_approved() || !template.enabled {
-            return Err(AppError::Forbidden(
-                "This template is pending review or disabled and cannot be used yet.".into(),
-            ));
-        }
-        let manifest = template.parsed_manifest()?;
-
-        // Pre-flight check all referenced plugins before creating the project.
-        for spec in &manifest.services {
-            if !spec.plugin.is_empty() {
-                let plugin = Plugin::find_by_slug(self.db.as_ref(), &spec.plugin)
-                    .await
-                    .map_err(|_| {
-                        AppError::BadRequest(format!(
-                            "Template requires plugin '{}' which is not installed in your Plugin Hub.",
-                            spec.plugin
-                        ))
-                    })?;
-                if !plugin.enabled || !plugin.is_approved() {
-                    return Err(AppError::Forbidden(format!(
-                        "Template plugin '{}' is disabled or not yet approved.",
-                        plugin.name
-                    )));
-                }
-            }
-        }
+        let (template, manifest) = self.load_and_preflight_template(template_slug).await?;
 
         let resolved_desc = if description.trim().is_empty() {
             template.description.as_str()
@@ -1128,7 +1116,7 @@ impl OrchestratorUseCases {
         environment_id: PrimaryKey,
     ) -> Result<()> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
 
         let env = Environment::find_by_id(self.db.as_ref(), environment_id).await?;
         if env.project_id != project.id {
@@ -1147,27 +1135,7 @@ impl OrchestratorUseCases {
             ));
         }
 
-        let services =
-            Service::list_all_for_environment_including_scheduled(self.db.as_ref(), env.id).await?;
-        for svc in &services {
-            if !svc.is_native_builtin_plugin() {
-                crate::infra::backups::maybe_run_pre_delete_snapshot(
-                    self.db.as_ref(),
-                    &project,
-                    &env,
-                    svc,
-                )
-                .await;
-            }
-            self.teardown_service_runtime(&project, &env, svc).await;
-            crate::infra::project_metrics::evict_service(svc.id);
-        }
-        crate::infra::project_metrics::evict_environment(project.id, env.id);
-
-        let _ = self
-            .docker
-            .remove_network(project.slug.as_str(), env.slug.as_str())
-            .await;
+        self.teardown_environment_runtime(&project, &env).await;
 
         Environment::delete(self.db.as_ref(), env.id).await?;
         info!(
@@ -1289,7 +1257,7 @@ impl OrchestratorUseCases {
         config_overrides: &BTreeMap<String, String>,
     ) -> Result<Service> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
 
         let plugin = Plugin::find_by_slug(self.db.as_ref(), plugin_slug).await?;
         if !plugin.is_approved() {
@@ -1584,7 +1552,7 @@ impl OrchestratorUseCases {
     ) -> Result<Deployment> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         if service.status.is_in_progress() {
             return Err(AppError::BadRequest(
                 "This service is already deploying. Wait for the current build to finish."
@@ -2150,7 +2118,7 @@ impl OrchestratorUseCases {
     pub async fn stop_service(&self, user: &User, service_id: PrimaryKey) -> Result<()> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
 
         let is_telemetry = service.is_telemetry_plugin();
         let is_builds = service.is_builds_plugin();
@@ -2188,6 +2156,11 @@ impl OrchestratorUseCases {
             .await;
         } else if !is_builds && !is_backups && !is_status_page {
             crate::infra::app_proxy::remove_route(&service.public_domain);
+            if let Ok(extra_domains) = Service::list_domains(self.db.as_ref(), service.id).await {
+                for dom in extra_domains {
+                    crate::infra::app_proxy::remove_route(&dom.url);
+                }
+            }
         }
         Ok(())
     }
@@ -2229,7 +2202,7 @@ impl OrchestratorUseCases {
     ) -> Result<()> {
         let mut service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
 
         let trimmed = new_name.trim();
         if trimmed.is_empty() || trimmed.chars().count() > 80 {
@@ -2357,7 +2330,7 @@ impl OrchestratorUseCases {
     ) -> Result<()> {
         let mut service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
 
         if service.id == source_service_id {
             return Err(AppError::BadRequest(
@@ -2415,7 +2388,7 @@ impl OrchestratorUseCases {
     ) -> Result<usize> {
         let mut service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
 
         if service.id == source_service_id {
             return Err(AppError::BadRequest(
@@ -2467,7 +2440,7 @@ impl OrchestratorUseCases {
     ) -> Result<()> {
         let mut service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         service.env_vars.remove(target_key.trim());
         Service::update_env_vars(self.db.as_ref(), service.id, &service.env_vars).await
     }
@@ -2546,7 +2519,7 @@ impl OrchestratorUseCases {
     pub async fn delete_service(&self, user: &User, service_id: PrimaryKey) -> Result<PrimaryKey> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         let due_at = Service::schedule_deletion(self.db.as_ref(), service.id).await?;
         if service.is_telemetry_plugin() {
             crate::infra::app_proxy::sync_environment_telemetry(
@@ -2581,7 +2554,7 @@ impl OrchestratorUseCases {
     pub async fn restore_service(&self, user: &User, service_id: PrimaryKey) -> Result<PrimaryKey> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         Service::cancel_deletion(self.db.as_ref(), service.id).await?;
         if service.is_telemetry_plugin() {
             crate::infra::app_proxy::sync_environment_telemetry(
@@ -2607,7 +2580,7 @@ impl OrchestratorUseCases {
     ) -> Result<PrimaryKey> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         self.purge_service_internal(&project, &service).await?;
         Ok(project.id)
     }
@@ -2663,63 +2636,30 @@ impl OrchestratorUseCases {
         }
         Service::delete(self.db.as_ref(), service.id).await?;
         crate::infra::project_metrics::evict_service(service.id);
+        crate::infra::app_proxy::evict_service(service.id);
         if was_telemetry {
             crate::infra::app_proxy::sync_environment_telemetry(
                 self.db.as_ref(),
                 service.environment_id,
             )
             .await;
-        } else if !was_builds && !was_backups && !was_status_page {
-            if let Ok(Some(tel)) =
-                Service::find_telemetry_for_environment(self.db.as_ref(), service.environment_id)
-                    .await
+        } else if !was_builds
+            && !was_backups
+            && !was_status_page
+            && let Ok(siblings) =
+                Service::list_for_environment(self.db.as_ref(), service.environment_id).await
+        {
+            for native in siblings
+                .into_iter()
+                .filter(|s| s.is_native_builtin_plugin())
             {
-                let mut ids = tel.telemetry_attached_ids();
+                let mut ids = native.attached_service_ids();
                 let before = ids.len();
                 ids.retain(|&id| id != service.id);
                 if ids.len() != before {
-                    let json = Service::encode_telemetry_attached_ids(&ids);
-                    let _ =
-                        Service::update_plugin_config_json(self.db.as_ref(), tel.id, &json).await;
-                }
-            }
-            if let Ok(Some(builds)) =
-                Service::find_builds_for_environment(self.db.as_ref(), service.environment_id).await
-            {
-                let mut ids = builds.builds_attached_ids();
-                let before = ids.len();
-                ids.retain(|&id| id != service.id);
-                if ids.len() != before {
-                    let json = Service::encode_builds_attached_ids(&ids);
-                    let _ = Service::update_plugin_config_json(self.db.as_ref(), builds.id, &json)
+                    let json = Service::encode_attached_service_ids(&ids);
+                    let _ = Service::update_plugin_config_json(self.db.as_ref(), native.id, &json)
                         .await;
-                }
-            }
-            if let Ok(Some(backups)) =
-                Service::find_backups_for_environment(self.db.as_ref(), service.environment_id)
-                    .await
-            {
-                let mut ids = backups.backups_attached_ids();
-                let before = ids.len();
-                ids.retain(|&id| id != service.id);
-                if ids.len() != before {
-                    let json = Service::encode_backups_attached_ids(&ids);
-                    let _ = Service::update_plugin_config_json(self.db.as_ref(), backups.id, &json)
-                        .await;
-                }
-            }
-            if let Ok(Some(status_svc)) =
-                Service::find_status_page_for_environment(self.db.as_ref(), service.environment_id)
-                    .await
-            {
-                let mut ids = status_svc.status_page_attached_ids();
-                let before = ids.len();
-                ids.retain(|&id| id != service.id);
-                if ids.len() != before {
-                    let json = Service::encode_status_page_attached_ids(&ids);
-                    let _ =
-                        Service::update_plugin_config_json(self.db.as_ref(), status_svc.id, &json)
-                            .await;
                 }
             }
         }
@@ -2808,32 +2748,45 @@ impl OrchestratorUseCases {
         Ok(())
     }
 
-    /// Attaches or detaches a specific service to/from the environment's
-    /// Telemetry plugin, immediately updating proxy routing & tunnel ingress.
-    pub async fn set_telemetry_attachment(
+    async fn set_native_plugin_attachment(
         &self,
         user: &User,
         project_id: PrimaryKey,
         environment_id: PrimaryKey,
         target_service_id: PrimaryKey,
         attach: bool,
+        plugin_slug: &str,
     ) -> Result<()> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
         if target.project_id != project.id || target.environment_id != environment_id {
             return Err(AppError::NotFound("Target service not found.".into()));
         }
-        if target.is_telemetry_plugin() {
-            return Err(AppError::BadRequest(
-                "Telemetry cannot attach to itself.".into(),
-            ));
+        if target.is_native_builtin_plugin() {
+            return Err(AppError::BadRequest(format!(
+                "{plugin_slug} cannot attach to a built-in host plugin."
+            )));
         }
 
-        let tel = match Service::find_telemetry_for_environment(self.db.as_ref(), environment_id)
-            .await?
-        {
-            Some(existing) => existing,
+        let (existing, builtin_runtime_id) = match plugin_slug {
+            "telemetry" => (
+                Service::find_telemetry_for_environment(self.db.as_ref(), environment_id).await?,
+                "builtin:telemetry",
+            ),
+            "homebody-builds" => (
+                Service::find_builds_for_environment(self.db.as_ref(), environment_id).await?,
+                "builtin:builds",
+            ),
+            "homebody-backups" => (
+                Service::find_backups_for_environment(self.db.as_ref(), environment_id).await?,
+                "builtin:backups",
+            ),
+            _ => (None, ""),
+        };
+
+        let plugin_svc = match existing {
+            Some(svc) => svc,
             None => {
                 if !attach {
                     return Ok(());
@@ -2843,7 +2796,7 @@ impl OrchestratorUseCases {
                 return self
                     .install_plugin(
                         user,
-                        "telemetry",
+                        plugin_slug,
                         project.id,
                         Some(environment_id),
                         None,
@@ -2854,17 +2807,17 @@ impl OrchestratorUseCases {
             }
         };
 
-        let mut ids = tel.telemetry_attached_ids();
+        let mut ids = plugin_svc.attached_service_ids();
         if attach {
             if !ids.contains(&target.id) {
                 ids.push(target.id);
             }
-            if tel.status != ServiceStatus::Running {
+            if plugin_svc.status != ServiceStatus::Running {
                 Service::update_runtime_state(
                     self.db.as_ref(),
-                    tel.id,
+                    plugin_svc.id,
                     ServiceStatus::Running,
-                    "builtin:telemetry",
+                    builtin_runtime_id,
                     true,
                 )
                 .await?;
@@ -2873,10 +2826,34 @@ impl OrchestratorUseCases {
             ids.retain(|&id| id != target.id);
         }
 
-        let json = Service::encode_telemetry_attached_ids(&ids);
-        Service::update_plugin_config_json(self.db.as_ref(), tel.id, &json).await?;
-        crate::infra::app_proxy::sync_environment_telemetry(self.db.as_ref(), environment_id).await;
+        let json = Service::encode_attached_service_ids(&ids);
+        Service::update_plugin_config_json(self.db.as_ref(), plugin_svc.id, &json).await?;
+        if plugin_slug == "telemetry" {
+            crate::infra::app_proxy::sync_environment_telemetry(self.db.as_ref(), environment_id)
+                .await;
+        }
         Ok(())
+    }
+
+    /// Attaches or detaches a specific service to/from the environment's
+    /// Telemetry plugin, immediately updating proxy routing & tunnel ingress.
+    pub async fn set_telemetry_attachment(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        environment_id: PrimaryKey,
+        target_service_id: PrimaryKey,
+        attach: bool,
+    ) -> Result<()> {
+        self.set_native_plugin_attachment(
+            user,
+            project_id,
+            environment_id,
+            target_service_id,
+            attach,
+            "telemetry",
+        )
+        .await
     }
 
     /// Attaches or detaches a specific service to/from the environment's
@@ -2889,63 +2866,15 @@ impl OrchestratorUseCases {
         target_service_id: PrimaryKey,
         attach: bool,
     ) -> Result<()> {
-        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_write(&project)?;
-        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
-        if target.project_id != project.id || target.environment_id != environment_id {
-            return Err(AppError::NotFound("Target service not found.".into()));
-        }
-        if target.is_native_builtin_plugin() {
-            return Err(AppError::BadRequest(
-                "Homebody Builds cannot attach to a built-in host plugin.".into(),
-            ));
-        }
-
-        let builds =
-            match Service::find_builds_for_environment(self.db.as_ref(), environment_id).await? {
-                Some(existing) => existing,
-                None => {
-                    if !attach {
-                        return Ok(());
-                    }
-                    let mut overrides = BTreeMap::new();
-                    overrides.insert("attach_service_id".to_string(), target.id.to_string());
-                    return self
-                        .install_plugin(
-                            user,
-                            "homebody-builds",
-                            project.id,
-                            Some(environment_id),
-                            None,
-                            &overrides,
-                        )
-                        .await
-                        .map(|_| ());
-                }
-            };
-
-        let mut ids = builds.builds_attached_ids();
-        if attach {
-            if !ids.contains(&target.id) {
-                ids.push(target.id);
-            }
-            if builds.status != ServiceStatus::Running {
-                Service::update_runtime_state(
-                    self.db.as_ref(),
-                    builds.id,
-                    ServiceStatus::Running,
-                    "builtin:builds",
-                    true,
-                )
-                .await?;
-            }
-        } else {
-            ids.retain(|&id| id != target.id);
-        }
-
-        let json = Service::encode_builds_attached_ids(&ids);
-        Service::update_plugin_config_json(self.db.as_ref(), builds.id, &json).await?;
-        Ok(())
+        self.set_native_plugin_attachment(
+            user,
+            project_id,
+            environment_id,
+            target_service_id,
+            attach,
+            "homebody-builds",
+        )
+        .await
     }
 
     /// Attaches or detaches a specific service to/from the environment's
@@ -2958,63 +2887,15 @@ impl OrchestratorUseCases {
         target_service_id: PrimaryKey,
         attach: bool,
     ) -> Result<()> {
-        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
-        user.ensure_can_write(&project)?;
-        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
-        if target.project_id != project.id || target.environment_id != environment_id {
-            return Err(AppError::NotFound("Target service not found.".into()));
-        }
-        if target.is_native_builtin_plugin() {
-            return Err(AppError::BadRequest(
-                "Homebody Backups cannot attach to a built-in host plugin.".into(),
-            ));
-        }
-
-        let backups =
-            match Service::find_backups_for_environment(self.db.as_ref(), environment_id).await? {
-                Some(existing) => existing,
-                None => {
-                    if !attach {
-                        return Ok(());
-                    }
-                    let mut overrides = BTreeMap::new();
-                    overrides.insert("attach_service_id".to_string(), target.id.to_string());
-                    return self
-                        .install_plugin(
-                            user,
-                            "homebody-backups",
-                            project.id,
-                            Some(environment_id),
-                            None,
-                            &overrides,
-                        )
-                        .await
-                        .map(|_| ());
-                }
-            };
-
-        let mut ids = backups.backups_attached_ids();
-        if attach {
-            if !ids.contains(&target.id) {
-                ids.push(target.id);
-            }
-            if backups.status != ServiceStatus::Running {
-                Service::update_runtime_state(
-                    self.db.as_ref(),
-                    backups.id,
-                    ServiceStatus::Running,
-                    "builtin:backups",
-                    true,
-                )
-                .await?;
-            }
-        } else {
-            ids.retain(|&id| id != target.id);
-        }
-
-        let json = Service::encode_backups_attached_ids(&ids);
-        Service::update_plugin_config_json(self.db.as_ref(), backups.id, &json).await?;
-        Ok(())
+        self.set_native_plugin_attachment(
+            user,
+            project_id,
+            environment_id,
+            target_service_id,
+            attach,
+            "homebody-backups",
+        )
+        .await
     }
 
     pub async fn trigger_service_backup(
@@ -3407,7 +3288,7 @@ impl OrchestratorUseCases {
     ) -> Result<()> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
         Service::update_auto_upgrade(self.db.as_ref(), service.id, policy).await
     }
 
@@ -3420,7 +3301,7 @@ impl OrchestratorUseCases {
     ) -> Result<Deployment> {
         let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
         let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
-        user.ensure_can_write(&project)?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
 
         let plugin_id = service.plugin_id.ok_or_else(|| {
             AppError::BadRequest("This service is not backed by a plugin.".to_string())

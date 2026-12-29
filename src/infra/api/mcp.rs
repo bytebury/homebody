@@ -86,8 +86,6 @@ async fn cli_dump_database(
 
 #[derive(Deserialize)]
 struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
     #[serde(default)]
     id: Option<Value>,
     method: String,
@@ -822,7 +820,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "service_id": { "type": "integer" },
-                    "action": { "type": "string", "enum": ["create", "update", "delete"] },
+                    "action": { "type": "string", "enum": ["create", "update", "resolve", "delete"] },
                     "incident_id": { "type": "integer" },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
@@ -1008,7 +1006,7 @@ async fn dispatch_tool(
         "submit_plugin" => tool_submit_plugin(state, token, user, args).await,
         "list_pending_plugins" => tool_list_pending_plugins(state, user).await,
         "review_plugin" => tool_review_plugin(state, token, user, args).await,
-        "list_templates" => tool_list_templates(state, args).await,
+        "list_templates" => tool_list_templates(state, user, args).await,
         "create_project_from_template" => {
             tool_create_project_from_template(state, token, user, args).await
         }
@@ -1082,11 +1080,19 @@ async fn tool_get_project(state: &SharedState, user: &User, args: &Value) -> Val
             .map(|s| {
                 let db_kind = {
                     let img = s.image.to_ascii_lowercase();
-                    if img.contains("postgres") {
+                    let slug = s.slug.as_str();
+                    if img.contains("postgres") || slug.starts_with("postgres") {
                         Some("postgres")
-                    } else if img.contains("redis") {
+                    } else if img.contains("redis")
+                        || img.contains("valkey")
+                        || slug.starts_with("redis")
+                        || slug.starts_with("valkey")
+                    {
                         Some("redis")
-                    } else if img.contains("sqlite") || img.contains("litestream") {
+                    } else if img.contains("sqlite")
+                        || img.contains("litestream")
+                        || slug.starts_with("sqlite")
+                    {
                         Some("sqlite")
                     } else {
                         None
@@ -1208,7 +1214,14 @@ async fn tool_update_project(
         .unwrap_or(current.pr_environments);
     let pr_base_environment_id = match args.get("pr_base_environment_id") {
         Some(Value::Null) => None,
-        Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()),
+        Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(id) => Some(id),
+            None => {
+                return tool_err(
+                    "`pr_base_environment_id` must be an integer environment ID or null.",
+                );
+            }
+        },
         None => current.pr_base_environment_id,
     };
     let cdn_caching = args
@@ -1350,7 +1363,7 @@ async fn tool_deploy_environment(
     }
 }
 
-async fn tool_list_templates(state: &SharedState, args: &Value) -> Value {
+async fn tool_list_templates(state: &SharedState, user: &User, args: &Value) -> Value {
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -1373,6 +1386,7 @@ async fn tool_list_templates(state: &SharedState, args: &Value) -> Value {
         Ok(list) => list,
         Err(e) => return tool_err(e.to_string()),
     };
+    templates.retain(|t| crate::infra::api::templates::is_visible_to_user(t, Some(user)));
 
     if !category.is_empty() {
         templates.retain(|t| t.category == category);
@@ -1539,9 +1553,6 @@ async fn tool_create_project_from_template(
 ) -> Value {
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
-    }
-    if let Err(e) = crate::infra::api::ensure_local_host_admin(user) {
-        return tool_err(e.to_string());
     }
     let template_slug = match arg_str(args, "template_slug") {
         Ok(s) => s,
@@ -2208,19 +2219,22 @@ async fn tool_query_database(
         return tool_err("This service is not a PostgreSQL, SQLite, or Redis database.");
     };
 
-    let can_write_db = token.can_write()
-        && Project::ensure_user_can_write(state.db.as_ref(), user, &project)
-            .await
-            .is_ok();
     let safe_read_only = db_viewer::is_safe_read_only_query(kind, query);
-    if !safe_read_only {
-        if let Err(e) = require_write_scope(token) {
-            return tool_err(e);
+    let can_write_db = if token.can_write() {
+        match Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
+            Ok(()) => true,
+            Err(e) if !safe_read_only => return tool_err(e.to_string()),
+            Err(_) => false,
         }
-        if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
-            return tool_err(e.to_string());
+    } else {
+        if !safe_read_only {
+            return tool_err("This token only has `read` scope; a `write` token is required.");
         }
-    } else if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        false
+    };
+    if !can_write_db
+        && let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await
+    {
         return tool_err(e.to_string());
     }
 
@@ -2868,13 +2882,13 @@ async fn tool_get_status_page(state: &SharedState, user: &User, args: &Value) ->
         Ok(p) => p,
         Err(e) => return tool_err(e.to_string()),
     };
-    let view = match StatusPage::build_public_view(state.db.as_ref(), page).await {
+    let view = match StatusPage::cached_public_view(state.db.as_ref(), page).await {
         Ok(v) => v,
         Err(e) => return tool_err(e.to_string()),
     };
     let monitors: Vec<Value> = view
         .monitors
-        .into_iter()
+        .iter()
         .map(|m| {
             json!({
                 "id": m.monitor.id,
@@ -2889,7 +2903,7 @@ async fn tool_get_status_page(state: &SharedState, user: &User, args: &Value) ->
         .collect();
     let incidents: Vec<Value> = view
         .active_incidents
-        .into_iter()
+        .iter()
         .map(|i| {
             json!({
                 "id": i.id,
@@ -2978,14 +2992,18 @@ async fn tool_manage_status_incident(
                 Err(e) => tool_err(e.to_string()),
             }
         }
-        "update" => {
+        "update" | "resolve" => {
             let incident_id = match arg_i32(args, "incident_id") {
                 Ok(id) => id,
                 Err(e) => return tool_err(e),
             };
-            let status = match arg_str(args, "status") {
-                Ok(s) => s,
-                Err(e) => return tool_err(e),
+            let status = if action == "resolve" {
+                "resolved"
+            } else {
+                match arg_str(args, "status") {
+                    Ok(s) => s,
+                    Err(e) => return tool_err(e),
+                }
             };
             let body = args.get("body").and_then(Value::as_str);
             match StatusIncident::update(state.db.as_ref(), service.id, incident_id, status, body)

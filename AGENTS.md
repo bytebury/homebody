@@ -143,7 +143,7 @@ Homebody has a distinct, cohesive visual identity. Every UI change must honor th
 ### Community Plugins & Releases
 - Community plugins submitted via MCP or web always check `Plugin::find_duplicate` first (slug, normalized name, and base container image repo) and reject duplicates with a clear reason.
 - Unapproved plugins stay in the **Admin Approval Bucket** on `/plugins` and are hidden from public listings and blocked from `install_plugin` until approved.
-- Releases support GitHub contributor credits (`blogs.contributors_json`), 1-click drafting from GitHub (`src/infra/github_releases.rs`), and admin-only MCP publishing.
+- Releases support GitHub contributor credits (`release_notes.contributors_json`), 1-click drafting from GitHub (`src/infra/github_releases.rs`), and admin-only MCP publishing.
 
 ---
 

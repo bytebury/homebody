@@ -39,6 +39,30 @@ impl Environment {
         Ok(rows)
     }
 
+    pub async fn list_for_projects(
+        db: &sqlx::PgPool,
+        project_ids: &[PrimaryKey],
+    ) -> Result<Vec<Self>> {
+        if project_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as!(
+            Environment,
+            r#"
+            SELECT id, project_id, base_environment_id, name,
+                   slug as "slug: Slug",
+                   is_production, created_at, updated_at
+              FROM environments
+             WHERE project_id = ANY($1)
+             ORDER BY project_id ASC, is_production DESC, id ASC
+            "#,
+            project_ids
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn find_by_id<'e, E>(exec: E, id: PrimaryKey) -> Result<Self>
     where
         E: Executor<'e, Database = sqlx::Postgres>,

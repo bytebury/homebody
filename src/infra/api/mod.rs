@@ -419,7 +419,7 @@ impl SharedContext {
     pub fn title_tag(&self) -> String {
         match &self.page_meta.title {
             Some(title) if title != self.app_name() => {
-                format!("{} — {}", title, self.app_name())
+                format!("{} | {}", title, self.app_name())
             }
             _ => self.seo.default_title.clone(),
         }

@@ -324,7 +324,7 @@ impl Service {
         self.attached_service_ids()
     }
 
-    fn attached_service_ids(&self) -> Vec<PrimaryKey> {
+    pub fn attached_service_ids(&self) -> Vec<PrimaryKey> {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&self.plugin_config_json) else {
             return Vec::new();
         };

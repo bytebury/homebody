@@ -124,6 +124,43 @@ pub fn is_service_sleeping(service_id: PrimaryKey) -> bool {
         .contains(&service_id)
 }
 
+/// Evicts all in-memory proxy state for a deleted or purged service so
+/// ephemeral PR previews cannot leak memory over time.
+pub fn evict_service(service_id: PrimaryKey) {
+    ROUTES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, target| target.service_id != service_id);
+    SERVICE_NETWORKS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_id);
+    LAST_ACTIVITY
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_id);
+    SLEEPING_SERVICES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_id);
+    WAKE_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&service_id);
+}
+
+/// Evicts cached project-level proxy settings and routes when a project is deleted.
+pub fn evict_project(project_id: PrimaryKey) {
+    PROJECT_CDN_CACHING
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&project_id);
+    ROUTES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, target| target.project_id != project_id);
+}
+
 /// True if `host` routes to a local Homebody serverless service that is
 /// currently scaled to zero (sleeping). Used by the uptime monitor so probing
 /// a local serverless URL never wakes the container.

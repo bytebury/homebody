@@ -20,13 +20,6 @@ pub const MAX_IMPORT_BYTES: usize = 100 * 1024 * 1024; // 100 MiB
 pub const PAGE_SIZE: usize = 50;
 const MAX_DISPLAY_ROWS: usize = 200;
 
-#[derive(Debug, Clone)]
-pub struct DatabaseDump {
-    pub filename: String,
-    pub content_type: &'static str,
-    pub bytes: Vec<u8>,
-}
-
 pub struct StreamingDatabaseDump {
     pub filename: String,
     pub content_type: &'static str,
@@ -217,7 +210,7 @@ pub async fn inspect_database(
                         PAGE_SIZE + 1
                     );
                     sql_query = display_sql;
-                    let mut qr = run_postgres_sql(&container, service, &exec_sql).await;
+                    let mut qr = run_postgres_sql(&container, service, &exec_sql, true).await;
                     if qr.rows.len() > PAGE_SIZE {
                         qr.rows.truncate(PAGE_SIZE);
                         qr.row_count = qr.rows.len();
@@ -234,7 +227,7 @@ pub async fn inspect_database(
                         PAGE_SIZE + 1
                     );
                     sql_query = display_sql;
-                    let mut qr = run_sqlite_sql(&container, service, &exec_sql).await;
+                    let mut qr = run_sqlite_sql(&container, service, &exec_sql, true).await;
                     if qr.rows.len() > PAGE_SIZE {
                         qr.rows.truncate(PAGE_SIZE);
                         qr.row_count = qr.rows.len();
@@ -486,18 +479,31 @@ pub async fn run_query(
     service: &Service,
     raw_query: &str,
 ) -> DatabaseView {
-    run_query_with_mode(project, env, service, raw_query, false).await
+    run_query_with_options(project, env, service, raw_query, false, true).await
 }
 
 /// Executes a query with optional engine-level read-only enforcement
 /// (`PGOPTIONS="-c default_transaction_read_only=on"` + `-c`, `sqlite3 -readonly`,
-/// and single-command tokenized `redis-cli` argv).
+/// and single-command tokenized `redis-cli` argv). Skips refreshing the table
+/// catalog when `refresh_tables` is `false` (e.g. MCP callers that don't display
+/// the sidebar table list).
 pub async fn run_query_with_mode(
     project: &Project,
     env: &Environment,
     service: &Service,
     raw_query: &str,
     read_only: bool,
+) -> DatabaseView {
+    run_query_with_options(project, env, service, raw_query, read_only, false).await
+}
+
+async fn run_query_with_options(
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    raw_query: &str,
+    read_only: bool,
+    refresh_tables: bool,
 ) -> DatabaseView {
     let kind = DatabaseKind::detect(service).unwrap_or(DatabaseKind::Postgres);
     let db_name = display_db_name(kind, service);
@@ -532,24 +538,21 @@ pub async fn run_query_with_mode(
         ))
     } else {
         Some(match kind {
-            DatabaseKind::Postgres if read_only => {
-                run_postgres_sql_readonly(&container, service, trimmed).await
+            DatabaseKind::Postgres => {
+                run_postgres_sql(&container, service, trimmed, read_only).await
             }
-            DatabaseKind::Postgres => run_postgres_sql(&container, service, trimmed).await,
-            DatabaseKind::Sqlite if read_only => {
-                run_sqlite_sql_readonly(&container, service, trimmed).await
-            }
-            DatabaseKind::Sqlite => run_sqlite_sql(&container, service, trimmed).await,
-            DatabaseKind::Redis if read_only => {
-                run_redis_command_readonly(&container, trimmed).await
-            }
-            DatabaseKind::Redis => run_redis_command(&container, trimmed).await,
+            DatabaseKind::Sqlite => run_sqlite_sql(&container, service, trimmed, read_only).await,
+            DatabaseKind::Redis => run_redis_command(&container, trimmed, read_only).await,
         })
     };
 
-    let (tables, list_err) = match list_tables(kind, &container, service).await {
-        Ok(t) => (t, None),
-        Err(e) => (Vec::new(), Some(e.to_string())),
+    let (tables, list_err) = if refresh_tables {
+        match list_tables(kind, &container, service).await {
+            Ok(t) => (t, None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        }
+    } else {
+        (Vec::new(), None)
     };
 
     DatabaseView {
@@ -640,7 +643,7 @@ async fn resolve_running_container(
     }
 
     Err(AppError::BadRequest(format!(
-        "{} is not currently running — deploy or start it to browse tables and run queries.",
+        "{} is not currently running: deploy or start it to browse tables and run queries.",
         service.name
     )))
 }
@@ -666,7 +669,7 @@ SELECT t.table_schema,
           t.table_schema,
           t.table_name;
 "#;
-            let qr = run_postgres_sql(container, service, sql).await;
+            let qr = run_postgres_sql(container, service, sql, true).await;
             if let Some(err) = qr.error {
                 return Err(AppError::Internal(err));
             }
@@ -686,7 +689,7 @@ SELECT t.table_schema,
         }
         DatabaseKind::Sqlite => {
             let sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;";
-            let qr = run_sqlite_sql(container, service, sql).await;
+            let qr = run_sqlite_sql(container, service, sql, true).await;
             if let Some(err) = qr.error {
                 return Err(AppError::Internal(err));
             }
@@ -710,7 +713,12 @@ SELECT t.table_schema,
     }
 }
 
-async fn run_postgres_sql_readonly(container: &str, service: &Service, sql: &str) -> QueryResult {
+async fn run_postgres_sql(
+    container: &str,
+    service: &Service,
+    sql: &str,
+    read_only: bool,
+) -> QueryResult {
     let pg_user = service
         .env_vars
         .get("POSTGRES_USER")
@@ -725,203 +733,43 @@ async fn run_postgres_sql_readonly(container: &str, service: &Service, sql: &str
         .unwrap_or(pg_user);
 
     let start = Instant::now();
-    // Enforce read-only transactions at the PostgreSQL session level and pass
-    // SQL via `-c` (no stdin meta-command processor).
-    let output = match tokio::time::timeout(
-        QUERY_TIMEOUT,
-        Command::new("docker")
-            .args([
-                "exec",
-                container,
-                "sh",
-                "-c",
-                r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" PGOPTIONS="-c default_transaction_read_only=on" exec psql -h 127.0.0.1 -U "$1" -d "$2" -X -v ON_ERROR_STOP=1 --csv -P null=NULL -c "$3""#,
-                "--",
-                pg_user,
-                pg_db,
-                sql,
-            ])
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return QueryResult::from_error(format!("psql execution failed: {e}"), start),
-        Err(_) => {
-            return QueryResult::from_error(
-                "Query timed out after 15 seconds (try adding a LIMIT).".to_string(),
-                start,
-            );
-        }
-    };
-
-    let duration_ms = start.elapsed().as_millis() as u64;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            row_count: 0,
-            duration_ms,
-            message: None,
-            error: Some(if stderr.is_empty() {
-                "Query failed with non-zero exit status.".to_string()
-            } else {
-                stderr
-            }),
-            truncated: false,
-        };
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_psql_csv_output(&stdout, duration_ms)
-}
-
-async fn run_sqlite_sql_readonly(container: &str, service: &Service, sql: &str) -> QueryResult {
-    let db_path = service
-        .env_vars
-        .get("SQLITE_DB_PATH")
-        .or_else(|| service.env_vars.get("SQLITE_PATH"))
-        .map(String::as_str)
-        .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
-        .unwrap_or("/data/app.db");
-
-    let start = Instant::now();
-    let script = r#"
-set -e
-DB="$1"
-SQL="$2"
-if ! command -v sqlite3 >/dev/null 2>&1; then
-  echo "sqlite3 CLI is not installed in this container image." >&2
-  exit 1
-fi
-exec sqlite3 -readonly -header -csv -nullvalue NULL "$DB" "$SQL"
-"#;
-
-    let output = match tokio::time::timeout(
-        QUERY_TIMEOUT,
-        Command::new("docker")
-            .args(["exec", container, "sh", "-c", script, "--", db_path, sql])
-            .output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return QueryResult::from_error(format!("sqlite3 failed: {e}"), start),
-        Err(_) => {
-            return QueryResult::from_error("Query timed out after 15 seconds.".to_string(), start);
-        }
-    };
-
-    let duration_ms = start.elapsed().as_millis() as u64;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            row_count: 0,
-            duration_ms,
-            message: None,
-            error: Some(if stderr.is_empty() {
-                "SQLite query failed.".to_string()
-            } else {
-                stderr
-            }),
-            truncated: false,
-        };
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_psql_csv_output(&stdout, duration_ms)
-}
-
-async fn run_redis_command_readonly(container: &str, command_line: &str) -> QueryResult {
-    let start = Instant::now();
-    let args = match tokenize_redis_command(command_line) {
-        Ok(a) if !a.is_empty() => a,
-        Ok(_) => return QueryResult::from_error("Empty Redis command.".to_string(), start),
-        Err(e) => return QueryResult::from_error(e, start),
-    };
-
     let mut cmd = Command::new("docker");
-    cmd.args([
-        "exec",
-        container,
-        "sh",
-        "-c",
-        r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" exec redis-cli --no-auth-warning "$@""#,
-        "--",
-    ]);
-    cmd.args(&args);
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    let output = match tokio::time::timeout(QUERY_TIMEOUT, cmd.output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return QueryResult::from_error(format!("redis-cli failed: {e}"), start),
-        Err(_) => {
-            return QueryResult::from_error(
-                "Redis command timed out after 15 seconds.".to_string(),
-                start,
-            );
-        }
-    };
-
-    let duration_ms = start.elapsed().as_millis() as u64;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            row_count: 0,
-            duration_ms,
-            message: None,
-            error: Some(if stderr.is_empty() {
-                "Redis command failed.".to_string()
-            } else {
-                stderr
-            }),
-            truncated: false,
+    let output = if read_only {
+        // Enforce read-only transactions at the PostgreSQL session level and pass
+        // SQL via `-c` (no stdin meta-command processor).
+        cmd.args([
+            "exec",
+            container,
+            "sh",
+            "-c",
+            r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" PGOPTIONS="-c default_transaction_read_only=on" exec psql -h 127.0.0.1 -U "$1" -d "$2" -X -v ON_ERROR_STOP=1 --csv -P null=NULL -c "$3""#,
+            "--",
+            pg_user,
+            pg_db,
+            sql,
+        ]);
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return QueryResult::from_error(format!("Failed to start psql: {e}"), start),
         };
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<Vec<String>> = stdout
-        .lines()
-        .take(MAX_DISPLAY_ROWS)
-        .map(|l| vec![l.to_string()])
-        .collect();
-    let row_count = lines.len();
-    QueryResult {
-        columns: vec!["value".to_string()],
-        rows: lines,
-        row_count,
-        duration_ms,
-        message: if row_count == 0 {
-            Some("(empty)".to_string())
-        } else {
-            None
-        },
-        error: None,
-        truncated: stdout.lines().count() > MAX_DISPLAY_ROWS,
-    }
-}
-
-async fn run_postgres_sql(container: &str, service: &Service, sql: &str) -> QueryResult {
-    let pg_user = service
-        .env_vars
-        .get("POSTGRES_USER")
-        .map(String::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("postgres");
-    let pg_db = service
-        .env_vars
-        .get("POSTGRES_DB")
-        .map(String::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(pg_user);
-
-    let start = Instant::now();
-    let spawn_res = Command::new("docker")
-        .args([
+        match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return QueryResult::from_error(format!("psql execution failed: {e}"), start);
+            }
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Query timed out after 15 seconds (try adding a LIMIT).".to_string(),
+                    start,
+                );
+            }
+        }
+    } else {
+        cmd.args([
             "exec",
             "-i",
             container,
@@ -932,31 +780,26 @@ async fn run_postgres_sql(container: &str, service: &Service, sql: &str) -> Quer
             pg_user,
             pg_db,
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    let mut child = match spawn_res {
-        Ok(c) => c,
-        Err(e) => {
-            return QueryResult::from_error(format!("Failed to start psql: {e}"), start);
+        .stdin(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return QueryResult::from_error(format!("Failed to start psql: {e}"), start),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(sql.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
         }
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(sql.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-    }
-
-    let output = match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return QueryResult::from_error(format!("psql execution failed: {e}"), start),
-        Err(_) => {
-            return QueryResult::from_error(
-                "Query timed out after 15 seconds (try adding a LIMIT).".to_string(),
-                start,
-            );
+        match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return QueryResult::from_error(format!("psql execution failed: {e}"), start);
+            }
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Query timed out after 15 seconds (try adding a LIMIT).".to_string(),
+                    start,
+                );
+            }
         }
     };
 
@@ -982,7 +825,12 @@ async fn run_postgres_sql(container: &str, service: &Service, sql: &str) -> Quer
     parse_psql_csv_output(&stdout, duration_ms)
 }
 
-async fn run_sqlite_sql(container: &str, service: &Service, sql: &str) -> QueryResult {
+async fn run_sqlite_sql(
+    container: &str,
+    service: &Service,
+    sql: &str,
+    read_only: bool,
+) -> QueryResult {
     let db_path = service
         .env_vars
         .get("SQLITE_DB_PATH")
@@ -992,7 +840,41 @@ async fn run_sqlite_sql(container: &str, service: &Service, sql: &str) -> QueryR
         .unwrap_or("/data/app.db");
 
     let start = Instant::now();
-    let script = r#"
+    let mut cmd = Command::new("docker");
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = if read_only {
+        let script = r#"
+set -e
+DB="$1"
+SQL="$2"
+if ! command -v sqlite3 >/dev/null 2>&1; then
+  echo "sqlite3 CLI is not installed in this container image." >&2
+  exit 1
+fi
+exec sqlite3 -readonly -header -csv -nullvalue NULL "$DB" "$SQL"
+"#;
+        cmd.args(["exec", container, "sh", "-c", script, "--", db_path, sql]);
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return QueryResult::from_error(format!("Failed to start sqlite3: {e}"), start);
+            }
+        };
+        match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return QueryResult::from_error(format!("sqlite3 failed: {e}"), start),
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Query timed out after 15 seconds.".to_string(),
+                    start,
+                );
+            }
+        }
+    } else {
+        let script = r#"
 set -e
 DB="$1"
 if ! command -v sqlite3 >/dev/null 2>&1; then
@@ -1001,28 +883,27 @@ if ! command -v sqlite3 >/dev/null 2>&1; then
 fi
 exec sqlite3 -header -csv -nullvalue NULL "$DB"
 "#;
-
-    let mut child = match Command::new("docker")
-        .args(["exec", "-i", container, "sh", "-c", script, "--", db_path])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return QueryResult::from_error(format!("Failed to start sqlite3: {e}"), start),
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(sql.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-    }
-
-    let output = match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return QueryResult::from_error(format!("sqlite3 failed: {e}"), start),
-        Err(_) => {
-            return QueryResult::from_error("Query timed out after 15 seconds.".to_string(), start);
+        cmd.args(["exec", "-i", container, "sh", "-c", script, "--", db_path])
+            .stdin(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return QueryResult::from_error(format!("Failed to start sqlite3: {e}"), start);
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(sql.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+        }
+        match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return QueryResult::from_error(format!("sqlite3 failed: {e}"), start),
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Query timed out after 15 seconds.".to_string(),
+                    start,
+                );
+            }
         }
     };
 
@@ -1056,15 +937,17 @@ REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli --no-auth-warning --raw SCAN 0 COU
   printf '%s\t%s\n' "$k" "$t"
 done
 "#;
-    let out = tokio::time::timeout(
-        QUERY_TIMEOUT,
-        Command::new("docker")
-            .args(["exec", container, "sh", "-c", script])
-            .output(),
-    )
-    .await
-    .map_err(|_| AppError::Internal("Timed out listing Redis keys.".into()))?
-    .map_err(|e| AppError::Internal(format!("Failed to list Redis keys: {e}")))?;
+    let child = Command::new("docker")
+        .args(["exec", container, "sh", "-c", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed to list Redis keys: {e}")))?;
+    let out = tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| AppError::Internal("Timed out listing Redis keys.".into()))?
+        .map_err(|e| AppError::Internal(format!("Failed to list Redis keys: {e}")))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1102,13 +985,49 @@ async fn inspect_redis_key(container: &str, key: &str, key_type: &str) -> QueryR
         "zset" => format!("ZRANGE {} 0 49 WITHSCORES", quote_redis_arg(key)),
         _ => format!("GET {}", quote_redis_arg(key)),
     };
-    run_redis_command(container, &cmd).await
+    run_redis_command(container, &cmd, true).await
 }
 
-async fn run_redis_command(container: &str, command_line: &str) -> QueryResult {
+async fn run_redis_command(container: &str, command_line: &str, read_only: bool) -> QueryResult {
     let start = Instant::now();
-    let mut child = match Command::new("docker")
-        .args([
+    let mut cmd = Command::new("docker");
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = if read_only {
+        let args = match tokenize_redis_command(command_line) {
+            Ok(a) if !a.is_empty() => a,
+            Ok(_) => return QueryResult::from_error("Empty Redis command.".to_string(), start),
+            Err(e) => return QueryResult::from_error(e, start),
+        };
+        cmd.args([
+            "exec",
+            container,
+            "sh",
+            "-c",
+            r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" exec redis-cli --no-auth-warning "$@""#,
+            "--",
+        ]);
+        cmd.args(&args);
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return QueryResult::from_error(format!("Failed to start redis-cli: {e}"), start);
+            }
+        };
+        match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return QueryResult::from_error(format!("redis-cli failed: {e}"), start),
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Redis command timed out after 15 seconds.".to_string(),
+                    start,
+                );
+            }
+        }
+    } else {
+        cmd.args([
             "exec",
             "-i",
             container,
@@ -1116,28 +1035,26 @@ async fn run_redis_command(container: &str, command_line: &str) -> QueryResult {
             "-c",
             r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" exec redis-cli --no-auth-warning"#,
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return QueryResult::from_error(format!("Failed to start redis-cli: {e}"), start),
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(command_line.as_bytes()).await;
-        let _ = stdin.write_all(b"\n").await;
-    }
-
-    let output = match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return QueryResult::from_error(format!("redis-cli failed: {e}"), start),
-        Err(_) => {
-            return QueryResult::from_error(
-                "Redis command timed out after 15 seconds.".to_string(),
-                start,
-            );
+        .stdin(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return QueryResult::from_error(format!("Failed to start redis-cli: {e}"), start);
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(command_line.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+        }
+        match tokio::time::timeout(QUERY_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return QueryResult::from_error(format!("redis-cli failed: {e}"), start),
+            Err(_) => {
+                return QueryResult::from_error(
+                    "Redis command timed out after 15 seconds.".to_string(),
+                    start,
+                );
+            }
         }
     };
 
@@ -1172,7 +1089,11 @@ async fn run_redis_command(container: &str, command_line: &str) -> QueryResult {
         row_count,
         duration_ms,
         message: if row_count == 0 {
-            Some("OK (empty response)".to_string())
+            Some(if read_only {
+                "(empty)".to_string()
+            } else {
+                "OK (empty response)".to_string()
+            })
         } else {
             None
         },
@@ -1378,10 +1299,14 @@ pub async fn stream_database_dump(
     };
 
     let tmp_path = std::env::temp_dir().join(format!("hb-dump-{}.tmp", uuid::Uuid::new_v4()));
-    let std_file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let std_file = open_opts
         .open(&tmp_path)
         .map_err(|e| AppError::Internal(format!("Failed creating temporary dump file: {e}")))?;
     // Unlink immediately on Unix so the OS reclaims disk blocks as soon as the
@@ -1439,7 +1364,13 @@ exec sqlite3 "$1" .dump"#
         DatabaseKind::Redis => unreachable!(),
     }
 
-    let output = tokio::time::timeout(DUMP_IMPORT_TIMEOUT, cmd.output())
+    // Use `spawn()` + `wait_with_output()` (NOT `cmd.output()`, which overwrites
+    // `stdout` back to `Stdio::piped()`) so dump bytes stream directly into the
+    // unlinked temp file instead of buffering in RAM.
+    let child = cmd
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed to start database dump: {e}")))?;
+    let output = tokio::time::timeout(DUMP_IMPORT_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| AppError::Internal("Database dump timed out after 2 minutes.".into()))?
         .map_err(|e| AppError::Internal(format!("Failed to run database dump: {e}")))?;
@@ -1462,108 +1393,6 @@ exec sqlite3 "$1" .dump"#
         filename,
         content_type,
         body: axum::body::Body::new(reqwest::Body::from(async_file)),
-    })
-}
-
-/// Exports a portable SQL dump (plain `.sql` or compressed `.sql.gz`) from a
-/// running PostgreSQL or SQLite container via `docker exec`.
-pub async fn dump_database(
-    project: &Project,
-    env: &Environment,
-    service: &Service,
-    gzip: bool,
-) -> Result<DatabaseDump> {
-    let kind = DatabaseKind::detect(service).ok_or_else(|| {
-        AppError::BadRequest("This service is not a supported database.".to_string())
-    })?;
-    if kind == DatabaseKind::Redis {
-        return Err(AppError::BadRequest(
-            "SQL dumps are available for PostgreSQL and SQLite databases.".to_string(),
-        ));
-    }
-
-    let container = resolve_running_container(project, env, service).await?;
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let ext = if gzip { "sql.gz" } else { "sql" };
-    let filename = format!("{}-{}-{stamp}.{ext}", project.slug, service.slug);
-    let content_type = if gzip {
-        "application/gzip"
-    } else {
-        "application/sql; charset=utf-8"
-    };
-
-    let output = match kind {
-        DatabaseKind::Postgres => {
-            let pg_user = service
-                .env_vars
-                .get("POSTGRES_USER")
-                .map(String::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("postgres");
-            let pg_db = service
-                .env_vars
-                .get("POSTGRES_DB")
-                .map(String::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(pg_user);
-            let script = if gzip {
-                r#"set -eu
-PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" pg_dump -h 127.0.0.1 -U "$1" -d "$2" --no-owner --no-privileges --clean --if-exists | gzip -c"#
-            } else {
-                r#"set -eu
-PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec pg_dump -h 127.0.0.1 -U "$1" -d "$2" --no-owner --no-privileges --clean --if-exists"#
-            };
-            tokio::time::timeout(
-                DUMP_IMPORT_TIMEOUT,
-                Command::new("docker")
-                    .args(["exec", &container, "sh", "-c", script, "--", pg_user, pg_db])
-                    .output(),
-            )
-            .await
-            .map_err(|_| AppError::Internal("Database dump timed out after 2 minutes.".into()))?
-            .map_err(|e| AppError::Internal(format!("Failed to run pg_dump: {e}")))?
-        }
-        DatabaseKind::Sqlite => {
-            let db_path = service
-                .env_vars
-                .get("SQLITE_DB_PATH")
-                .or_else(|| service.env_vars.get("SQLITE_PATH"))
-                .map(String::as_str)
-                .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
-                .unwrap_or("/data/app.db");
-            let script = if gzip {
-                r#"set -eu
-sqlite3 "$1" .dump | gzip -c"#
-            } else {
-                r#"set -eu
-exec sqlite3 "$1" .dump"#
-            };
-            tokio::time::timeout(
-                DUMP_IMPORT_TIMEOUT,
-                Command::new("docker")
-                    .args(["exec", &container, "sh", "-c", script, "--", db_path])
-                    .output(),
-            )
-            .await
-            .map_err(|_| AppError::Internal("SQLite dump timed out after 2 minutes.".into()))?
-            .map_err(|e| AppError::Internal(format!("Failed to run sqlite3 .dump: {e}")))?
-        }
-        DatabaseKind::Redis => unreachable!(),
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(AppError::Internal(if stderr.is_empty() {
-            "Database dump failed with non-zero exit status.".to_string()
-        } else {
-            format!("Database dump failed: {stderr}")
-        }));
-    }
-
-    Ok(DatabaseDump {
-        filename,
-        content_type,
-        bytes: output.stdout,
     })
 }
 
@@ -1811,6 +1640,7 @@ async fn run_docker_stdin_bytes(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Failed to start docker exec: {e}"))?;
 

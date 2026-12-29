@@ -304,7 +304,7 @@ async fn show_team(
             .await
             .with_user(Some(user))
             .with_canonical_path(format!("/teams/{}", team.id))
-            .with_meta(PageMeta::private(format!("{} — Team", team.name))),
+            .with_meta(PageMeta::private(format!("{} Team", team.name))),
         team,
         members,
         projects,
