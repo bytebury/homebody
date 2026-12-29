@@ -85,22 +85,6 @@ impl FleetNode {
         Ok(rows)
     }
 
-    pub async fn find_by_id(db: &PgPool, id: PrimaryKey) -> Result<Self> {
-        let row = sqlx::query_as!(
-            FleetNode,
-            r#"
-            SELECT id, name, region, token_prefix, public_url, hostname, arch,
-                   cpu_cores, ram_mib, docker_version, last_seen_at, created_at
-              FROM fleet_nodes
-             WHERE id = $1
-            "#,
-            id,
-        )
-        .fetch_one(db)
-        .await?;
-        Ok(row)
-    }
-
     pub async fn find_by_token_hash(db: &PgPool, token_hash: &str) -> Result<Option<Self>> {
         let row = sqlx::query_as!(
             FleetNode,
@@ -173,14 +157,10 @@ impl FleetNode {
         let clean_host: String = input.hostname.trim().chars().take(128).collect();
         let clean_arch: String = input.arch.trim().chars().take(32).collect();
         let clean_docker: String = input.docker_version.trim().chars().take(64).collect();
-        let validated_url = match input
-            .reported_public_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(u) => validate_external_backend_url(u).ok(),
-            None => None,
-        };
+        // Security: `public_url` is strictly admin-controlled via `/node`.
+        // Never allow a remote agent heartbeat to overwrite an admin-set URL
+        // or inject a rogue HTTPS origin into Load Balancers.
+        let _ = input.reported_public_url;
         sqlx::query!(
             r#"
             UPDATE fleet_nodes
@@ -189,7 +169,6 @@ impl FleetNode {
                    cpu_cores = CASE WHEN $4 > 0 THEN $4 ELSE cpu_cores END,
                    ram_mib = CASE WHEN $5::BIGINT > 0 THEN $5::BIGINT ELSE ram_mib END,
                    docker_version = CASE WHEN $6 <> '' THEN $6 ELSE docker_version END,
-                   public_url = COALESCE($7, public_url),
                    last_seen_at = NOW()
              WHERE id = $1
             "#,
@@ -199,18 +178,26 @@ impl FleetNode {
             input.cpu_cores.clamp(0, 1024),
             input.ram_mib.clamp(0, 16 * 1024 * 1024),
             clean_docker,
-            validated_url,
         )
         .execute(db)
         .await?;
         Ok(())
     }
 
-    pub async fn delete(db: &PgPool, id: PrimaryKey) -> Result<()> {
-        sqlx::query!("DELETE FROM fleet_nodes WHERE id = $1", id)
-            .execute(db)
-            .await?;
-        Ok(())
+    pub async fn delete_returning(db: &PgPool, id: PrimaryKey) -> Result<Option<Self>> {
+        let row = sqlx::query_as!(
+            FleetNode,
+            r#"
+            DELETE FROM fleet_nodes
+             WHERE id = $1
+            RETURNING id, name, region, token_prefix, public_url, hostname, arch,
+                      cpu_cores, ram_mib, docker_version, last_seen_at, created_at
+            "#,
+            id
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
     }
 }
 
@@ -245,6 +232,42 @@ impl ServiceFleetTarget {
         Ok(rows)
     }
 
+    pub async fn list_for_services(db: &PgPool, service_ids: &[PrimaryKey]) -> Result<Vec<Self>> {
+        if service_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as!(
+            ServiceFleetTarget,
+            r#"
+            SELECT service_id, fleet_node_id, replicas, status, runtime_ref,
+                   public_url, last_error, last_deployed_at, created_at
+              FROM service_fleet_targets
+             WHERE service_id = ANY($1)
+             ORDER BY service_id ASC, fleet_node_id ASC
+            "#,
+            service_ids,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn update_replicas_for_service(
+        db: &PgPool,
+        service_id: PrimaryKey,
+        replicas: i32,
+    ) -> Result<()> {
+        let clamped = replicas.clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
+        sqlx::query!(
+            "UPDATE service_fleet_targets SET replicas = $2 WHERE service_id = $1",
+            service_id,
+            clamped,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     pub async fn replace_for_service(
         db: &PgPool,
         service_id: PrimaryKey,
@@ -252,8 +275,13 @@ impl ServiceFleetTarget {
         replicas: i32,
     ) -> Result<Vec<PrimaryKey>> {
         let clamped_replicas = replicas.clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
-        let existing = Self::list_for_service(db, service_id).await?;
-        let existing_ids: Vec<PrimaryKey> = existing.iter().map(|t| t.fleet_node_id).collect();
+        let mut tx = db.begin().await?;
+        let existing_ids: Vec<PrimaryKey> = sqlx::query_scalar!(
+            "SELECT fleet_node_id FROM service_fleet_targets WHERE service_id = $1",
+            service_id
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         let removed: Vec<PrimaryKey> = existing_ids
             .iter()
             .copied()
@@ -265,8 +293,9 @@ impl ServiceFleetTarget {
                 "DELETE FROM service_fleet_targets WHERE service_id = $1",
                 service_id
             )
-            .execute(db)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             return Ok(removed);
         }
 
@@ -275,7 +304,7 @@ impl ServiceFleetTarget {
             service_id,
             node_ids,
         )
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
 
         for &nid in node_ids {
@@ -290,9 +319,10 @@ impl ServiceFleetTarget {
                 nid,
                 clamped_replicas,
             )
-            .execute(db)
+            .execute(&mut *tx)
             .await?;
         }
+        tx.commit().await?;
         Ok(removed)
     }
 
@@ -364,12 +394,14 @@ impl FleetDeployJob {
         action: &str,
         spec_json_encrypted: &str,
     ) -> Result<Self> {
-        // Supersede any older still-queued job for the same (node, service) so
-        // rapid redeploys never run stale builds on a remote server.
+        // Supersede any older still-queued job for the same (node, service) and
+        // wipe its encrypted env/token payload so stale secrets don't sit in DB.
         sqlx::query!(
             r#"
             UPDATE fleet_deploy_jobs
-               SET status = 'cancelled', updated_at = NOW()
+               SET status = 'cancelled',
+                   spec_json_encrypted = '',
+                   updated_at = NOW()
              WHERE fleet_node_id = $1 AND service_id = $2 AND status = 'queued'
             "#,
             fleet_node_id,
@@ -426,6 +458,71 @@ impl FleetDeployJob {
         Ok(row)
     }
 
+    /// Marks stale or interrupted `'running'` jobs as `'failed'`, wipes their
+    /// encrypted secret payloads, and clears stuck `'deploying'` target rows.
+    pub async fn fail_stale_running(
+        db: &PgPool,
+        fleet_node_id: Option<PrimaryKey>,
+        max_age_secs: i64,
+    ) -> Result<usize> {
+        let rows = if let Some(nid) = fleet_node_id {
+            sqlx::query!(
+                r#"
+                UPDATE fleet_deploy_jobs
+                   SET status = 'failed',
+                       spec_json_encrypted = '',
+                       error_message = 'Agent restarted or lost connection before reporting completion.',
+                       updated_at = NOW()
+                 WHERE fleet_node_id = $1
+                   AND status = 'running'
+                RETURNING service_id, fleet_node_id
+                "#,
+                nid,
+            )
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .map(|r| (r.service_id, r.fleet_node_id))
+            .collect::<Vec<_>>()
+        } else {
+            let cutoff = Utc::now() - chrono::Duration::seconds(max_age_secs.max(60));
+            sqlx::query!(
+                r#"
+                UPDATE fleet_deploy_jobs
+                   SET status = 'failed',
+                       spec_json_encrypted = '',
+                       error_message = 'Timed out waiting for remote fleet agent to complete.',
+                       updated_at = NOW()
+                 WHERE status = 'running'
+                   AND updated_at < $1
+                RETURNING service_id, fleet_node_id
+                "#,
+                cutoff,
+            )
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .map(|r| (r.service_id, r.fleet_node_id))
+            .collect::<Vec<_>>()
+        };
+
+        for &(service_id, nid) in &rows {
+            let _ = sqlx::query!(
+                r#"
+                UPDATE service_fleet_targets
+                   SET status = 'failed',
+                       last_error = 'Remote deploy was interrupted before completing.'
+                 WHERE service_id = $1 AND fleet_node_id = $2 AND status = 'deploying'
+                "#,
+                service_id,
+                nid,
+            )
+            .execute(db)
+            .await;
+        }
+        Ok(rows.len())
+    }
+
     pub async fn finish_for_node(
         db: &PgPool,
         input: FinishFleetJobInput<'_>,
@@ -435,6 +532,8 @@ impl FleetDeployJob {
         } else {
             "failed"
         };
+        let clean_ref: String = input.runtime_ref.trim().chars().take(128).collect();
+        let clean_err: String = input.error_message.trim().chars().take(1024).collect();
         // Cap stored logs at 256 KiB per remote job to protect Postgres storage.
         let capped_logs: String = if input.logs.len() > 256 * 1024 {
             let start = input.logs.len() - 256 * 1024;
@@ -451,6 +550,7 @@ impl FleetDeployJob {
             r#"
             UPDATE fleet_deploy_jobs
                SET status = $3,
+                   spec_json_encrypted = '',
                    logs = $4,
                    runtime_ref = $5,
                    access_url = $6,
@@ -466,9 +566,9 @@ impl FleetDeployJob {
             input.fleet_node_id,
             status,
             capped_logs,
-            input.runtime_ref,
+            clean_ref,
             input.access_url,
-            input.error_message,
+            clean_err,
         )
         .fetch_optional(db)
         .await?;

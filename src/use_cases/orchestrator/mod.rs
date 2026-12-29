@@ -413,12 +413,23 @@ impl OrchestratorUseCases {
                 .await
                 .unwrap_or_default();
         for svc in &services {
+            if svc.is_load_balancer_plugin() {
+                let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), svc).await;
+            }
             if !svc.is_native_builtin_plugin() {
                 crate::infra::backups::maybe_run_pre_delete_snapshot(
                     self.db.as_ref(),
                     project,
                     env,
                     svc,
+                )
+                .await;
+                crate::infra::fleet::enqueue_service_stop(
+                    self.db.as_ref(),
+                    project,
+                    env,
+                    svc,
+                    None,
                 )
                 .await;
             }
@@ -722,26 +733,42 @@ impl OrchestratorUseCases {
                             .await
                         {
                             for b in src_backends {
+                                if opts.skip_ephemeral_plugins && b.target_service_id.is_none() {
+                                    // Never copy production external/fleet backends into ephemeral PR previews.
+                                    continue;
+                                }
                                 let remapped_target = b
                                     .target_service_id
                                     .and_then(|old| id_map.get(&old).copied());
                                 if b.target_service_id.is_some() && remapped_target.is_none() {
                                     continue;
                                 }
-                                let _ = crate::domain::load_balancer::LoadBalancerBackend::create(
-                                    self.db.as_ref(),
-                                    crate::domain::load_balancer::CreateLoadBalancerBackend {
-                                        config_id: new_cfg.id,
-                                        target_service_id: remapped_target,
-                                        external_url: &b.external_url,
-                                        label: &b.label,
-                                        region: &b.region,
-                                        path_prefix: &b.path_prefix,
-                                        weight: b.weight,
-                                        is_backup: b.is_backup,
-                                    },
-                                )
-                                .await;
+                                if let Ok(created_backend) =
+                                    crate::domain::load_balancer::LoadBalancerBackend::create(
+                                        self.db.as_ref(),
+                                        crate::domain::load_balancer::CreateLoadBalancerBackend {
+                                            config_id: new_cfg.id,
+                                            target_service_id: remapped_target,
+                                            external_url: &b.external_url,
+                                            label: &b.label,
+                                            region: &b.region,
+                                            path_prefix: &b.path_prefix,
+                                            weight: b.weight,
+                                            is_backup: b.is_backup,
+                                        },
+                                    )
+                                    .await
+                                    && !b.enabled
+                                {
+                                    let _ =
+                                        crate::domain::load_balancer::LoadBalancerBackend::set_enabled(
+                                            self.db.as_ref(),
+                                            created_backend.id,
+                                            new_cfg.id,
+                                            false,
+                                        )
+                                        .await;
+                                }
                             }
                         }
                     }
@@ -2110,6 +2137,7 @@ impl OrchestratorUseCases {
             image: service.image.clone(),
             git_repo: service.git_repo.clone(),
             git_branch: service.git_branch.clone(),
+            git_auth_token: None,
             start_command: service.start_command.clone(),
             internal_port: service.internal_port,
             public_domain: service.public_domain.clone(),
@@ -2457,21 +2485,22 @@ impl OrchestratorUseCases {
             }
 
             // Gracefully drain and remove all superseded blue/green replica
-            // containers in the background now that live traffic has switched.
+            // containers concurrently (single 5s drain window).
             if succeeded && !retiring_runtime_ids.is_empty() {
                 tokio::spawn(async move {
-                    for old_container in retiring_runtime_ids {
-                        let _ = docker.retire_container(&old_container).await;
-                    }
+                    docker
+                        .retire_containers_parallel(retiring_runtime_ids)
+                        .await;
                 });
             }
 
             // Fan out encrypted multi-region fleet deploy jobs to any paired
             // regional servers assigned to this service.
             if succeeded {
-                let gh_token = if service.source_kind == ServiceSourceKind::Git
-                    && service.git_repo.starts_with("https://github.com/")
-                {
+                let needs_gh_token = (service.source_kind == ServiceSourceKind::Git
+                    && service.git_repo.starts_with("https://github.com/"))
+                    || service.image.trim().starts_with("ghcr.io/");
+                let gh_token = if needs_gh_token {
                     crate::infra::source_picker::cached_github_token()
                 } else {
                     None
@@ -2623,6 +2652,7 @@ impl OrchestratorUseCases {
         } else if is_status_page {
             crate::domain::status_page::StatusPage::invalidate_cache(service.id);
         } else if is_load_balancer {
+            let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &service).await;
             crate::infra::load_balancer::sync_environment_routes(
                 self.db.as_ref(),
                 service.environment_id,
@@ -2720,14 +2750,13 @@ impl OrchestratorUseCases {
                 && let Ok(env) =
                     Environment::find_by_id(self.db.as_ref(), service.environment_id).await
             {
-                let _ = self
-                    .docker
-                    .update_network_alias(
+                self.docker
+                    .update_network_aliases_for_service(
                         project.slug.as_str(),
                         env.slug.as_str(),
-                        &service.runtime_id,
                         old_slug.as_str(),
                         new_slug.as_str(),
+                        &service.runtime_id,
                     )
                     .await;
             }
@@ -3017,6 +3046,13 @@ impl OrchestratorUseCases {
         } else if service.is_status_page_plugin() {
             crate::domain::status_page::StatusPage::invalidate_cache(service.id);
         } else if service.is_load_balancer_plugin() {
+            let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &service).await;
+            crate::infra::app_proxy::remove_route(&service.public_domain);
+            if let Ok(extra_domains) = Service::list_domains(self.db.as_ref(), service.id).await {
+                for dom in extra_domains {
+                    crate::infra::app_proxy::remove_route(&dom.url);
+                }
+            }
             crate::infra::load_balancer::sync_environment_routes(
                 self.db.as_ref(),
                 service.environment_id,
@@ -3060,6 +3096,13 @@ impl OrchestratorUseCases {
         } else if service.is_status_page_plugin() {
             crate::domain::status_page::StatusPage::invalidate_cache(service.id);
         } else if service.is_load_balancer_plugin() {
+            let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &service).await;
+            crate::infra::app_proxy::remove_route(&service.public_domain);
+            if let Ok(extra_domains) = Service::list_domains(self.db.as_ref(), service.id).await {
+                for dom in extra_domains {
+                    crate::infra::app_proxy::remove_route(&dom.url);
+                }
+            }
             crate::infra::load_balancer::sync_environment_routes(
                 self.db.as_ref(),
                 service.environment_id,
@@ -3123,11 +3166,16 @@ impl OrchestratorUseCases {
         let was_backups = service.is_backups_plugin();
         let was_status_page = service.is_status_page_plugin();
         let was_load_balancer = service.is_load_balancer_plugin();
-        if !was_telemetry
+        if was_load_balancer {
+            let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), service).await;
+            if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
+            {
+                self.teardown_service_runtime(project, &env, service).await;
+            }
+        } else if !was_telemetry
             && !was_builds
             && !was_backups
             && !was_status_page
-            && !was_load_balancer
             && let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
         {
             crate::infra::backups::maybe_run_pre_delete_snapshot(
@@ -3168,10 +3216,7 @@ impl OrchestratorUseCases {
             && let Ok(siblings) =
                 Service::list_for_environment(self.db.as_ref(), service.environment_id).await
         {
-            for native in siblings
-                .into_iter()
-                .filter(|s| s.is_native_builtin_plugin())
-            {
+            for native in siblings.iter().filter(|s| s.is_native_builtin_plugin()) {
                 let mut ids = native.attached_service_ids();
                 let before = ids.len();
                 ids.retain(|&id| id != service.id);
@@ -3186,6 +3231,9 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+            for lb in siblings.iter().filter(|s| s.is_load_balancer_plugin()) {
+                crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), lb).await;
+            }
         }
         info!(
             project_id = project.id,
@@ -3295,7 +3343,16 @@ impl OrchestratorUseCases {
         let clamped = replicas.clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
         let changed = service.replicas != clamped || (clamped > 1 && service.serverless);
         Service::update_replicas(self.db.as_ref(), service.id, clamped).await?;
-        if changed && service.status == ServiceStatus::Running {
+        let _ = crate::domain::fleet::ServiceFleetTarget::update_replicas_for_service(
+            self.db.as_ref(),
+            service.id,
+            clamped,
+        )
+        .await;
+        let should_rollout = changed
+            && (service.status == ServiceStatus::Running
+                || (clamped > 1 && service.status == ServiceStatus::Sleeping));
+        if should_rollout {
             let deployment = self
                 .deploy_service_with_options(user, service.id, true)
                 .await?;
@@ -3358,6 +3415,7 @@ impl OrchestratorUseCases {
             lb_svc.environment_id,
         )
         .await;
+        crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), &lb_svc).await;
         Ok(updated)
     }
 
@@ -3427,6 +3485,7 @@ impl OrchestratorUseCases {
             lb_svc.environment_id,
         )
         .await;
+        crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), &lb_svc).await;
         Ok(created)
     }
 
@@ -3470,6 +3529,7 @@ impl OrchestratorUseCases {
             lb_svc.environment_id,
         )
         .await;
+        crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), &lb_svc).await;
         Ok(updated)
     }
 
@@ -3507,12 +3567,13 @@ impl OrchestratorUseCases {
             lb_svc.environment_id,
         )
         .await;
+        crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), &lb_svc).await;
         Ok(())
     }
 
     /// Assigns regional Fleet Servers to a stateless application service, stops
-    /// containers on any removed regions, and queues immediate rollouts on
-    /// assigned regions if the service is currently running.
+    /// containers on any removed regions, removes stale regional LB backends,
+    /// and queues immediate rollouts on assigned regions if currently running.
     pub async fn set_service_fleet_targets(
         &self,
         user: &User,
@@ -3565,15 +3626,26 @@ impl OrchestratorUseCases {
                 Some(&removed_ids),
             )
             .await;
+            for node in valid_nodes
+                .iter()
+                .filter(|n| removed_ids.contains(&n.id) && !n.public_url.is_empty())
+            {
+                crate::infra::fleet::cleanup_removed_fleet_node_backends(
+                    self.db.as_ref(),
+                    &node.public_url,
+                )
+                .await;
+            }
         }
 
         if service.status == ServiceStatus::Running && !clean_ids.is_empty() {
             let siblings =
                 Service::list_for_environment(self.db.as_ref(), service.environment_id).await?;
             let resolved = service.resolve_env_vars(&siblings);
-            let gh_token = if service.source_kind == ServiceSourceKind::Git
-                && service.git_repo.starts_with("https://github.com/")
-            {
+            let needs_gh_token = (service.source_kind == ServiceSourceKind::Git
+                && service.git_repo.starts_with("https://github.com/"))
+                || service.image.trim().starts_with("ghcr.io/");
+            let gh_token = if needs_gh_token {
                 crate::infra::source_picker::cached_github_token()
             } else {
                 None

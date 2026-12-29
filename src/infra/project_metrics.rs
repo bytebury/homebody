@@ -364,7 +364,7 @@ impl ServiceUsageRow {
 
     pub fn mem_limit_human(&self) -> String {
         if self.mem_limit_bytes == 0 {
-            "—".to_string()
+            "-".to_string()
         } else {
             format_bytes(self.mem_limit_bytes)
         }
@@ -406,7 +406,7 @@ impl ServiceUsageRow {
         match self.latency_ms {
             Some(0) => "<1 ms".to_string(),
             Some(ms) => format!("{ms} ms"),
-            None => "—".to_string(),
+            None => "-".to_string(),
         }
     }
 
@@ -414,7 +414,7 @@ impl ServiceUsageRow {
         match self.p95_latency_ms {
             Some(0) => "<1 ms".to_string(),
             Some(ms) => format!("{ms} ms"),
-            None => "—".to_string(),
+            None => "-".to_string(),
         }
     }
 }
@@ -466,7 +466,7 @@ impl ProjectUsageSnapshot {
 
     pub fn mem_limit_human(&self) -> String {
         if self.mem_limit_bytes == 0 {
-            "—".to_string()
+            "-".to_string()
         } else {
             format_bytes(self.mem_limit_bytes)
         }
@@ -500,7 +500,7 @@ impl ProjectUsageSnapshot {
         match self.avg_latency_ms {
             Some(0) => "<1 ms".to_string(),
             Some(ms) => format!("{ms} ms"),
-            None => "—".to_string(),
+            None => "-".to_string(),
         }
     }
 
@@ -901,7 +901,7 @@ impl ProjectCardUsage {
         match self.avg_latency_ms {
             Some(0) => "<1 ms".to_string(),
             Some(ms) => format!("{ms} ms"),
-            None => "—".to_string(),
+            None => "-".to_string(),
         }
     }
 }

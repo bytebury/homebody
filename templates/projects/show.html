@@ -224,9 +224,15 @@
                       </div>
                     </div>
                     <div class="flex shrink-0 flex-col items-end gap-1">
-                      <div class="flex items-center gap-1">
+                      <div class="flex flex-wrap items-center justify-end gap-1">
                         {% if svc.replicas > 1 %}
                           <span class="badge-info text-[10px]" data-tooltip="{{ svc.replicas }} load-balanced replicas">{{ svc.replicas }}x</span>
+                        {% endif %}
+                        {% if card.fleet_region_count > 0 %}
+                          <span class="badge-info text-[10px]" data-tooltip="Deployed across {{ card.fleet_region_count }} regional fleet server(s)">+{{ card.fleet_region_count }} reg</span>
+                        {% endif %}
+                        {% if card.edge_geo_enabled %}
+                          <span class="badge-success text-[10px]" data-tooltip="Cloudflare Edge Geo-Routing active">edge-geo</span>
                         {% endif %}
                         <span class="{{ svc.status.badge_class() }}" data-service-badge>{{ svc.status }}</span>
                       </div>

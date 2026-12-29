@@ -12,6 +12,7 @@ use crate::domain::load_balancer::{
 use crate::domain::service::Service;
 use crate::domain::value_objects::orchestrator::ServiceStatus;
 use crate::infra::app_proxy::{self, ProxyBackend, ProxyRouteRule, UpstreamHealthSnapshot};
+use crate::infra::plugins::hooks;
 use crate::infra::{cloudflare, docker, node};
 use crate::prelude::*;
 use sqlx::PgPool;
@@ -19,14 +20,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-static PROBE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+/// LCM of 1..=8 (`840`) so splitting a backend weight across 1..=8 replicas
+/// produces exact integer weights with zero rounding skew.
+const REPLICA_WEIGHT_LCM: u32 = 840;
+
+static LOCAL_PROBE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(4))
         .user_agent("Homebody-LB-HealthCheck/1.0")
         .build()
-        .expect("build reqwest client for load balancer health prober")
+        .expect("build reqwest client for local load balancer health prober")
 });
 
 /// Aggregated live runtime telemetry for a single Load Balancer backend row,
@@ -44,9 +49,8 @@ pub struct BackendLiveStatus {
 }
 
 /// Resolves all currently live proxy upstream URLs for a local service
-/// (including all running replicas `1..=8`).
+/// (including all active-color running replicas `1..=8`).
 pub async fn resolve_service_upstreams(
-    db: &PgPool,
     svc: &Service,
     project_slug: &str,
     env_slug: &str,
@@ -55,8 +59,8 @@ pub async fn resolve_service_upstreams(
     if svc.is_native_builtin_plugin() {
         return Vec::new();
     }
+    let runtime_id = (!svc.runtime_id.trim().is_empty()).then_some(svc.runtime_id.as_str());
     if node::is_container_mode() {
-        let runtime_id = (!svc.runtime_id.trim().is_empty()).then_some(svc.runtime_id.as_str());
         let mut urls = docker::resolve_container_replica_proxy_targets(
             project_slug,
             env_slug,
@@ -77,7 +81,7 @@ pub async fn resolve_service_upstreams(
             project_slug,
             env_slug,
             svc.slug.as_str(),
-            (!svc.runtime_id.trim().is_empty()).then_some(svc.runtime_id.as_str()),
+            runtime_id,
         )
     } else {
         let live_map = docker::batch_inspect_live_loopback_urls().await;
@@ -86,25 +90,23 @@ pub async fn resolve_service_upstreams(
             project_slug,
             env_slug,
             svc.slug.as_str(),
-            (!svc.runtime_id.trim().is_empty()).then_some(svc.runtime_id.as_str()),
+            runtime_id,
         )
     };
 
     if urls.is_empty() && cloudflare::is_valid_loopback_target(&svc.local_url) {
         urls.push(svc.local_url.clone());
     }
-    let _ = db;
     urls
 }
 
 /// Builds the live [`BackendLiveStatus`] summary for a backend row in the UI.
 pub async fn snapshot_backend_status(
-    db: &PgPool,
     backend: &LoadBalancerBackend,
     services_by_id: &HashMap<PrimaryKey, Service>,
     project_slug: &str,
     env_slug: &str,
-    live_ports: &HashMap<String, String>,
+    live_ports: Option<&HashMap<String, String>>,
 ) -> BackendLiveStatus {
     if let Some(target_sid) = backend.target_service_id {
         let Some(svc) = services_by_id.get(&target_sid) else {
@@ -126,8 +128,7 @@ pub async fn snapshot_backend_status(
                 ..Default::default()
             };
         }
-        let upstreams =
-            resolve_service_upstreams(db, svc, project_slug, env_slug, Some(live_ports)).await;
+        let upstreams = resolve_service_upstreams(svc, project_slug, env_slug, live_ports).await;
         return aggregate_snapshots(&upstreams);
     }
 
@@ -178,20 +179,49 @@ fn aggregate_snapshots(upstreams: &[String]) -> BackendLiveStatus {
 }
 
 /// Rebuilds `app_proxy` routes for every active `load-balancer` plugin across
-/// all environments (called on startup and periodic watchdog reconciliation).
+/// all environments using a single shared `docker ps` snapshot.
 pub async fn sync_all_routes(db: &PgPool) {
+    sync_all_routes_with_ports(db, None).await;
+}
+
+/// Same as [`sync_all_routes`], reusing an already-collected `live_ports` map
+/// when called from the periodic watchdog reconciliation.
+pub async fn sync_all_routes_with_ports(
+    db: &PgPool,
+    existing_live_ports: Option<&HashMap<String, String>>,
+) {
     let Ok(configs) = LoadBalancerConfig::list_all_active(db).await else {
         return;
     };
+    if configs.is_empty() {
+        return;
+    }
+    let owned_ports;
+    let live_ports = match existing_live_ports {
+        Some(m) => Some(m),
+        None if !node::is_container_mode() => {
+            owned_ports = docker::batch_inspect_live_loopback_urls().await;
+            Some(&owned_ports)
+        }
+        None => None,
+    };
     let env_ids: HashSet<PrimaryKey> = configs.iter().map(|c| c.environment_id).collect();
     for env_id in env_ids {
-        sync_environment_routes(db, env_id).await;
+        sync_environment_routes_with_ports(db, env_id, live_ports).await;
     }
 }
 
 /// Rebuilds `app_proxy` routes for any `load-balancer` plugins in
 /// `environment_id`.
 pub async fn sync_environment_routes(db: &PgPool, environment_id: PrimaryKey) {
+    sync_environment_routes_with_ports(db, environment_id, None).await;
+}
+
+async fn sync_environment_routes_with_ports(
+    db: &PgPool,
+    environment_id: PrimaryKey,
+    existing_live_ports: Option<&HashMap<String, String>>,
+) {
     let Ok(services) = Service::list_for_environment(db, environment_id).await else {
         return;
     };
@@ -221,9 +251,9 @@ pub async fn sync_environment_routes(db: &PgPool, environment_id: PrimaryKey) {
     };
 
     let service_ids: Vec<PrimaryKey> = services.iter().map(|s| s.id).collect();
-    let (domains_by_service, live_ports, telemetry_attached) = tokio::join!(
+    let (domains_by_service, configs, telemetry_attached) = tokio::join!(
         Service::list_domains_for_services(db, &service_ids),
-        docker::batch_inspect_live_loopback_urls(),
+        LoadBalancerConfig::list_for_environment(db, environment_id),
         async {
             match Service::find_active_telemetry_for_environment(db, environment_id).await {
                 Ok(Some(tel)) => tel
@@ -235,6 +265,20 @@ pub async fn sync_environment_routes(db: &PgPool, environment_id: PrimaryKey) {
         }
     );
     let domains_by_service = domains_by_service.unwrap_or_default();
+    let configs_by_service: HashMap<PrimaryKey, LoadBalancerConfig> = configs
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.service_id, c))
+        .collect();
+    let owned_ports;
+    let live_ports = match existing_live_ports {
+        Some(m) => Some(m),
+        None if !node::is_container_mode() => {
+            owned_ports = docker::batch_inspect_live_loopback_urls().await;
+            Some(&owned_ports)
+        }
+        None => None,
+    };
     let services_by_id: HashMap<PrimaryKey, &Service> =
         services.iter().map(|s| (s.id, s)).collect();
     let proxy_target = app_proxy::proxy_target_url();
@@ -255,7 +299,7 @@ pub async fn sync_environment_routes(db: &PgPool, environment_id: PrimaryKey) {
             continue;
         }
 
-        let Ok(Some(cfg)) = LoadBalancerConfig::find_by_service_id(db, lb_svc.id).await else {
+        let Some(cfg) = configs_by_service.get(&lb_svc.id) else {
             continue;
         };
         let backends = LoadBalancerBackend::list_for_config(db, cfg.id)
@@ -263,12 +307,11 @@ pub async fn sync_environment_routes(db: &PgPool, environment_id: PrimaryKey) {
             .unwrap_or_default();
 
         let rules = build_proxy_rules(
-            db,
             &backends,
             &services_by_id,
             &env_meta.project_slug,
             &env_meta.env_slug,
-            &live_ports,
+            live_ports,
         )
         .await;
 
@@ -297,12 +340,11 @@ pub async fn sync_environment_routes(db: &PgPool, environment_id: PrimaryKey) {
 }
 
 async fn build_proxy_rules(
-    db: &PgPool,
     backends: &[LoadBalancerBackend],
     services_by_id: &HashMap<PrimaryKey, &Service>,
     project_slug: &str,
     env_slug: &str,
-    live_ports: &HashMap<String, String>,
+    live_ports: Option<&HashMap<String, String>>,
 ) -> Vec<ProxyRouteRule> {
     let mut grouped: BTreeMap<String, Vec<ProxyBackend>> = BTreeMap::new();
 
@@ -328,13 +370,15 @@ async fn build_proxy_rules(
                 continue;
             }
             let upstreams =
-                resolve_service_upstreams(db, svc, project_slug, env_slug, Some(live_ports)).await;
+                resolve_service_upstreams(svc, project_slug, env_slug, live_ports).await;
             if upstreams.is_empty() {
                 continue;
             }
-            // Split backend weight across replicas so adding replicas does not
-            // skew canary / weighted ratios between different services.
-            let per_replica_weight = (base_weight / upstreams.len() as u32).max(1);
+            // Scale by LCM(1..=8) = 840 before dividing by replica count so
+            // adding replicas preserves exact weighted/canary proportions even
+            // for small weights like 1 vs 2.
+            let per_replica_weight =
+                (base_weight.saturating_mul(REPLICA_WEIGHT_LCM) / upstreams.len() as u32).max(1);
             let label = if b.label.trim().is_empty() {
                 svc.name.clone()
             } else {
@@ -353,10 +397,9 @@ async fn build_proxy_rules(
             }
         } else {
             let raw = b.external_url.trim();
-            if raw.is_empty() || validate_external_backend_url(raw).is_err() {
+            let Ok(clean) = validate_external_backend_url(raw) else {
                 continue;
-            }
-            let clean = raw.trim_end_matches('/').to_string();
+            };
             let label = if b.label.trim().is_empty() {
                 clean.clone()
             } else {
@@ -365,7 +408,7 @@ async fn build_proxy_rules(
             grouped.entry(prefix).or_default().push(ProxyBackend {
                 service_id: 0,
                 upstream_url: clean,
-                weight: base_weight,
+                weight: base_weight.saturating_mul(REPLICA_WEIGHT_LCM),
                 is_backup: b.is_backup,
                 label,
                 region: b.region.clone(),
@@ -376,10 +419,7 @@ async fn build_proxy_rules(
     let mut rules: Vec<ProxyRouteRule> = grouped
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
-        .map(|(path_prefix, backends)| ProxyRouteRule {
-            path_prefix,
-            backends,
-        })
+        .map(|(path_prefix, backends)| ProxyRouteRule::new(path_prefix, backends))
         .collect();
     rules.sort_by(|a, b| {
         b.path_prefix
@@ -391,8 +431,9 @@ async fn build_proxy_rules(
 }
 
 /// Spawns the lightweight background health prober for all active Load
-/// Balancer plugins. Respects each balancer's `health_interval_secs` and
-/// never wakes sleeping serverless services.
+/// Balancer plugins. Respects each balancer's `health_interval_secs`, uses
+/// DNS-rebinding-safe SSRF protection for external HTTPS backends, and never
+/// wakes sleeping serverless services.
 pub fn start_health_prober(db: Arc<PgPool>) {
     if crate::infra::connect::is_relay_enabled() {
         return;
@@ -402,9 +443,20 @@ pub fn start_health_prober(db: Arc<PgPool>) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_probed: HashMap<PrimaryKey, Instant> = HashMap::new();
+        let mut idle_ticks: u32 = 0;
 
         loop {
             interval.tick().await;
+            // When no Load Balancers exist on this host, only check Postgres
+            // every 30s (6 ticks) to keep idle Raspberry Pis whisper-quiet.
+            if last_probed.is_empty() && !app_proxy::has_any_load_balancer_route() {
+                idle_ticks = idle_ticks.saturating_add(1);
+                if idle_ticks % 6 != 1 {
+                    continue;
+                }
+            } else {
+                idle_ticks = 0;
+            }
             probe_due_load_balancers(&db, &mut last_probed).await;
         }
     });
@@ -436,38 +488,67 @@ async fn probe_due_load_balancers(db: &PgPool, last_probed: &mut HashMap<Primary
         return;
     }
 
-    let live_ports = docker::batch_inspect_live_loopback_urls().await;
+    // Load backends for due configs first so we skip `docker ps` completely
+    // when all due backends are external HTTPS URLs or we're in container mode.
+    let mut backends_by_cfg: HashMap<PrimaryKey, Vec<LoadBalancerBackend>> = HashMap::new();
+    let mut needs_local_ports = false;
+    for cfg in &due {
+        if let Ok(list) = LoadBalancerBackend::list_for_config(db, cfg.id).await
+            && !list.is_empty()
+        {
+            if list
+                .iter()
+                .any(|b| b.enabled && b.target_service_id.is_some())
+            {
+                needs_local_ports = true;
+            }
+            backends_by_cfg.insert(cfg.id, list);
+        }
+    }
+
+    let live_ports = if needs_local_ports && !node::is_container_mode() {
+        Some(docker::batch_inspect_live_loopback_urls().await)
+    } else {
+        None
+    };
+
+    // Cache per-environment service list + slugs across multiple LBs in one env.
+    let mut env_cache: HashMap<PrimaryKey, (String, String, HashMap<PrimaryKey, Service>)> =
+        HashMap::new();
 
     for cfg in due {
         last_probed.insert(cfg.id, now);
-        let Ok(backends) = LoadBalancerBackend::list_for_config(db, cfg.id).await else {
-            continue;
-        };
-        if backends.is_empty() {
-            continue;
-        }
-        let Ok(services) = Service::list_for_environment(db, cfg.environment_id).await else {
-            continue;
-        };
-        let env_meta = sqlx::query!(
-            r#"
-            SELECT p.slug AS project_slug, e.slug AS env_slug
-              FROM environments e
-              JOIN projects p ON p.id = e.project_id
-             WHERE e.id = $1
-            "#,
-            cfg.environment_id
-        )
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
-        let Some(env_meta) = env_meta else {
+        let Some(backends) = backends_by_cfg.get(&cfg.id) else {
             continue;
         };
 
-        let services_by_id: HashMap<PrimaryKey, &Service> =
-            services.iter().map(|s| (s.id, s)).collect();
+        let has_local = backends
+            .iter()
+            .any(|b| b.enabled && b.target_service_id.is_some());
+        if has_local && !env_cache.contains_key(&cfg.environment_id) {
+            let (services_res, env_meta) = tokio::join!(
+                Service::list_for_environment(db, cfg.environment_id),
+                sqlx::query!(
+                    r#"
+                    SELECT p.slug AS project_slug, e.slug AS env_slug
+                      FROM environments e
+                      JOIN projects p ON p.id = e.project_id
+                     WHERE e.id = $1
+                    "#,
+                    cfg.environment_id
+                )
+                .fetch_optional(db)
+            );
+            if let (Ok(services), Ok(Some(meta))) = (services_res, env_meta) {
+                let by_id: HashMap<PrimaryKey, Service> =
+                    services.into_iter().map(|s| (s.id, s)).collect();
+                env_cache.insert(
+                    cfg.environment_id,
+                    (meta.project_slug, meta.env_slug, by_id),
+                );
+            }
+        }
+
         let health_path = if cfg.health_path.starts_with('/') {
             cfg.health_path.as_str()
         } else {
@@ -476,11 +557,16 @@ async fn probe_due_load_balancers(db: &PgPool, last_probed: &mut HashMap<Primary
         let threshold = cfg.unhealthy_threshold.clamp(1, 10) as u32;
 
         let mut probe_targets: Vec<String> = Vec::new();
-        for b in &backends {
+        for b in backends {
             if !b.enabled {
                 continue;
             }
             if let Some(target_sid) = b.target_service_id {
+                let Some((project_slug, env_slug, services_by_id)) =
+                    env_cache.get(&cfg.environment_id)
+                else {
+                    continue;
+                };
                 let Some(svc) = services_by_id.get(&target_sid) else {
                     continue;
                 };
@@ -493,19 +579,12 @@ async fn probe_due_load_balancers(db: &PgPool, last_probed: &mut HashMap<Primary
                 if svc.status != ServiceStatus::Running {
                     continue;
                 }
-                let upstreams = resolve_service_upstreams(
-                    db,
-                    svc,
-                    &env_meta.project_slug,
-                    &env_meta.env_slug,
-                    Some(&live_ports),
-                )
-                .await;
+                let upstreams =
+                    resolve_service_upstreams(svc, project_slug, env_slug, live_ports.as_ref())
+                        .await;
                 probe_targets.extend(upstreams);
-            } else if !b.external_url.trim().is_empty()
-                && validate_external_backend_url(b.external_url.trim()).is_ok()
-            {
-                probe_targets.push(b.external_url.trim().trim_end_matches('/').to_string());
+            } else if let Ok(clean) = validate_external_backend_url(b.external_url.trim()) {
+                probe_targets.push(clean);
             }
         }
         probe_targets.sort();
@@ -517,9 +596,20 @@ async fn probe_due_load_balancers(db: &PgPool, last_probed: &mut HashMap<Primary
             for upstream in chunk {
                 let url = format!("{upstream}{health_path}");
                 let upstream_key = upstream.clone();
+                let is_external = upstream.starts_with("https://");
                 set.spawn(async move {
                     let started = Instant::now();
-                    match PROBE_CLIENT.get(&url).send().await {
+                    // External HTTPS backends MUST go through the DNS-rebinding-safe
+                    // `PublicOnlyDnsResolver` client so private/loopback IPs are blocked.
+                    let req = if is_external {
+                        hooks::public_http_client()
+                            .get(&url)
+                            .header(reqwest::header::USER_AGENT, "Homebody-LB-HealthCheck/1.0")
+                            .timeout(Duration::from_secs(4))
+                    } else {
+                        LOCAL_PROBE_CLIENT.get(&url)
+                    };
+                    match req.send().await {
                         Ok(resp) => {
                             let code = resp.status().as_u16();
                             let ok = code < 500 && code != 429;

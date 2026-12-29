@@ -2,11 +2,10 @@
 // Routes incoming HTTPS requests to the geographically closest regional backend
 // using Cloudflare's free `request.cf.continent` metadata, with automatic
 // regional failover on 502/503/52x/530 or upstream network errors.
-//
-// Injected at deploy time: `__HOMEBODY_GEO_CONFIG__`
 
 const CONFIG = __HOMEBODY_GEO_CONFIG__;
 const HOP_HEADER = "x-homebody-geo-hop";
+const MAX_RETRY_BODY_BYTES = 1024 * 1024;
 
 const CONTINENT_PRIORITY = {
   NA: ["us", "ca", "na", "mx", "sa", "eu", "ap", "oc", "af", "local"],
@@ -35,26 +34,61 @@ function matchRule(rules, pathname) {
     if (p === "/") return rule;
     if (pathname === p || pathname.startsWith(p + "/")) return rule;
   }
-  return rules[0] || null;
+  return null;
+}
+
+function weightedOrder(list) {
+  const remaining = list.slice();
+  const out = [];
+  while (remaining.length > 0) {
+    let total = 0;
+    for (const item of remaining) total += Math.max(1, item.weight || 100);
+    let pick = Math.random() * total;
+    let chosen = 0;
+    for (let i = 0; i < remaining.length; i++) {
+      pick -= Math.max(1, remaining[i].weight || 100);
+      if (pick <= 0) {
+        chosen = i;
+        break;
+      }
+    }
+    out.push(remaining.splice(chosen, 1)[0]);
+  }
+  return out;
 }
 
 function orderBackends(backends, continent) {
+  const sortByGeoAndWeight = (list) => {
+    const buckets = new Map();
+    for (const b of list) {
+      const score = regionScore(b.region, continent);
+      if (!buckets.has(score)) buckets.set(score, []);
+      buckets.get(score).push(b);
+    }
+    const ordered = [];
+    for (const score of Array.from(buckets.keys()).sort((a, b) => a - b)) {
+      ordered.push(...weightedOrder(buckets.get(score)));
+    }
+    return ordered;
+  };
   const primaries = backends.filter((b) => !b.is_backup);
   const backups = backends.filter((b) => b.is_backup);
-  const sortByGeo = (list) =>
-    list.slice().sort((a, b) => {
-      const diff = regionScore(a.region, continent) - regionScore(b.region, continent);
-      if (diff !== 0) return diff;
-      return (b.weight || 100) - (a.weight || 100);
-    });
-  return [...sortByGeo(primaries), ...sortByGeo(backups)];
+  return [...sortByGeoAndWeight(primaries), ...sortByGeoAndWeight(backups)];
 }
 
 export default {
   async fetch(request) {
-    const incomingHops = parseInt(request.headers.get(HOP_HEADER) || "0", 10);
-    if (incomingHops >= 2) {
-      return new Response("Geo-router loop detected.", { status: 508 });
+    const rawHop = request.headers.get(HOP_HEADER);
+    let incomingHops = 0;
+    if (rawHop !== null) {
+      const trimmed = rawHop.trim();
+      if (!/^\d+$/.test(trimmed)) {
+        return new Response("Invalid geo-router hop header.", { status: 508 });
+      }
+      incomingHops = parseInt(trimmed, 10);
+      if (incomingHops >= 2) {
+        return new Response("Geo-router loop detected.", { status: 508 });
+      }
     }
 
     const url = new URL(request.url);
@@ -65,13 +99,38 @@ export default {
 
     const continent = (request.cf && request.cf.continent) || "NA";
     const ordered = orderBackends(rule.backends, continent);
-    const canRetryBody = request.method === "GET" || request.method === "HEAD";
+    const isIdempotent =
+      request.method === "GET" ||
+      request.method === "HEAD" ||
+      request.method === "OPTIONS" ||
+      (request.method === "DELETE" && !request.body);
+    const contentLen = parseInt(request.headers.get("content-length") || "0", 10);
+    const canBufferBody =
+      !isIdempotent &&
+      request.body !== null &&
+      Number.isFinite(contentLen) &&
+      contentLen > 0 &&
+      contentLen <= MAX_RETRY_BODY_BYTES;
+    const bufferedBody = canBufferBody ? await request.arrayBuffer() : null;
+
     let lastResponse = null;
 
     for (let i = 0; i < ordered.length; i++) {
       const backend = ordered[i];
+      let target;
       try {
-        const target = new URL(url.pathname + url.search, backend.url);
+        const base = new URL(backend.url);
+        target = new URL(base.origin);
+        target.pathname = url.pathname;
+        target.search = url.search;
+        if (target.origin !== base.origin) {
+          continue;
+        }
+      } catch (_e) {
+        continue;
+      }
+
+      try {
         const headers = new Headers(request.headers);
         headers.set("host", target.host);
         headers.set("x-forwarded-host", url.host);
@@ -83,33 +142,68 @@ export default {
           headers,
           redirect: "manual",
         };
-        if (!canRetryBody && request.body) {
+        if (bufferedBody !== null) {
+          init.body = bufferedBody;
+        } else if (!isIdempotent && request.body) {
           init.body = request.body;
         }
 
         const resp = await fetch(target.toString(), init);
-        const isTransientOriginFailure =
-          resp.status === 502 ||
-          resp.status === 503 ||
-          resp.status === 520 ||
+        if (resp.status === 101 || resp.webSocket) {
+          if (lastResponse && lastResponse.body) {
+            try {
+              await lastResponse.body.cancel();
+            } catch (_e) {}
+          }
+          return resp;
+        }
+
+        const isConnectOutage =
           resp.status === 521 ||
           resp.status === 522 ||
           resp.status === 523 ||
-          resp.status === 524 ||
           resp.status === 530;
+        const isTransientOriginFailure =
+          isConnectOutage ||
+          resp.status === 502 ||
+          resp.status === 503 ||
+          resp.status === 520 ||
+          resp.status === 524;
 
-        if (!isTransientOriginFailure || !canRetryBody || i === ordered.length - 1) {
+        const canFailoverThisStatus =
+          i < ordered.length - 1 &&
+          ((isIdempotent && isTransientOriginFailure) ||
+            (bufferedBody !== null && isConnectOutage));
+
+        if (!canFailoverThisStatus) {
+          if (lastResponse && lastResponse.body) {
+            try {
+              await lastResponse.body.cancel();
+            } catch (_e) {}
+          }
           const outHeaders = new Headers(resp.headers);
           outHeaders.set("x-homebody-region", backend.region || "local");
+          const loc = outHeaders.get("location");
+          if (loc && loc.startsWith(target.origin)) {
+            outHeaders.set("location", url.origin + loc.slice(target.origin.length));
+          }
           return new Response(resp.body, {
             status: resp.status,
             statusText: resp.statusText,
             headers: outHeaders,
           });
         }
+
+        if (lastResponse && lastResponse.body) {
+          try {
+            await lastResponse.body.cancel();
+          } catch (_e) {}
+        }
         lastResponse = resp;
       } catch (_err) {
-        if (!canRetryBody || i === ordered.length - 1) {
+        const canRetryNetwork =
+          i < ordered.length - 1 && (isIdempotent || bufferedBody !== null);
+        if (!canRetryNetwork) {
           break;
         }
       }

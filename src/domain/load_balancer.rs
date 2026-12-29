@@ -143,23 +143,6 @@ impl LoadBalancerConfig {
         Ok(rows)
     }
 
-    pub async fn list_all(db: &PgPool) -> Result<Vec<Self>> {
-        let rows = sqlx::query_as!(
-            LoadBalancerConfig,
-            r#"
-            SELECT id, service_id, project_id, environment_id, algorithm, health_path,
-                   health_interval_secs, unhealthy_threshold, sticky_sessions,
-                   edge_geo_enabled, edge_worker_name, edge_route_pattern,
-                   created_at, updated_at
-              FROM load_balancer_configs
-             ORDER BY id ASC
-            "#
-        )
-        .fetch_all(db)
-        .await?;
-        Ok(rows)
-    }
-
     pub async fn list_for_environment(
         db: &PgPool,
         environment_id: PrimaryKey,
@@ -287,10 +270,6 @@ pub struct UpdateLoadBalancerBackend<'a> {
 }
 
 impl LoadBalancerBackend {
-    pub fn is_external(&self) -> bool {
-        self.target_service_id.is_none() && !self.external_url.trim().is_empty()
-    }
-
     pub async fn list_for_config(db: &PgPool, config_id: PrimaryKey) -> Result<Vec<Self>> {
         let rows = sqlx::query_as!(
             LoadBalancerBackend,
@@ -302,21 +281,6 @@ impl LoadBalancerBackend {
              ORDER BY LENGTH(path_prefix) DESC, is_backup ASC, id ASC
             "#,
             config_id,
-        )
-        .fetch_all(db)
-        .await?;
-        Ok(rows)
-    }
-
-    pub async fn list_all(db: &PgPool) -> Result<Vec<Self>> {
-        let rows = sqlx::query_as!(
-            LoadBalancerBackend,
-            r#"
-            SELECT id, config_id, target_service_id, external_url, label, region,
-                   path_prefix, weight, enabled, is_backup, created_at
-              FROM load_balancer_backends
-             ORDER BY config_id ASC, LENGTH(path_prefix) DESC, is_backup ASC, id ASC
-            "#
         )
         .fetch_all(db)
         .await?;
@@ -439,15 +403,44 @@ impl LoadBalancerBackend {
         Ok(())
     }
 
-    pub async fn delete_for_target_service(
+    /// Removes any auto-synced external backends matching `external_url` and
+    /// returns the affected `environment_id`s so routes and Edge Geo Workers
+    /// can be resynced immediately.
+    pub async fn delete_by_external_url(
         db: &PgPool,
+        external_url: &str,
+    ) -> Result<Vec<PrimaryKey>> {
+        let clean = external_url.trim().trim_end_matches('/');
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let env_ids = sqlx::query_scalar!(
+            r#"
+            DELETE FROM load_balancer_backends b
+             USING load_balancer_configs c
+             WHERE b.config_id = c.id
+               AND b.target_service_id IS NULL
+               AND LOWER(b.external_url) = LOWER($1)
+            RETURNING c.environment_id
+            "#,
+            clean,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(env_ids)
+    }
+
+    pub async fn set_enabled(
+        db: &PgPool,
+        id: PrimaryKey,
         config_id: PrimaryKey,
-        target_service_id: PrimaryKey,
+        enabled: bool,
     ) -> Result<()> {
         sqlx::query!(
-            "DELETE FROM load_balancer_backends WHERE config_id = $1 AND target_service_id = $2",
+            "UPDATE load_balancer_backends SET enabled = $3 WHERE id = $1 AND config_id = $2",
+            id,
             config_id,
-            target_service_id,
+            enabled,
         )
         .execute(db)
         .await?;
@@ -466,10 +459,10 @@ pub fn normalize_route_path(raw: &str) -> Result<String> {
         || trimmed.contains('\\')
         || trimmed.contains('?')
         || trimmed.contains('#')
-        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
     {
         return Err(AppError::BadRequest(
-            "Path must be a clean URL path starting with '/' (no spaces, '..', or query string)."
+            "Path must be a clean ASCII URL path starting with '/' (no spaces, '..', or query string)."
                 .into(),
         ));
     }
@@ -501,7 +494,8 @@ pub fn normalize_region(raw: &str) -> String {
     }
 }
 
-/// Validates an external/remote backend URL using Homebody's strict HTTPS + SSRF guard.
+/// Validates an external/remote backend URL using Homebody's strict HTTPS + SSRF guard
+/// and returns its canonicalized ASCII origin (`https://host[:port]`).
 pub fn validate_external_backend_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -509,8 +503,23 @@ pub fn validate_external_backend_url(raw: &str) -> Result<String> {
             "Select a service or enter a public HTTPS backend URL.".into(),
         ));
     }
+    if !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(AppError::BadRequest(
+            "External backend URL must contain only printable ASCII characters.".into(),
+        ));
+    }
     crate::infra::plugins::hooks::validate_webhook_url(trimmed)?;
-    Ok(trimmed.to_string())
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::BadRequest("Invalid external backend URL.".into()))?;
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+    {
+        return Err(AppError::BadRequest(
+            "External backend URL must be a bare HTTPS origin (e.g. https://eu.example.com) without path, query, or fragment.".into(),
+        ));
+    }
+    Ok(parsed.origin().ascii_serialization())
 }
 
 #[cfg(test)]

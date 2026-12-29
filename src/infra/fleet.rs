@@ -5,7 +5,7 @@
 //! - Remote regional servers run `homebody node-agent` (1-line Docker command)
 //! - The agent connects outbound over HTTPS with a SHA-256 hashed `hb_node_...`
 //!   bearer token, polls for deploy/stop jobs, runs blue/green Docker rollouts
-//!   locally on its own architecture, and reports status + public URL back.
+//!   locally on its own architecture, and reports status back.
 //! - When an environment has a Load Balancer plugin and a Cloudflare custom
 //!   domain, admins can enable $0 Cloudflare Edge Geo-Routing in one click.
 
@@ -20,7 +20,7 @@ use crate::domain::load_balancer::{
 };
 use crate::domain::project::Project;
 use crate::domain::service::Service;
-use crate::domain::value_objects::orchestrator::ServiceSourceKind;
+use crate::domain::value_objects::orchestrator::{ServiceSourceKind, ServiceStatus};
 use crate::infra::cloudflare;
 use crate::infra::docker::{DeploySpec, DockerDriver};
 use crate::infra::encryption;
@@ -31,11 +31,11 @@ use rand::RngExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tokio::process::Command;
 
-pub const FLEET_AGENT_IMAGE: &str = "ghcr.io/bytebury/homebody:latest";
+const FLEET_AGENT_IMAGE: &str = "ghcr.io/bytebury/homebody:latest";
 const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 const EDGE_GEO_WORKER_TEMPLATE: &str = include_str!("../../cloudflare/edge-geo-router-worker.js");
 
@@ -170,11 +170,12 @@ pub async fn authenticate_node_bearer(db: &PgPool, auth_header: &str) -> Result<
         .ok_or(AppError::Unauthorized)
 }
 
-pub fn render_agent_install_script() -> &'static str {
-    r#"#!/bin/sh
+pub fn render_agent_install_script() -> String {
+    format!(
+        r#"#!/bin/sh
 set -eu
 
-if [ -z "${HOMEBODY_SERVER_URL:-}" ] || [ -z "${HOMEBODY_NODE_TOKEN:-}" ]; then
+if [ -z "${{HOMEBODY_SERVER_URL:-}}" ] || [ -z "${{HOMEBODY_NODE_TOKEN:-}}" ]; then
   echo "Error: HOMEBODY_SERVER_URL and HOMEBODY_NODE_TOKEN must be set." >&2
   exit 1
 fi
@@ -184,27 +185,37 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-IMAGE="${HOMEBODY_AGENT_IMAGE:-ghcr.io/bytebury/homebody:latest}"
+IMAGE="${{HOMEBODY_AGENT_IMAGE:-{FLEET_AGENT_IMAGE}}}"
 CONTAINER="homebody-node-agent"
 
-echo "==> Pulling ${IMAGE}..."
-docker pull "${IMAGE}"
+DOCKER_GID="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || stat -f '%g' /var/run/docker.sock 2>/dev/null || echo 0)"
+GROUP_FLAG=""
+if [ "${{DOCKER_GID}}" != "0" ] && [ -n "${{DOCKER_GID}}" ]; then
+  GROUP_FLAG="--group-add ${{DOCKER_GID}}"
+fi
 
-docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+echo "==> Pulling ${{IMAGE}}..."
+docker pull "${{IMAGE}}"
 
-echo "==> Starting ${CONTAINER} (zero open ports, outbound HTTPS polling)..."
+docker rm -f "${{CONTAINER}}" >/dev/null 2>&1 || true
+
+echo "==> Starting ${{CONTAINER}} (zero open ports, outbound HTTPS polling)..."
+# shellcheck disable=SC2086
 docker run -d \
-  --name "${CONTAINER}" \
+  --name "${{CONTAINER}}" \
   --restart unless-stopped \
+  --security-opt no-new-privileges:true \
+  ${{GROUP_FLAG}} \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  -e HOMEBODY_SERVER_URL="${HOMEBODY_SERVER_URL}" \
-  -e HOMEBODY_NODE_TOKEN="${HOMEBODY_NODE_TOKEN}" \
-  -e HOMEBODY_NODE_PUBLIC_URL="${HOMEBODY_NODE_PUBLIC_URL:-}" \
-  "${IMAGE}" \
+  -e HOMEBODY_SERVER_URL="${{HOMEBODY_SERVER_URL}}" \
+  -e HOMEBODY_NODE_TOKEN="${{HOMEBODY_NODE_TOKEN}}" \
+  -e HOMEBODY_NODE_PUBLIC_URL="${{HOMEBODY_NODE_PUBLIC_URL:-}}" \
+  "${{IMAGE}}" \
   ./app node-agent
 
 echo "==> Homebody Fleet Node Agent is running! Check /node on your primary server."
 "#
+    )
 }
 
 /// Enqueues encrypted deploy jobs for every regional fleet node assigned to
@@ -336,11 +347,7 @@ pub async fn enqueue_service_stop(
     }
 }
 
-pub async fn poll_next_job(
-    db: &PgPool,
-    node: &FleetNode,
-    req: &AgentPollRequest,
-) -> Result<Option<ClaimedFleetJobPayload>> {
+pub async fn record_heartbeat(db: &PgPool, node: &FleetNode, req: &AgentPollRequest) -> Result<()> {
     FleetNode::update_heartbeat(
         db,
         node.id,
@@ -350,11 +357,23 @@ pub async fn poll_next_job(
             cpu_cores: req.cpu_cores,
             ram_mib: req.ram_mib,
             docker_version: &req.docker_version,
-            reported_public_url: (!req.public_url.trim().is_empty())
-                .then_some(req.public_url.as_str()),
+            reported_public_url: None,
         },
     )
-    .await?;
+    .await
+}
+
+pub async fn poll_next_job(
+    db: &PgPool,
+    node: &FleetNode,
+    req: &AgentPollRequest,
+) -> Result<Option<ClaimedFleetJobPayload>> {
+    record_heartbeat(db, node, req).await?;
+
+    // Because `node-agent` runs one job at a time sequentially, any older
+    // `running` job for this node when it polls again means the agent crashed
+    // or lost connection mid-job; fail it cleanly and wipe its encrypted secrets.
+    let _ = FleetDeployJob::fail_stale_running(db, Some(node.id), 0).await;
 
     let Some(job) = FleetDeployJob::claim_next_for_node(db, node.id).await? else {
         return Ok(None);
@@ -377,17 +396,15 @@ pub async fn complete_job(
     job_id: PrimaryKey,
     req: &AgentCompleteRequest,
 ) -> Result<()> {
-    let validated_access_url = if !req.access_url.trim().is_empty()
-        && validate_external_backend_url(req.access_url.trim()).is_ok()
-    {
-        req.access_url.trim().trim_end_matches('/').to_string()
-    } else if !node.public_url.trim().is_empty()
-        && validate_external_backend_url(node.public_url.trim()).is_ok()
-    {
-        node.public_url.trim().trim_end_matches('/').to_string()
+    // Security: NEVER trust an agent-reported URL to add or override LB
+    // backends. Only the admin-configured `node.public_url` is authoritative.
+    let admin_public_url = if !node.public_url.trim().is_empty() {
+        validate_external_backend_url(node.public_url.trim()).unwrap_or_default()
     } else {
         String::new()
     };
+    let clean_ref: String = req.runtime_ref.trim().chars().take(128).collect();
+    let clean_err: String = req.error_message.trim().chars().take(1024).collect();
 
     let Some(job) = FleetDeployJob::finish_for_node(
         db,
@@ -396,9 +413,9 @@ pub async fn complete_job(
             fleet_node_id: node.id,
             succeeded: req.succeeded,
             logs: &req.logs,
-            runtime_ref: &req.runtime_ref,
-            access_url: &validated_access_url,
-            error_message: &req.error_message,
+            runtime_ref: &clean_ref,
+            access_url: &admin_public_url,
+            error_message: &clean_err,
         },
     )
     .await?
@@ -413,9 +430,9 @@ pub async fn complete_job(
             job.service_id,
             node.id,
             target_status,
-            &req.runtime_ref,
-            &validated_access_url,
-            &req.error_message,
+            &clean_ref,
+            &admin_public_url,
+            &clean_err,
         )
         .await;
 
@@ -423,28 +440,23 @@ pub async fn complete_job(
             let line = if req.succeeded {
                 format!(
                     "[fleet:{}:{}] deployed successfully ({})\n",
-                    node.region, node.name, req.runtime_ref
+                    node.region, node.name, clean_ref
                 )
             } else {
                 format!(
                     "[fleet:{}:{}] deploy failed: {}\n",
-                    node.region, node.name, req.error_message
+                    node.region, node.name, clean_err
                 )
             };
             let _ = Deployment::append_log(db, dep_id, &line).await;
         }
 
-        // Auto-register/update this regional fleet node as a Load Balancer
-        // backend if the environment has a Load Balancer plugin and the node
-        // exposes a validated public HTTPS URL!
-        if req.succeeded && !validated_access_url.is_empty() {
-            auto_sync_fleet_backend_into_load_balancer(
-                db,
-                job.service_id,
-                node,
-                &validated_access_url,
-            )
-            .await;
+        // Auto-register this regional fleet node's admin-configured HTTPS URL
+        // into any Load Balancer plugin routing `job.service_id`, inheriting
+        // that service's exact `path_prefix` and `weight`!
+        if req.succeeded && !admin_public_url.is_empty() {
+            auto_sync_fleet_backend_into_load_balancer(db, job.service_id, node, &admin_public_url)
+                .await;
         }
     }
 
@@ -467,57 +479,139 @@ async fn auto_sync_fleet_backend_into_load_balancer(
         return;
     }
 
-    let mut synced_any = false;
+    let mut synced_lbs: Vec<PrimaryKey> = Vec::new();
     for cfg in configs {
         let existing = LoadBalancerBackend::list_for_config(db, cfg.id)
             .await
             .unwrap_or_default();
-        // Only auto-attach to a Load Balancer that already routes this service.
-        let routes_this_service = existing
+        let matching_local: Vec<&LoadBalancerBackend> = existing
             .iter()
-            .any(|b| b.target_service_id == Some(service_id));
-        if !routes_this_service {
+            .filter(|b| b.target_service_id == Some(service_id))
+            .collect();
+        if matching_local.is_empty() {
             continue;
         }
-        let already_present = existing
-            .iter()
-            .any(|b| b.external_url.eq_ignore_ascii_case(public_url));
-        if !already_present {
-            let label = format!("{} ({})", svc.name, node.name);
-            let _ = LoadBalancerBackend::create(
-                db,
-                CreateLoadBalancerBackend {
-                    config_id: cfg.id,
-                    target_service_id: None,
-                    external_url: public_url,
-                    label: &label,
-                    region: &node.region,
-                    path_prefix: "/",
-                    weight: 100,
-                    is_backup: false,
-                },
-            )
-            .await;
-            synced_any = true;
+        let mut added_for_cfg = false;
+        for local_rule in matching_local {
+            let already_present = existing.iter().any(|b| {
+                b.path_prefix == local_rule.path_prefix
+                    && b.external_url.eq_ignore_ascii_case(public_url)
+            });
+            if !already_present {
+                let label = format!("{} ({})", svc.name, node.name);
+                if LoadBalancerBackend::create(
+                    db,
+                    CreateLoadBalancerBackend {
+                        config_id: cfg.id,
+                        target_service_id: None,
+                        external_url: public_url,
+                        label: &label,
+                        region: &node.region,
+                        path_prefix: &local_rule.path_prefix,
+                        weight: local_rule.weight,
+                        is_backup: false,
+                    },
+                )
+                .await
+                .is_ok()
+                {
+                    added_for_cfg = true;
+                }
+            }
+        }
+        if added_for_cfg {
+            synced_lbs.push(cfg.service_id);
         }
     }
 
-    if synced_any {
+    if !synced_lbs.is_empty() {
         crate::infra::load_balancer::sync_environment_routes(db, svc.environment_id).await;
+        for lb_sid in synced_lbs {
+            if let Ok(lb_svc) = Service::find_by_id(db, lb_sid).await {
+                sync_edge_geo_router_if_enabled(db, &lb_svc).await;
+            }
+        }
+    }
+}
+
+/// Removes any auto-synced Load Balancer backends pointing at a deleted or
+/// unassigned fleet node's `public_url` and re-syncs local proxy + Edge Geo
+/// Workers across every affected environment.
+pub async fn cleanup_removed_fleet_node_backends(db: &PgPool, public_url: &str) {
+    let clean = public_url.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return;
+    }
+    let Ok(env_ids) = LoadBalancerBackend::delete_by_external_url(db, clean).await else {
+        return;
+    };
+    let unique_envs: HashSet<PrimaryKey> = env_ids.into_iter().collect();
+    for env_id in unique_envs {
+        crate::infra::load_balancer::sync_environment_routes(db, env_id).await;
+        if let Ok(configs) = LoadBalancerConfig::list_for_environment(db, env_id).await {
+            for cfg in configs.into_iter().filter(|c| c.edge_geo_enabled) {
+                if let Ok(lb_svc) = Service::find_by_id(db, cfg.service_id).await {
+                    sync_edge_geo_router_if_enabled(db, &lb_svc).await;
+                }
+            }
+        }
     }
 }
 
 /// Renders the $0 Cloudflare Edge Geo-Router Worker script with validated
-/// regional backend rules baked into `CONFIG`.
+/// regional backend rules baked into `CONFIG`, escaping JS line terminators
+/// (`U+2028`/`U+2029`) and HTML-sensitive characters.
 pub fn render_geo_worker_script(rules: &[Value]) -> String {
-    let cfg = json!({ "rules": rules }).to_string();
-    EDGE_GEO_WORKER_TEMPLATE.replace("__HOMEBODY_GEO_CONFIG__", &cfg)
+    let raw = json!({ "rules": rules }).to_string();
+    let safe_json = raw
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    EDGE_GEO_WORKER_TEMPLATE.replacen("__HOMEBODY_GEO_CONFIG__", &safe_json, 1)
+}
+
+/// Re-deploys an enabled Cloudflare Edge Geo-Router Worker whenever its
+/// backends change (or cleanly disables it if 0 valid HTTPS backends remain).
+pub async fn sync_edge_geo_router_if_enabled(db: &PgPool, lb_service: &Service) {
+    let Ok(Some(cfg)) = LoadBalancerConfig::find_by_service_id(db, lb_service.id).await else {
+        return;
+    };
+    if !cfg.edge_geo_enabled {
+        return;
+    }
+    if lb_service.status != ServiceStatus::Running {
+        let _ = disable_edge_geo_router(db, lb_service).await;
+        return;
+    }
+    if let Err(err) = deploy_edge_geo_router(db, lb_service).await {
+        warn!(
+            service_id = lb_service.id,
+            error = %err,
+            "failed to re-sync Cloudflare Edge Geo-Router; disabling stale worker if no valid origins remain"
+        );
+        if err
+            .to_string()
+            .contains("Add at least one enabled HTTPS backend")
+            || err
+                .to_string()
+                .contains("Publish a custom Cloudflare domain")
+        {
+            let _ = disable_edge_geo_router(db, lb_service).await;
+        }
+    }
 }
 
 /// Deploys (or updates) a $0 Cloudflare Edge Geo-Routing Worker on the Load
 /// Balancer's published custom Cloudflare domain so global visitors hit the
 /// nearest regional node directly from Cloudflare's edge.
 pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result<String> {
+    if lb_service.status != ServiceStatus::Running {
+        return Err(AppError::BadRequest(
+            "Start this Load Balancer before enabling Cloudflare Edge Geo-Routing.".into(),
+        ));
+    }
     let cf = cloudflare::load_config(db).await?.ok_or_else(|| {
         AppError::BadRequest(
             "Connect your Cloudflare account first (Domains tab) to deploy the $0 Edge Geo-Router."
@@ -552,16 +646,17 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
         let target_url = if let Some(tid) = b.target_service_id {
             services
                 .iter()
-                .find(|s| s.id == tid)
-                .map(|s| s.public_domain.trim().trim_end_matches('/').to_string())
-                .filter(|u| validate_external_backend_url(u).is_ok())
+                .find(|s| {
+                    s.id == tid
+                        && matches!(s.status, ServiceStatus::Running | ServiceStatus::Sleeping)
+                })
+                .and_then(|s| validate_external_backend_url(&s.public_domain).ok())
         } else {
             validate_external_backend_url(&b.external_url).ok()
         };
         let Some(url) = target_url else {
             continue;
         };
-        // Avoid routing the edge worker straight back to its own hostname.
         if cloudflare::hostname_from_url(&url)
             .is_some_and(|h| h.eq_ignore_ascii_case(&cf_domain.hostname))
         {
@@ -595,7 +690,7 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
 
     if rules.is_empty() {
         return Err(AppError::BadRequest(
-            "Add at least one enabled HTTPS backend (such as a regional fleet node or published service URL) before enabling Edge Geo-Routing."
+            "Add at least one enabled HTTPS backend (such as a regional fleet node or a running local service with its own public HTTPS domain) before enabling Edge Geo-Routing."
                 .into(),
         ));
     }
@@ -608,7 +703,9 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
         .build()
         .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
 
-    let boundary = "----HomebodyGeoWorkerBoundary9kLm2Pq7";
+    let mut b_bytes = [0u8; 16];
+    rand::rng().fill(&mut b_bytes);
+    let boundary = format!("----HomebodyGeo{}", URL_SAFE_NO_PAD.encode(b_bytes));
     let metadata = json!({
         "main_module": "worker.js",
         "compatibility_date": "2026-01-01"
@@ -648,7 +745,6 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
         )));
     }
 
-    // Bind or update the zone route `<hostname>/*` -> `worker_name`.
     let routes_url = format!("{CF_API_BASE}/zones/{}/workers/routes", cf_domain.zone_id);
     let mut existing_id: Option<String> = None;
     if let Ok(r) = client
@@ -703,56 +799,62 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
     Ok(route_pattern)
 }
 
-/// Disables the Cloudflare Edge Geo-Routing Worker on a Load Balancer.
+/// Disables the Cloudflare Edge Geo-Routing Worker on a Load Balancer,
+/// cleaning up its zone route even if `service_domains` was already removed.
 pub async fn disable_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result<()> {
     let cfg = LoadBalancerConfig::find_by_service_id(db, lb_service.id).await?;
     if let Some(ref c) = cfg
+        && !c.edge_worker_name.is_empty()
         && let Ok(Some(cf)) = cloudflare::load_config(db).await
-    {
-        let client = reqwest::Client::builder()
+        && let Ok(client) = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
-            .ok();
-        if let Some(client) = client {
-            let domains = Service::list_domains(db, lb_service.id)
+    {
+        let mut zone_ids: Vec<String> = Service::list_domains(db, lb_service.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| !d.zone_id.is_empty())
+            .map(|d| d.zone_id)
+            .collect();
+        for z in &cf.zones {
+            if !zone_ids.contains(&z.id) {
+                zone_ids.push(z.id.clone());
+            }
+        }
+        for zone_id in zone_ids {
+            let routes_url = format!("{CF_API_BASE}/zones/{zone_id}/workers/routes");
+            if let Ok(resp) = client
+                .get(&routes_url)
+                .bearer_auth(cf.api_token())
+                .send()
                 .await
-                .unwrap_or_default();
-            for dom in domains.iter().filter(|d| !d.zone_id.is_empty()) {
-                let routes_url = format!("{CF_API_BASE}/zones/{}/workers/routes", dom.zone_id);
-                if let Ok(resp) = client
-                    .get(&routes_url)
-                    .bearer_auth(cf.api_token())
-                    .send()
-                    .await
-                    && let Ok(val) = resp.json::<Value>().await
-                    && let Some(arr) = val.get("result").and_then(Value::as_array)
-                {
-                    for r in arr {
-                        let matches_worker = r
-                            .get("script")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| s == c.edge_worker_name);
-                        if matches_worker && let Some(rid) = r.get("id").and_then(Value::as_str) {
-                            let _ = client
-                                .delete(format!("{routes_url}/{rid}"))
-                                .bearer_auth(cf.api_token())
-                                .send()
-                                .await;
-                        }
+                && let Ok(val) = resp.json::<Value>().await
+                && let Some(arr) = val.get("result").and_then(Value::as_array)
+            {
+                for r in arr {
+                    let matches_worker = r
+                        .get("script")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s == c.edge_worker_name);
+                    if matches_worker && let Some(rid) = r.get("id").and_then(Value::as_str) {
+                        let _ = client
+                            .delete(format!("{routes_url}/{rid}"))
+                            .bearer_auth(cf.api_token())
+                            .send()
+                            .await;
                     }
                 }
             }
-            if !c.edge_worker_name.is_empty() {
-                let _ = client
-                    .delete(format!(
-                        "{CF_API_BASE}/accounts/{}/workers/scripts/{}",
-                        cf.account_id, c.edge_worker_name
-                    ))
-                    .bearer_auth(cf.api_token())
-                    .send()
-                    .await;
-            }
         }
+        let _ = client
+            .delete(format!(
+                "{CF_API_BASE}/accounts/{}/workers/scripts/{}",
+                cf.account_id, c.edge_worker_name
+            ))
+            .bearer_auth(cf.api_token())
+            .send()
+            .await;
     }
     LoadBalancerConfig::set_edge_geo_state(db, lb_service.id, false, "", "").await?;
     Ok(())
@@ -806,6 +908,7 @@ pub async fn run_node_agent_cli() -> Result<()> {
     );
 
     let poll_url = format!("{server_url}/api/fleet/agent/poll");
+    let heartbeat_url = format!("{server_url}/api/fleet/agent/heartbeat");
     let driver = DockerDriver;
 
     loop {
@@ -839,15 +942,60 @@ pub async fn run_node_agent_cli() -> Result<()> {
                         job.spec.env_slug,
                         job.spec.service_slug
                     );
+
+                    // Keep the node marked online during multi-minute Git builds.
+                    let hb_client = client.clone();
+                    let hb_url = heartbeat_url.clone();
+                    let hb_token = token.clone();
+                    let hb_payload = payload.clone();
+                    let hb_task = tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(Duration::from_secs(20));
+                        tick.tick().await;
+                        loop {
+                            tick.tick().await;
+                            let _ = hb_client
+                                .post(&hb_url)
+                                .bearer_auth(&hb_token)
+                                .json(&hb_payload)
+                                .send()
+                                .await;
+                        }
+                    });
+
                     let result = execute_claimed_job(&driver, &job, &public_url).await;
+                    hb_task.abort();
+
                     let complete_url =
                         format!("{server_url}/api/fleet/agent/jobs/{}/complete", job.id);
-                    let _ = client
-                        .post(&complete_url)
-                        .bearer_auth(&token)
-                        .json(&result)
-                        .send()
-                        .await;
+                    for (attempt, delay_secs) in [0u64, 2, 5].into_iter().enumerate() {
+                        if delay_secs > 0 {
+                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                        }
+                        match client
+                            .post(&complete_url)
+                            .bearer_auth(&token)
+                            .json(&result)
+                            .send()
+                            .await
+                        {
+                            Ok(r) if r.status().is_success() => break,
+                            Ok(r) if attempt == 2 => {
+                                eprintln!(
+                                    "Failed reporting fleet job #{} completion (HTTP {})",
+                                    job.id,
+                                    r.status()
+                                );
+                            }
+                            Err(err) if attempt == 2 => {
+                                eprintln!(
+                                    "Failed reporting fleet job #{} completion: {}",
+                                    job.id,
+                                    err.without_url()
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
@@ -900,6 +1048,7 @@ async fn execute_claimed_job(
         image: job.spec.image.clone(),
         git_repo: job.spec.git_repo.clone(),
         git_branch: job.spec.git_branch.clone(),
+        git_auth_token: job.spec.github_token.clone(),
         start_command: job.spec.start_command.clone(),
         internal_port: job.spec.internal_port,
         public_domain: String::new(),
@@ -916,10 +1065,10 @@ async fn execute_claimed_job(
 
     match driver.deploy_with_logs(&spec, None).await {
         Ok(outcome) => {
-            if outcome.succeeded {
-                for old in outcome.retiring_runtime_ids {
-                    let _ = driver.retire_container(&old).await;
-                }
+            if outcome.succeeded && !outcome.retiring_runtime_ids.is_empty() {
+                driver
+                    .retire_containers_parallel(outcome.retiring_runtime_ids)
+                    .await;
             }
             let access_url = if !node_public_url.is_empty() {
                 node_public_url.to_string()
@@ -988,7 +1137,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_geo_worker_script_with_embedded_rules_and_loop_guard() {
+    fn renders_geo_worker_script_with_embedded_rules_escaping_and_loop_guard() {
         let rules = vec![json!({
             "path_prefix": "/",
             "backends": [
@@ -1002,13 +1151,23 @@ mod tests {
         assert!(script.contains("https://eu.example.com"));
         assert!(script.contains("x-homebody-geo-hop"));
         assert!(script.contains("x-homebody-region"));
+        // Verify U+2028/U+2029 and `<` are escaped cleanly
+        let injected = render_geo_worker_script(&[json!({
+            "path_prefix": "/a\u{2028}</script>",
+            "backends": []
+        })]);
+        assert!(!injected.contains('\u{2028}'));
+        assert!(injected.contains("\\u2028"));
+        assert!(injected.contains("\\u003c/script\\u003e"));
     }
 
     #[test]
-    fn agent_install_script_uses_node_agent_subcommand_and_no_open_ports() {
+    fn agent_install_script_passes_docker_gid_and_no_open_ports() {
         let sh = render_agent_install_script();
         assert!(sh.contains("./app node-agent"));
         assert!(sh.contains("HOMEBODY_NODE_TOKEN"));
+        assert!(sh.contains("--group-add"));
+        assert!(sh.contains("no-new-privileges:true"));
         assert!(!sh.contains(" -p "));
     }
 }

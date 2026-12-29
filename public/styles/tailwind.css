@@ -2597,6 +2597,14 @@
 [data-theme="light"] .shadow-\[2px_2px_0_\#050507\] {
     box-shadow: var(--hb-shadow-sm);
 }
+[data-theme="light"] .border-rose-500\/40,
+[data-theme="light"] .border-rose-500\/30 {
+    border-color: var(--hb-danger-border);
+}
+[data-theme="light"] .border-amber-500\/35,
+[data-theme="light"] .border-amber-500\/30 {
+    border-color: var(--hb-amber-border);
+}
 
 /* Native Status Page & Uptime Monitor */
 .status-banner {

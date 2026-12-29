@@ -864,7 +864,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "service_id": { "type": "integer" },
-                    "action": { "type": "string", "enum": ["update_config", "add_backend", "update_backend", "remove_backend"] },
+                    "action": { "type": "string", "enum": ["update_config", "add_backend", "update_backend", "remove_backend", "enable_edge_geo", "disable_edge_geo"] },
                     "algorithm": { "type": "string", "enum": ["round_robin", "least_connections", "ip_hash", "weighted"] },
                     "health_path": { "type": "string" },
                     "health_interval_secs": { "type": "integer", "minimum": 5, "maximum": 300 },
@@ -1733,12 +1733,26 @@ async fn tool_get_service(state: &SharedState, user: &User, args: &Value) -> Val
     if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
         return tool_err(e.to_string());
     }
-    let (domains, deployments) = tokio::join!(
+    let (domains, deployments, fleet_targets) = tokio::join!(
         Service::list_domains(state.db.as_ref(), service.id),
         Deployment::list_for_service(state.db.as_ref(), service.id, 5),
+        crate::domain::fleet::ServiceFleetTarget::list_for_service(state.db.as_ref(), service.id),
     );
     let domains = domains.unwrap_or_default();
     let deployments = deployments.unwrap_or_default();
+    let fleet_targets: Vec<Value> = fleet_targets
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| {
+            json!({
+                "fleet_node_id": t.fleet_node_id,
+                "replicas": t.replicas,
+                "status": t.status,
+                "public_url": t.public_url,
+                "last_error": t.last_error,
+            })
+        })
+        .collect();
 
     let env_keys: Vec<&String> = service.env_vars.keys().collect();
     let domain_views: Vec<Value> = domains
@@ -1773,6 +1787,8 @@ async fn tool_get_service(state: &SharedState, user: &User, args: &Value) -> Val
         "internal_port": service.internal_port,
         "public_domain": service.public_domain,
         "domains": domain_views,
+        "replicas": service.effective_replicas(),
+        "fleet_targets": fleet_targets,
         "serverless": service.serverless,
         "idle_timeout_minutes": service.idle_timeout_minutes,
         "db": db_viewer::DatabaseKind::detect(&service).map(|k| k.as_str()),
@@ -3206,32 +3222,37 @@ async fn tool_get_load_balancer(state: &SharedState, user: &User, args: &Value) 
         Ok(c) => c,
         Err(e) => return tool_err(e.to_string()),
     };
-    let backends = crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
-        state.db.as_ref(),
-        cfg.id,
-    )
-    .await
-    .unwrap_or_default();
-    let siblings = Service::list_for_environment(state.db.as_ref(), service.environment_id)
-        .await
-        .unwrap_or_default();
-    let env_slug = Environment::find_by_id(state.db.as_ref(), service.environment_id)
-        .await
+    let (backends_res, siblings_res, env_res, domains_res) = tokio::join!(
+        crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
+            state.db.as_ref(),
+            cfg.id,
+        ),
+        Service::list_for_environment(state.db.as_ref(), service.environment_id),
+        Environment::find_by_id(state.db.as_ref(), service.environment_id),
+        Service::list_domains(state.db.as_ref(), service.id),
+    );
+    let backends = backends_res.unwrap_or_default();
+    let siblings = siblings_res.unwrap_or_default();
+    let env_slug = env_res
         .map(|e| e.slug.to_string())
         .unwrap_or_else(|_| "production".to_string());
-    let live_ports = crate::infra::docker::batch_inspect_live_loopback_urls().await;
+    let has_local_backend = backends.iter().any(|b| b.target_service_id.is_some());
+    let live_ports = if has_local_backend && !crate::infra::node::is_container_mode() {
+        Some(crate::infra::docker::batch_inspect_live_loopback_urls().await)
+    } else {
+        None
+    };
     let svc_map: std::collections::HashMap<PrimaryKey, Service> =
         siblings.into_iter().map(|s| (s.id, s)).collect();
 
     let mut backend_rows = Vec::with_capacity(backends.len());
     for b in backends {
         let live = crate::infra::load_balancer::snapshot_backend_status(
-            state.db.as_ref(),
             &b,
             &svc_map,
             project.slug.as_str(),
             &env_slug,
-            &live_ports,
+            live_ports.as_ref(),
         )
         .await;
         backend_rows.push(json!({
@@ -3253,8 +3274,7 @@ async fn tool_get_load_balancer(state: &SharedState, user: &User, args: &Value) 
             "last_latency_ms": live.last_latency_ms,
         }));
     }
-    let domains: Vec<String> = Service::list_domains(state.db.as_ref(), service.id)
-        .await
+    let domains: Vec<String> = domains_res
         .unwrap_or_default()
         .into_iter()
         .map(|d| d.url)
@@ -3270,6 +3290,8 @@ async fn tool_get_load_balancer(state: &SharedState, user: &User, args: &Value) 
         "health_interval_secs": cfg.health_interval_secs,
         "unhealthy_threshold": cfg.unhealthy_threshold,
         "sticky_sessions": cfg.sticky_sessions,
+        "edge_geo_enabled": cfg.edge_geo_enabled,
+        "edge_route_pattern": cfg.edge_route_pattern,
         "backends": backend_rows,
     }))
 }
@@ -3295,6 +3317,13 @@ async fn tool_configure_load_balancer(
         Ok(s) => s,
         Err(e) => return tool_err(e.to_string()),
     };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
     if !service.is_load_balancer_plugin() {
         return tool_err("Service is not a Load Balancer plugin.");
     }
@@ -3517,6 +3546,21 @@ async fn tool_configure_load_balancer(
                 .await
             {
                 Ok(()) => tool_ok(json!({ "deleted": true, "backend_id": backend_id })),
+                Err(e) => tool_err(e.to_string()),
+            }
+        }
+        "enable_edge_geo" | "disable_edge_geo" => {
+            let enable = action == "enable_edge_geo";
+            match state
+                .orchestrator
+                .toggle_load_balancer_edge_geo(user, service.project_id, service.id, enable)
+                .await
+            {
+                Ok(pattern) => tool_ok(json!({
+                    "service_id": service.id,
+                    "edge_geo_enabled": enable,
+                    "edge_route_pattern": pattern,
+                })),
                 Err(e) => tool_err(e.to_string()),
             }
         }

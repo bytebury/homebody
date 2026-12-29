@@ -37,7 +37,7 @@
               <div class="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
                 <span>{{ node.specs_summary() }}</span>
                 {% if !node.public_url.is_empty() %}
-                  <span>&middot; {{ node.public_url }}</span>
+                  <span class="break-all">&middot; {{ node.public_url }}</span>
                 {% endif %}
                 {% if !node.docker_version.is_empty() %}
                   <span>&middot; docker {{ node.docker_version }}</span>
@@ -68,7 +68,7 @@
   {% if is_admin %}
     <div id="fleet_pair_slot">
       <details class="border border-zinc-800 bg-[#0d0d11]">
-        <summary class="flex cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-zinc-200">
+        <summary class="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-zinc-200">
           <span>Pair a Regional Server</span>
           <span class="font-mono text-[10px] text-zinc-500">1-line Docker agent &middot; zero open ports</span>
         </summary>

@@ -9,6 +9,10 @@ pub struct DeploySpec {
     pub image: String,
     pub git_repo: String,
     pub git_branch: String,
+    /// Optional GitHub OAuth / PAT token used strictly for `git clone` and
+    /// `ghcr.io` image pull on remote fleet agents. Never written to container
+    /// runtime environment files.
+    pub git_auth_token: Option<String>,
     pub start_command: String,
     pub internal_port: i32,
     pub public_domain: String,
@@ -168,7 +172,7 @@ impl DockerDriver {
             }
             return found;
         }
-        for candidate in candidates.into_iter().take(3) {
+        for candidate in candidates {
             if let Ok(Ok(out)) = tokio::time::timeout(
                 Duration::from_secs(3),
                 Self::command()
@@ -373,9 +377,18 @@ impl DockerDriver {
             let mut git_cmd = Command::new("git");
             git_cmd.env("GIT_TERMINAL_PROMPT", "0").kill_on_drop(true);
 
+            let resolved_git_token = match spec
+                .git_auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                Some(t) => Some(t.to_string()),
+                None => resolve_github_token(&spec.env_vars).await,
+            };
             if repo.starts_with("https://github.com/")
                 && !repo.contains('@')
-                && let Some(token) = resolve_github_token(&spec.env_vars).await
+                && let Some(token) = resolved_git_token
             {
                 use base64::Engine;
                 let basic = base64::engine::general_purpose::STANDARD
@@ -790,10 +803,19 @@ impl DockerDriver {
                     &format!("[docker] using image '{img}' loaded from paired Build Machine"),
                 );
             } else {
-                if img.starts_with("ghcr.io/")
-                    && let Some(token) = resolve_github_token(&spec.env_vars).await
-                {
-                    let _ = docker_login_ghcr(&token).await;
+                if img.starts_with("ghcr.io/") {
+                    let gh_token = match spec
+                        .git_auth_token
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                    {
+                        Some(t) => Some(t.to_string()),
+                        None => resolve_github_token(&spec.env_vars).await,
+                    };
+                    if let Some(token) = gh_token {
+                        let _ = docker_login_ghcr(&token).await;
+                    }
                 }
                 emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
                 let pull_child = Self::command()
@@ -1413,6 +1435,72 @@ impl DockerDriver {
         Ok(())
     }
 
+    /// Gracefully drains and removes all superseded blue/green replica
+    /// containers concurrently (single 5s drain window instead of N sequential waits).
+    pub async fn retire_containers_parallel(&self, containers: Vec<String>) {
+        let valid: Vec<String> = containers
+            .into_iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty() && validate_runtime_id(c).is_ok())
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut set = tokio::task::JoinSet::new();
+        for id in valid {
+            set.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    Self::command()
+                        .args(["stop", "-t", "10", "--", &id])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    Self::command()
+                        .args(["rm", "-f", "--", &id])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    /// Updates the internal Docker network DNS alias across every running
+    /// replica container of a service after rename.
+    pub async fn update_network_aliases_for_service(
+        &self,
+        project_slug: &str,
+        environment_slug: &str,
+        old_service_slug: &str,
+        new_service_slug: &str,
+        runtime_id: &str,
+    ) {
+        let mut targets =
+            Self::find_running_service_containers(project_slug, environment_slug, old_service_slug)
+                .await;
+        let rt = runtime_id.trim();
+        if !rt.is_empty() && !targets.iter().any(|t| t == rt) {
+            targets.push(rt.to_string());
+        }
+        for c in targets {
+            let _ = self
+                .update_network_alias(
+                    project_slug,
+                    environment_slug,
+                    &c,
+                    old_service_slug,
+                    new_service_slug,
+                )
+                .await;
+        }
+    }
+
     pub async fn container_logs(&self, runtime_id: &str) -> Option<String> {
         let id = runtime_id.trim();
         if id.is_empty() || validate_runtime_id(id).is_err() {
@@ -1710,7 +1798,8 @@ pub async fn resolve_container_proxy_target(
 }
 
 /// Collects all live loopback URLs (`r1..=rN`) for a service from the batched
-/// `docker ps` map, preserving deterministic replica ordering.
+/// `docker ps` map, strictly filtered to the active blue/green slot color so
+/// retiring containers are never mixed into live route pools.
 pub fn collect_service_replica_urls(
     live_ports: &std::collections::HashMap<String, String>,
     project_slug: &str,
@@ -1720,19 +1809,47 @@ pub fn collect_service_replica_urls(
 ) -> Vec<String> {
     let base = format!("hb-{project_slug}-{env_slug}-{service_slug}");
     let mut urls = Vec::new();
-    let mut push_unique = |url: &String| {
-        if !urls.contains(url) {
-            urls.push(url.clone());
+    let rt_clean = runtime_ref.map(str::trim).filter(|s| !s.is_empty());
+
+    // Determine the active slot color ("blue" or "green") from `runtime_ref` so
+    // retiring opposite-color containers during a swap are never included.
+    let active_color: Option<&str> = rt_clean.and_then(|rt| {
+        if rt.ends_with("-green") {
+            return Some("green");
         }
-    };
-    if let Some(rt) = runtime_ref.map(str::trim).filter(|s| !s.is_empty())
+        if rt.ends_with("-blue") {
+            return Some("blue");
+        }
+        let rt_url = live_ports.get(rt)?;
+        if live_ports.get(&format!("{base}-green")) == Some(rt_url) {
+            Some("green")
+        } else if live_ports.get(&format!("{base}-blue")) == Some(rt_url) {
+            Some("blue")
+        } else {
+            None
+        }
+    });
+
+    if let Some(rt) = rt_clean
         && let Some(u) = live_ports.get(rt)
+        && !urls.contains(u)
     {
-        push_unique(u);
+        urls.push(u.clone());
     }
-    for name in DockerDriver::slot_names(project_slug, env_slug, service_slug) {
-        if let Some(u) = live_ports.get(&name) {
-            push_unique(u);
+
+    let candidates: Vec<String> = if let Some(color) = active_color {
+        (1..=crate::domain::service::MAX_SERVICE_REPLICAS)
+            .map(|idx| DockerDriver::replica_slot_name(&base, idx, color))
+            .collect()
+    } else {
+        DockerDriver::slot_names(project_slug, env_slug, service_slug)
+    };
+
+    for name in candidates {
+        if let Some(u) = live_ports.get(&name)
+            && !urls.contains(u)
+        {
+            urls.push(u.clone());
         }
     }
     if urls.is_empty()
@@ -1744,8 +1861,8 @@ pub fn collect_service_replica_urls(
 }
 
 /// Resolves all in-Docker HTTP upstream URLs (`http://<container>:<port>`)
-/// across every running replica slot of a service when Homebody runs inside
-/// Docker.
+/// across every running active-color replica slot of a service when Homebody
+/// runs inside Docker.
 pub async fn resolve_container_replica_proxy_targets(
     project_slug: &str,
     env_slug: &str,
@@ -1759,9 +1876,30 @@ pub async fn resolve_container_replica_proxy_targets(
     let network = format!("homebody-{project_slug}-{env_slug}");
     attach_self_to_network(&network).await;
 
+    let active_info =
+        inspect_active_slot_for_service(project_slug, env_slug, service_slug, runtime_ref).await;
+    let active_color: Option<&str> = active_info.as_ref().and_then(|(name, _)| {
+        if name.ends_with("-green") {
+            Some("green")
+        } else if name.ends_with("-blue") {
+            Some("blue")
+        } else {
+            None
+        }
+    });
+
+    let base = format!("hb-{project_slug}-{env_slug}-{service_slug}");
+    let slot_candidates: Vec<String> = if let Some(color) = active_color {
+        (1..=crate::domain::service::MAX_SERVICE_REPLICAS)
+            .map(|idx| DockerDriver::replica_slot_name(&base, idx, color))
+            .collect()
+    } else {
+        DockerDriver::slot_names(project_slug, env_slug, service_slug)
+    };
+
     let running = list_running_container_refs().await.unwrap_or_default();
     let mut matching_names: Vec<String> = Vec::new();
-    for candidate in DockerDriver::slot_names(project_slug, env_slug, service_slug) {
+    for candidate in slot_candidates {
         if running.contains(&candidate) && !matching_names.contains(&candidate) {
             matching_names.push(candidate);
         }
@@ -1779,10 +1917,9 @@ pub async fn resolve_container_replica_proxy_targets(
         .collect();
     }
 
-    let detected_port =
-        inspect_active_slot_for_service(project_slug, env_slug, service_slug, runtime_ref)
-            .await
-            .and_then(|(_, ports_json)| extract_published_container_port(&ports_json));
+    let detected_port = active_info
+        .as_ref()
+        .and_then(|(_, ports_json)| extract_published_container_port(ports_json));
     let port = detected_port
         .or_else(|| {
             (1..=65535)

@@ -964,6 +964,8 @@ struct CanvasServiceCard {
     update_notice: Option<PluginUpdateNotice>,
     link_labels: String,
     linked_slugs: Vec<String>,
+    fleet_region_count: usize,
+    edge_geo_enabled: bool,
 }
 
 struct ProjectPluginOption {
@@ -1153,6 +1155,30 @@ async fn show_project(
         })
         .collect();
 
+    let raw_service_ids: Vec<PrimaryKey> = raw_services.iter().map(|s| s.id).collect();
+    let (fleet_targets_all, lb_configs_env) = if active_tab == "canvas" {
+        let (ft, lb) = tokio::join!(
+            crate::domain::fleet::ServiceFleetTarget::list_for_services(db, &raw_service_ids),
+            crate::domain::load_balancer::LoadBalancerConfig::list_for_environment(
+                db,
+                active_env.id
+            ),
+        );
+        (ft.unwrap_or_default(), lb.unwrap_or_default())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut fleet_counts_by_service: std::collections::HashMap<PrimaryKey, usize> =
+        std::collections::HashMap::new();
+    for t in fleet_targets_all {
+        *fleet_counts_by_service.entry(t.service_id).or_insert(0) += 1;
+    }
+    let edge_geo_lb_ids: std::collections::HashSet<PrimaryKey> = lb_configs_env
+        .into_iter()
+        .filter(|c| c.edge_geo_enabled)
+        .map(|c| c.service_id)
+        .collect();
+
     let services: Vec<CanvasServiceCard> = raw_services
         .into_iter()
         .map(|service| {
@@ -1176,11 +1202,18 @@ async fn show_project(
                     }
                 }
             }
+            let fleet_region_count = fleet_counts_by_service
+                .get(&service.id)
+                .copied()
+                .unwrap_or(0);
+            let edge_geo_enabled = edge_geo_lb_ids.contains(&service.id);
             CanvasServiceCard {
                 service,
                 update_notice,
                 link_labels,
                 linked_slugs,
+                fleet_region_count,
+                edge_geo_enabled,
             }
         })
         .collect();
@@ -2601,27 +2634,32 @@ async fn load_inspect_modal_ext(
             .collect();
         let mut views = Vec::new();
         if let Some(ref c) = cfg {
-            let backends = crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
-                state.db.as_ref(),
-                c.id,
-            )
-            .await
-            .unwrap_or_default();
-            let env_slug = Environment::find_by_id(state.db.as_ref(), service.environment_id)
-                .await
+            let (backends_res, env_res) = tokio::join!(
+                crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
+                    state.db.as_ref(),
+                    c.id,
+                ),
+                Environment::find_by_id(state.db.as_ref(), service.environment_id),
+            );
+            let backends = backends_res.unwrap_or_default();
+            let env_slug = env_res
                 .map(|e| e.slug.to_string())
                 .unwrap_or_else(|_| "production".to_string());
-            let live_ports = crate::infra::docker::batch_inspect_live_loopback_urls().await;
+            let has_local_backend = backends.iter().any(|b| b.target_service_id.is_some());
+            let live_ports = if has_local_backend && !crate::infra::node::is_container_mode() {
+                Some(crate::infra::docker::batch_inspect_live_loopback_urls().await)
+            } else {
+                None
+            };
             let svc_map: std::collections::HashMap<PrimaryKey, Service> =
                 siblings.iter().map(|s| (s.id, s.clone())).collect();
             for b in backends {
                 let live = crate::infra::load_balancer::snapshot_backend_status(
-                    state.db.as_ref(),
                     &b,
                     &svc_map,
                     project.slug.as_str(),
                     &env_slug,
-                    &live_ports,
+                    live_ports.as_ref(),
                 )
                 .await;
                 let (display_name, target_summary) = if let Some(tid) = b.target_service_id {
@@ -3903,10 +3941,21 @@ async fn update_service_serverless(
         .idle_timeout_minutes
         .unwrap_or(service.idle_timeout_minutes)
         .clamp(1, 1440);
+    let had_multiple_replicas = service.replicas > 1;
     Service::update_serverless(db, service.id, enabled, timeout).await?;
 
     if enabled {
         crate::infra::app_proxy::record_service_activity(service.id);
+        // Enabling serverless resets replicas to 1 in Postgres; roll out cleanly
+        // so extra replica containers (`-r2..r8`) don't stay running forever.
+        if had_multiple_replicas
+            && service.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+        {
+            let _ = state
+                .orchestrator
+                .deploy_service_with_options(&user, service.id, true)
+                .await;
+        }
     } else if service.is_sleeping() {
         let _ = crate::infra::app_proxy::wake_service(db, service.id).await;
     }
@@ -5000,6 +5049,10 @@ async fn remove_service_domain(
             err = Some(e.to_string());
         }
         if err.is_none() {
+            if service.is_load_balancer_plugin() {
+                let _ =
+                    crate::infra::fleet::disable_edge_geo_router(state.db.as_ref(), &service).await;
+            }
             let full_url = format!("https://{hostname}");
             crate::infra::app_proxy::remove_route(&full_url);
             Service::remove_domain(state.db.as_ref(), service.id, &hostname).await?;

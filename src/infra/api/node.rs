@@ -683,7 +683,16 @@ async fn delete_fleet_node(
             "Admin privileges are required to remove Fleet Servers.".into(),
         ));
     }
-    let _ = crate::domain::fleet::FleetNode::delete(state.db.as_ref(), node_id).await;
+    if let Ok(Some(removed)) =
+        crate::domain::fleet::FleetNode::delete_returning(state.db.as_ref(), node_id).await
+        && !removed.public_url.is_empty()
+    {
+        crate::infra::fleet::cleanup_removed_fleet_node_backends(
+            state.db.as_ref(),
+            &removed.public_url,
+        )
+        .await;
+    }
     let fleet_nodes = crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
         .await
         .unwrap_or_default();

@@ -695,7 +695,7 @@
     <div class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex min-w-0 items-center gap-2.5">
-          <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#111116]">
             {% call logos::plugin_logo("load-balancer", "networking", "h-5 w-5") %}{% endcall %}
           </div>
           <div class="min-w-0">
@@ -716,12 +716,13 @@
             href="{{ service.public_domain }}"
             target="_blank"
             rel="noopener noreferrer"
-            class="btn-secondary shrink-0 px-2.5 py-1 font-mono text-[11px]"
+            class="btn-secondary max-w-full px-2.5 py-1 font-mono text-[11px]"
           >
-            {{ service.public_domain }} &nearr;
+            <span class="truncate">{{ service.public_domain }}</span>
+            <span class="shrink-0" aria-hidden="true">&nearr;</span>
           </a>
         {% else %}
-          <span class="badge-warning text-[10px]">Publish a domain on the Domains tab</span>
+          <span class="badge-warning max-w-full whitespace-normal text-[10px]">Publish a domain on the Domains tab</span>
         {% endif %}
       </div>
 
@@ -737,7 +738,7 @@
       {% endif %}
 
       <div class="space-y-2">
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">
             Backends &amp; Path Rules ({{ lb_backends.len() }})
           </span>
@@ -751,7 +752,7 @@
             No backends added yet. Add a service in this environment or an external HTTPS endpoint below.
           </div>
         {% else %}
-          <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0a0a0d]">
+          <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#111116]">
             {% for row in &lb_backends %}
               <div class="space-y-2 p-2.5">
                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -776,7 +777,7 @@
                         {% endif %}
                       </div>
                       <div class="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
-                        <span class="truncate">{{ row.target_summary }}</span>
+                        <span class="break-all">{{ row.target_summary }}</span>
                         {% if row.live.replica_count > 1 %}
                           <span>&middot; {{ row.live.healthy_replicas }}/{{ row.live.replica_count }} replicas up</span>
                         {% else if row.live.sleeping %}
@@ -812,37 +813,43 @@
                   class="flex flex-wrap items-center gap-2 border-t border-zinc-800/70 pt-2"
                 >
                   <input type="hidden" name="label" value="{{ row.backend.label }}" />
-                  <input
-                    type="text"
-                    name="path_prefix"
-                    value="{{ row.backend.path_prefix }}"
-                    placeholder="/"
-                    aria-label="Path prefix"
-                    class="input w-24 py-1 font-mono text-[11px]"
-                  />
-                  <input
-                    type="number"
-                    name="weight"
-                    min="1"
-                    max="1000"
-                    value="{{ row.backend.weight }}"
-                    aria-label="Weight"
-                    class="input w-20 py-1 font-mono text-[11px]"
-                  />
-                  <input
-                    type="text"
-                    name="region"
-                    value="{{ row.backend.region }}"
-                    placeholder="region"
-                    aria-label="Region"
-                    class="input w-24 py-1 font-mono text-[11px]"
-                  />
-                  <label class="flex cursor-pointer items-center gap-1 font-mono text-[10px] text-zinc-300">
-                    <input type="checkbox" name="enabled" value="1" {% if row.backend.enabled %}checked{% endif %} />
+                  <label class="flex items-center gap-1 font-mono text-[10px] text-zinc-400">
+                    <span>Path</span>
+                    <input
+                      type="text"
+                      name="path_prefix"
+                      value="{{ row.backend.path_prefix }}"
+                      placeholder="/"
+                      class="input w-24 py-1 font-mono text-[11px]"
+                    />
+                  </label>
+                  <label class="flex items-center gap-1 font-mono text-[10px] text-zinc-400">
+                    <span>Wt</span>
+                    <input
+                      type="number"
+                      name="weight"
+                      min="1"
+                      max="1000"
+                      value="{{ row.backend.weight }}"
+                      class="input w-16 py-1 font-mono text-[11px]"
+                    />
+                  </label>
+                  <label class="flex items-center gap-1 font-mono text-[10px] text-zinc-400">
+                    <span>Region</span>
+                    <input
+                      type="text"
+                      name="region"
+                      value="{{ row.backend.region }}"
+                      placeholder="local"
+                      class="input w-24 py-1 font-mono text-[11px]"
+                    />
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-1.5 font-mono text-[10px] text-zinc-300">
+                    <input type="checkbox" name="enabled" value="1" class="toggle" {% if row.backend.enabled %}checked{% endif %} />
                     <span>active</span>
                   </label>
-                  <label class="flex cursor-pointer items-center gap-1 font-mono text-[10px] text-zinc-300">
-                    <input type="checkbox" name="is_backup" value="1" {% if row.backend.is_backup %}checked{% endif %} />
+                  <label class="flex cursor-pointer items-center gap-1.5 font-mono text-[10px] text-zinc-300">
+                    <input type="checkbox" name="is_backup" value="1" class="toggle" {% if row.backend.is_backup %}checked{% endif %} />
                     <span>backup</span>
                   </label>
                   <button type="submit" class="btn-secondary ml-auto px-2.5 py-1 text-[10px]">
@@ -855,8 +862,8 @@
         {% endif %}
       </div>
 
-      <details class="border border-zinc-800 bg-[#0a0a0d]">
-        <summary class="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-zinc-200">
+      <details class="border border-zinc-800 bg-[#111116]">
+        <summary class="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-zinc-200">
           <span>Add Backend Rule</span>
           <span class="font-mono text-[10px] text-zinc-500">local service or external HTTPS</span>
         </summary>
@@ -919,8 +926,8 @@
       </details>
 
       {% if let Some(cfg) = lb_config %}
-        <details class="border border-zinc-800 bg-[#0a0a0d]">
-          <summary class="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-zinc-200">
+        <details class="border border-zinc-800 bg-[#111116]">
+          <summary class="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-zinc-200">
             <span>Algorithm &amp; Health Checks</span>
             <span class="font-mono text-[10px] text-zinc-500">{{ cfg.parsed_algorithm().label() }} &middot; {{ cfg.health_path }}</span>
           </summary>
@@ -992,18 +999,18 @@
           </form>
         </details>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 border border-zinc-800 bg-[#0a0a0d] p-3">
+        <div class="flex flex-wrap items-center justify-between gap-3 border border-zinc-800 bg-[#111116] p-3">
           <div class="min-w-0 space-y-0.5">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-xs font-medium text-zinc-100">Cloudflare Edge Geo-Routing ($0)</span>
               {% if cfg.edge_geo_enabled %}
-                <span class="badge-success text-[10px]">active &middot; {{ cfg.edge_route_pattern }}</span>
+                <span class="badge-success max-w-full truncate text-[10px]">active &middot; {{ cfg.edge_route_pattern }}</span>
               {% else %}
                 <span class="badge-neutral text-[10px]">off</span>
               {% endif %}
             </div>
             <p class="text-[11px] leading-relaxed text-zinc-400">
-              Deploys a lightweight Cloudflare Worker on your custom domain that routes visitors to the nearest regional backend (NA, EU, AP) with automatic failover.
+              Deploys a lightweight Cloudflare Worker on your custom domain that routes visitors to the nearest regional backend (NA, EU, AP) with automatic failover. Local primary services also need a public HTTPS URL to participate in edge geo-routing.
             </p>
           </div>
           {% if is_admin %}
@@ -1459,8 +1466,8 @@
           </div>
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="font-mono text-[10px] text-zinc-500">Zero open ports &middot; automatic SSL &middot; runs alongside *.{{ connect_domain }}</span>
-            <button type="submit" class="btn-primary px-3 py-1.5 text-xs" {% if service.local_url.is_empty() %}disabled{% endif %}>
-              {% if service.local_url.is_empty() %}Deploy First{% else %}+ Add Custom Domain{% endif %}
+            <button type="submit" class="btn-primary px-3 py-1.5 text-xs" {% if service.local_url.is_empty() && !service.is_load_balancer_plugin() %}disabled{% endif %}>
+              {% if service.local_url.is_empty() && !service.is_load_balancer_plugin() %}Deploy First{% else %}+ Add Custom Domain{% endif %}
             </button>
           </div>
         </form>
@@ -1471,7 +1478,7 @@
           </p>
           <div class="flex flex-wrap items-center gap-2">
             <a
-              href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%5D&amp;accountId=%2A&amp;zoneId=all&amp;name=Homebody"
+              href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%5D&amp;accountId=%2A&amp;zoneId=all&amp;name=Homebody"
               target="_blank"
               rel="noopener noreferrer"
               class="btn-primary shrink-0 px-3 py-1.5 text-xs"
@@ -1532,8 +1539,8 @@
           </label>
           <div class="flex items-center justify-between gap-2">
             <span class="font-mono text-[10px] text-zinc-500">Zero open ports &middot; automatic SSL included</span>
-            <button type="submit" class="btn-secondary px-3 py-1.5 text-xs" {% if service.local_url.is_empty() %}disabled{% endif %}>
-              {% if service.local_url.is_empty() %}Deploy First{% else %}Publish .{{ connect_domain }}{% endif %}
+            <button type="submit" class="btn-secondary px-3 py-1.5 text-xs" {% if service.local_url.is_empty() && !service.is_load_balancer_plugin() %}disabled{% endif %}>
+              {% if service.local_url.is_empty() && !service.is_load_balancer_plugin() %}Deploy First{% else %}Publish .{{ connect_domain }}{% endif %}
             </button>
           </div>
         </form>
@@ -1632,6 +1639,7 @@
               <option value="4" {% if service.effective_replicas() == 4 %}selected{% endif %}>4 replicas</option>
               <option value="5" {% if service.effective_replicas() == 5 %}selected{% endif %}>5 replicas</option>
               <option value="6" {% if service.effective_replicas() == 6 %}selected{% endif %}>6 replicas</option>
+              <option value="7" {% if service.effective_replicas() == 7 %}selected{% endif %}>7 replicas</option>
               <option value="8" {% if service.effective_replicas() == 8 %}selected{% endif %}>8 replicas</option>
             </select>
           </div>
@@ -1684,7 +1692,7 @@
             No regional servers paired yet. Pair another VPS or home server on <a href="/node#homebody_fleet_card" class="text-emerald-400 hover:underline">/node</a> to unlock multi-region rollouts.
           </div>
         {% else %}
-          <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0a0a0d]">
+          <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#111116]">
             {% for choice in &fleet_choices %}
               <label class="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2">
                 <span class="flex min-w-0 items-center gap-2.5">
@@ -1698,6 +1706,9 @@
                   <span class="led {% if choice.node.is_online() %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
                   <span class="truncate text-xs text-zinc-100">{{ choice.node.name }}</span>
                   <span class="badge-info font-mono text-[10px]">{{ choice.node.region }}</span>
+                  {% if !choice.node.public_url.is_empty() %}
+                    <span class="badge-neutral font-mono text-[10px]" data-tooltip="{{ choice.node.public_url }}">LB sync</span>
+                  {% endif %}
                 </span>
                 <span class="flex items-center gap-2 font-mono text-[10px] text-zinc-400">
                   {% if !choice.status.is_empty() %}
