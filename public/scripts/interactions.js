@@ -712,10 +712,31 @@ initCooldowns();
         wrap.appendChild(pre);
     }
 
+    function isStandalonePwa() {
+        return Boolean(
+            (window.matchMedia &&
+                window.matchMedia("(display-mode: standalone)").matches) ||
+            window.navigator.standalone === true
+        );
+    }
+
     function enhanceExternalLinks(root) {
         if (!root || !root.querySelectorAll) return;
+        const standalone = isStandalonePwa();
+
+        // Inside an installed mobile PWA, opening a node dashboard in `_blank`
+        // spawns a separate out-of-scope Custom Tab task so tapping X closes
+        // the entire app instead of returning to homebody.cloud. Navigating
+        // same-tab keeps the PWA task underneath so X returns to the main site.
+        if (standalone) {
+            root.querySelectorAll("a[data-pwa-same-tab]").forEach(function (a) {
+                a.removeAttribute("target");
+            });
+        }
+
         root.querySelectorAll("a[href]").forEach(function (a) {
             if (a.hasAttribute("target")) return;
+            if (standalone && a.hasAttribute("data-pwa-same-tab")) return;
             const raw = (a.getAttribute("href") || "").trim();
             if (
                 !raw ||

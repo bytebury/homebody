@@ -80,7 +80,7 @@
                       </span>
                     {% endif %}
                   </div>
-                  <a href="{{ node.dashboard_url }}" target="_blank" rel="noopener noreferrer" class="block truncate font-mono text-xs text-emerald-400 hover:underline">
+                  <a href="{{ node.dashboard_url }}" target="_blank" rel="noopener noreferrer" data-pwa-same-tab class="block truncate font-mono text-xs text-emerald-400 hover:underline">
                     {{ node.dashboard_url }} &nearr;
                   </a>
                   <div class="font-mono text-[11px] text-zinc-500">
@@ -93,6 +93,7 @@
                     href="/connect/nodes/{{ node.id }}/open"
                     target="_blank"
                     rel="noopener noreferrer"
+                    data-pwa-same-tab
                     class="btn-mint px-3 py-1.5 text-xs"
                   >
                     Open Dashboard &nearr;

@@ -28,6 +28,8 @@ COPY . .
 #   docker build --build-arg GIT_HASH=$(git rev-parse --short HEAD) .
 ARG GIT_HASH=""
 ENV GIT_HASH=${GIT_HASH}
+ARG APP_VERSION=""
+ENV APP_VERSION=${APP_VERSION}
 # Spin up an ephemeral Postgres instance for SQLx compile-time query checks,
 # then tear it down so nothing stays in the builder layer.
 RUN set -eu; \

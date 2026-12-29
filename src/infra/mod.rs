@@ -32,6 +32,7 @@ pub mod plugins;
 pub mod project_metrics;
 pub mod push;
 pub mod rate_limit;
+pub mod releases_sync;
 pub mod scheduler;
 pub mod security;
 pub mod self_update;

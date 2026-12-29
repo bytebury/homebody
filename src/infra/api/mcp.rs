@@ -1830,9 +1830,21 @@ async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
         .and_then(Value::as_u64)
         .unwrap_or(15)
         .clamp(1, 50) as usize;
-    let releases = match Blog::find_all_for_sitemap(state.db.as_ref()).await {
-        Ok(r) => r,
-        Err(e) => return tool_err(e.to_string()),
+    let releases = if !crate::infra::connect::is_relay_enabled() {
+        let synced = crate::infra::releases_sync::synced_releases().await;
+        if !synced.is_empty() {
+            synced
+        } else {
+            match Blog::find_all_for_sitemap(state.db.as_ref()).await {
+                Ok(r) => r,
+                Err(e) => return tool_err(e.to_string()),
+            }
+        }
+    } else {
+        match Blog::find_all_for_sitemap(state.db.as_ref()).await {
+            Ok(r) => r,
+            Err(e) => return tool_err(e.to_string()),
+        }
     };
     let items: Vec<Value> = releases
         .into_iter()
@@ -1859,9 +1871,15 @@ async fn tool_get_release(state: &SharedState, args: &Value) -> Value {
         Ok(id) => id,
         Err(e) => return tool_err(e),
     };
-    let blog = match Blog::find_by_id(state.db.as_ref(), release_id).await {
-        Ok(b) => b,
-        Err(e) => return tool_err(e.to_string()),
+    let blog = if !crate::infra::connect::is_relay_enabled()
+        && let Some(synced) = crate::infra::releases_sync::find_synced_release(release_id).await
+    {
+        synced
+    } else {
+        match Blog::find_by_id(state.db.as_ref(), release_id).await {
+            Ok(b) => b,
+            Err(e) => return tool_err(e.to_string()),
+        }
     };
     tool_ok(json!({
         "id": blog.id,

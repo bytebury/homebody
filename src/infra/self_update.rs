@@ -21,14 +21,19 @@ use tokio::process::Command;
 const DEFAULT_IMAGE: &str = "ghcr.io/bytebury/homebody:latest";
 const GHCR_REPO: &str = "bytebury/homebody";
 const GITHUB_MAIN_COMMIT_URL: &str = "https://api.github.com/repos/bytebury/homebody/commits/main";
+const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/bytebury/homebody/releases/latest";
+const GITHUB_TAGS_URL: &str = "https://api.github.com/repos/bytebury/homebody/tags?per_page=1";
 const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone)]
 pub struct UpdateStatus {
     pub current_version: String,
+    pub current_release: String,
     pub current_digest: Option<String>,
     pub latest_digest: Option<String>,
     pub latest_commit: Option<String>,
+    pub latest_release: Option<String>,
     pub latest_summary: Option<String>,
     pub update_available: bool,
     pub can_self_update: bool,
@@ -55,6 +60,37 @@ impl UpdateStatus {
     pub fn latest_digest_short(&self) -> Option<String> {
         self.latest_digest.as_deref().map(Self::short_digest)
     }
+
+    /// Clean human-facing version label for the running build (e.g. `v0.1.0`).
+    /// Includes the short commit hash only when an update shares the exact same
+    /// version number so the diff remains obvious.
+    pub fn running_label(&self) -> String {
+        let same_release = self
+            .latest_release
+            .as_deref()
+            .is_some_and(|lat| lat.eq_ignore_ascii_case(&self.current_release));
+        if self.update_available && same_release && self.current_version != "dev" {
+            format!("{} ({})", self.current_release, self.current_version)
+        } else {
+            self.current_release.clone()
+        }
+    }
+
+    /// Clean human-facing version label for the available update (prefers the
+    /// release version number like `v0.2.0` over a raw commit hash).
+    pub fn latest_label(&self) -> Option<String> {
+        if let Some(lat_rel) = self.latest_release.as_deref() {
+            if lat_rel.eq_ignore_ascii_case(&self.current_release)
+                && let Some(sha) = self.latest_commit.as_deref()
+            {
+                return Some(format!("{lat_rel} ({sha})"));
+            }
+            return Some(lat_rel.to_string());
+        }
+        self.latest_commit
+            .clone()
+            .or_else(|| self.latest_digest_short())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -71,9 +107,11 @@ struct ComposeRuntimeMeta {
 static UPDATE_STATUS: LazyLock<RwLock<UpdateStatus>> = LazyLock::new(|| {
     RwLock::new(UpdateStatus {
         current_version: current_short_version(),
+        current_release: current_release_version(),
         current_digest: None,
         latest_digest: None,
         latest_commit: None,
+        latest_release: None,
         latest_summary: None,
         update_available: false,
         can_self_update: false,
@@ -91,6 +129,20 @@ pub fn current_short_version() -> String {
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(7).collect())
         .unwrap_or_else(|| "dev".to_string())
+}
+
+/// Human-facing version string for this build (`APP_VERSION` tag when built
+/// from a release tag, otherwise `v{CARGO_PKG_VERSION}`).
+pub fn current_release_version() -> String {
+    let raw = option_env!("APP_VERSION")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    if raw.starts_with('v') || raw.starts_with('V') {
+        raw.to_string()
+    } else {
+        format!("v{raw}")
+    }
 }
 
 /// Fast in-memory snapshot for layout banners and `/node` initial render.
@@ -133,9 +185,10 @@ pub async fn check_now() -> UpdateStatus {
     let current_digest = meta.as_ref().and_then(|m| m.current_digest.clone());
     let can_self_update = meta.is_some();
 
-    let (ghcr_res, commit_res) = tokio::join!(
+    let (ghcr_res, commit_res, release_res) = tokio::join!(
         fetch_ghcr_manifest_digest(&image),
         fetch_latest_github_commit(),
+        fetch_latest_github_version(),
     );
 
     let mut error = None;
@@ -150,8 +203,10 @@ pub async fn check_now() -> UpdateStatus {
         Some((sha, msg)) => (Some(sha), Some(msg)),
         None => (status.latest_commit.clone(), status.latest_summary.clone()),
     };
+    let latest_release = release_res.or_else(|| status.latest_release.clone());
 
     let current_version = current_short_version();
+    let current_release = current_release_version();
     let update_available = compute_update_available(
         node::is_container_mode(),
         &current_version,
@@ -162,9 +217,11 @@ pub async fn check_now() -> UpdateStatus {
 
     status = UpdateStatus {
         current_version,
+        current_release,
         current_digest,
         latest_digest,
         latest_commit,
+        latest_release,
         latest_summary,
         update_available,
         can_self_update,
@@ -573,9 +630,68 @@ async fn fetch_latest_github_commit() -> Option<(String, String)> {
     (!sha.is_empty()).then_some((sha, msg))
 }
 
+async fn fetch_latest_github_version() -> Option<String> {
+    let client = http_client().ok()?;
+
+    if let Ok(resp) = client.get(GITHUB_LATEST_RELEASE_URL).send().await
+        && resp.status().is_success()
+        && let Ok(body) = resp.json::<serde_json::Value>().await
+        && let Some(tag) = body
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(tag.to_string());
+    }
+
+    if let Ok(resp) = client.get(GITHUB_TAGS_URL).send().await
+        && resp.status().is_success()
+        && let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await
+        && let Some(tag) = arr
+            .first()
+            .and_then(|t| t.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(tag.to_string());
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_version_labels_preferring_release_versions() {
+        let base = UpdateStatus {
+            current_version: "812517f".into(),
+            current_release: "v0.1.0".into(),
+            current_digest: None,
+            latest_digest: None,
+            latest_commit: Some("57f8a7f".into()),
+            latest_release: Some("v0.2.0".into()),
+            latest_summary: None,
+            update_available: true,
+            can_self_update: true,
+            image: DEFAULT_IMAGE.into(),
+            checked_at: None,
+            upgrading: false,
+            error: None,
+        };
+        assert_eq!(base.running_label(), "v0.1.0");
+        assert_eq!(base.latest_label().as_deref(), Some("v0.2.0"));
+
+        let same_ver = UpdateStatus {
+            latest_release: Some("v0.1.0".into()),
+            ..base
+        };
+        assert_eq!(same_ver.running_label(), "v0.1.0 (812517f)");
+        assert_eq!(same_ver.latest_label().as_deref(), Some("v0.1.0 (57f8a7f)"));
+    }
 
     #[test]
     fn extracts_digest_and_detects_container_updates() {

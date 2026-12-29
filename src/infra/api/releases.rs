@@ -5,18 +5,22 @@ use crate::infra::api::extract::image_upload::{ImageUpload, VideoUpload, field_e
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::github_releases;
 use crate::infra::images::{ImageSize, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES};
+use crate::infra::origin;
 use crate::infra::pagination::{Paginate, Paginated, PagingInfo};
+use crate::infra::releases_sync::{self, ReleasesFeedBody, SyncedReleaseEntry};
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::HeaderMap;
+use axum::http::header::CACHE_CONTROL;
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{delete, get, patch, post, put};
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
+        .route("/api/releases/feed", get(releases_feed))
         .route("/releases", get(releases))
         .route("/releases", put(create_release).layer(upload_limit()))
         .route("/releases/new", get(new_release_modal))
@@ -122,11 +126,59 @@ impl<S: Send + Sync> FromRequest<S> for BlogSubmission {
     }
 }
 
+/// Public read-only releases feed served by `homebody.cloud` so self-hosted
+/// Homebody instances mirror official release notes automatically without
+/// requiring an account or API key.
+async fn releases_feed(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let base_origin = origin::resolve(Some(&headers));
+    let mut rows = Blog::find_all_for_sitemap(state.db.as_ref()).await?;
+    rows.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    rows.truncate(50);
+    let releases: Vec<SyncedReleaseEntry> = rows
+        .iter()
+        .map(|b| SyncedReleaseEntry::from_blog(b, &base_origin))
+        .collect();
+    Ok((
+        [(CACHE_CONTROL, "public, max-age=60")],
+        Json(ReleasesFeedBody { releases }),
+    ))
+}
+
 async fn releases(
     State(state): State<SharedState>,
     MaybeCurrentUser(user): MaybeCurrentUser,
     Query(params): Query<PagingInfo>,
 ) -> Result<ReleasesTemplate> {
+    let releases = if !crate::infra::connect::is_relay_enabled() {
+        let synced = releases_sync::synced_releases().await;
+        if !synced.is_empty() {
+            releases_sync::paginate_slice(&synced, &params)
+        } else {
+            Blog::paginate_where(
+                &state.db,
+                "ORDER BY created_at DESC, id DESC",
+                vec![],
+                &params,
+            )
+            .await?
+        }
+    } else {
+        Blog::paginate_where(
+            &state.db,
+            "ORDER BY created_at DESC, id DESC",
+            vec![],
+            &params,
+        )
+        .await?
+    };
+
     Ok(ReleasesTemplate {
         shared: SharedContext::new(&state)
             .await
@@ -137,21 +189,24 @@ async fn releases(
                     .title("Releases")
                     .description("Changelog, release notes, and platform updates for Homebody."),
             ),
-        releases: Blog::paginate_where(
-            &state.db,
-            "ORDER BY created_at DESC, id DESC",
-            vec![],
-            &params,
-        )
-        .await?,
+        releases,
     })
+}
+
+async fn find_release_for_view(state: &SharedState, id: PrimaryKey) -> Result<Blog> {
+    if !crate::infra::connect::is_relay_enabled()
+        && let Some(synced) = releases_sync::find_synced_release(id).await
+    {
+        return Ok(synced);
+    }
+    Blog::find_by_id(state.db.as_ref(), id).await
 }
 
 async fn view_release_redirect(
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
 ) -> Result<impl IntoResponse> {
-    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    let release = find_release_for_view(&state, id).await?;
     Ok(Redirect::permanent(&format!(
         "/releases/{}/{}",
         release.id,
@@ -164,7 +219,7 @@ async fn view_release(
     Path((id, slug)): Path<(PrimaryKey, String)>,
     MaybeCurrentUser(user): MaybeCurrentUser,
 ) -> Result<axum::response::Response> {
-    let release = Blog::find_by_id(state.db.as_ref(), id).await?;
+    let release = find_release_for_view(&state, id).await?;
     let canonical_slug = release.slug();
     if slug != canonical_slug {
         return Ok(

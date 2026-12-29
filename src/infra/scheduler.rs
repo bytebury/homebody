@@ -87,6 +87,7 @@ pub async fn run_tick(state: &SharedState) {
                 warn!(%error, "plugin registry sync skipped");
             }
         }
+        crate::infra::releases_sync::warm_cache().await;
     }
 
     release_tick_lock(state.db.as_ref(), lease).await;

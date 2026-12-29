@@ -1025,6 +1025,33 @@
         border-color: var(--hb-border-hi);
         background-color: var(--hb-surface-hover);
     }
+
+    .card-update-available {
+        border-color: var(--hb-accent-border);
+        background-color: var(--hb-surface);
+        box-shadow: var(--hb-shadow-sm);
+    }
+
+    .badge-accent {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.375rem;
+        border: 1px solid var(--hb-accent-border);
+        background-color: var(--hb-accent-soft);
+        color: var(--hb-accent);
+        padding: 0.125rem 0.5rem;
+        border-radius: 9999px;
+        font-family: var(--font-mono);
+        font-size: 0.7rem;
+        line-height: 1.25;
+        font-weight: 500;
+        white-space: nowrap;
+    }
+
+    .led-update {
+        background-color: var(--hb-accent);
+        box-shadow: 0 0 0 2px var(--hb-accent-soft);
+    }
     .card-body {
         @apply p-5;
     }
