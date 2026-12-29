@@ -415,6 +415,8 @@ impl TemplateManifest {
                     "homebody-backups".to_string()
                 } else if svc.is_status_page_plugin() {
                     "status-page".to_string()
+                } else if svc.is_load_balancer_plugin() {
+                    "load-balancer".to_string()
                 } else {
                     String::new()
                 }
@@ -440,6 +442,8 @@ impl TemplateManifest {
                     svc.builds_attached_ids()
                 } else if svc.is_backups_plugin() {
                     svc.backups_attached_ids()
+                } else if svc.is_load_balancer_plugin() {
+                    svc.load_balancer_attached_ids()
                 } else {
                     svc.status_page_attached_ids()
                 };

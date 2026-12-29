@@ -1,0 +1,577 @@
+//! Domain models for Phase 2 Multi-Server / Multi-Region Fleet Nodes,
+//! service placement targets, and remote deployment jobs.
+
+use crate::domain::load_balancer::{normalize_region, validate_external_backend_url};
+use crate::prelude::*;
+use sqlx::PgPool;
+
+pub const FLEET_NODE_ONLINE_WINDOW_SECS: i64 = 45;
+pub const MAX_FLEET_NODES: usize = 32;
+
+pub const COMMON_REGIONS: &[(&str, &str)] = &[
+    ("us-east", "US East (Virginia / New York)"),
+    ("us-west", "US West (California / Oregon)"),
+    ("ca-central", "Canada Central (Montreal / Toronto)"),
+    ("eu-west", "EU West (London / Dublin / Paris)"),
+    ("eu-central", "EU Central (Frankfurt / Amsterdam)"),
+    ("ap-northeast", "Asia Pacific NE (Tokyo / Seoul)"),
+    ("ap-southeast", "Asia Pacific SE (Singapore / Sydney)"),
+    ("sa-east", "South America (Sao Paulo)"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetNode {
+    pub id: PrimaryKey,
+    pub name: String,
+    pub region: String,
+    pub token_prefix: String,
+    pub public_url: String,
+    pub hostname: String,
+    pub arch: String,
+    pub cpu_cores: i32,
+    pub ram_mib: i64,
+    pub docker_version: String,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+pub struct FleetHeartbeatInput<'a> {
+    pub hostname: &'a str,
+    pub arch: &'a str,
+    pub cpu_cores: i32,
+    pub ram_mib: i64,
+    pub docker_version: &'a str,
+    pub reported_public_url: Option<&'a str>,
+}
+
+impl FleetNode {
+    pub fn is_online(&self) -> bool {
+        self.last_seen_at
+            .is_some_and(|seen| (Utc::now() - seen).num_seconds() <= FLEET_NODE_ONLINE_WINDOW_SECS)
+    }
+
+    pub fn specs_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.cpu_cores > 0 {
+            parts.push(format!("{} cores", self.cpu_cores));
+        }
+        if self.ram_mib >= 1024 {
+            parts.push(format!("{:.1} GB RAM", self.ram_mib as f64 / 1024.0));
+        } else if self.ram_mib > 0 {
+            parts.push(format!("{} MiB RAM", self.ram_mib));
+        }
+        if !self.arch.is_empty() {
+            parts.push(self.arch.clone());
+        }
+        if parts.is_empty() {
+            "waiting for agent...".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    pub async fn list_all(db: &PgPool) -> Result<Vec<Self>> {
+        let rows = sqlx::query_as!(
+            FleetNode,
+            r#"
+            SELECT id, name, region, token_prefix, public_url, hostname, arch,
+                   cpu_cores, ram_mib, docker_version, last_seen_at, created_at
+              FROM fleet_nodes
+             ORDER BY region ASC, name ASC, id ASC
+            "#
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn find_by_token_hash(db: &PgPool, token_hash: &str) -> Result<Option<Self>> {
+        let row = sqlx::query_as!(
+            FleetNode,
+            r#"
+            SELECT id, name, region, token_prefix, public_url, hostname, arch,
+                   cpu_cores, ram_mib, docker_version, last_seen_at, created_at
+              FROM fleet_nodes
+             WHERE token_hash = $1
+            "#,
+            token_hash,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn create(
+        db: &PgPool,
+        name: &str,
+        raw_region: &str,
+        raw_public_url: &str,
+        token_hash: &str,
+        token_prefix: &str,
+    ) -> Result<Self> {
+        let count: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM fleet_nodes")
+            .fetch_one(db)
+            .await?
+            .unwrap_or(0);
+        if count as usize >= MAX_FLEET_NODES {
+            return Err(AppError::BadRequest(format!(
+                "You can pair at most {MAX_FLEET_NODES} fleet nodes."
+            )));
+        }
+        let clean_name: String = name.trim().chars().take(64).collect();
+        if clean_name.is_empty() {
+            return Err(AppError::BadRequest(
+                "Give this fleet server a name (for example: EU Frankfurt VPS).".into(),
+            ));
+        }
+        let region = normalize_region(raw_region);
+        let public_url = if raw_public_url.trim().is_empty() {
+            String::new()
+        } else {
+            validate_external_backend_url(raw_public_url)?
+        };
+        let row = sqlx::query_as!(
+            FleetNode,
+            r#"
+            INSERT INTO fleet_nodes (name, region, token_hash, token_prefix, public_url)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id, name, region, token_prefix, public_url, hostname, arch,
+                      cpu_cores, ram_mib, docker_version, last_seen_at, created_at
+            "#,
+            clean_name,
+            region,
+            token_hash,
+            token_prefix,
+            public_url,
+        )
+        .fetch_one(db)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn update_heartbeat(
+        db: &PgPool,
+        id: PrimaryKey,
+        input: FleetHeartbeatInput<'_>,
+    ) -> Result<()> {
+        let clean_host: String = input.hostname.trim().chars().take(128).collect();
+        let clean_arch: String = input.arch.trim().chars().take(32).collect();
+        let clean_docker: String = input.docker_version.trim().chars().take(64).collect();
+        // Security: `public_url` is strictly admin-controlled via `/node`.
+        // Never allow a remote agent heartbeat to overwrite an admin-set URL
+        // or inject a rogue HTTPS origin into Load Balancers.
+        let _ = input.reported_public_url;
+        sqlx::query!(
+            r#"
+            UPDATE fleet_nodes
+               SET hostname = CASE WHEN $2 <> '' THEN $2 ELSE hostname END,
+                   arch = CASE WHEN $3 <> '' THEN $3 ELSE arch END,
+                   cpu_cores = CASE WHEN $4 > 0 THEN $4 ELSE cpu_cores END,
+                   ram_mib = CASE WHEN $5::BIGINT > 0 THEN $5::BIGINT ELSE ram_mib END,
+                   docker_version = CASE WHEN $6 <> '' THEN $6 ELSE docker_version END,
+                   last_seen_at = NOW()
+             WHERE id = $1
+            "#,
+            id,
+            clean_host,
+            clean_arch,
+            input.cpu_cores.clamp(0, 1024),
+            input.ram_mib.clamp(0, 16 * 1024 * 1024),
+            clean_docker,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_returning(db: &PgPool, id: PrimaryKey) -> Result<Option<Self>> {
+        let row = sqlx::query_as!(
+            FleetNode,
+            r#"
+            DELETE FROM fleet_nodes
+             WHERE id = $1
+            RETURNING id, name, region, token_prefix, public_url, hostname, arch,
+                      cpu_cores, ram_mib, docker_version, last_seen_at, created_at
+            "#,
+            id
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceFleetTarget {
+    pub service_id: PrimaryKey,
+    pub fleet_node_id: PrimaryKey,
+    pub replicas: i32,
+    pub status: String,
+    pub runtime_ref: String,
+    pub public_url: String,
+    pub last_error: String,
+    pub last_deployed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl ServiceFleetTarget {
+    pub async fn list_for_service(db: &PgPool, service_id: PrimaryKey) -> Result<Vec<Self>> {
+        let rows = sqlx::query_as!(
+            ServiceFleetTarget,
+            r#"
+            SELECT service_id, fleet_node_id, replicas, status, runtime_ref,
+                   public_url, last_error, last_deployed_at, created_at
+              FROM service_fleet_targets
+             WHERE service_id = $1
+             ORDER BY fleet_node_id ASC
+            "#,
+            service_id,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_for_services(db: &PgPool, service_ids: &[PrimaryKey]) -> Result<Vec<Self>> {
+        if service_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as!(
+            ServiceFleetTarget,
+            r#"
+            SELECT service_id, fleet_node_id, replicas, status, runtime_ref,
+                   public_url, last_error, last_deployed_at, created_at
+              FROM service_fleet_targets
+             WHERE service_id = ANY($1)
+             ORDER BY service_id ASC, fleet_node_id ASC
+            "#,
+            service_ids,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn update_replicas_for_service(
+        db: &PgPool,
+        service_id: PrimaryKey,
+        replicas: i32,
+    ) -> Result<()> {
+        let clamped = replicas.clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
+        sqlx::query!(
+            "UPDATE service_fleet_targets SET replicas = $2 WHERE service_id = $1",
+            service_id,
+            clamped,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn replace_for_service(
+        db: &PgPool,
+        service_id: PrimaryKey,
+        node_ids: &[PrimaryKey],
+        replicas: i32,
+    ) -> Result<Vec<PrimaryKey>> {
+        let clamped_replicas = replicas.clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
+        let mut tx = db.begin().await?;
+        let existing_ids: Vec<PrimaryKey> = sqlx::query_scalar!(
+            "SELECT fleet_node_id FROM service_fleet_targets WHERE service_id = $1",
+            service_id
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let removed: Vec<PrimaryKey> = existing_ids
+            .iter()
+            .copied()
+            .filter(|id| !node_ids.contains(id))
+            .collect();
+
+        if node_ids.is_empty() {
+            sqlx::query!(
+                "DELETE FROM service_fleet_targets WHERE service_id = $1",
+                service_id
+            )
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(removed);
+        }
+
+        sqlx::query!(
+            "DELETE FROM service_fleet_targets WHERE service_id = $1 AND NOT (fleet_node_id = ANY($2))",
+            service_id,
+            node_ids,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        for &nid in node_ids {
+            sqlx::query!(
+                r#"
+                INSERT INTO service_fleet_targets (service_id, fleet_node_id, replicas)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (service_id, fleet_node_id) DO UPDATE
+                   SET replicas = EXCLUDED.replicas
+                "#,
+                service_id,
+                nid,
+                clamped_replicas,
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(removed)
+    }
+
+    pub async fn mark_result(
+        db: &PgPool,
+        service_id: PrimaryKey,
+        fleet_node_id: PrimaryKey,
+        status: &str,
+        runtime_ref: &str,
+        public_url: &str,
+        last_error: &str,
+    ) -> Result<()> {
+        sqlx::query!(
+            r#"
+            UPDATE service_fleet_targets
+               SET status = $3,
+                   runtime_ref = $4,
+                   public_url = CASE WHEN $5 <> '' THEN $5 ELSE public_url END,
+                   last_error = $6,
+                   last_deployed_at = CASE WHEN $3 = 'running' THEN NOW() ELSE last_deployed_at END
+             WHERE service_id = $1 AND fleet_node_id = $2
+            "#,
+            service_id,
+            fleet_node_id,
+            status,
+            runtime_ref,
+            public_url,
+            last_error,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetDeployJob {
+    pub id: PrimaryKey,
+    pub fleet_node_id: PrimaryKey,
+    pub service_id: PrimaryKey,
+    pub deployment_id: Option<PrimaryKey>,
+    pub action: String,
+    pub spec_json_encrypted: String,
+    pub status: String,
+    pub logs: String,
+    pub runtime_ref: String,
+    pub access_url: String,
+    pub error_message: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub struct FinishFleetJobInput<'a> {
+    pub job_id: PrimaryKey,
+    pub fleet_node_id: PrimaryKey,
+    pub succeeded: bool,
+    pub logs: &'a str,
+    pub runtime_ref: &'a str,
+    pub access_url: &'a str,
+    pub error_message: &'a str,
+}
+
+impl FleetDeployJob {
+    pub async fn enqueue(
+        db: &PgPool,
+        fleet_node_id: PrimaryKey,
+        service_id: PrimaryKey,
+        deployment_id: Option<PrimaryKey>,
+        action: &str,
+        spec_json_encrypted: &str,
+    ) -> Result<Self> {
+        // Supersede any older still-queued job for the same (node, service) and
+        // wipe its encrypted env/token payload so stale secrets don't sit in DB.
+        sqlx::query!(
+            r#"
+            UPDATE fleet_deploy_jobs
+               SET status = 'cancelled',
+                   spec_json_encrypted = '',
+                   updated_at = NOW()
+             WHERE fleet_node_id = $1 AND service_id = $2 AND status = 'queued'
+            "#,
+            fleet_node_id,
+            service_id,
+        )
+        .execute(db)
+        .await?;
+
+        let row = sqlx::query_as!(
+            FleetDeployJob,
+            r#"
+            INSERT INTO fleet_deploy_jobs
+                (fleet_node_id, service_id, deployment_id, action, spec_json_encrypted, status)
+            VALUES ($1, $2, $3, $4, $5, 'queued')
+            RETURNING id, fleet_node_id, service_id, deployment_id, action, spec_json_encrypted,
+                      status, logs, runtime_ref, access_url, error_message, created_at, updated_at
+            "#,
+            fleet_node_id,
+            service_id,
+            deployment_id,
+            action,
+            spec_json_encrypted,
+        )
+        .fetch_one(db)
+        .await?;
+        Ok(row)
+    }
+
+    /// Atomically claims the oldest queued job for `fleet_node_id`.
+    pub async fn claim_next_for_node(
+        db: &PgPool,
+        fleet_node_id: PrimaryKey,
+    ) -> Result<Option<Self>> {
+        let row = sqlx::query_as!(
+            FleetDeployJob,
+            r#"
+            UPDATE fleet_deploy_jobs
+               SET status = 'running', updated_at = NOW()
+             WHERE id = (
+                 SELECT id FROM fleet_deploy_jobs
+                  WHERE fleet_node_id = $1
+                    AND status = 'queued'
+                  ORDER BY created_at ASC
+                  LIMIT 1
+                  FOR UPDATE SKIP LOCKED
+             )
+            RETURNING id, fleet_node_id, service_id, deployment_id, action, spec_json_encrypted,
+                      status, logs, runtime_ref, access_url, error_message, created_at, updated_at
+            "#,
+            fleet_node_id,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+
+    /// Marks stale or interrupted `'running'` jobs as `'failed'`, wipes their
+    /// encrypted secret payloads, and clears stuck `'deploying'` target rows.
+    pub async fn fail_stale_running(
+        db: &PgPool,
+        fleet_node_id: Option<PrimaryKey>,
+        max_age_secs: i64,
+    ) -> Result<usize> {
+        let rows = if let Some(nid) = fleet_node_id {
+            sqlx::query!(
+                r#"
+                UPDATE fleet_deploy_jobs
+                   SET status = 'failed',
+                       spec_json_encrypted = '',
+                       error_message = 'Agent restarted or lost connection before reporting completion.',
+                       updated_at = NOW()
+                 WHERE fleet_node_id = $1
+                   AND status = 'running'
+                RETURNING service_id, fleet_node_id
+                "#,
+                nid,
+            )
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .map(|r| (r.service_id, r.fleet_node_id))
+            .collect::<Vec<_>>()
+        } else {
+            let cutoff = Utc::now() - chrono::Duration::seconds(max_age_secs.max(60));
+            sqlx::query!(
+                r#"
+                UPDATE fleet_deploy_jobs
+                   SET status = 'failed',
+                       spec_json_encrypted = '',
+                       error_message = 'Timed out waiting for remote fleet agent to complete.',
+                       updated_at = NOW()
+                 WHERE status = 'running'
+                   AND updated_at < $1
+                RETURNING service_id, fleet_node_id
+                "#,
+                cutoff,
+            )
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .map(|r| (r.service_id, r.fleet_node_id))
+            .collect::<Vec<_>>()
+        };
+
+        for &(service_id, nid) in &rows {
+            let _ = sqlx::query!(
+                r#"
+                UPDATE service_fleet_targets
+                   SET status = 'failed',
+                       last_error = 'Remote deploy was interrupted before completing.'
+                 WHERE service_id = $1 AND fleet_node_id = $2 AND status = 'deploying'
+                "#,
+                service_id,
+                nid,
+            )
+            .execute(db)
+            .await;
+        }
+        Ok(rows.len())
+    }
+
+    pub async fn finish_for_node(
+        db: &PgPool,
+        input: FinishFleetJobInput<'_>,
+    ) -> Result<Option<Self>> {
+        let status = if input.succeeded {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        let clean_ref: String = input.runtime_ref.trim().chars().take(128).collect();
+        let clean_err: String = input.error_message.trim().chars().take(1024).collect();
+        // Cap stored logs at 256 KiB per remote job to protect Postgres storage.
+        let capped_logs: String = if input.logs.len() > 256 * 1024 {
+            let start = input.logs.len() - 256 * 1024;
+            let mut idx = start;
+            while !input.logs.is_char_boundary(idx) && idx < input.logs.len() {
+                idx += 1;
+            }
+            input.logs[idx..].to_string()
+        } else {
+            input.logs.to_string()
+        };
+        let row = sqlx::query_as!(
+            FleetDeployJob,
+            r#"
+            UPDATE fleet_deploy_jobs
+               SET status = $3,
+                   spec_json_encrypted = '',
+                   logs = $4,
+                   runtime_ref = $5,
+                   access_url = $6,
+                   error_message = $7,
+                   updated_at = NOW()
+             WHERE id = $1
+               AND fleet_node_id = $2
+               AND status IN ('queued', 'running')
+            RETURNING id, fleet_node_id, service_id, deployment_id, action, spec_json_encrypted,
+                      status, logs, runtime_ref, access_url, error_message, created_at, updated_at
+            "#,
+            input.job_id,
+            input.fleet_node_id,
+            status,
+            capped_logs,
+            clean_ref,
+            input.access_url,
+            clean_err,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+}

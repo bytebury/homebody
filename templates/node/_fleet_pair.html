@@ -1,0 +1,36 @@
+<div
+  class="space-y-3 border border-emerald-500/30 bg-[#0d0d11] p-3.5"
+  hx-get="/node/fleet/nodes/{{ pairing.node.id }}/poll"
+  hx-trigger="every 3s"
+  hx-target="#homebody_fleet_card"
+  hx-swap="outerHTML"
+>
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="flex items-center gap-2">
+      <span class="font-mono text-xs font-medium text-emerald-300">
+        Pair &ldquo;{{ pairing.node.name }}&rdquo;
+      </span>
+      <span class="badge-info font-mono text-[10px]">{{ pairing.node.region }}</span>
+    </div>
+    <span class="badge-warning">waiting for agent...</span>
+  </div>
+
+  <p class="text-xs leading-relaxed text-zinc-300">
+    Run this command on your remote Linux server with Docker installed. It connects outbound over HTTPS with zero open firewall ports or SSH keys.
+  </p>
+
+  <div class="flex flex-col gap-2 border border-zinc-800 bg-[#111116] p-2.5 sm:flex-row sm:items-center sm:justify-between">
+    <code class="min-w-0 break-all font-mono text-[11px] text-emerald-300 select-all">{{ pairing.install_command }}</code>
+    <button
+      type="button"
+      data-copy-text="{{ pairing.install_command }}"
+      class="btn-primary shrink-0 px-3 py-1.5 text-xs"
+    >
+      Copy Command
+    </button>
+  </div>
+
+  <div class="font-mono text-[10px] text-zinc-500">
+    This token is shown once. This card refreshes automatically as soon as the regional agent checks in.
+  </div>
+</div>

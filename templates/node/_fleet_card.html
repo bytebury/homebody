@@ -1,0 +1,123 @@
+<div id="homebody_fleet_card" class="card space-y-4 p-5">
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div class="space-y-1">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="led {% if fleet_online_count > 0 %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+        <h3 class="text-sm font-semibold text-zinc-100">Regional Fleet Servers</h3>
+        <span class="{% if fleet_online_count > 0 %}badge-success{% else %}badge-neutral{% endif %} text-[10px]">
+          {{ fleet_online_count }}/{{ fleet_nodes.len() }} online
+        </span>
+      </div>
+      <p class="text-xs leading-relaxed text-zinc-400">
+        Pair additional servers in other regions (zero open ports, outbound HTTPS polling). Services assigned to fleet regions roll out automatically on every deploy and sync straight into your Load Balancer.
+      </p>
+    </div>
+  </div>
+
+  {% if let Some(err) = fleet_error %}
+    <div role="alert" class="border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-300">
+      {{ err }}
+    </div>
+  {% endif %}
+
+  {% if !fleet_nodes.is_empty() %}
+    <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+      {% for node in &fleet_nodes %}
+        <div class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
+          <div class="flex min-w-0 items-center gap-2.5">
+            <span class="led {% if node.is_online() %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="truncate text-xs font-medium text-zinc-100">{{ node.name }}</span>
+                <span class="badge-info font-mono text-[10px]">{{ node.region }}</span>
+                <span class="{% if node.is_online() %}badge-success{% else %}badge-neutral{% endif %} text-[10px]">
+                  {% if node.is_online() %}online{% else %}offline{% endif %}
+                </span>
+              </div>
+              <div class="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
+                <span>{{ node.specs_summary() }}</span>
+                {% if !node.public_url.is_empty() %}
+                  <span class="break-all">&middot; {{ node.public_url }}</span>
+                {% endif %}
+                {% if !node.docker_version.is_empty() %}
+                  <span>&middot; docker {{ node.docker_version }}</span>
+                {% endif %}
+              </div>
+            </div>
+          </div>
+          {% if is_admin %}
+            <form
+              hx-post="/node/fleet/nodes/{{ node.id }}/delete"
+              hx-target="#homebody_fleet_card"
+              hx-swap="outerHTML"
+              hx-confirm="Revoke fleet node {{ node.name }}? Its agent token will stop working immediately."
+              hx-disabled-elt="find button"
+            >
+              <button type="submit" class="btn-danger px-2.5 py-1 text-[11px]">Remove</button>
+            </form>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="border border-dashed border-zinc-800 px-4 py-4 text-center font-mono text-xs text-zinc-500">
+      No regional servers paired yet. Pair a second VPS, Raspberry Pi, or cloud box below to unlock 1-click multi-region deploys.
+    </div>
+  {% endif %}
+
+  {% if is_admin %}
+    <div id="fleet_pair_slot">
+      <details class="border border-zinc-800 bg-[#0d0d11]">
+        <summary class="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-zinc-200">
+          <span>Pair a Regional Server</span>
+          <span class="font-mono text-[10px] text-zinc-500">1-line Docker agent &middot; zero open ports</span>
+        </summary>
+        <form
+          hx-post="/node/fleet/nodes"
+          hx-target="#fleet_pair_slot"
+          hx-swap="innerHTML"
+          hx-disabled-elt="find button"
+          class="space-y-3 border-t border-zinc-800 p-3.5"
+        >
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div>
+              <label for="fleet-node-name" class="label">Server Name</label>
+              <input
+                id="fleet-node-name"
+                type="text"
+                name="name"
+                placeholder="EU Frankfurt VPS"
+                class="input w-full py-1.5 text-xs"
+                required
+              />
+            </div>
+            <div>
+              <label for="fleet-node-region" class="label">Region Tag</label>
+              <select id="fleet-node-region" name="region" class="input w-full py-1.5 font-mono text-xs">
+                {% for reg in fleet_regions %}
+                  <option value="{{ reg.0 }}">{{ reg.0 }} ({{ reg.1 }})</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div>
+              <label for="fleet-node-url" class="label">Public HTTPS URL (optional)</label>
+              <input
+                id="fleet-node-url"
+                type="url"
+                name="public_url"
+                placeholder="https://eu.myapp.com"
+                class="input w-full py-1.5 font-mono text-xs"
+              />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-mono text-[10px] text-zinc-500">
+              If this server exposes a public HTTPS URL (e.g. via Cloudflare Tunnel), Homebody auto-registers it into your Load Balancer after deploy.
+            </span>
+            <button type="submit" class="btn-primary shrink-0 px-3 py-1.5 text-xs">Generate Pairing Command</button>
+          </div>
+        </form>
+      </details>
+    </div>
+  {% endif %}
+</div>

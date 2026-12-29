@@ -33,6 +33,33 @@ pub struct TemplateProjectRequest<'a> {
     pub env_overrides: &'a BTreeMap<(String, String), String>,
 }
 
+pub struct UpdateLoadBalancerConfigInput<'a> {
+    pub algorithm: crate::domain::load_balancer::LbAlgorithm,
+    pub health_path: &'a str,
+    pub health_interval_secs: i32,
+    pub unhealthy_threshold: i32,
+    pub sticky_sessions: bool,
+}
+
+pub struct AddLoadBalancerBackendInput<'a> {
+    pub target_service_id: Option<PrimaryKey>,
+    pub external_url: &'a str,
+    pub label: &'a str,
+    pub region: &'a str,
+    pub path_prefix: &'a str,
+    pub weight: i32,
+    pub is_backup: bool,
+}
+
+pub struct UpdateLoadBalancerBackendInput<'a> {
+    pub label: &'a str,
+    pub region: &'a str,
+    pub path_prefix: &'a str,
+    pub weight: i32,
+    pub enabled: bool,
+    pub is_backup: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PluginSyncReport {
     pub plugins_checked: usize,
@@ -386,12 +413,23 @@ impl OrchestratorUseCases {
                 .await
                 .unwrap_or_default();
         for svc in &services {
+            if svc.is_load_balancer_plugin() {
+                let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), svc).await;
+            }
             if !svc.is_native_builtin_plugin() {
                 crate::infra::backups::maybe_run_pre_delete_snapshot(
                     self.db.as_ref(),
                     project,
                     env,
                     svc,
+                )
+                .await;
+                crate::infra::fleet::enqueue_service_stop(
+                    self.db.as_ref(),
+                    project,
+                    env,
+                    svc,
+                    None,
                 )
                 .await;
             }
@@ -582,6 +620,9 @@ impl OrchestratorUseCases {
                 )
                 .await;
             }
+            if !src.serverless && src.replicas > 1 {
+                let _ = Service::update_replicas(self.db.as_ref(), created.id, src.replicas).await;
+            }
             id_map.insert(src.id, created.id);
             created_all.push(created);
         }
@@ -599,6 +640,8 @@ impl OrchestratorUseCases {
                 src.builds_attached_ids()
             } else if src.is_backups_plugin() {
                 src.backups_attached_ids()
+            } else if src.is_load_balancer_plugin() {
+                src.load_balancer_attached_ids()
             } else {
                 src.status_page_attached_ids()
             }
@@ -636,6 +679,8 @@ impl OrchestratorUseCases {
                 "builtin:builds"
             } else if src.is_backups_plugin() {
                 "builtin:backups"
+            } else if src.is_load_balancer_plugin() {
+                "builtin:load-balancer"
             } else {
                 "builtin:status-page"
             };
@@ -653,6 +698,86 @@ impl OrchestratorUseCases {
                     target_env.id,
                 )
                 .await;
+            } else if src.is_load_balancer_plugin() {
+                if let Ok(new_cfg) =
+                    crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+                        self.db.as_ref(),
+                        created.id,
+                        project.id,
+                        target_env.id,
+                    )
+                    .await
+                {
+                    if let Ok(Some(src_cfg)) =
+                        crate::domain::load_balancer::LoadBalancerConfig::find_by_service_id(
+                            self.db.as_ref(),
+                            src.id,
+                        )
+                        .await
+                    {
+                        let _ = crate::domain::load_balancer::LoadBalancerConfig::update(
+                            self.db.as_ref(),
+                            created.id,
+                            src_cfg.parsed_algorithm(),
+                            &src_cfg.health_path,
+                            src_cfg.health_interval_secs,
+                            src_cfg.unhealthy_threshold,
+                            src_cfg.sticky_sessions,
+                        )
+                        .await;
+                        if let Ok(src_backends) =
+                            crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
+                                self.db.as_ref(),
+                                src_cfg.id,
+                            )
+                            .await
+                        {
+                            for b in src_backends {
+                                if opts.skip_ephemeral_plugins && b.target_service_id.is_none() {
+                                    // Never copy production external/fleet backends into ephemeral PR previews.
+                                    continue;
+                                }
+                                let remapped_target = b
+                                    .target_service_id
+                                    .and_then(|old| id_map.get(&old).copied());
+                                if b.target_service_id.is_some() && remapped_target.is_none() {
+                                    continue;
+                                }
+                                if let Ok(created_backend) =
+                                    crate::domain::load_balancer::LoadBalancerBackend::create(
+                                        self.db.as_ref(),
+                                        crate::domain::load_balancer::CreateLoadBalancerBackend {
+                                            config_id: new_cfg.id,
+                                            target_service_id: remapped_target,
+                                            external_url: &b.external_url,
+                                            label: &b.label,
+                                            region: &b.region,
+                                            path_prefix: &b.path_prefix,
+                                            weight: b.weight,
+                                            is_backup: b.is_backup,
+                                        },
+                                    )
+                                    .await
+                                    && !b.enabled
+                                {
+                                    let _ =
+                                        crate::domain::load_balancer::LoadBalancerBackend::set_enabled(
+                                            self.db.as_ref(),
+                                            created_backend.id,
+                                            new_cfg.id,
+                                            false,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    crate::infra::load_balancer::sync_environment_routes(
+                        self.db.as_ref(),
+                        target_env.id,
+                    )
+                    .await;
+                }
             } else if src.is_status_page_plugin() {
                 if let Ok(Some(src_page)) =
                     crate::domain::status_page::StatusPage::find_by_service_id(
@@ -836,7 +961,11 @@ impl OrchestratorUseCases {
         let is_native_slug = |slug: &str| {
             matches!(
                 slug,
-                "telemetry" | "homebody-builds" | "homebody-backups" | "status-page"
+                "telemetry"
+                    | "homebody-builds"
+                    | "homebody-backups"
+                    | "status-page"
+                    | "load-balancer"
             )
         };
 
@@ -981,6 +1110,65 @@ impl OrchestratorUseCases {
                         &attached_ids,
                     )
                     .await;
+                } else if svc.is_load_balancer_plugin() {
+                    let env_svcs =
+                        Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+                    attached_ids.retain(|id| {
+                        env_svcs
+                            .iter()
+                            .any(|s| s.id == *id && s.is_status_page_eligible())
+                    });
+                    let encoded = Service::encode_attached_service_ids(&attached_ids);
+                    let _ = Service::update_plugin_config_json(self.db.as_ref(), svc.id, &encoded)
+                        .await;
+                    if let Ok(cfg) =
+                        crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+                            self.db.as_ref(),
+                            svc.id,
+                            project.id,
+                            target_env.id,
+                        )
+                        .await
+                    {
+                        let existing =
+                            crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
+                                self.db.as_ref(),
+                                cfg.id,
+                            )
+                            .await
+                            .unwrap_or_default();
+                        for b in existing {
+                            let _ = crate::domain::load_balancer::LoadBalancerBackend::delete(
+                                self.db.as_ref(),
+                                b.id,
+                                cfg.id,
+                            )
+                            .await;
+                        }
+                        for tid in &attached_ids {
+                            if let Some(target_svc) = env_svcs.iter().find(|s| s.id == *tid) {
+                                let _ = crate::domain::load_balancer::LoadBalancerBackend::create(
+                                    self.db.as_ref(),
+                                    crate::domain::load_balancer::CreateLoadBalancerBackend {
+                                        config_id: cfg.id,
+                                        target_service_id: Some(target_svc.id),
+                                        external_url: "",
+                                        label: &target_svc.name,
+                                        region: "",
+                                        path_prefix: "/",
+                                        weight: 100,
+                                        is_backup: false,
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        crate::infra::load_balancer::sync_environment_routes(
+                            self.db.as_ref(),
+                            target_env.id,
+                        )
+                        .await;
+                    }
                 } else {
                     let encoded = Service::encode_attached_service_ids(&attached_ids);
                     let _ = Service::update_plugin_config_json(self.db.as_ref(), svc.id, &encoded)
@@ -1424,6 +1612,25 @@ impl OrchestratorUseCases {
                     .collect();
                 Service::encode_status_page_attached_ids(&initial_ids)
             }
+        } else if plugin.slug.as_str() == "load-balancer" {
+            if let Some(target) = validated_attach_target {
+                if !target.is_status_page_eligible() {
+                    return Err(AppError::BadRequest(
+                        "Only application services can be added as Load Balancer backends."
+                            .to_string(),
+                    ));
+                }
+                Service::encode_attached_service_ids(&[target.id])
+            } else {
+                let existing =
+                    Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+                let initial_ids: Vec<PrimaryKey> = existing
+                    .into_iter()
+                    .filter(|s| s.is_status_page_eligible())
+                    .map(|s| s.id)
+                    .collect();
+                Service::encode_attached_service_ids(&initial_ids)
+            }
         } else {
             serde_json::to_string(config_overrides).unwrap_or_else(|_| "{}".into())
         };
@@ -1515,6 +1722,47 @@ impl OrchestratorUseCases {
                 let _ =
                     crate::infra::status_monitor::probe_status_page_now(db_bg.as_ref(), sid).await;
             });
+        } else if plugin.slug.as_str() == "load-balancer" {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:load-balancer",
+                true,
+            )
+            .await?;
+            let cfg = crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+                self.db.as_ref(),
+                service.id,
+                project.id,
+                target_env.id,
+            )
+            .await?;
+            let env_services =
+                Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+            for tid in service.load_balancer_attached_ids() {
+                if let Some(target_svc) = env_services
+                    .iter()
+                    .find(|s| s.id == tid && s.is_status_page_eligible())
+                {
+                    let _ = crate::domain::load_balancer::LoadBalancerBackend::create(
+                        self.db.as_ref(),
+                        crate::domain::load_balancer::CreateLoadBalancerBackend {
+                            config_id: cfg.id,
+                            target_service_id: Some(target_svc.id),
+                            external_url: "",
+                            label: &target_svc.name,
+                            region: "",
+                            path_prefix: "/",
+                            weight: 100,
+                            is_backup: false,
+                        },
+                    )
+                    .await;
+                }
+            }
+            crate::infra::load_balancer::sync_environment_routes(self.db.as_ref(), target_env.id)
+                .await;
         }
 
         let provision_logs = self
@@ -1730,6 +1978,81 @@ impl OrchestratorUseCases {
             .await;
         }
 
+        // Built-in Load Balancer plugin runs natively inside Homebody's proxy.
+        if service.is_load_balancer_plugin() {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:load-balancer",
+                true,
+            )
+            .await?;
+            let cfg = crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+                self.db.as_ref(),
+                service.id,
+                project.id,
+                env.id,
+            )
+            .await?;
+            let existing_backends =
+                crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
+                    self.db.as_ref(),
+                    cfg.id,
+                )
+                .await
+                .unwrap_or_default();
+            if existing_backends.is_empty() {
+                let env_services = Service::list_for_environment(self.db.as_ref(), env.id).await?;
+                let attached = service.load_balancer_attached_ids();
+                for target_id in attached {
+                    if let Some(target_svc) = env_services
+                        .iter()
+                        .find(|s| s.id == target_id && s.is_status_page_eligible())
+                    {
+                        let _ = crate::domain::load_balancer::LoadBalancerBackend::create(
+                            self.db.as_ref(),
+                            crate::domain::load_balancer::CreateLoadBalancerBackend {
+                                config_id: cfg.id,
+                                target_service_id: Some(target_svc.id),
+                                external_url: "",
+                                label: &target_svc.name,
+                                region: "",
+                                path_prefix: "/",
+                                weight: 100,
+                                is_backup: false,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            let backends = crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
+                self.db.as_ref(),
+                cfg.id,
+            )
+            .await
+            .unwrap_or_default();
+            crate::infra::load_balancer::sync_environment_routes(self.db.as_ref(), env.id).await;
+            let log_line = format!(
+                "[homebody:load-balancer] L7 balancer active (algorithm={}, backends={}, health_path={}, interval={}s)\n",
+                cfg.algorithm,
+                backends.len(),
+                cfg.health_path,
+                cfg.health_interval_secs
+            );
+            return Deployment::create(
+                self.db.as_ref(),
+                service.id,
+                Some(user.id),
+                DeploymentStatus::Succeeded,
+                "Load Balancer active",
+                &log_line,
+                "builtin:load-balancer",
+            )
+            .await;
+        }
+
         let plugin_manifest = match service.plugin_id {
             Some(pid) => Plugin::find_by_id(self.db.as_ref(), pid)
                 .await
@@ -1814,6 +2137,7 @@ impl OrchestratorUseCases {
             image: service.image.clone(),
             git_repo: service.git_repo.clone(),
             git_branch: service.git_branch.clone(),
+            git_auth_token: None,
             start_command: service.start_command.clone(),
             internal_port: service.internal_port,
             public_domain: service.public_domain.clone(),
@@ -1948,7 +2272,8 @@ impl OrchestratorUseCases {
                     summary: err_summary,
                     logs: String::new(),
                     access_url: None,
-                    retiring_runtime_id: None,
+                    access_urls: Vec::new(),
+                    retiring_runtime_ids: Vec::new(),
                     preserve_existing_on_failure: service.status == ServiceStatus::Running
                         && !service.runtime_id.is_empty(),
                 })
@@ -1961,7 +2286,8 @@ impl OrchestratorUseCases {
                 runtime_ref,
                 summary,
                 access_url,
-                retiring_runtime_id,
+                access_urls,
+                retiring_runtime_ids,
                 preserve_existing_on_failure,
             ) = match driver_res {
                 Ok(mut outcome) => {
@@ -1988,12 +2314,14 @@ impl OrchestratorUseCases {
                         }
                     }
                     let url = outcome.access_url.take();
-                    let retiring = outcome.retiring_runtime_id.take();
+                    let urls = std::mem::take(&mut outcome.access_urls);
+                    let retiring = std::mem::take(&mut outcome.retiring_runtime_ids);
                     (
                         outcome.succeeded,
                         outcome.runtime_ref,
                         outcome.summary,
                         url,
+                        urls,
                         retiring,
                         outcome.preserve_existing_on_failure,
                     )
@@ -2007,7 +2335,8 @@ impl OrchestratorUseCases {
                         String::new(),
                         "Deployment execution failed".to_string(),
                         None,
-                        None,
+                        Vec::new(),
+                        Vec::new(),
                         false,
                     )
                 }
@@ -2027,8 +2356,15 @@ impl OrchestratorUseCases {
             };
 
             if stopped_mid_deploy {
-                if succeeded && !runtime_ref.is_empty() {
-                    let _ = docker.stop(&runtime_ref).await;
+                if succeeded {
+                    let _ = docker
+                        .stop_all_slots(
+                            project.slug.as_str(),
+                            env.slug.as_str(),
+                            service.slug.as_str(),
+                            &runtime_ref,
+                        )
+                        .await;
                 }
                 let _ = Deployment::finish(
                     db.as_ref(),
@@ -2105,22 +2441,28 @@ impl OrchestratorUseCases {
                         Service::is_service_telemetry_attached(db.as_ref(), env.id, service.id)
                             .await
                             .unwrap_or(false);
-                    let upstream = crate::infra::app_proxy::resolve_upstream_for_service(
-                        db.as_ref(),
-                        service.id,
-                        url,
-                    )
-                    .await;
+                    let upstreams = if crate::infra::node::is_container_mode() {
+                        crate::infra::app_proxy::resolve_upstreams_for_service(
+                            db.as_ref(),
+                            service.id,
+                            url,
+                        )
+                        .await
+                    } else if !access_urls.is_empty() {
+                        access_urls.clone()
+                    } else {
+                        vec![url.clone()]
+                    };
                     let tunnel_target = crate::infra::app_proxy::proxy_target_url();
                     for domain_url in domain_urls {
                         // Atomic <1ms cutover in Homebody's built-in proxy BEFORE
-                        // draining the old container slot.
-                        crate::infra::app_proxy::register_route(
+                        // draining the old container slot(s).
+                        crate::infra::app_proxy::register_replica_route(
                             &domain_url,
                             service.id,
                             project.id,
                             env.id,
-                            &upstream,
+                            &upstreams,
                             telemetry_active,
                         );
                         if let Ok(true) = crate::infra::cloudflare::sync_hostname_target(
@@ -2131,19 +2473,53 @@ impl OrchestratorUseCases {
                         .await
                         {
                             full_logs.push_str(&format!(
-                                "[cloudflare] synced {domain_url} -> {tunnel_target} (zero-downtime proxy -> {upstream})\n"
+                                "[cloudflare] synced {domain_url} -> {tunnel_target} (zero-downtime proxy -> {} replica(s))\n",
+                                upstreams.len()
                             ));
                         }
                     }
                 }
+                // Re-sync any Load Balancer plugin in this environment so it
+                // immediately points at the fresh replica slots.
+                crate::infra::load_balancer::sync_environment_routes(db.as_ref(), env.id).await;
             }
 
-            // Gracefully drain and remove the superseded blue/green slot in the
-            // background now that live traffic has atomically switched over.
-            if succeeded && let Some(old_container) = retiring_runtime_id {
+            // Gracefully drain and remove all superseded blue/green replica
+            // containers concurrently (single 5s drain window).
+            if succeeded && !retiring_runtime_ids.is_empty() {
                 tokio::spawn(async move {
-                    let _ = docker.retire_container(&old_container).await;
+                    docker
+                        .retire_containers_parallel(retiring_runtime_ids)
+                        .await;
                 });
+            }
+
+            // Fan out encrypted multi-region fleet deploy jobs to any paired
+            // regional servers assigned to this service.
+            if succeeded {
+                let needs_gh_token = (service.source_kind == ServiceSourceKind::Git
+                    && service.git_repo.starts_with("https://github.com/"))
+                    || service.image.trim().starts_with("ghcr.io/");
+                let gh_token = if needs_gh_token {
+                    crate::infra::source_picker::cached_github_token()
+                } else {
+                    None
+                };
+                let fleet_queued = crate::infra::fleet::enqueue_service_deploy(
+                    db.as_ref(),
+                    &project,
+                    &env,
+                    &service,
+                    Some(deployment_id),
+                    &spec.env_vars,
+                    gh_token,
+                )
+                .await;
+                if fleet_queued > 0 {
+                    full_logs.push_str(&format!(
+                        "[fleet] queued rolling deploy to {fleet_queued} regional fleet server(s)\n"
+                    ));
+                }
             }
 
             let _ = Deployment::finish(
@@ -2218,9 +2594,32 @@ impl OrchestratorUseCases {
         let is_builds = service.is_builds_plugin();
         let is_backups = service.is_backups_plugin();
         let is_status_page = service.is_status_page_plugin();
-        let is_native = is_telemetry || is_builds || is_backups || is_status_page;
+        let is_load_balancer = service.is_load_balancer_plugin();
+        let is_native =
+            is_telemetry || is_builds || is_backups || is_status_page || is_load_balancer;
         if !is_native {
-            let _ = self.docker.stop(&service.runtime_id).await;
+            if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
+            {
+                let _ = self
+                    .docker
+                    .stop_all_slots(
+                        project.slug.as_str(),
+                        env.slug.as_str(),
+                        service.slug.as_str(),
+                        &service.runtime_id,
+                    )
+                    .await;
+                crate::infra::fleet::enqueue_service_stop(
+                    self.db.as_ref(),
+                    &project,
+                    &env,
+                    &service,
+                    None,
+                )
+                .await;
+            } else {
+                let _ = self.docker.stop(&service.runtime_id).await;
+            }
         }
 
         Service::update_runtime_state(
@@ -2235,6 +2634,8 @@ impl OrchestratorUseCases {
                 "builtin:backups"
             } else if is_status_page {
                 "builtin:status-page"
+            } else if is_load_balancer {
+                "builtin:load-balancer"
             } else {
                 ""
             },
@@ -2250,6 +2651,13 @@ impl OrchestratorUseCases {
             .await;
         } else if is_status_page {
             crate::domain::status_page::StatusPage::invalidate_cache(service.id);
+        } else if is_load_balancer {
+            let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &service).await;
+            crate::infra::load_balancer::sync_environment_routes(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
         } else if !is_builds && !is_backups {
             crate::infra::app_proxy::remove_route(&service.public_domain);
             if let Ok(extra_domains) = Service::list_domains(self.db.as_ref(), service.id).await {
@@ -2257,6 +2665,11 @@ impl OrchestratorUseCases {
                     crate::infra::app_proxy::remove_route(&dom.url);
                 }
             }
+            crate::infra::load_balancer::sync_environment_routes(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
         }
         Ok(())
     }
@@ -2337,14 +2750,13 @@ impl OrchestratorUseCases {
                 && let Ok(env) =
                     Environment::find_by_id(self.db.as_ref(), service.environment_id).await
             {
-                let _ = self
-                    .docker
-                    .update_network_alias(
+                self.docker
+                    .update_network_aliases_for_service(
                         project.slug.as_str(),
                         env.slug.as_str(),
-                        &service.runtime_id,
                         old_slug.as_str(),
                         new_slug.as_str(),
+                        &service.runtime_id,
                     )
                     .await;
             }
@@ -2633,6 +3045,19 @@ impl OrchestratorUseCases {
             .await;
         } else if service.is_status_page_plugin() {
             crate::domain::status_page::StatusPage::invalidate_cache(service.id);
+        } else if service.is_load_balancer_plugin() {
+            let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &service).await;
+            crate::infra::app_proxy::remove_route(&service.public_domain);
+            if let Ok(extra_domains) = Service::list_domains(self.db.as_ref(), service.id).await {
+                for dom in extra_domains {
+                    crate::infra::app_proxy::remove_route(&dom.url);
+                }
+            }
+            crate::infra::load_balancer::sync_environment_routes(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
         }
         info!(
             project_id = project.id,
@@ -2670,6 +3095,19 @@ impl OrchestratorUseCases {
             .await;
         } else if service.is_status_page_plugin() {
             crate::domain::status_page::StatusPage::invalidate_cache(service.id);
+        } else if service.is_load_balancer_plugin() {
+            let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &service).await;
+            crate::infra::app_proxy::remove_route(&service.public_domain);
+            if let Ok(extra_domains) = Service::list_domains(self.db.as_ref(), service.id).await {
+                for dom in extra_domains {
+                    crate::infra::app_proxy::remove_route(&dom.url);
+                }
+            }
+            crate::infra::load_balancer::sync_environment_routes(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
         }
         info!(
             project_id = project.id,
@@ -2727,7 +3165,14 @@ impl OrchestratorUseCases {
         let was_builds = service.is_builds_plugin();
         let was_backups = service.is_backups_plugin();
         let was_status_page = service.is_status_page_plugin();
-        if !was_telemetry
+        let was_load_balancer = service.is_load_balancer_plugin();
+        if was_load_balancer {
+            let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), service).await;
+            if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
+            {
+                self.teardown_service_runtime(project, &env, service).await;
+            }
+        } else if !was_telemetry
             && !was_builds
             && !was_backups
             && !was_status_page
@@ -2738,6 +3183,14 @@ impl OrchestratorUseCases {
                 project,
                 &env,
                 service,
+            )
+            .await;
+            crate::infra::fleet::enqueue_service_stop(
+                self.db.as_ref(),
+                project,
+                &env,
+                service,
+                None,
             )
             .await;
             self.teardown_service_runtime(project, &env, service).await;
@@ -2751,16 +3204,19 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+        } else if was_load_balancer {
+            crate::infra::load_balancer::sync_environment_routes(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
         } else if !was_builds
             && !was_backups
             && !was_status_page
             && let Ok(siblings) =
                 Service::list_for_environment(self.db.as_ref(), service.environment_id).await
         {
-            for native in siblings
-                .into_iter()
-                .filter(|s| s.is_native_builtin_plugin())
-            {
+            for native in siblings.iter().filter(|s| s.is_native_builtin_plugin()) {
                 let mut ids = native.attached_service_ids();
                 let before = ids.len();
                 ids.retain(|&id| id != service.id);
@@ -2769,6 +3225,14 @@ impl OrchestratorUseCases {
                     let _ = Service::update_plugin_config_json(self.db.as_ref(), native.id, &json)
                         .await;
                 }
+            }
+            crate::infra::load_balancer::sync_environment_routes(
+                self.db.as_ref(),
+                service.environment_id,
+            )
+            .await;
+            for lb in siblings.iter().filter(|s| s.is_load_balancer_plugin()) {
+                crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), lb).await;
             }
         }
         info!(
@@ -2854,6 +3318,382 @@ impl OrchestratorUseCases {
             });
         }
         Ok(())
+    }
+
+    /// Updates the replica count (`1..=8`) for a stateless application service
+    /// and triggers a fast cached-image blue/green rollout if it is currently running.
+    pub async fn scale_service_replicas(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        service_id: PrimaryKey,
+        replicas: i32,
+    ) -> Result<Option<Deployment>> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        if service.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
+        if !service.supports_replicas() {
+            return Err(AppError::BadRequest(
+                "Only stateless application services support multiple replicas (databases and built-in plugins stay at 1).".into(),
+            ));
+        }
+        let clamped = replicas.clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
+        let changed = service.replicas != clamped || (clamped > 1 && service.serverless);
+        Service::update_replicas(self.db.as_ref(), service.id, clamped).await?;
+        let _ = crate::domain::fleet::ServiceFleetTarget::update_replicas_for_service(
+            self.db.as_ref(),
+            service.id,
+            clamped,
+        )
+        .await;
+        let should_rollout = changed
+            && (service.status == ServiceStatus::Running
+                || (clamped > 1 && service.status == ServiceStatus::Sleeping));
+        if should_rollout {
+            let deployment = self
+                .deploy_service_with_options(user, service.id, true)
+                .await?;
+            return Ok(Some(deployment));
+        }
+        Ok(None)
+    }
+
+    async fn sync_load_balancer_attached_ids(
+        &self,
+        lb_service_id: PrimaryKey,
+        config_id: PrimaryKey,
+    ) -> Result<()> {
+        let backends = crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
+            self.db.as_ref(),
+            config_id,
+        )
+        .await?;
+        let ids: Vec<PrimaryKey> = backends
+            .iter()
+            .filter_map(|b| b.target_service_id)
+            .collect();
+        let encoded = Service::encode_attached_service_ids(&ids);
+        Service::update_plugin_config_json(self.db.as_ref(), lb_service_id, &encoded).await?;
+        Ok(())
+    }
+
+    pub async fn update_load_balancer_config(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        lb_service_id: PrimaryKey,
+        input: UpdateLoadBalancerConfigInput<'_>,
+    ) -> Result<crate::domain::load_balancer::LoadBalancerConfig> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let lb_svc = Service::find_by_id(self.db.as_ref(), lb_service_id).await?;
+        if lb_svc.project_id != project.id || !lb_svc.is_load_balancer_plugin() {
+            return Err(AppError::NotFound("Load Balancer plugin not found.".into()));
+        }
+        let _ = crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+            self.db.as_ref(),
+            lb_svc.id,
+            project.id,
+            lb_svc.environment_id,
+        )
+        .await?;
+        let updated = crate::domain::load_balancer::LoadBalancerConfig::update(
+            self.db.as_ref(),
+            lb_svc.id,
+            input.algorithm,
+            input.health_path,
+            input.health_interval_secs,
+            input.unhealthy_threshold,
+            input.sticky_sessions,
+        )
+        .await?;
+        crate::infra::load_balancer::sync_environment_routes(
+            self.db.as_ref(),
+            lb_svc.environment_id,
+        )
+        .await;
+        crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), &lb_svc).await;
+        Ok(updated)
+    }
+
+    pub async fn add_load_balancer_backend(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        lb_service_id: PrimaryKey,
+        input: AddLoadBalancerBackendInput<'_>,
+    ) -> Result<crate::domain::load_balancer::LoadBalancerBackend> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let lb_svc = Service::find_by_id(self.db.as_ref(), lb_service_id).await?;
+        if lb_svc.project_id != project.id || !lb_svc.is_load_balancer_plugin() {
+            return Err(AppError::NotFound("Load Balancer plugin not found.".into()));
+        }
+        let cfg = crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+            self.db.as_ref(),
+            lb_svc.id,
+            project.id,
+            lb_svc.environment_id,
+        )
+        .await?;
+
+        let mut clean_label = input.label.trim().to_string();
+        if let Some(tid) = input.target_service_id {
+            let target = Service::find_by_id(self.db.as_ref(), tid).await?;
+            if target.project_id != project.id || target.environment_id != lb_svc.environment_id {
+                return Err(AppError::Forbidden(
+                    "Target backend service must belong to this project environment.".into(),
+                ));
+            }
+            if !target.is_status_page_eligible() {
+                return Err(AppError::BadRequest(
+                    "Only application services can be Load Balancer backends (databases and built-in plugins are excluded).".into(),
+                ));
+            }
+            if clean_label.is_empty() {
+                clean_label = target.name.clone();
+            }
+        } else if input.external_url.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Choose a service in this environment or enter an external HTTPS backend URL."
+                    .into(),
+            ));
+        }
+
+        let created = crate::domain::load_balancer::LoadBalancerBackend::create(
+            self.db.as_ref(),
+            crate::domain::load_balancer::CreateLoadBalancerBackend {
+                config_id: cfg.id,
+                target_service_id: input.target_service_id,
+                external_url: input.external_url.trim(),
+                label: &clean_label,
+                region: input.region.trim(),
+                path_prefix: input.path_prefix.trim(),
+                weight: input.weight,
+                is_backup: input.is_backup,
+            },
+        )
+        .await?;
+        let _ = self
+            .sync_load_balancer_attached_ids(lb_svc.id, cfg.id)
+            .await;
+        crate::infra::load_balancer::sync_environment_routes(
+            self.db.as_ref(),
+            lb_svc.environment_id,
+        )
+        .await;
+        crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), &lb_svc).await;
+        Ok(created)
+    }
+
+    pub async fn update_load_balancer_backend(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        lb_service_id: PrimaryKey,
+        backend_id: PrimaryKey,
+        input: UpdateLoadBalancerBackendInput<'_>,
+    ) -> Result<crate::domain::load_balancer::LoadBalancerBackend> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let lb_svc = Service::find_by_id(self.db.as_ref(), lb_service_id).await?;
+        if lb_svc.project_id != project.id || !lb_svc.is_load_balancer_plugin() {
+            return Err(AppError::NotFound("Load Balancer plugin not found.".into()));
+        }
+        let cfg = crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+            self.db.as_ref(),
+            lb_svc.id,
+            project.id,
+            lb_svc.environment_id,
+        )
+        .await?;
+        let updated = crate::domain::load_balancer::LoadBalancerBackend::update_rule(
+            self.db.as_ref(),
+            crate::domain::load_balancer::UpdateLoadBalancerBackend {
+                id: backend_id,
+                config_id: cfg.id,
+                label: input.label,
+                region: input.region,
+                path_prefix: input.path_prefix,
+                weight: input.weight,
+                is_backup: input.is_backup,
+                enabled: input.enabled,
+            },
+        )
+        .await?;
+        crate::infra::load_balancer::sync_environment_routes(
+            self.db.as_ref(),
+            lb_svc.environment_id,
+        )
+        .await;
+        crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), &lb_svc).await;
+        Ok(updated)
+    }
+
+    pub async fn remove_load_balancer_backend(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        lb_service_id: PrimaryKey,
+        backend_id: PrimaryKey,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let lb_svc = Service::find_by_id(self.db.as_ref(), lb_service_id).await?;
+        if lb_svc.project_id != project.id || !lb_svc.is_load_balancer_plugin() {
+            return Err(AppError::NotFound("Load Balancer plugin not found.".into()));
+        }
+        let cfg = crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
+            self.db.as_ref(),
+            lb_svc.id,
+            project.id,
+            lb_svc.environment_id,
+        )
+        .await?;
+        crate::domain::load_balancer::LoadBalancerBackend::delete(
+            self.db.as_ref(),
+            backend_id,
+            cfg.id,
+        )
+        .await?;
+        let _ = self
+            .sync_load_balancer_attached_ids(lb_svc.id, cfg.id)
+            .await;
+        crate::infra::load_balancer::sync_environment_routes(
+            self.db.as_ref(),
+            lb_svc.environment_id,
+        )
+        .await;
+        crate::infra::fleet::sync_edge_geo_router_if_enabled(self.db.as_ref(), &lb_svc).await;
+        Ok(())
+    }
+
+    /// Assigns regional Fleet Servers to a stateless application service, stops
+    /// containers on any removed regions, removes stale regional LB backends,
+    /// and queues immediate rollouts on assigned regions if currently running.
+    pub async fn set_service_fleet_targets(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        service_id: PrimaryKey,
+        node_ids: &[PrimaryKey],
+        replicas_per_region: Option<i32>,
+    ) -> Result<usize> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        if service.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
+        if !service.supports_replicas() {
+            return Err(AppError::BadRequest(
+                "Only stateless application services can deploy across multi-region fleet servers."
+                    .into(),
+            ));
+        }
+
+        let valid_nodes = crate::domain::fleet::FleetNode::list_all(self.db.as_ref()).await?;
+        let valid_set: HashSet<PrimaryKey> = valid_nodes.iter().map(|n| n.id).collect();
+        let mut clean_ids: Vec<PrimaryKey> = node_ids
+            .iter()
+            .copied()
+            .filter(|id| valid_set.contains(id))
+            .collect();
+        clean_ids.sort_unstable();
+        clean_ids.dedup();
+
+        let replicas = replicas_per_region
+            .unwrap_or(service.effective_replicas())
+            .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
+        let removed_ids = crate::domain::fleet::ServiceFleetTarget::replace_for_service(
+            self.db.as_ref(),
+            service.id,
+            &clean_ids,
+            replicas,
+        )
+        .await?;
+
+        let env = Environment::find_by_id(self.db.as_ref(), service.environment_id).await?;
+        if !removed_ids.is_empty() {
+            crate::infra::fleet::enqueue_service_stop(
+                self.db.as_ref(),
+                &project,
+                &env,
+                &service,
+                Some(&removed_ids),
+            )
+            .await;
+            for node in valid_nodes
+                .iter()
+                .filter(|n| removed_ids.contains(&n.id) && !n.public_url.is_empty())
+            {
+                crate::infra::fleet::cleanup_removed_fleet_node_backends(
+                    self.db.as_ref(),
+                    &node.public_url,
+                )
+                .await;
+            }
+        }
+
+        if service.status == ServiceStatus::Running && !clean_ids.is_empty() {
+            let siblings =
+                Service::list_for_environment(self.db.as_ref(), service.environment_id).await?;
+            let resolved = service.resolve_env_vars(&siblings);
+            let needs_gh_token = (service.source_kind == ServiceSourceKind::Git
+                && service.git_repo.starts_with("https://github.com/"))
+                || service.image.trim().starts_with("ghcr.io/");
+            let gh_token = if needs_gh_token {
+                crate::infra::source_picker::cached_github_token()
+            } else {
+                None
+            };
+            let queued = crate::infra::fleet::enqueue_service_deploy(
+                self.db.as_ref(),
+                &project,
+                &env,
+                &service,
+                None,
+                &resolved.resolved,
+                gh_token,
+            )
+            .await;
+            return Ok(queued);
+        }
+        Ok(0)
+    }
+
+    /// Enables or disables the $0 Cloudflare Edge Geo-Router Worker on a Load
+    /// Balancer plugin service (admin-only because it uses the host's
+    /// Cloudflare Workers API credentials).
+    pub async fn toggle_load_balancer_edge_geo(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        lb_service_id: PrimaryKey,
+        enable: bool,
+    ) -> Result<Option<String>> {
+        if !user.is_admin() {
+            return Err(AppError::Forbidden(
+                "Admin privileges are required to deploy Cloudflare Edge Geo-Routing.".into(),
+            ));
+        }
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let lb_svc = Service::find_by_id(self.db.as_ref(), lb_service_id).await?;
+        if lb_svc.project_id != project.id || !lb_svc.is_load_balancer_plugin() {
+            return Err(AppError::NotFound("Load Balancer plugin not found.".into()));
+        }
+        if enable {
+            let pattern =
+                crate::infra::fleet::deploy_edge_geo_router(self.db.as_ref(), &lb_svc).await?;
+            Ok(Some(pattern))
+        } else {
+            crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &lb_svc).await?;
+            Ok(None)
+        }
     }
 
     async fn set_native_plugin_attachment(

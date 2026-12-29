@@ -139,7 +139,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 /// Custom DNS resolver for SSRF-guarded outbound HTTP calls: validates every
 /// resolved IP against `is_public_ip` inside Hyper's connector, preventing DNS
 /// rebinding while allowing a single shared `reqwest::Client` and TLS root store.
-struct PublicOnlyDnsResolver;
+pub(crate) struct PublicOnlyDnsResolver;
 
 impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {

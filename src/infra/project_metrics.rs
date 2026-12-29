@@ -364,7 +364,7 @@ impl ServiceUsageRow {
 
     pub fn mem_limit_human(&self) -> String {
         if self.mem_limit_bytes == 0 {
-            "—".to_string()
+            "-".to_string()
         } else {
             format_bytes(self.mem_limit_bytes)
         }
@@ -406,7 +406,7 @@ impl ServiceUsageRow {
         match self.latency_ms {
             Some(0) => "<1 ms".to_string(),
             Some(ms) => format!("{ms} ms"),
-            None => "—".to_string(),
+            None => "-".to_string(),
         }
     }
 
@@ -414,7 +414,7 @@ impl ServiceUsageRow {
         match self.p95_latency_ms {
             Some(0) => "<1 ms".to_string(),
             Some(ms) => format!("{ms} ms"),
-            None => "—".to_string(),
+            None => "-".to_string(),
         }
     }
 }
@@ -466,7 +466,7 @@ impl ProjectUsageSnapshot {
 
     pub fn mem_limit_human(&self) -> String {
         if self.mem_limit_bytes == 0 {
-            "—".to_string()
+            "-".to_string()
         } else {
             format_bytes(self.mem_limit_bytes)
         }
@@ -500,7 +500,7 @@ impl ProjectUsageSnapshot {
         match self.avg_latency_ms {
             Some(0) => "<1 ms".to_string(),
             Some(ms) => format!("{ms} ms"),
-            None => "—".to_string(),
+            None => "-".to_string(),
         }
     }
 
@@ -572,6 +572,88 @@ struct ContainerDiskInfo {
     uptime: String,
 }
 
+/// Returns the primary container ref plus any active sibling replica container
+/// names (`-r2-blue`..`-r8-blue` or `-r2-green`..`-r8-green`) sharing the same
+/// blue/green deployment slot.
+fn replica_container_refs(runtime_id: &str) -> Vec<String> {
+    let rid = runtime_id.trim();
+    if rid.is_empty() || rid.starts_with("builtin:") {
+        return Vec::new();
+    }
+    let mut out = vec![rid.to_string()];
+    if let Some((stem, color)) = rid
+        .strip_suffix("-blue")
+        .map(|s| (s, "blue"))
+        .or_else(|| rid.strip_suffix("-green").map(|s| (s, "green")))
+    {
+        for idx in 2..=crate::domain::service::MAX_SERVICE_REPLICAS {
+            out.push(format!("{stem}-r{idx}-{color}"));
+        }
+    }
+    out
+}
+
+fn aggregate_replica_stats(
+    runtime_id: &str,
+    stats_map: &HashMap<String, ParsedContainerStats>,
+) -> Option<(ParsedContainerStats, usize)> {
+    let refs = replica_container_refs(runtime_id);
+    let mut acc = ParsedContainerStats::default();
+    let mut count = 0usize;
+    for r in &refs {
+        let found = stats_map.get(r.as_str()).copied().or_else(|| {
+            if r == runtime_id.trim() {
+                stats_map
+                    .iter()
+                    .find(|(k, _)| k.starts_with(r.as_str()) || r.starts_with(k.as_str()))
+                    .map(|(_, v)| *v)
+            } else {
+                None
+            }
+        });
+        if let Some(st) = found {
+            count += 1;
+            acc.cpu_pct += st.cpu_pct;
+            acc.mem_used_bytes = acc.mem_used_bytes.saturating_add(st.mem_used_bytes);
+            if st.mem_limit_bytes > acc.mem_limit_bytes {
+                acc.mem_limit_bytes = st.mem_limit_bytes;
+            }
+            acc.net_ingress_bytes = acc.net_ingress_bytes.saturating_add(st.net_ingress_bytes);
+            acc.net_egress_bytes = acc.net_egress_bytes.saturating_add(st.net_egress_bytes);
+            acc.block_read_bytes = acc.block_read_bytes.saturating_add(st.block_read_bytes);
+            acc.block_write_bytes = acc.block_write_bytes.saturating_add(st.block_write_bytes);
+            acc.pids = acc.pids.saturating_add(st.pids);
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    if acc.mem_limit_bytes > 0 {
+        acc.mem_pct = (acc.mem_used_bytes as f64 / acc.mem_limit_bytes as f64) * 100.0;
+    }
+    Some((acc, count))
+}
+
+fn aggregate_replica_disk(
+    runtime_id: &str,
+    disk_map: &HashMap<String, ContainerDiskInfo>,
+) -> Option<ContainerDiskInfo> {
+    let refs = replica_container_refs(runtime_id);
+    let mut acc = ContainerDiskInfo::default();
+    let mut found_any = false;
+    for r in &refs {
+        if let Some(d) = disk_map.get(r.as_str()) {
+            found_any = true;
+            acc.writable_bytes = acc.writable_bytes.saturating_add(d.writable_bytes);
+            acc.virtual_bytes = acc.virtual_bytes.saturating_add(d.virtual_bytes);
+            if acc.uptime.is_empty() && !d.uptime.is_empty() {
+                acc.uptime = d.uptime.clone();
+            }
+        }
+    }
+    found_any.then_some(acc)
+}
+
 fn build_service_usage_row(
     svc: &Service,
     stats_map: &HashMap<String, ParsedContainerStats>,
@@ -583,12 +665,12 @@ fn build_service_usage_row(
     let parsed = if is_builtin_plugin {
         None
     } else {
-        stats_map.get(cname).copied()
+        aggregate_replica_stats(cname, stats_map).map(|(st, _)| st)
     };
     let disk = if is_builtin_plugin {
         None
     } else {
-        disk_map.get(cname)
+        aggregate_replica_disk(cname, disk_map)
     };
     let running = if is_builtin_plugin {
         svc.status == ServiceStatus::Running
@@ -596,8 +678,8 @@ fn build_service_usage_row(
         parsed.is_some()
     };
     let st = parsed.unwrap_or_default();
-    let disk_writable_bytes = disk.map(|d| d.writable_bytes).unwrap_or(0);
-    let disk_virtual_bytes = disk.map(|d| d.virtual_bytes).unwrap_or(0);
+    let disk_writable_bytes = disk.as_ref().map(|d| d.writable_bytes).unwrap_or(0);
+    let disk_virtual_bytes = disk.as_ref().map(|d| d.virtual_bytes).unwrap_or(0);
     let uptime = if is_builtin_plugin {
         if running {
             "active (built-in)".to_string()
@@ -605,7 +687,7 @@ fn build_service_usage_row(
             "stopped".to_string()
         }
     } else {
-        disk.map(|d| d.uptime.clone())
+        disk.map(|d| d.uptime)
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| "-".to_string())
     };
@@ -819,7 +901,7 @@ impl ProjectCardUsage {
         match self.avg_latency_ms {
             Some(0) => "<1 ms".to_string(),
             Some(ms) => format!("{ms} ms"),
-            None => "—".to_string(),
+            None => "-".to_string(),
         }
     }
 }
@@ -868,12 +950,7 @@ pub async fn collect_project_card_usages(
             let rt = s.runtime_id.trim();
             let is_builtin = rt.starts_with("builtin:");
             let parsed = if !rt.is_empty() && !is_builtin {
-                stats.get(rt).or_else(|| {
-                    stats
-                        .iter()
-                        .find(|(k, _)| k.starts_with(rt) || rt.starts_with(k.as_str()))
-                        .map(|(_, v)| v)
-                })
+                aggregate_replica_stats(rt, stats.as_ref()).map(|(st, _)| st)
             } else {
                 None
             };

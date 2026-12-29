@@ -472,6 +472,33 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
+    // 18. fleet_deploy_jobs (spec_json_encrypted)
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, spec_json_encrypted
+              FROM fleet_deploy_jobs
+             WHERE spec_json_encrypted <> ''
+               AND ($1 OR spec_json_encrypted NOT LIKE 'enc:v1:%')
+            "#,
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            if let Some(enc) = rotate_non_empty(ring, &row.spec_json_encrypted)? {
+                sqlx::query!(
+                    "UPDATE fleet_deploy_jobs SET spec_json_encrypted = $1 WHERE id = $2",
+                    enc,
+                    row.id
+                )
+                .execute(&mut *tx)
+                .await?;
+                updated += 1;
+            }
+        }
+    }
+
     tx.commit().await?;
 
     if rotating {

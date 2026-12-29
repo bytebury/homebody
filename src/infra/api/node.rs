@@ -45,6 +45,9 @@ pub fn routes() -> Router<SharedState> {
             "/node/builds/workers/{id}/delete",
             post(delete_build_worker),
         )
+        .route("/node/fleet/nodes", post(pair_fleet_node))
+        .route("/node/fleet/nodes/{id}/poll", get(poll_fleet_node))
+        .route("/node/fleet/nodes/{id}/delete", post(delete_fleet_node))
         .route("/node/inspect/{section}", get(inspect_section_modal))
         .route("/node/connect/start", post(start_node_connect))
         .route("/node/connect/poll", get(poll_node_connect))
@@ -89,6 +92,10 @@ struct NodeIndexTemplate {
     host_telemetry: Option<HostTelemetry>,
     builds_status: Option<BuildsStatusView>,
     backups_status: Option<BackupsStatusView>,
+    fleet_nodes: Vec<crate::domain::fleet::FleetNode>,
+    fleet_online_count: usize,
+    fleet_regions: &'static [(&'static str, &'static str)],
+    fleet_error: Option<String>,
     cloudflare: Option<CloudflareConfig>,
     connect_client: Option<ConnectClientConfig>,
     connect_pending: Option<PendingConnect>,
@@ -138,6 +145,22 @@ struct BuildsGitHubLoginTemplate {
 #[template(path = "node/_builds_pair_worker.html")]
 struct BuildsPairWorkerTemplate {
     pairing: crate::infra::build_worker::CreatedWorkerPairing,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_fleet_card.html")]
+struct FleetCardTemplate {
+    fleet_nodes: Vec<crate::domain::fleet::FleetNode>,
+    fleet_online_count: usize,
+    fleet_regions: &'static [(&'static str, &'static str)],
+    fleet_error: Option<String>,
+    is_admin: bool,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "node/_fleet_pair.html")]
+struct FleetPairTemplate {
+    pairing: crate::infra::fleet::CreatedFleetPairing,
 }
 
 #[derive(Template, WebTemplate)]
@@ -220,6 +243,15 @@ async fn node_page(
     };
     let cloudflared_running = posture.as_ref().is_some_and(|p| p.cloudflared.running);
 
+    let fleet_nodes = if is_admin && !connect::is_relay_enabled() {
+        crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let fleet_online_count = fleet_nodes.iter().filter(|n| n.is_online()).count();
+
     Ok(NodeIndexTemplate {
         shared: shared
             .with_user(user)
@@ -229,6 +261,10 @@ async fn node_page(
         host_telemetry,
         builds_status,
         backups_status,
+        fleet_nodes,
+        fleet_online_count,
+        fleet_regions: crate::domain::fleet::COMMON_REGIONS,
+        fleet_error: None,
         cloudflare,
         connect_client,
         connect_pending,
@@ -546,6 +582,128 @@ async fn delete_build_worker(
     let _ = crate::infra::build_worker::delete_worker(state.db.as_ref(), worker_id).await;
     let b = builds::inspect_status(state.db.as_ref(), None).await;
     Ok(BuildsCardTemplate { b, is_admin: true })
+}
+
+#[derive(Deserialize)]
+struct PairFleetNodeForm {
+    name: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    public_url: String,
+}
+
+async fn pair_fleet_node(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<PairFleetNodeForm>,
+) -> Result<axum::response::Response> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to pair a Fleet Server.".into(),
+        ));
+    }
+    let server_url = if let Some(hc) = connect::load_client(state.db.as_ref()).await.ok().flatten()
+    {
+        hc.dashboard_url
+    } else {
+        crate::infra::origin::resolve(Some(&headers))
+    };
+    match crate::infra::fleet::create_node_pairing(
+        state.db.as_ref(),
+        &form.name,
+        &form.region,
+        &form.public_url,
+        &server_url,
+    )
+    .await
+    {
+        Ok(pairing) => Ok(FleetPairTemplate { pairing }.into_response()),
+        Err(err) => {
+            let fleet_nodes = crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
+                .await
+                .unwrap_or_default();
+            let fleet_online_count = fleet_nodes.iter().filter(|n| n.is_online()).count();
+            Ok((
+                [
+                    ("HX-Retarget", "#homebody_fleet_card"),
+                    ("HX-Reswap", "outerHTML"),
+                ],
+                FleetCardTemplate {
+                    fleet_nodes,
+                    fleet_online_count,
+                    fleet_regions: crate::domain::fleet::COMMON_REGIONS,
+                    fleet_error: Some(err.to_string()),
+                    is_admin: true,
+                },
+            )
+                .into_response())
+        }
+    }
+}
+
+async fn poll_fleet_node(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(node_id): Path<PrimaryKey>,
+) -> Result<axum::response::Response> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to inspect Fleet Servers.".into(),
+        ));
+    }
+    let fleet_nodes = crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
+        .await
+        .unwrap_or_default();
+    let connected = fleet_nodes
+        .iter()
+        .any(|n| n.id == node_id && n.last_seen_at.is_some());
+    if !connected {
+        return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
+    }
+    let fleet_online_count = fleet_nodes.iter().filter(|n| n.is_online()).count();
+    Ok(FleetCardTemplate {
+        fleet_nodes,
+        fleet_online_count,
+        fleet_regions: crate::domain::fleet::COMMON_REGIONS,
+        fleet_error: None,
+        is_admin: true,
+    }
+    .into_response())
+}
+
+async fn delete_fleet_node(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(node_id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to remove Fleet Servers.".into(),
+        ));
+    }
+    if let Ok(Some(removed)) =
+        crate::domain::fleet::FleetNode::delete_returning(state.db.as_ref(), node_id).await
+        && !removed.public_url.is_empty()
+    {
+        crate::infra::fleet::cleanup_removed_fleet_node_backends(
+            state.db.as_ref(),
+            &removed.public_url,
+        )
+        .await;
+    }
+    let fleet_nodes = crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
+        .await
+        .unwrap_or_default();
+    let fleet_online_count = fleet_nodes.iter().filter(|n| n.is_online()).count();
+    Ok(FleetCardTemplate {
+        fleet_nodes,
+        fleet_online_count,
+        fleet_regions: crate::domain::fleet::COMMON_REGIONS,
+        fleet_error: None,
+        is_admin: true,
+    })
 }
 
 async fn check_node_update(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
