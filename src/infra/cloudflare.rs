@@ -302,7 +302,9 @@ pub async fn connect_with_api_token(db: &PgPool, raw_token: &str) -> Result<Clou
         })?,
     };
 
-    // 3. Find an existing active tunnel (preferring 'homebody' or healthy), or create one
+    // 3. Find an existing dedicated BYO tunnel (`homebody`), or create a fresh one.
+    //    Never reuse `hb-*` tunnels owned by the Homebody Connect relay — Connect
+    //    syncs overwrite their ingress rules when `*.homebody.nexus` routes change.
     let tunnels_path = format!("/accounts/{account_id}/cfd_tunnel?is_deleted=false");
     let tunnels_resp = cf_get(&client, token, &tunnels_path).await?;
     let existing = tunnels_resp
@@ -317,12 +319,17 @@ pub async fn connect_with_api_token(db: &PgPool, raw_token: &str) -> Result<Clou
                 })
                 .or_else(|| {
                     arr.iter().find(|t| {
-                        t.get("status")
+                        let not_connect_relay = t
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .is_none_or(|n| !n.to_ascii_lowercase().starts_with("hb-"));
+                        let healthy = t
+                            .get("status")
                             .and_then(|s| s.as_str())
-                            .is_some_and(|s| s.eq_ignore_ascii_case("healthy"))
+                            .is_some_and(|s| s.eq_ignore_ascii_case("healthy"));
+                        not_connect_relay && healthy
                     })
                 })
-                .or_else(|| arr.first())
         });
 
     let (tunnel_id, tunnel_name) = if let Some(t) = existing {
