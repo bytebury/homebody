@@ -394,24 +394,67 @@
                   </form>
                 </div>
                 {% if target.is_attached %}
-                  {% if let Some(mid) = target.monitor_id %}
+                  <div class="space-y-1.5 border-t border-zinc-800/70 pt-2">
+                    {% for pm in &target.paths %}
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="led {{ pm.led_class }}" data-tooltip="{{ pm.state_label }}" aria-hidden="true"></span>
+                        <form
+                          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/status-page/monitors/{{ pm.monitor_id }}/path"
+                          hx-target="#modal"
+                          hx-swap="innerHTML"
+                          class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            name="probe_path"
+                            value="{{ pm.probe_path }}"
+                            placeholder="/health"
+                            aria-label="Health path for {{ pm.label }}"
+                            class="input min-w-0 flex-1 py-1 font-mono text-[11px] sm:w-36 sm:flex-none"
+                          />
+                          <button type="submit" class="btn-secondary px-2 py-1 text-[10px]">Save</button>
+                        </form>
+                        {% if !pm.latency_label.is_empty() %}
+                          <span class="font-mono text-[10px] text-emerald-400">{{ pm.latency_label }}</span>
+                        {% endif %}
+                        {% if target.paths.len() > 1 %}
+                          <button
+                            type="button"
+                            hx-delete="/projects/{{ project.id }}/services/{{ service.id }}/status-page/paths/{{ pm.monitor_id }}"
+                            hx-target="#modal"
+                            hx-swap="innerHTML"
+                            class="btn-danger px-2 py-1 text-[10px]"
+                          >
+                            Remove
+                          </button>
+                        {% endif %}
+                      </div>
+                    {% endfor %}
+
                     <form
-                      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/status-page/monitors/{{ mid }}/path"
+                      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/status-page/targets/{{ target.service_id }}/paths"
                       hx-target="#modal"
                       hx-swap="innerHTML"
-                      class="flex flex-wrap items-center gap-2"
+                      hx-disabled-elt="find button"
+                      class="grid grid-cols-1 gap-1.5 pt-1 sm:grid-cols-[1fr_1fr_auto]"
                     >
-                      <span class="font-mono text-[10px] text-zinc-500">Health path:</span>
                       <input
                         type="text"
                         name="probe_path"
-                        value="{{ target.probe_path }}"
-                        placeholder="/health"
-                        class="input min-w-0 flex-1 py-1 font-mono text-[11px] sm:w-40 sm:flex-none"
+                        placeholder="/api/health"
+                        required
+                        class="input py-1 font-mono text-[11px]"
                       />
-                      <button type="submit" class="btn-secondary px-2 py-1 text-[10px]">Save Path</button>
+                      <input
+                        type="text"
+                        name="label"
+                        placeholder="Label (optional)"
+                        maxlength="80"
+                        class="input py-1 text-[11px]"
+                      />
+                      <button type="submit" class="btn-secondary px-2.5 py-1 text-[10px]">+ Add Path</button>
                     </form>
-                  {% endif %}
+                  </div>
                 {% endif %}
               </div>
             {% endfor %}
@@ -479,30 +522,47 @@
             <span class="text-[10px] text-zinc-500">live SVG for your site or README</span>
           </summary>
           <div class="space-y-3 border-t border-zinc-800/80 p-3">
-            <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800/80 bg-[#0d0d11] px-3 py-2.5">
-              <img src="{{ status_badge_path }}" alt="Live status badge preview" class="h-[22px] w-auto" />
-              <span class="font-mono text-[10px] text-zinc-500">add ?theme=light or ?label=API</span>
+            {# Dark Badge (Hearth) #}
+            <div class="space-y-2 border border-zinc-800/80 bg-[#0d0d11] p-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <span class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">Dark</span>
+                  <img src="{{ status_badge_path }}" alt="Dark status badge preview" class="h-[22px] w-auto" />
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button type="button" data-copy-text="{{ status_badge_html }}" class="btn-secondary px-2 py-0.5 text-[10px]">
+                    Copy HTML
+                  </button>
+                  <button type="button" data-copy-text="{{ status_badge_md }}" class="btn-secondary px-2 py-0.5 text-[10px]">
+                    Copy Markdown
+                  </button>
+                </div>
+              </div>
+              <pre class="terminal-box max-w-full overflow-x-auto px-2.5 py-1.5 font-mono text-[10px] text-zinc-300"><code>{{ status_badge_html }}</code></pre>
             </div>
 
-            <div class="space-y-2">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">HTML Embed</span>
-                <button type="button" data-copy-text="{{ status_badge_html }}" class="btn-secondary px-2 py-0.5 text-[10px]">
-                  Copy HTML
-                </button>
+            {# Light Badge (Daylight) #}
+            <div class="space-y-2 border border-zinc-800/80 bg-[#0d0d11] p-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <span class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">Light</span>
+                  <img src="{{ status_badge_light_path }}" alt="Light status badge preview" class="h-[22px] w-auto" />
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button type="button" data-copy-text="{{ status_badge_light_html }}" class="btn-secondary px-2 py-0.5 text-[10px]">
+                    Copy HTML
+                  </button>
+                  <button type="button" data-copy-text="{{ status_badge_light_md }}" class="btn-secondary px-2 py-0.5 text-[10px]">
+                    Copy Markdown
+                  </button>
+                </div>
               </div>
-              <pre class="terminal-box max-w-full overflow-x-auto px-2.5 py-2 font-mono text-[10px] text-zinc-300"><code>{{ status_badge_html }}</code></pre>
+              <pre class="terminal-box max-w-full overflow-x-auto px-2.5 py-1.5 font-mono text-[10px] text-zinc-300"><code>{{ status_badge_light_html }}</code></pre>
             </div>
 
-            <div class="space-y-2">
-              <div class="flex items-center justify-between gap-2">
-                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Markdown (README)</span>
-                <button type="button" data-copy-text="{{ status_badge_md }}" class="btn-secondary px-2 py-0.5 text-[10px]">
-                  Copy Markdown
-                </button>
-              </div>
-              <pre class="terminal-box max-w-full overflow-x-auto px-2.5 py-2 font-mono text-[10px] text-zinc-300"><code>{{ status_badge_md }}</code></pre>
-            </div>
+            <p class="font-mono text-[10px] text-zinc-500">
+              Tip: append <code class="text-zinc-300">&amp;label=API</code> (or <code class="text-zinc-300">?label=API</code>) to customize the left badge label.
+            </p>
           </div>
         </details>
       {% endif %}

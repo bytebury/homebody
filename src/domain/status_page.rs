@@ -17,6 +17,7 @@ pub const HISTORY_DAYS: i64 = 30;
 pub const MIN_CHECK_INTERVAL_SECS: i32 = 30;
 pub const MAX_CHECK_INTERVAL_SECS: i32 = 3600;
 const MAX_CUSTOM_MONITORS_PER_PAGE: i64 = 25;
+const MAX_PATHS_PER_SERVICE: i64 = 10;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusPage {
@@ -661,7 +662,9 @@ impl StatusMonitor {
     }
 
     /// Synchronizes attached sibling-service monitors for a `status-page`
-    /// plugin while preserving custom URL monitors and existing check history.
+    /// plugin while preserving additional configured paths, custom URL monitors,
+    /// and existing check history. Non-eligible services (databases / plugins)
+    /// are excluded automatically.
     pub async fn sync_attached_services(
         db: &PgPool,
         status_service_id: PrimaryKey,
@@ -669,12 +672,17 @@ impl StatusMonitor {
         attached_ids: &[PrimaryKey],
     ) -> Result<()> {
         let attached_set: HashSet<PrimaryKey> = attached_ids.iter().copied().collect();
+        let eligible_set: HashSet<PrimaryKey> = env_services
+            .iter()
+            .filter(|s| s.is_status_page_eligible())
+            .map(|s| s.id)
+            .collect();
         let existing = Self::list_for_page(db, status_service_id).await?;
 
-        // Remove detached sibling-service monitors (never touch custom URL monitors).
+        // Remove detached or ineligible sibling-service monitors (never touch custom URL monitors).
         for m in &existing {
             if let Some(tid) = m.target_service_id
-                && !attached_set.contains(&tid)
+                && (!attached_set.contains(&tid) || !eligible_set.contains(&tid))
             {
                 sqlx::query!(
                     "DELETE FROM status_page_monitors WHERE id = $1 AND status_service_id = $2",
@@ -686,18 +694,26 @@ impl StatusMonitor {
             }
         }
 
-        // Upsert attached sibling-service monitors and keep display labels fresh.
+        let existing_targets: HashSet<PrimaryKey> = existing
+            .iter()
+            .filter_map(|m| m.target_service_id)
+            .collect();
+
+        // Ensure every eligible attached service has at least one default `/` path monitor.
         for svc in env_services {
-            if !attached_set.contains(&svc.id) || svc.is_native_builtin_plugin() {
+            if !attached_set.contains(&svc.id)
+                || !svc.is_status_page_eligible()
+                || existing_targets.contains(&svc.id)
+            {
                 continue;
             }
             sqlx::query!(
                 r#"
-                INSERT INTO status_page_monitors (status_service_id, target_service_id, label)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (status_service_id, target_service_id)
+                INSERT INTO status_page_monitors (status_service_id, target_service_id, label, probe_path)
+                VALUES ($1, $2, $3, '/')
+                ON CONFLICT (status_service_id, target_service_id, probe_path)
                 WHERE target_service_id IS NOT NULL
-                DO UPDATE SET label = EXCLUDED.label
+                DO NOTHING
                 "#,
                 status_service_id,
                 svc.id,
@@ -707,6 +723,131 @@ impl StatusMonitor {
             .await?;
         }
 
+        Ok(())
+    }
+
+    /// Adds an additional health check path monitor (e.g. `/api/health`) to an
+    /// already-attached eligible application service.
+    pub async fn add_service_path(
+        db: &PgPool,
+        status_service_id: PrimaryKey,
+        target_service: &Service,
+        raw_label: &str,
+        raw_path: &str,
+    ) -> Result<Self> {
+        if !target_service.is_status_page_eligible() {
+            return Err(AppError::BadRequest(
+                "Only application services are eligible for Status Page monitoring.".into(),
+            ));
+        }
+        let path = normalize_probe_path(raw_path)?;
+        let label = raw_label.trim();
+        let display_label = if label.is_empty() {
+            if path == "/" {
+                target_service.name.clone()
+            } else {
+                format!("{} ({path})", target_service.name)
+            }
+        } else {
+            if label.len() > 80 {
+                return Err(AppError::BadRequest(
+                    "Monitor label must be 80 characters or fewer.".into(),
+                ));
+            }
+            label.to_string()
+        };
+
+        let count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM status_page_monitors WHERE status_service_id = $1 AND target_service_id = $2",
+            status_service_id,
+            target_service.id,
+        )
+        .fetch_one(db)
+        .await?
+        .unwrap_or(0);
+        if count >= MAX_PATHS_PER_SERVICE {
+            return Err(AppError::BadRequest(format!(
+                "Maximum of {MAX_PATHS_PER_SERVICE} health paths per service."
+            )));
+        }
+
+        let row = sqlx::query_as!(
+            StatusMonitor,
+            r#"
+            INSERT INTO status_page_monitors (status_service_id, target_service_id, label, probe_path)
+            VALUES ($1, $2, $3, $4)
+            RETURNING id, status_service_id, target_service_id, label, probe_url,
+                      probe_path, expected_status, current_state, last_status_code,
+                      last_latency_ms, last_error, consecutive_failures,
+                      last_checked_at, last_changed_at, created_at
+            "#,
+            status_service_id,
+            target_service.id,
+            display_label,
+            path,
+        )
+        .fetch_one(db)
+        .await
+        .map_err(|err| {
+            if err
+                .as_database_error()
+                .and_then(|d| d.constraint())
+                .is_some_and(|c| c.contains("target_path_unique"))
+            {
+                AppError::BadRequest(format!(
+                    "Path '{path}' is already monitored on {}.",
+                    target_service.name
+                ))
+            } else {
+                AppError::from(err)
+            }
+        })?;
+        Ok(row)
+    }
+
+    /// Removes a single path monitor from an attached service (refuses to delete
+    /// the last remaining path so callers use Detach instead).
+    pub async fn delete_service_path(
+        db: &PgPool,
+        status_service_id: PrimaryKey,
+        monitor_id: PrimaryKey,
+    ) -> Result<()> {
+        let target_service_id = sqlx::query_scalar!(
+            r#"
+            SELECT target_service_id
+              FROM status_page_monitors
+             WHERE id = $1 AND status_service_id = $2
+            "#,
+            monitor_id,
+            status_service_id,
+        )
+        .fetch_optional(db)
+        .await?
+        .flatten()
+        .ok_or_else(|| AppError::NotFound("Service path monitor not found.".into()))?;
+
+        let count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM status_page_monitors WHERE status_service_id = $1 AND target_service_id = $2",
+            status_service_id,
+            target_service_id,
+        )
+        .fetch_one(db)
+        .await?
+        .unwrap_or(0);
+        if count <= 1 {
+            return Err(AppError::BadRequest(
+                "At least one path is required while attached. Click Detach to stop monitoring this service."
+                    .into(),
+            ));
+        }
+
+        sqlx::query!(
+            "DELETE FROM status_page_monitors WHERE id = $1 AND status_service_id = $2",
+            monitor_id,
+            status_service_id,
+        )
+        .execute(db)
+        .await?;
         Ok(())
     }
 
@@ -780,7 +921,20 @@ impl StatusMonitor {
             path,
         )
         .execute(db)
-        .await?;
+        .await
+        .map_err(|err| {
+            if err
+                .as_database_error()
+                .and_then(|d| d.constraint())
+                .is_some_and(|c| c.contains("target_path_unique"))
+            {
+                AppError::BadRequest(format!(
+                    "Path '{path}' is already monitored on this service."
+                ))
+            } else {
+                AppError::from(err)
+            }
+        })?;
         if res.rows_affected() == 0 {
             return Err(AppError::NotFound("Monitor not found.".into()));
         }
@@ -1252,6 +1406,53 @@ mod tests {
         )
         .await
         .unwrap();
+
+        // Multiple paths per attached app service work and reject duplicates.
+        let api_mon =
+            StatusMonitor::add_service_path(&db, status_svc.id, &web, "API Health", "/api/health")
+                .await
+                .unwrap();
+        assert_eq!(api_mon.probe_path, "/api/health");
+        assert_eq!(api_mon.label, "API Health");
+        assert!(
+            StatusMonitor::add_service_path(&db, status_svc.id, &web, "Dup", "/api/health")
+                .await
+                .is_err()
+        );
+        StatusMonitor::delete_service_path(&db, status_svc.id, api_mon.id)
+            .await
+            .unwrap();
+
+        // Databases are never eligible for Status Page monitoring.
+        let pg = Service::create(
+            &db,
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                plugin_id: None,
+                plugin_version: String::new(),
+                auto_upgrade: AutoUpgradePolicy::Security,
+                name: "PostgreSQL 18".into(),
+                slug: Slug::parse("postgres-18").unwrap(),
+                source_kind: ServiceSourceKind::Plugin,
+                image: "postgres:18-alpine".into(),
+                git_repo: String::new(),
+                git_branch: "main".into(),
+                start_command: String::new(),
+                internal_port: 5432,
+                public_domain: String::new(),
+                env_vars: BTreeMap::new(),
+                plugin_config_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!pg.is_status_page_eligible());
+        assert!(
+            StatusMonitor::add_service_path(&db, status_svc.id, &pg, "", "/")
+                .await
+                .is_err()
+        );
 
         // SSRF guard must reject private/loopback/metadata/http URLs.
         assert!(
