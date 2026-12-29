@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 const MAX_RETRY_BUFFER_BYTES: usize = 1024 * 1024;
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const LOOP_GUARD_HEADER: &str = "x-homebody-proxy";
 const WAKE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -207,7 +207,9 @@ static PROXY_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
-        .timeout(UPSTREAM_TIMEOUT)
+        // Per-read idle timeout instead of a total wall-clock timeout so active
+        // SSE streams, AI responses, and large downloads aren't cut off at 60s.
+        .read_timeout(UPSTREAM_READ_TIMEOUT)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         // Shorter than nginx's 65s default keepalive_timeout so we don't pull
         // half-closed sockets out of the pool and return spurious 502s.
@@ -1377,9 +1379,59 @@ pub async fn sleep_idle_serverless_services(db: &PgPool) {
     }
 }
 
+#[derive(Default)]
+struct TunnelHealthState {
+    consecutive_unready: u8,
+    checked_upgrade: bool,
+    consecutive_restarts: u32,
+    next_restart_at: Option<Instant>,
+    wan_outage_logged: bool,
+}
+
+impl TunnelHealthState {
+    fn reset(&mut self) {
+        self.consecutive_unready = 0;
+        self.consecutive_restarts = 0;
+        self.next_restart_at = None;
+        self.wan_outage_logged = false;
+    }
+
+    fn mark_healthy(&mut self) {
+        self.consecutive_unready = 0;
+        self.consecutive_restarts = 0;
+        self.next_restart_at = None;
+        self.wan_outage_logged = false;
+    }
+
+    fn can_restart_now(&self) -> bool {
+        self.next_restart_at
+            .is_none_or(|deadline| Instant::now() >= deadline)
+    }
+
+    fn record_restart_attempt(&mut self) {
+        self.consecutive_unready = 0;
+        self.consecutive_restarts = self.consecutive_restarts.saturating_add(1);
+        let delay = tunnel_restart_backoff(self.consecutive_restarts);
+        self.next_restart_at = Some(Instant::now() + delay);
+    }
+}
+
+/// Exponential backoff (60s -> 120s -> 240s -> 300s cap) between consecutive
+/// watchdog tunnel restarts so an extended Cloudflare or local error never
+/// thrashes Docker every 30 seconds.
+fn tunnel_restart_backoff(consecutive_restarts: u32) -> Duration {
+    if consecutive_restarts == 0 {
+        return Duration::ZERO;
+    }
+    let shift = consecutive_restarts.saturating_sub(1).min(3);
+    let secs = (60u64 << shift).min(300);
+    Duration::from_secs(secs)
+}
+
 /// Background self-healing watchdog for self-hosted servers:
-/// 1. Keeps `homebody-cloudflared` alive (auto-restarting after crashes, OOMs,
-///    zero-edge-connection stalls, or legacy QUIC/open-metrics upgrades).
+/// 1. Keeps `homebody-cloudflared` and `homebody-cloudflared-custom` alive
+///    (auto-restarting after crashes, OOMs, zero-edge-connection stalls with
+///    WAN reachability checks and exponential backoff, or legacy upgrades).
 /// 2. Reconciles published services' live Docker ephemeral loopback ports and
 ///    bridge network attachments so container restarts or host reboots never
 ///    leave Cloudflare Tunnel pointing at a stale port.
@@ -1394,15 +1446,15 @@ pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut consecutive_unready: u8 = 0;
+        let mut connect_health = TunnelHealthState::default();
+        let mut custom_health = TunnelHealthState::default();
         let mut tick_count: u64 = 0;
-        let mut checked_upgrade = false;
 
         loop {
             interval.tick().await;
             tick_count = tick_count.wrapping_add(1);
 
-            check_and_heal_tunnel(&db, &mut consecutive_unready, &mut checked_upgrade).await;
+            check_and_heal_tunnels(&db, &mut connect_health, &mut custom_health).await;
             sleep_idle_serverless_services(&db).await;
 
             // Reconcile published container ports on startup and every 60s.
@@ -1425,71 +1477,153 @@ pub fn start_tunnel_watchdog(db: std::sync::Arc<PgPool>) {
     });
 }
 
-async fn check_and_heal_tunnel(
-    db: &PgPool,
-    consecutive_unready: &mut u8,
-    checked_upgrade: &mut bool,
-) {
-    let connect_cfg = crate::infra::connect::load_client(db).await.ok().flatten();
-    let byo_cf_cfg = cloudflare::load_config(db).await.ok().flatten();
-
-    // Keep the dedicated custom-domains tunnel (`homebody-cloudflared-custom`)
-    // alive whenever BYO Cloudflare is connected — independent of Homebody Connect.
-    if byo_cf_cfg.is_some() && !node::custom_cloudflared_running().await {
-        warn!("watchdog restarting stopped homebody-cloudflared-custom");
-        if let Err(err) = cloudflare::restart_configured_tunnel(db).await {
-            warn!(error = %err, "watchdog failed to restart custom Cloudflare tunnel");
+async fn evaluate_tunnel_restart_reason(
+    label: &str,
+    status: Option<String>,
+    ready_connections: Option<u32>,
+    needs_upgrade_check: bool,
+    health: &mut TunnelHealthState,
+) -> Option<&'static str> {
+    let is_running = status.as_deref() == Some("running");
+    if !is_running {
+        if !health.can_restart_now() {
+            return None;
         }
+        return Some(match status.as_deref() {
+            Some(s) => {
+                warn!(
+                    tunnel = label,
+                    status = s,
+                    "tunnel container is not running"
+                );
+                "container stopped"
+            }
+            None => "container missing",
+        });
     }
 
+    if needs_upgrade_check {
+        return Some("upgrading cloudflared to http2 + loopback metrics");
+    }
+
+    if let Some(ready) = ready_connections {
+        if ready == 0 {
+            health.consecutive_unready = health.consecutive_unready.saturating_add(1);
+            if health.consecutive_unready >= 2 && health.can_restart_now() {
+                // Before restarting a running cloudflared process, verify the
+                // host actually has outbound WAN access so an ISP outage
+                // doesn't trigger endless Docker container restarts.
+                if !node::wan_tcp_reachable().await {
+                    if !health.wan_outage_logged {
+                        health.wan_outage_logged = true;
+                        warn!(
+                            tunnel = label,
+                            "WAN unreachable while tunnel has 0 ready connections; waiting for internet before restarting"
+                        );
+                    }
+                    return None;
+                }
+                health.wan_outage_logged = false;
+                return Some("0 ready Cloudflare edge connections for 60s");
+            }
+        } else {
+            health.mark_healthy();
+        }
+    } else if health.consecutive_restarts > 0 && health.can_restart_now() {
+        // Container mode cannot query host loopback metrics; once the container
+        // stays running past the backoff window, clear failure count.
+        health.mark_healthy();
+    }
+
+    None
+}
+
+async fn check_and_heal_tunnels(
+    db: &PgPool,
+    connect_health: &mut TunnelHealthState,
+    custom_health: &mut TunnelHealthState,
+) {
+    let (connect_cfg, byo_cf_cfg) = tokio::join!(
+        crate::infra::connect::load_client(db),
+        cloudflare::load_config(db),
+    );
+    let connect_cfg = connect_cfg.ok().flatten();
+    let byo_cf_cfg = byo_cf_cfg.ok().flatten();
+
+    // 1. Dedicated BYO Cloudflare custom-domains tunnel (`homebody-cloudflared-custom`)
+    if byo_cf_cfg.is_some() {
+        let status = node::custom_cloudflared_status().await;
+        let is_running = status.as_deref() == Some("running");
+        let needs_upgrade = if is_running && !custom_health.checked_upgrade {
+            custom_health.checked_upgrade = true;
+            node::custom_cloudflared_needs_config_upgrade().await
+        } else {
+            false
+        };
+        let ready = if is_running && !needs_upgrade {
+            node::custom_cloudflared_ready_connections().await
+        } else {
+            None
+        };
+        if let Some(reason) = evaluate_tunnel_restart_reason(
+            "homebody-cloudflared-custom",
+            status,
+            ready,
+            needs_upgrade,
+            custom_health,
+        )
+        .await
+        {
+            warn!(reason, "watchdog restarting homebody-cloudflared-custom");
+            custom_health.record_restart_attempt();
+            if let Err(err) = cloudflare::restart_configured_tunnel(db).await {
+                warn!(error = %err, "watchdog failed to restart custom Cloudflare tunnel");
+            } else {
+                custom_health.checked_upgrade = true;
+                info!(reason, "watchdog recovered custom Cloudflare tunnel");
+            }
+        }
+    } else {
+        custom_health.reset();
+    }
+
+    // 2. Homebody Connect tunnel (`homebody-cloudflared`)
     if connect_cfg.is_none() {
-        *consecutive_unready = 0;
+        connect_health.reset();
         return;
     }
 
     let status = node::cloudflared_container_status().await;
     let is_running = status.as_deref() == Some("running");
-    let mut needs_restart = false;
-    let mut reason = "";
-
-    if !is_running {
-        needs_restart = true;
-        reason = match status.as_deref() {
-            Some(s) => {
-                warn!(status = s, "homebody-cloudflared is not running");
-                "container stopped"
-            }
-            None => "container missing",
-        };
-    } else if !*checked_upgrade {
-        *checked_upgrade = true;
-        if node::cloudflared_needs_config_upgrade().await {
-            needs_restart = true;
-            reason = "upgrading cloudflared to http2 + loopback metrics";
-        }
-    } else if let Some(ready) = node::cloudflared_ready_connections().await {
-        if ready == 0 {
-            *consecutive_unready = consecutive_unready.saturating_add(1);
-            if *consecutive_unready >= 2 {
-                needs_restart = true;
-                reason = "0 ready Cloudflare edge connections for 60s";
-            }
-        } else {
-            *consecutive_unready = 0;
-        }
-    }
-
-    if !needs_restart {
-        return;
-    }
-
-    warn!(reason, "watchdog restarting homebody-cloudflared");
-    *consecutive_unready = 0;
-    if let Err(err) = crate::infra::connect::restart_client_tunnel(db).await {
-        warn!(error = %err, "watchdog failed to restart Homebody Connect tunnel");
+    let needs_upgrade = if is_running && !connect_health.checked_upgrade {
+        connect_health.checked_upgrade = true;
+        node::cloudflared_needs_config_upgrade().await
     } else {
-        *checked_upgrade = true;
-        info!(reason, "watchdog recovered Homebody Connect tunnel");
+        false
+    };
+    let ready = if is_running && !needs_upgrade {
+        node::cloudflared_ready_connections().await
+    } else {
+        None
+    };
+
+    if let Some(reason) = evaluate_tunnel_restart_reason(
+        "homebody-cloudflared",
+        status,
+        ready,
+        needs_upgrade,
+        connect_health,
+    )
+    .await
+    {
+        warn!(reason, "watchdog restarting homebody-cloudflared");
+        connect_health.record_restart_attempt();
+        if let Err(err) = crate::infra::connect::restart_client_tunnel(db).await {
+            warn!(error = %err, "watchdog failed to restart Homebody Connect tunnel");
+        } else {
+            connect_health.checked_upgrade = true;
+            info!(reason, "watchdog recovered Homebody Connect tunnel");
+        }
     }
 }
 
@@ -1793,5 +1927,24 @@ mod tests {
             &HeaderName::from_static("x-custom-hop"),
             &nominated
         ));
+    }
+
+    #[test]
+    fn tunnel_restart_backoff_scales_and_caps_cleanly() {
+        assert_eq!(tunnel_restart_backoff(0), Duration::ZERO);
+        assert_eq!(tunnel_restart_backoff(1), Duration::from_secs(60));
+        assert_eq!(tunnel_restart_backoff(2), Duration::from_secs(120));
+        assert_eq!(tunnel_restart_backoff(3), Duration::from_secs(240));
+        assert_eq!(tunnel_restart_backoff(4), Duration::from_secs(300));
+        assert_eq!(tunnel_restart_backoff(20), Duration::from_secs(300));
+
+        let mut health = TunnelHealthState::default();
+        assert!(health.can_restart_now());
+        health.record_restart_attempt();
+        assert_eq!(health.consecutive_restarts, 1);
+        assert!(!health.can_restart_now());
+        health.mark_healthy();
+        assert_eq!(health.consecutive_restarts, 0);
+        assert!(health.can_restart_now());
     }
 }

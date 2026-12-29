@@ -1681,20 +1681,58 @@ impl Service {
     }
 
     /// Resets any services left stuck in `building`/`deploying` after a server restart.
-    pub async fn recover_interrupted_deploys<'e, E>(exec: E) -> Result<u64>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let res = sqlx::query!(
+    pub async fn recover_interrupted_deploys(db: &sqlx::PgPool) -> Result<u64> {
+        let stuck = sqlx::query!(
             r#"
-            UPDATE services
-               SET status = 'failed'
-             WHERE status IN ('building', 'deploying')
+            SELECT s.id,
+                   s.runtime_id,
+                   p.slug AS project_slug,
+                   e.slug AS env_slug,
+                   s.slug AS service_slug
+              FROM services s
+              JOIN projects p ON p.id = s.project_id
+              JOIN environments e ON e.id = s.environment_id
+             WHERE s.status IN ('building', 'deploying')
             "#
         )
-        .execute(exec)
+        .fetch_all(db)
         .await?;
-        Ok(res.rows_affected())
+
+        if stuck.is_empty() {
+            return Ok(0);
+        }
+
+        let running_refs = crate::infra::docker::list_running_container_refs().await;
+        let mut updated = 0u64;
+        for svc in &stuck {
+            let still_running = running_refs.as_ref().is_some_and(|refs| {
+                let base = format!(
+                    "hb-{}-{}-{}",
+                    svc.project_slug, svc.env_slug, svc.service_slug
+                );
+                let rt = svc.runtime_id.trim();
+                (!rt.is_empty() && refs.contains(rt))
+                    || refs.contains(&base)
+                    || refs.contains(&format!("{base}-blue"))
+                    || refs.contains(&format!("{base}-green"))
+            });
+            let next_status = if still_running { "running" } else { "failed" };
+            let res = sqlx::query!(
+                r#"
+                UPDATE services
+                   SET status = $1,
+                       updated_at = NOW()
+                 WHERE id = $2
+                   AND status IN ('building', 'deploying')
+                "#,
+                next_status,
+                svc.id,
+            )
+            .execute(db)
+            .await?;
+            updated += res.rows_affected();
+        }
+        Ok(updated)
     }
 
     /// Formats a symbolic cross-service variable reference (`${{slug.KEY}}`).

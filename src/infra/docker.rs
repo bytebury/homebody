@@ -1468,8 +1468,9 @@ impl DockerDriver {
         if id.is_empty() || validate_runtime_id(id).is_err() {
             return Ok(());
         }
-        // Allow in-flight HTTP requests on the previous slot to finish cleanly.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Allow in-flight HTTP requests on the previous slot to finish cleanly
+        // after app_proxy swaps routes before sending SIGTERM.
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let _ = tokio::time::timeout(
             Duration::from_secs(15),
             Self::command()
@@ -1704,6 +1705,37 @@ fn extract_loopback_port_from_ps_ports(ports: &str) -> Option<u16> {
         }
     }
     None
+}
+
+/// Returns the set of currently running container names and short IDs in a
+/// single `docker ps` call, or `None` if Docker is unreachable.
+pub async fn list_running_container_refs() -> Option<std::collections::HashSet<String>> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(4),
+        DockerDriver::command()
+            .args(["ps", "--format", "{{.ID}}\t{{.Names}}"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut refs = std::collections::HashSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.splitn(2, '\t');
+        if let Some(id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            refs.insert(id.to_string());
+            if id.len() >= 12 {
+                refs.insert(id[..12].to_string());
+            }
+        }
+        if let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            refs.insert(name.to_string());
+        }
+    }
+    Some(refs)
 }
 
 /// Inspects a running Homebody container's live loopback mapping

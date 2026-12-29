@@ -1565,20 +1565,25 @@ pub async fn cloudflared_container_status() -> Option<String> {
 /// without `--protocol` or `--metrics 127.0.0.1:20241` so the watchdog can
 /// upgrade it once seamlessly.
 pub async fn cloudflared_needs_config_upgrade() -> bool {
+    cloudflared_container_needs_upgrade("homebody-cloudflared", "127.0.0.1:20241").await
+}
+
+/// Returns true if an existing `homebody-cloudflared-custom` container was
+/// launched without `--protocol` or `--metrics 127.0.0.1:20242`.
+pub async fn custom_cloudflared_needs_config_upgrade() -> bool {
+    cloudflared_container_needs_upgrade("homebody-cloudflared-custom", "127.0.0.1:20242").await
+}
+
+async fn cloudflared_container_needs_upgrade(container: &str, metrics_addr: &str) -> bool {
     let Some((true, args)) = run_cmd(
         "docker",
-        &[
-            "inspect",
-            "--format",
-            "{{json .Args}}",
-            "homebody-cloudflared",
-        ],
+        &["inspect", "--format", "{{json .Args}}", container],
     )
     .await
     else {
         return false;
     };
-    !args.contains("\"--protocol\"") || !args.contains("\"127.0.0.1:20241\"")
+    !args.contains("\"--protocol\"") || !args.contains(&format!("\"{metrics_addr}\""))
 }
 
 static LOCAL_METRICS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -1593,18 +1598,40 @@ static LOCAL_METRICS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 /// Returns `None` inside Docker containers (where host loopback isn't directly
 /// reachable from the container namespace).
 pub async fn cloudflared_ready_connections() -> Option<u32> {
+    cloudflared_ready_connections_at(20241).await
+}
+
+/// Queries `homebody-cloudflared-custom`'s loopback `/ready` endpoint
+/// (`127.0.0.1:20242/ready`) on bare-metal hosts to detect zombie custom tunnels.
+pub async fn custom_cloudflared_ready_connections() -> Option<u32> {
+    cloudflared_ready_connections_at(20242).await
+}
+
+async fn cloudflared_ready_connections_at(port: u16) -> Option<u32> {
     if is_container_mode() {
         return None;
     }
-    let resp = LOCAL_METRICS_CLIENT
-        .get("http://127.0.0.1:20241/ready")
-        .send()
-        .await
-        .ok()?;
+    let url = format!("http://127.0.0.1:{port}/ready");
+    let resp = LOCAL_METRICS_CLIENT.get(&url).send().await.ok()?;
     let body: serde_json::Value = resp.json().await.ok()?;
     body.get("readyConnections")
         .and_then(|v| v.as_u64())
         .map(|n| n as u32)
+}
+
+/// Fast (2s) outbound TCP check to Cloudflare's anycast edge (1.1.1.1 / 1.0.0.1
+/// port 443, no DNS required) so the tunnel watchdog can distinguish an ISP/WAN
+/// outage from a wedged `cloudflared` process.
+pub async fn wan_tcp_reachable() -> bool {
+    for addr in ["1.1.1.1:443", "1.0.0.1:443"] {
+        if tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+            .await
+            .is_ok_and(|res| res.is_ok())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn try_docker_start_cloudflared(token: &str) -> Option<ActionOutcome> {
@@ -1752,8 +1779,12 @@ pub async fn stop_custom_cloudflared() {
     .await;
 }
 
+pub async fn custom_cloudflared_status() -> Option<String> {
+    docker_container_status("homebody-cloudflared-custom").await
+}
+
 pub async fn custom_cloudflared_running() -> bool {
-    docker_container_status("homebody-cloudflared-custom")
+    custom_cloudflared_status()
         .await
         .is_some_and(|s| s == "running")
 }
