@@ -11,6 +11,7 @@ use url::{Host, Url};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlertEvent {
     SignIn,
+    UnauthorizedNodeAccess,
     DeploySucceeded,
     DeployFailed,
     ServiceScheduledDelete,
@@ -60,7 +61,7 @@ pub struct AlertEventSpec {
     pub cooldown_secs: u64,
 }
 
-pub const ALERT_EVENT_SPECS: [AlertEventSpec; 13] = [
+pub const ALERT_EVENT_SPECS: [AlertEventSpec; 14] = [
     AlertEventSpec {
         event: AlertEvent::SignIn,
         key: "auth.sign_in",
@@ -74,6 +75,20 @@ pub const ALERT_EVENT_SPECS: [AlertEventSpec; 13] = [
         threshold_min: 0,
         threshold_max: 0,
         cooldown_secs: 0,
+    },
+    AlertEventSpec {
+        event: AlertEvent::UnauthorizedNodeAccess,
+        key: "security.unauthorized_node_access",
+        category: "Security & Account",
+        title: "Unauthorized Server Access Attempt",
+        description: "Critical alert whenever an unauthorized account tries to access or manage one of your linked home servers (includes requester name, email, and IP in your encrypted alert history).",
+        default_enabled: true,
+        default_severity: AlertSeverity::Critical,
+        default_threshold: None,
+        threshold_unit: "",
+        threshold_min: 0,
+        threshold_max: 0,
+        cooldown_secs: 5 * 60,
     },
     AlertEventSpec {
         event: AlertEvent::DeploySucceeded,

@@ -5,12 +5,15 @@
 //!   approve home servers in one click and manage their connected `*.homebody.nexus` nodes.
 
 use crate::domain::team::Team;
+use crate::domain::user::User;
+use crate::infra::alerts;
 use crate::infra::api::SharedContext;
 use crate::infra::api::auth_test;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
+use crate::infra::api::extract::real_ip::RealIp;
 use crate::infra::api::extract::validated_form::ValidatedForm;
-use crate::infra::connect::{self, ConnectNodeSummary, PendingChallengeInfo};
+use crate::infra::connect::{self, ConnectNodeRow, ConnectNodeSummary, PendingChallengeInfo};
 use crate::infra::origin;
 use crate::infra::rate_limit;
 use crate::infra::seo::PageMeta;
@@ -777,6 +780,39 @@ struct OpenNodeForm {
     local_port: String,
 }
 
+fn notify_unauthorized_node_attempt(
+    state: &SharedState,
+    node: &ConnectNodeRow,
+    actor: &User,
+    action: &'static str,
+    ip: &str,
+) {
+    let Some(owner_id) = node.user_id else {
+        return;
+    };
+    if owner_id == actor.id {
+        return;
+    }
+    let actor_name = if actor.full_name.trim().is_empty() {
+        actor.first_name.clone()
+    } else {
+        actor.full_name.clone()
+    };
+    alerts::emit_unauthorized_node_access(
+        state.db.clone(),
+        alerts::UnauthorizedNodeAccessAlert {
+            owner_user_id: owner_id,
+            node_id: node.id,
+            node_name: node.name.clone(),
+            actor_user_id: actor.id,
+            actor_name,
+            actor_email: actor.email.clone(),
+            action,
+            ip: ip.to_string(),
+        },
+    );
+}
+
 /// Renders an explicit confirmation step before minting a single-use Admin SSO
 /// token so cross-site `GET` navigations can never silently exfiltrate tokens.
 async fn open_node_sso_page(
@@ -784,6 +820,7 @@ async fn open_node_sso_page(
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
     Query(query): Query<OpenNodeQuery>,
+    RealIp(ip): RealIp,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let local_return =
@@ -799,6 +836,7 @@ async fn open_node_sso_page(
 
     let node = connect::relay_find_node_by_id(state.db.as_ref(), id).await?;
     if !connect::relay_user_can_access_node(state.db.as_ref(), &user, &node).await? {
+        notify_unauthorized_node_attempt(&state, &node, &user, "sign in to", &ip);
         return Err(AppError::Forbidden(
             "Only the linked owner or a member of its shared team can open this home server via homebody.cloud."
                 .into(),
@@ -840,6 +878,7 @@ async fn open_node_sso_submit(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
+    RealIp(ip): RealIp,
     headers: HeaderMap,
     form: std::result::Result<axum::Form<OpenNodeForm>, axum::extract::rejection::FormRejection>,
 ) -> Result<impl IntoResponse> {
@@ -847,8 +886,16 @@ async fn open_node_sso_submit(
         let port = f.local_port.trim().parse::<u16>().ok();
         connect::LocalReturnTarget::parse(Some(&f.local_host), port)
     });
-    let url = connect::relay_create_sso_handoff(state.db.as_ref(), &user, id, local_return).await?;
-    Ok(redirect!(&url, &headers))
+    match connect::relay_create_sso_handoff(state.db.as_ref(), &user, id, local_return).await {
+        Ok(url) => Ok(redirect!(&url, &headers)),
+        Err(AppError::Forbidden(msg)) => {
+            if let Ok(node) = connect::relay_find_node_by_id(state.db.as_ref(), id).await {
+                notify_unauthorized_node_attempt(&state, &node, &user, "sign in to", &ip);
+            }
+            Err(AppError::Forbidden(msg))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Deserialize)]
@@ -862,12 +909,22 @@ async fn rename_node_from_web(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
+    RealIp(ip): RealIp,
     headers: HeaderMap,
     axum::Form(form): axum::Form<RenameNodeWebForm>,
 ) -> Result<impl IntoResponse> {
-    connect::relay_rename_node_details(state.db.as_ref(), &user, id, &form.name, &form.slug)
-        .await?;
-    Ok(refresh!(&headers))
+    match connect::relay_rename_node_details(state.db.as_ref(), &user, id, &form.name, &form.slug)
+        .await
+    {
+        Ok(_) => Ok(refresh!(&headers)),
+        Err(AppError::Forbidden(msg)) => {
+            if let Ok(node) = connect::relay_find_node_by_id(state.db.as_ref(), id).await {
+                notify_unauthorized_node_attempt(&state, &node, &user, "rename", &ip);
+            }
+            Err(AppError::Forbidden(msg))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Deserialize)]
@@ -880,22 +937,41 @@ async fn update_node_team(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
+    RealIp(ip): RealIp,
     headers: HeaderMap,
     axum::Form(form): axum::Form<ShareNodeTeamForm>,
 ) -> Result<impl IntoResponse> {
     let team_id = form.team_id.trim().parse::<PrimaryKey>().ok();
-    connect::relay_share_node_with_team(state.db.as_ref(), &user, id, team_id).await?;
-    Ok(refresh!(&headers))
+    match connect::relay_share_node_with_team(state.db.as_ref(), &user, id, team_id).await {
+        Ok(()) => Ok(refresh!(&headers)),
+        Err(AppError::Forbidden(msg)) => {
+            if let Ok(node) = connect::relay_find_node_by_id(state.db.as_ref(), id).await
+                && node.user_id != Some(user.id)
+            {
+                notify_unauthorized_node_attempt(
+                    &state,
+                    &node,
+                    &user,
+                    "change team sharing for",
+                    &ip,
+                );
+            }
+            Err(AppError::Forbidden(msg))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn unlink_node_from_web(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
+    RealIp(ip): RealIp,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let node = connect::relay_find_node_by_id(state.db.as_ref(), id).await?;
     if node.user_id != Some(user.id) && !user.is_admin() {
+        notify_unauthorized_node_attempt(&state, &node, &user, "unlink", &ip);
         return Err(AppError::Forbidden(
             "You do not have permission to unlink this node.".into(),
         ));
@@ -908,10 +984,12 @@ async fn disconnect_node_from_web(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
+    RealIp(ip): RealIp,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let node = connect::relay_find_node_by_id(state.db.as_ref(), id).await?;
     if node.user_id != Some(user.id) && !user.is_admin() {
+        notify_unauthorized_node_attempt(&state, &node, &user, "disconnect", &ip);
         return Err(AppError::Forbidden(
             "You do not have permission to disconnect this node.".to_string(),
         ));

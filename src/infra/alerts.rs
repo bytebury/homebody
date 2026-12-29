@@ -130,6 +130,114 @@ fn format_sign_in_alert_body(method: &str, ip: &str, location: Option<&str>) -> 
     }
 }
 
+/// Context for an unauthorized attempt by an authenticated user to access or
+/// manage someone else's linked home server.
+pub struct UnauthorizedNodeAccessAlert {
+    pub owner_user_id: PrimaryKey,
+    pub node_id: PrimaryKey,
+    pub node_name: String,
+    pub actor_user_id: PrimaryKey,
+    pub actor_name: String,
+    pub actor_email: String,
+    pub action: &'static str,
+    pub ip: String,
+}
+
+/// Emits a critical security alert to a linked server's owner when an
+/// unauthorized authenticated user attempts to open or manage that server.
+///
+/// The requester's name, email, IP, and approximate location are stored inside
+/// the owner's AES-256-GCM encrypted in-app alert history (`notification_events`),
+/// while external Web Push and Discord/Slack/webhook notifications receive a
+/// PII-redacted summary so third-party delivery channels and lock screens never
+/// receive another user's personal data.
+pub fn emit_unauthorized_node_access(db: SharedDatabase, alert: UnauthorizedNodeAccessAlert) {
+    tokio::spawn(async move {
+        let location = if let Ok(addr) = alert.ip.trim().parse::<std::net::IpAddr>() {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::infra::geolocation::LocationDetails::lookup(addr),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .and_then(|loc| loc.display_label())
+        } else {
+            None
+        };
+        let title = format!("Blocked unauthorized access to {}", alert.node_name);
+        let in_app_body = format_unauthorized_access_in_app_body(
+            &alert.actor_name,
+            &alert.actor_email,
+            alert.action,
+            &alert.node_name,
+            &alert.ip,
+            location.as_deref(),
+        );
+        let external_body =
+            format_unauthorized_access_external_body(alert.action, &alert.node_name);
+        let dedupe_tag = format!(
+            "unauth-node-{}-actor-{}",
+            alert.node_id, alert.actor_user_id
+        );
+        tracing::warn!(
+            owner_user_id = alert.owner_user_id,
+            node_id = alert.node_id,
+            actor_user_id = alert.actor_user_id,
+            action = alert.action,
+            "blocked unauthorized server access attempt"
+        );
+        let _ = emit_alert_dispatch(
+            db.as_ref(),
+            AlertDispatch {
+                user_id: alert.owner_user_id,
+                event: AlertEvent::UnauthorizedNodeAccess,
+                title: &title,
+                in_app_body: &in_app_body,
+                external_body: &external_body,
+                url: "/settings?tab=history",
+                dedupe_tag: &dedupe_tag,
+            },
+        )
+        .await;
+    });
+}
+
+fn format_unauthorized_access_in_app_body(
+    actor_name: &str,
+    actor_email: &str,
+    action: &str,
+    node_name: &str,
+    ip: &str,
+    location: Option<&str>,
+) -> String {
+    let clean_name = actor_name.trim();
+    let clean_email = actor_email.trim();
+    let who = match (clean_name.is_empty(), clean_email.is_empty()) {
+        (false, false) => format!("{clean_name} ({clean_email})"),
+        (true, false) => clean_email.to_string(),
+        (false, true) => clean_name.to_string(),
+        (true, true) => "An unknown account".to_string(),
+    };
+    let clean_ip = ip.trim();
+    let source = match (
+        clean_ip.is_empty(),
+        location.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (false, Some(loc)) => format!(" from {clean_ip} ({loc})"),
+        (false, None) => format!(" from {clean_ip}"),
+        (true, Some(loc)) => format!(" ({loc})"),
+        (true, None) => String::new(),
+    };
+    format!("{who} tried to {action} \"{node_name}\"{source}. Access was blocked.")
+}
+
+fn format_unauthorized_access_external_body(action: &str, node_name: &str) -> String {
+    format!(
+        "Blocked an unauthorized attempt to {action} \"{node_name}\". Open Homebody to review account and IP details."
+    )
+}
+
 /// Evaluates user subscription & cooldown, stores the alert in
 /// `notification_events`, and sends Web Push notifications if subscribed.
 /// Returns `Ok(true)` if the alert fired, or `Ok(false)` if suppressed.
@@ -142,28 +250,72 @@ pub async fn emit_for_user_now(
     url: &str,
     dedupe_tag: &str,
 ) -> Result<bool> {
-    let pref = notification_event::get_effective_preference(db, user_id, event).await?;
+    emit_alert_dispatch(
+        db,
+        AlertDispatch {
+            user_id,
+            event,
+            title,
+            in_app_body: body,
+            external_body: body,
+            url,
+            dedupe_tag,
+        },
+    )
+    .await
+}
+
+struct AlertDispatch<'a> {
+    user_id: PrimaryKey,
+    event: AlertEvent,
+    title: &'a str,
+    in_app_body: &'a str,
+    external_body: &'a str,
+    url: &'a str,
+    dedupe_tag: &'a str,
+}
+
+async fn emit_alert_dispatch(db: &DbPool, d: AlertDispatch<'_>) -> Result<bool> {
+    let pref = notification_event::get_effective_preference(db, d.user_id, d.event).await?;
     if !pref.enabled {
         return Ok(false);
     }
-    if !check_and_stamp_cooldown(user_id, event, dedupe_tag, Instant::now()) {
+    if !check_and_stamp_cooldown(d.user_id, d.event, d.dedupe_tag, Instant::now()) {
         return Ok(false);
     }
 
-    let severity = event.spec().default_severity;
-    let _ = notification_event::record_event(db, user_id, event, severity, title, body, url).await;
+    let severity = d.event.spec().default_severity;
+    let _ = notification_event::record_event(
+        db,
+        d.user_id,
+        d.event,
+        severity,
+        d.title,
+        d.in_app_body,
+        d.url,
+    )
+    .await;
 
     let msg = match severity {
         AlertSeverity::Critical | AlertSeverity::Warning => {
-            PushMessage::alert(title, body, url, dedupe_tag)
+            PushMessage::alert(d.title, d.external_body, d.url, d.dedupe_tag)
         }
-        AlertSeverity::Info => PushMessage::info(title, body, url, dedupe_tag),
+        AlertSeverity::Info => PushMessage::info(d.title, d.external_body, d.url, d.dedupe_tag),
     };
-    if let Err(err) = push::send_to_user(db, user_id, &msg).await {
-        tracing::warn!(user_id, event = event.key(), %err, "web push delivery failed");
+    if let Err(err) = push::send_to_user(db, d.user_id, &msg).await {
+        tracing::warn!(user_id = d.user_id, event = d.event.key(), %err, "web push delivery failed");
     }
 
-    deliver_to_user_channels(db, user_id, event, severity, title, body, url).await;
+    deliver_to_user_channels(
+        db,
+        d.user_id,
+        d.event,
+        severity,
+        d.title,
+        d.external_body,
+        d.url,
+    )
+    .await;
     Ok(true)
 }
 
@@ -839,5 +991,23 @@ mod tests {
             format_sign_in_alert_body("with Google", "127.0.0.1", None),
             "Signed in with Google from 127.0.0.1"
         );
+
+        let in_app = format_unauthorized_access_in_app_body(
+            "Eve Intruder",
+            "eve@example.com",
+            "sign in to",
+            "home-lab",
+            "203.0.113.42",
+            Some("Miami, FL, US"),
+        );
+        assert!(in_app.contains("Eve Intruder (eve@example.com)"));
+        assert!(in_app.contains("203.0.113.42"));
+        assert!(in_app.contains("Miami, FL, US"));
+        assert!(in_app.contains("home-lab"));
+
+        let external = format_unauthorized_access_external_body("sign in to", "home-lab");
+        assert!(external.contains("home-lab"));
+        assert!(!external.contains("eve@example.com"));
+        assert!(!external.contains("203.0.113.42"));
     }
 }
