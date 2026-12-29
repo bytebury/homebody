@@ -71,8 +71,30 @@ async fn claim_job(
         );
     };
 
+    let connect_meta = connect::load_client(state.db.as_ref()).await.ok().flatten();
+    let server_url = connect_meta
+        .as_ref()
+        .map(|hc| hc.dashboard_url.clone())
+        .unwrap_or_else(|| origin::resolve(Some(&headers)));
+    let (connect_relay_url, connect_node_id, connect_lookup_key) = match connect_meta {
+        Some(hc) => {
+            let key = hc.lookup_key();
+            (Some(hc.relay_url), Some(hc.node_id), Some(key))
+        }
+        None => (None, None, None),
+    };
+
     match build_worker::heartbeat_and_claim_job(state.db.as_ref(), worker_id, &hb).await {
-        Ok(job) => (StatusCode::OK, Json(json!({ "job": job }))),
+        Ok(job) => (
+            StatusCode::OK,
+            Json(json!({
+                "job": job,
+                "server_url": server_url,
+                "connect_relay_url": connect_relay_url,
+                "connect_node_id": connect_node_id,
+                "connect_lookup_key": connect_lookup_key,
+            })),
+        ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),

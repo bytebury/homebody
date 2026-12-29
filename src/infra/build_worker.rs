@@ -874,11 +874,189 @@ echo "  Stop/Remove:  docker rm -f $CONTAINER_NAME"
     )
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct WorkerState {
+    token_hash: String,
+    server_url: String,
+    #[serde(default)]
+    connect_relay_url: Option<String>,
+    #[serde(default)]
+    connect_node_id: Option<PrimaryKey>,
+    #[serde(default)]
+    connect_lookup_key: Option<String>,
+}
+
+type SharedWorkerEndpoint = std::sync::Arc<std::sync::RwLock<WorkerState>>;
+
+fn worker_state_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home.trim()).join(".homebody-worker-state.json");
+    }
+    std::env::temp_dir().join("homebody-worker-state.json")
+}
+
+fn load_worker_state(token_hash: &str) -> Option<WorkerState> {
+    let raw = std::fs::read_to_string(worker_state_path()).ok()?;
+    let state: WorkerState = serde_json::from_str(&raw).ok()?;
+    if state.token_hash == token_hash && is_valid_worker_server_url(&state.server_url) {
+        Some(state)
+    } else {
+        None
+    }
+}
+
+fn save_worker_state(state: &WorkerState) {
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = std::fs::write(worker_state_path(), json);
+    }
+}
+
+fn is_valid_worker_server_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "https" | "http") && parsed.host_str().is_some()
+}
+
+fn is_valid_resolved_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    parsed.scheme() == "https" && parsed.host_str().is_some()
+}
+
+fn current_endpoint_url(endpoint: &SharedWorkerEndpoint) -> String {
+    endpoint
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .server_url
+        .clone()
+}
+
+fn update_endpoint_from_claim(endpoint: &SharedWorkerEndpoint, val: &Value) {
+    let mut guard = endpoint.write().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
+
+    if let Some(url) = val.get("server_url").and_then(Value::as_str) {
+        let clean = url.trim().trim_end_matches('/').to_string();
+        if is_valid_worker_server_url(&clean) && guard.server_url != clean {
+            println!(
+                "[homebody-worker] server reported updated URL: {} -> {}",
+                guard.server_url, clean
+            );
+            guard.server_url = clean;
+            changed = true;
+        }
+    }
+    if let Some(relay) = val.get("connect_relay_url").and_then(Value::as_str) {
+        let clean = relay.trim().trim_end_matches('/').to_string();
+        if is_valid_worker_server_url(&clean) && guard.connect_relay_url.as_deref() != Some(&clean)
+        {
+            guard.connect_relay_url = Some(clean);
+            changed = true;
+        }
+    }
+    if let Some(node_id) = val.get("connect_node_id").and_then(Value::as_i64)
+        && let Ok(id) = i32::try_from(node_id)
+        && guard.connect_node_id != Some(id)
+    {
+        guard.connect_node_id = Some(id);
+        changed = true;
+    }
+    if let Some(key) = val.get("connect_lookup_key").and_then(Value::as_str) {
+        let clean = key.trim().to_string();
+        if clean.len() == 64 && guard.connect_lookup_key.as_deref() != Some(&clean) {
+            guard.connect_lookup_key = Some(clean);
+            changed = true;
+        }
+    }
+
+    if changed {
+        save_worker_state(&guard);
+    }
+}
+
+/// Asks the Homebody Connect relay (`homebody.cloud`) for this node's latest
+/// `dashboard_url` using the read-only lookup key. If the user renamed their
+/// subdomain, updates the active URL in memory and on disk so the worker
+/// recovers automatically without re-pairing.
+async fn try_resolve_renamed_url(
+    client: &Client,
+    endpoint: &SharedWorkerEndpoint,
+) -> Option<String> {
+    let (current_url, relay_url, node_id, lookup_key) = {
+        let guard = endpoint.read().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.server_url.clone(),
+            guard.connect_relay_url.clone()?,
+            guard.connect_node_id?,
+            guard.connect_lookup_key.clone()?,
+        )
+    };
+
+    let resolve_url = format!(
+        "{}/api/connect/node/resolve",
+        relay_url.trim_end_matches('/')
+    );
+    let resp = client
+        .post(&resolve_url)
+        .json(&json!({
+            "node_id": node_id,
+            "lookup_key": lookup_key,
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    let resolved = body
+        .get("dashboard_url")
+        .and_then(Value::as_str)?
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+
+    if !is_valid_resolved_https_url(&resolved) || resolved == current_url {
+        return None;
+    }
+
+    let mut guard = endpoint.write().unwrap_or_else(|e| e.into_inner());
+    println!(
+        "[homebody-worker] detected renamed server subdomain: {} -> {}",
+        guard.server_url, resolved
+    );
+    guard.server_url = resolved.clone();
+    save_worker_state(&guard);
+    Some(resolved)
+}
+
+fn is_subdomain_disconnect_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 404 | 502 | 503 | 522 | 525 | 526 | 530)
+}
+
 /// Entrypoint for `./app builder-worker` running on a paired fast machine.
 /// Requires ONLY `HOMEBODY_SERVER_URL` and `HOMEBODY_BUILD_TOKEN` (no Postgres,
 /// no encryption key, no open ports).
 pub async fn run_worker_cli() -> Result<()> {
-    let server_url = std::env::var("HOMEBODY_SERVER_URL")
+    let env_server_url = std::env::var("HOMEBODY_SERVER_URL")
         .unwrap_or_default()
         .trim()
         .trim_end_matches('/')
@@ -888,12 +1066,22 @@ pub async fn run_worker_cli() -> Result<()> {
         .trim()
         .to_string();
 
-    if server_url.is_empty() || token.is_empty() {
+    if env_server_url.is_empty() || token.is_empty() {
         return Err(AppError::BadRequest(
             "Set HOMEBODY_SERVER_URL and HOMEBODY_BUILD_TOKEN to start the Homebody build worker."
                 .into(),
         ));
     }
+
+    let token_hash = sha256_hex(&token);
+    let initial_state = load_worker_state(&token_hash).unwrap_or(WorkerState {
+        token_hash,
+        server_url: env_server_url,
+        connect_relay_url: None,
+        connect_node_id: None,
+        connect_lookup_key: None,
+    });
+    let endpoint: SharedWorkerEndpoint = std::sync::Arc::new(std::sync::RwLock::new(initial_state));
 
     let client = Client::builder()
         .timeout(Duration::from_secs(60))
@@ -916,12 +1104,16 @@ pub async fn run_worker_cli() -> Result<()> {
         heartbeat.arch,
         heartbeat.docker_version
     );
-    println!("[homebody-worker] polling {server_url} for build jobs...");
+    println!(
+        "[homebody-worker] polling {} for build jobs...",
+        current_endpoint_url(&endpoint)
+    );
 
-    let claim_url = format!("{server_url}/api/builds/worker/claim");
     let mut consecutive_errors: u32 = 0;
 
     loop {
+        let server_url = current_endpoint_url(&endpoint);
+        let claim_url = format!("{server_url}/api/builds/worker/claim");
         match client
             .post(&claim_url)
             .bearer_auth(&token)
@@ -931,16 +1123,18 @@ pub async fn run_worker_cli() -> Result<()> {
         {
             Ok(resp) if resp.status().is_success() => {
                 consecutive_errors = 0;
-                if let Ok(val) = resp.json::<Value>().await
-                    && let Some(job_val) = val.get("job")
-                    && !job_val.is_null()
-                    && let Ok(job) = serde_json::from_value::<ClaimedBuildJob>(job_val.clone())
-                {
-                    println!(
-                        "[homebody-worker] claimed job #{} -> {} ({})",
-                        job.id, job.image_tag, job.target_platform
-                    );
-                    execute_worker_job(&client, &upload_client, &server_url, &token, &job).await;
+                if let Ok(val) = resp.json::<Value>().await {
+                    update_endpoint_from_claim(&endpoint, &val);
+                    if let Some(job_val) = val.get("job")
+                        && !job_val.is_null()
+                        && let Ok(job) = serde_json::from_value::<ClaimedBuildJob>(job_val.clone())
+                    {
+                        println!(
+                            "[homebody-worker] claimed job #{} -> {} ({})",
+                            job.id, job.image_tag, job.target_platform
+                        );
+                        execute_worker_job(&client, &upload_client, &endpoint, &token, &job).await;
+                    }
                 }
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
@@ -951,18 +1145,32 @@ pub async fn run_worker_cli() -> Result<()> {
                 continue;
             }
             Ok(resp) => {
+                let status = resp.status();
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 if consecutive_errors == 1 || consecutive_errors.is_multiple_of(10) {
                     eprintln!(
                         "[homebody-worker] server returned HTTP {} — retrying...",
-                        resp.status().as_u16()
+                        status.as_u16()
                     );
+                }
+                if is_subdomain_disconnect_status(status)
+                    && consecutive_errors >= 2
+                    && try_resolve_renamed_url(&client, &endpoint).await.is_some()
+                {
+                    consecutive_errors = 0;
+                    continue;
                 }
             }
             Err(err) => {
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 if consecutive_errors == 1 || consecutive_errors.is_multiple_of(10) {
                     eprintln!("[homebody-worker] could not reach {server_url}: {err}");
+                }
+                if consecutive_errors >= 2
+                    && try_resolve_renamed_url(&client, &endpoint).await.is_some()
+                {
+                    consecutive_errors = 0;
+                    continue;
                 }
             }
         }
@@ -1022,20 +1230,54 @@ async fn detect_local_worker_specs() -> WorkerHeartbeat {
     hb
 }
 
+async fn send_log_chunk(
+    client: &Client,
+    endpoint: &SharedWorkerEndpoint,
+    token: &str,
+    job_id: PrimaryKey,
+    chunk: &str,
+) {
+    let url = format!(
+        "{}/api/builds/worker/jobs/{job_id}/logs",
+        current_endpoint_url(endpoint)
+    );
+    let failed = match client
+        .post(&url)
+        .bearer_auth(token)
+        .json(&json!({ "chunk": chunk }))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => false,
+        Ok(resp) => is_subdomain_disconnect_status(resp.status()),
+        Err(_) => true,
+    };
+    if failed && try_resolve_renamed_url(client, endpoint).await.is_some() {
+        let retry_url = format!(
+            "{}/api/builds/worker/jobs/{job_id}/logs",
+            current_endpoint_url(endpoint)
+        );
+        let _ = client
+            .post(&retry_url)
+            .bearer_auth(token)
+            .json(&json!({ "chunk": chunk }))
+            .send()
+            .await;
+    }
+}
+
 async fn execute_worker_job(
     client: &Client,
     upload_client: &Client,
-    server_url: &str,
+    endpoint: &SharedWorkerEndpoint,
     token: &str,
     job: &ClaimedBuildJob,
 ) {
-    let logs_url = format!("{server_url}/api/builds/worker/jobs/{}/logs", job.id);
-    let complete_url = format!("{server_url}/api/builds/worker/jobs/{}/complete", job.id);
-
     let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let flush_client = client.clone();
     let flush_token = token.to_string();
-    let flush_url = logs_url.clone();
+    let flush_endpoint = endpoint.clone();
+    let job_id = job.id;
     let flusher = tokio::spawn(async move {
         let mut buf = String::new();
         let mut tick = tokio::time::interval(Duration::from_millis(1200));
@@ -1047,14 +1289,14 @@ async fn execute_worker_job(
                         Some(line) => {
                             buf.push_str(&line);
                             if buf.len() >= 4096 {
-                                let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": buf })).send().await;
+                                send_log_chunk(&flush_client, &flush_endpoint, &flush_token, job_id, &buf).await;
                                 buf.clear();
                                 silent_ticks = 0;
                             }
                         }
                         None => {
                             if !buf.is_empty() {
-                                let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": buf })).send().await;
+                                send_log_chunk(&flush_client, &flush_endpoint, &flush_token, job_id, &buf).await;
                             }
                             break;
                         }
@@ -1062,13 +1304,13 @@ async fn execute_worker_job(
                 }
                 _ = tick.tick() => {
                     if !buf.is_empty() {
-                        let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": buf })).send().await;
+                        send_log_chunk(&flush_client, &flush_endpoint, &flush_token, job_id, &buf).await;
                         buf.clear();
                         silent_ticks = 0;
                     } else {
                         silent_ticks += 1;
                         if silent_ticks >= 12 {
-                            let _ = flush_client.post(&flush_url).bearer_auth(&flush_token).json(&json!({ "chunk": "" })).send().await;
+                            send_log_chunk(&flush_client, &flush_endpoint, &flush_token, job_id, "").await;
                             silent_ticks = 0;
                         }
                     }
@@ -1077,7 +1319,7 @@ async fn execute_worker_job(
         }
     });
 
-    let result = run_job_steps(upload_client, server_url, token, job, &log_tx).await;
+    let result = run_job_steps(client, upload_client, endpoint, token, job, &log_tx).await;
     drop(log_tx);
     let _ = flusher.await;
 
@@ -1086,12 +1328,35 @@ async fn execute_worker_job(
         Err(err) => (false, err),
     };
 
-    let _ = client
+    let complete_url = format!(
+        "{}/api/builds/worker/jobs/{}/complete",
+        current_endpoint_url(endpoint),
+        job.id
+    );
+    let complete_failed = match client
         .post(&complete_url)
         .bearer_auth(token)
         .json(&json!({ "succeeded": succeeded, "error": error }))
         .send()
-        .await;
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => false,
+        Ok(resp) => is_subdomain_disconnect_status(resp.status()),
+        Err(_) => true,
+    };
+    if complete_failed && try_resolve_renamed_url(client, endpoint).await.is_some() {
+        let retry_url = format!(
+            "{}/api/builds/worker/jobs/{}/complete",
+            current_endpoint_url(endpoint),
+            job.id
+        );
+        let _ = client
+            .post(&retry_url)
+            .bearer_auth(token)
+            .json(&json!({ "succeeded": succeeded, "error": error }))
+            .send()
+            .await;
+    }
 
     // Tidy up temporary image tag on the worker while keeping BuildKit layer cache warm.
     let _ = Command::new("docker")
@@ -1103,8 +1368,9 @@ async fn execute_worker_job(
 }
 
 async fn run_job_steps(
+    client: &Client,
     upload_client: &Client,
-    server_url: &str,
+    endpoint: &SharedWorkerEndpoint,
     token: &str,
     job: &ClaimedBuildJob,
     log_tx: &tokio::sync::mpsc::UnboundedSender<String>,
@@ -1126,16 +1392,25 @@ async fn run_job_steps(
         .await
         .map_err(|e| format!("Failed to create worker temp dir: {e}"))?;
 
-    let outcome =
-        run_job_steps_in_dir(upload_client, server_url, token, job, &work_dir, &emit).await;
+    let outcome = run_job_steps_in_dir(
+        client,
+        upload_client,
+        endpoint,
+        token,
+        job,
+        &work_dir,
+        &emit,
+    )
+    .await;
 
     let _ = tokio::fs::remove_dir_all(&work_dir).await;
     outcome
 }
 
 async fn run_job_steps_in_dir<F: Fn(&str)>(
+    client: &Client,
     upload_client: &Client,
-    server_url: &str,
+    endpoint: &SharedWorkerEndpoint,
     token: &str,
     job: &ClaimedBuildJob,
     work_dir: &Path,
@@ -1304,13 +1579,14 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
         }
 
         let chunk = buf[..filled].to_vec();
-        let url = format!(
-            "{server_url}/api/builds/worker/jobs/{}/artifact/{part}",
-            job.id
-        );
         let mut uploaded = false;
         let mut last_err = String::new();
         for attempt in 1..=3 {
+            let url = format!(
+                "{}/api/builds/worker/jobs/{}/artifact/{part}",
+                current_endpoint_url(endpoint),
+                job.id
+            );
             match upload_client
                 .put(&url)
                 .bearer_auth(token)
@@ -1324,10 +1600,15 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
                     break;
                 }
                 Ok(resp) => {
-                    last_err = format!("HTTP {}", resp.status().as_u16());
+                    let status = resp.status();
+                    last_err = format!("HTTP {}", status.as_u16());
+                    if is_subdomain_disconnect_status(status) {
+                        let _ = try_resolve_renamed_url(client, endpoint).await;
+                    }
                 }
                 Err(e) => {
                     last_err = e.to_string();
+                    let _ = try_resolve_renamed_url(client, endpoint).await;
                 }
             }
             if attempt < 3 {
@@ -1397,5 +1678,45 @@ mod tests {
             is_busy: false,
         };
         assert_eq!(w.specs_summary(), "16 cores · 32.0 GB RAM · x86_64");
+    }
+
+    #[test]
+    fn derives_matching_lookup_key_and_updates_endpoint_metadata() {
+        let token = "hbn_example_secret_token_12345";
+        let hash = sha256_hex(token);
+        let k1 = crate::infra::connect::derive_node_lookup_key(42, token);
+        let k2 = crate::infra::connect::derive_node_lookup_key_from_hash(42, &hash);
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 64);
+        assert_ne!(k1, hash);
+
+        let endpoint: SharedWorkerEndpoint =
+            std::sync::Arc::new(std::sync::RwLock::new(WorkerState {
+                token_hash: sha256_hex("hbb_worker"),
+                server_url: "https://old.homebody.nexus".into(),
+                connect_relay_url: None,
+                connect_node_id: None,
+                connect_lookup_key: None,
+            }));
+        let claim_resp = json!({
+            "job": null,
+            "server_url": "https://web.homebody.nexus/",
+            "connect_relay_url": "https://homebody.cloud/",
+            "connect_node_id": 42,
+            "connect_lookup_key": k1,
+        });
+        update_endpoint_from_claim(&endpoint, &claim_resp);
+        let guard = endpoint.read().unwrap();
+        assert_eq!(guard.server_url, "https://web.homebody.nexus");
+        assert_eq!(
+            guard.connect_relay_url.as_deref(),
+            Some("https://homebody.cloud")
+        );
+        assert_eq!(guard.connect_node_id, Some(42));
+        assert_eq!(guard.connect_lookup_key.as_deref(), Some(k2.as_str()));
+
+        assert!(is_valid_resolved_https_url("https://web.homebody.nexus"));
+        assert!(!is_valid_resolved_https_url("http://web.homebody.nexus"));
+        assert!(!is_valid_resolved_https_url("javascript:alert(1)"));
     }
 }

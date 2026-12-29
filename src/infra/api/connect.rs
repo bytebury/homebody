@@ -27,6 +27,7 @@ pub fn routes() -> Router<SharedState> {
     let mut rate_limited = Router::new()
         .route("/api/connect/register", post(api_register_instant))
         .route("/api/connect/device/start", post(api_device_start))
+        .route("/api/connect/node/resolve", post(api_resolve_node))
         .route("/api/connect/sso/verify", post(api_verify_sso))
         .route("/connect/approve", get(approve_page).post(approve_submit))
         .route("/connect/claim", get(claim_page).post(claim_submit))
@@ -293,6 +294,32 @@ async fn api_node_status(State(state): State<SharedState>, headers: HeaderMap) -
                 node_slug: Some(node.slug),
                 dashboard_url: Some(format!("https://{}", node.dashboard_hostname)),
             }),
+        )
+            .into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct ResolveNodeRequest {
+    node_id: PrimaryKey,
+    lookup_key: String,
+}
+
+async fn api_resolve_node(
+    State(state): State<SharedState>,
+    Json(payload): Json<ResolveNodeRequest>,
+) -> Response {
+    match connect::relay_resolve_node_dashboard_url(
+        state.db.as_ref(),
+        payload.node_id,
+        &payload.lookup_key,
+    )
+    .await
+    {
+        Ok(dashboard_url) => (
+            StatusCode::OK,
+            Json(json!({ "dashboard_url": dashboard_url })),
         )
             .into_response(),
         Err(err) => json_err(err),

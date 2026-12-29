@@ -2220,6 +2220,76 @@ pub async fn relay_teardown_node(db: &PgPool, node: &ConnectNodeRow) -> Result<(
     Ok(())
 }
 
+/// Derives a read-only, non-enumerable lookup key for resolving a node's
+/// current `dashboard_url` from the Connect relay when its subdomain is
+/// renamed. Never reveals `node_token` or `token_hash`.
+pub fn derive_node_lookup_key_from_hash(node_id: PrimaryKey, token_hash: &str) -> String {
+    sha256_hex(&format!("hb-node-resolve:v1:{node_id}:{token_hash}"))
+}
+
+/// Client-side variant using the plaintext `node_token` stored on the home server.
+pub fn derive_node_lookup_key(node_id: PrimaryKey, node_token: &str) -> String {
+    let token_hash = sha256_hex(node_token);
+    derive_node_lookup_key_from_hash(node_id, &token_hash)
+}
+
+impl ConnectClientConfig {
+    /// Returns the read-only lookup key for resolving this node's current
+    /// `dashboard_url` after a subdomain rename without exposing `node_token`.
+    pub fn lookup_key(&self) -> String {
+        derive_node_lookup_key(self.node_id, &self.node_token)
+    }
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Relay-side lookup: verifies `(node_id, lookup_key)` in constant time and
+/// returns the node's current `https://{dashboard_hostname}` so paired Build
+/// Machines automatically follow subdomain renames.
+pub async fn relay_resolve_node_dashboard_url(
+    db: &PgPool,
+    node_id: PrimaryKey,
+    lookup_key: &str,
+) -> Result<String> {
+    if !is_relay_enabled() {
+        return Err(AppError::NotFound("Node not found.".into()));
+    }
+    let clean_key = lookup_key.trim();
+    if clean_key.len() != 64 || !clean_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::NotFound("Node not found.".into()));
+    }
+
+    let row = sqlx::query!(
+        "SELECT dashboard_hostname, token_hash FROM connect_nodes WHERE id = $1",
+        node_id
+    )
+    .fetch_optional(db)
+    .await?;
+
+    let Some(r) = row else {
+        return Err(AppError::NotFound("Node not found.".into()));
+    };
+
+    let expected = derive_node_lookup_key_from_hash(node_id, &r.token_hash);
+    if !constant_time_eq_bytes(
+        expected.as_bytes(),
+        clean_key.to_ascii_lowercase().as_bytes(),
+    ) {
+        return Err(AppError::NotFound("Node not found.".into()));
+    }
+
+    Ok(format!("https://{}", r.dashboard_hostname))
+}
+
 // ============================================================================
 // Host Client-Side Flows (runs on user's home server)
 // ============================================================================
