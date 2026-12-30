@@ -696,20 +696,26 @@ impl DockerDriver {
 
             if let Some((ref host, port)) = probe_addr {
                 let target = format!("{host}:{port}");
+                let via_loopback_proxy = host == "127.0.0.1";
                 let ready = match tokio::time::timeout(
                     Duration::from_secs(1),
                     tokio::net::TcpStream::connect(&target),
                 )
                 .await
                 {
-                    Ok(Ok(mut stream)) => {
+                    Ok(Ok(mut stream)) if via_loopback_proxy => {
                         // On Linux bare-metal, `docker-proxy` binds the published loopback port
                         // before the container process starts listening, accepting TCP and
-                        // immediately closing with EOF/RST. Send a lightweight HTTP probe to
-                        // verify the actual app inside the container is serving (or holding
-                        // the socket open for non-HTTP TCP services).
+                        // immediately closing with EOF/RST. Send a lightweight protocol-aware
+                        // probe to verify the actual process inside the container is serving.
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                        let probe_req = b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nUser-Agent: homebody-readiness/1.0\r\n\r\n";
+                        let probe_req: &[u8] = match container_port {
+                            // PostgreSQL SSLRequest: replies 'S' or 'N' without logging errors.
+                            5432 => &[0, 0, 0, 8, 4, 210, 22, 47],
+                            // Redis RESP PING: replies +PONG or -NOAUTH.
+                            6379 => b"*1\r\n$4\r\nPING\r\n",
+                            _ => b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nUser-Agent: homebody-readiness/1.0\r\n\r\n",
+                        };
                         let wrote = tokio::time::timeout(
                             Duration::from_millis(500),
                             stream.write_all(probe_req),
@@ -733,6 +739,10 @@ impl DockerDriver {
                             false
                         }
                     }
+                    // Direct bridge-network TCP connect (`is_container_mode()`) bypasses
+                    // `docker-proxy`, so an established socket already proves the container
+                    // process is listening without sending HTTP bytes to binary protocols.
+                    Ok(Ok(_)) => true,
                     _ => false,
                 };
                 if ready {
