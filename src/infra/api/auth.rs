@@ -191,6 +191,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/auth/google/callback", get(sign_in_with_google_callback))
         .route("/auth/github", get(sign_in_with_github))
         .route("/auth/github/callback", get(sign_in_with_github_callback))
+        .route("/settings/github/connect", get(connect_github_account))
         .route("/auth/cloud-sso/start", post(start_cloud_sso))
         .route("/auth/cloud-sso", get(complete_cloud_sso))
         .route("/auth/pair", get(complete_device_pair))
@@ -1103,18 +1104,147 @@ async fn sign_in_with_github(headers: HeaderMap, cookies: CookieJar) -> Result<i
     Ok((cookies, redirect!(url.as_str(), &headers)))
 }
 
+#[derive(Deserialize, Default)]
+struct ConnectGitHubQuery {
+    #[serde(default)]
+    next: String,
+}
+
+fn sanitize_github_connect_next(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_local_path(trimmed) && trimmed.len() <= 200 {
+        trimmed.to_string()
+    } else {
+        "/settings?tab=github".to_string()
+    }
+}
+
+/// Starts a 1-click GitHub OAuth flow for ANY signed-in user to connect their
+/// own GitHub repositories for deploying apps and auto-syncing webhooks.
+async fn connect_github_account(
+    CurrentUser(user): CurrentUser,
+    Query(query): Query<ConnectGitHubQuery>,
+    headers: HeaderMap,
+    cookies: CookieJar,
+) -> Result<impl IntoResponse> {
+    github::ensure_configured()?;
+    let next_path = sanitize_github_connect_next(&query.next);
+    let target = format!("connect:{}:{next_path}", user.id);
+    let nonce = OAuthState::new_nonce();
+    let (url, pkce_verifier) = github::connect_auth_url(&target, &nonce)?;
+
+    let secure = origin::is_https(Some(&headers));
+    let max_age = ::cookie::time::Duration::minutes(OAUTH_COOKIE_MINUTES);
+    let nonce_cookie = Cookie::build((OAUTH_NONCE_COOKIE, nonce))
+        .path("/")
+        .max_age(max_age)
+        .http_only(true)
+        .same_site(cookie::SameSite::Lax)
+        .secure(secure);
+    let pkce_cookie = Cookie::build((OAUTH_PKCE_COOKIE, pkce_verifier))
+        .path("/")
+        .max_age(max_age)
+        .http_only(true)
+        .same_site(cookie::SameSite::Lax)
+        .secure(secure);
+    let cookies = cookies.add(nonce_cookie).add(pkce_cookie);
+
+    Ok((cookies, redirect!(url.as_str(), &headers)))
+}
+
 async fn sign_in_with_github_callback(
     State(state): State<SharedState>,
+    MaybeCurrentUser(current_user): MaybeCurrentUser,
     Query(params): Query<AuthRequest>,
     RealIp(ip_addr): RealIp,
     headers: HeaderMap,
     cookies: CookieJar,
 ) -> Result<impl IntoResponse> {
-    ensure_cloud_hub()?;
     github::ensure_configured()?;
     let oauth_state = OAuthState::verify(&params.state)
         .map_err(|_| AppError::BadRequest("Invalid or expired OAuth state.".to_string()))?;
 
+    let secure = origin::is_https(Some(&headers));
+    let clear_oauth_cookies = |jar: CookieJar| {
+        jar.remove(
+            Cookie::build(OAUTH_NONCE_COOKIE)
+                .path("/")
+                .http_only(true)
+                .same_site(cookie::SameSite::Lax)
+                .secure(secure),
+        )
+        .remove(
+            Cookie::build(OAUTH_PKCE_COOKIE)
+                .path("/")
+                .http_only(true)
+                .same_site(cookie::SameSite::Lax)
+                .secure(secure),
+        )
+    };
+
+    // Per-user GitHub repo connection flow (`GET /settings/github/connect`).
+    if let Some(rest) = oauth_state.target.strip_prefix("connect:") {
+        let mut parts = rest.splitn(2, ':');
+        let expected_user_id = parts
+            .next()
+            .and_then(|s| s.parse::<PrimaryKey>().ok())
+            .ok_or_else(|| AppError::BadRequest("Invalid GitHub connect state.".to_string()))?;
+        let next_path =
+            sanitize_github_connect_next(parts.next().unwrap_or("/settings?tab=github"));
+
+        let Some(user) = current_user else {
+            return Ok((
+                clear_oauth_cookies(cookies),
+                redirect!("/sign-in?next=%2Fsettings%3Ftab%3Dgithub", &headers),
+            )
+                .into_response());
+        };
+        let nonce_matches = cookies
+            .get(OAUTH_NONCE_COOKIE)
+            .map(|c| c.value() == oauth_state.nonce)
+            .unwrap_or(false);
+        let pkce_verifier = cookies
+            .get(OAUTH_PKCE_COOKIE)
+            .map(|c| c.value().to_string());
+        let Some(pkce_verifier) =
+            pkce_verifier.filter(|_| nonce_matches && user.id == expected_user_id)
+        else {
+            return Ok((
+                clear_oauth_cookies(cookies),
+                redirect!("/settings?tab=github&github_err=state", &headers),
+            )
+                .into_response());
+        };
+
+        let (login, access_token) =
+            match github::exchange_repo_code(&params.code, &pkce_verifier).await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return Ok((
+                        clear_oauth_cookies(cookies),
+                        redirect!("/settings?tab=github&github_err=exchange", &headers),
+                    )
+                        .into_response());
+                }
+            };
+
+        crate::infra::source_picker::save_user_github_auth(
+            state.db.as_ref(),
+            user.id,
+            &login,
+            &access_token,
+        )
+        .await?;
+
+        let dest = if next_path == "/settings?tab=github" {
+            "/settings?tab=github&connected=github".to_string()
+        } else {
+            next_path
+        };
+        return Ok((clear_oauth_cookies(cookies), redirect!(&dest, &headers)).into_response());
+    }
+
+    ensure_cloud_hub()?;
     let our_origin = origin::resolve(Some(&headers));
 
     if oauth_state.target != our_origin {
@@ -1148,24 +1278,6 @@ async fn sign_in_with_github_callback(
             provider_label: "Continue with GitHub",
         }
         .into_response());
-    };
-
-    let secure = origin::is_https(Some(&headers));
-    let clear_oauth_cookies = |jar: CookieJar| {
-        jar.remove(
-            Cookie::build(OAUTH_NONCE_COOKIE)
-                .path("/")
-                .http_only(true)
-                .same_site(cookie::SameSite::Lax)
-                .secure(secure),
-        )
-        .remove(
-            Cookie::build(OAUTH_PKCE_COOKIE)
-                .path("/")
-                .http_only(true)
-                .same_site(cookie::SameSite::Lax)
-                .secure(secure),
-        )
     };
 
     let mut create_user = github::exchange_code(&params.code, &pkce_verifier).await?;
@@ -1399,6 +1511,29 @@ mod tests {
         assert!(!is_local_path("/\r\nSet-Cookie: a=b"));
         assert!(!is_local_path("/café"));
         assert!(!is_local_path("https://evil.com"));
+    }
+
+    #[test]
+    fn sanitize_github_connect_next_blocks_open_redirects_and_backslash_tricks() {
+        use super::sanitize_github_connect_next;
+
+        assert_eq!(sanitize_github_connect_next("/projects/42"), "/projects/42");
+        assert_eq!(
+            sanitize_github_connect_next("//evil.com/phish"),
+            "/settings?tab=github"
+        );
+        assert_eq!(
+            sanitize_github_connect_next("/\\evil.com"),
+            "/settings?tab=github"
+        );
+        assert_eq!(
+            sanitize_github_connect_next("https://evil.com"),
+            "/settings?tab=github"
+        );
+        assert_eq!(
+            sanitize_github_connect_next("/ok\r\nX-Injected: 1"),
+            "/settings?tab=github"
+        );
     }
 
     #[test]

@@ -74,7 +74,7 @@
       </svg>
       <span>API &amp; MCP{% if !api_tokens.is_empty() %} ({{ api_tokens.len() }}){% endif %}</span>
     </a>
-    {% if shared.can_manage_local_host() %}
+    {% if shared.can_use_projects() %}
       <a
         href="/settings?tab=github"
         role="tab"
@@ -472,8 +472,8 @@
     {% include "settings/_api_tokens_card.html" %}
   </div>
 
-  {% if shared.can_manage_local_host() %}
-    {# TAB 6: GitHub Account (self-hosted only) #}
+  {% if shared.can_use_projects() %}
+    {# TAB 6: GitHub Account (per-user connection) #}
     <div class="space-y-4" data-page-panel="github" {% if active_tab != "github" %}hidden{% endif %}>
       <section id="github-account" class="card">
         <div class="card-header">
@@ -481,8 +481,18 @@
           <span class="badge-neutral">personal &amp; org repos</span>
         </div>
         <div class="card-body space-y-3">
+          {% if let Some(notice) = github_notice %}
+            <div role="status" class="border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 font-mono text-xs text-emerald-300">
+              {{ notice }}
+            </div>
+          {% endif %}
+          {% if let Some(err) = github_error %}
+            <div role="alert" class="border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200">
+              {{ err }}
+            </div>
+          {% endif %}
           <p class="text-xs leading-relaxed text-zinc-400">
-            Connect GitHub once to browse and deploy your public, private, and organization repositories with zero SSH keys.
+            Connect your GitHub account to browse and deploy your public, private, and organization repositories with automatic push-to-deploy webhooks.
           </p>
           <div
             data-github-picker-slot

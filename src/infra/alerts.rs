@@ -276,11 +276,13 @@ struct AlertDispatch<'a> {
 }
 
 async fn emit_alert_dispatch(db: &DbPool, d: AlertDispatch<'_>) -> Result<bool> {
-    let pref = notification_event::get_effective_preference(db, d.user_id, d.event).await?;
-    if !pref.enabled {
+    // Check in-memory cooldown before hitting Postgres for preferences on
+    // hot 60-second metric evaluation loops.
+    if !check_and_stamp_cooldown(d.user_id, d.event, d.dedupe_tag, Instant::now()) {
         return Ok(false);
     }
-    if !check_and_stamp_cooldown(d.user_id, d.event, d.dedupe_tag, Instant::now()) {
+    let pref = notification_event::get_effective_preference(db, d.user_id, d.event).await?;
+    if !pref.enabled {
         return Ok(false);
     }
 
@@ -418,7 +420,7 @@ pub fn build_slack_payload(
         )
     };
     serde_json::json!({
-        "text": format!("{icon} {title} — {body}"),
+        "text": format!("{icon} {title}: {body}"),
         "blocks": [
             {
                 "type": "header",
@@ -609,9 +611,6 @@ pub async fn send_test_to_channel(
 /// error spikes, container CPU/RAM pressure, and host disk space against each
 /// user's subscribed alert thresholds.
 pub fn start_performance_monitor(db: SharedDatabase) {
-    if connect::is_relay_enabled() {
-        return;
-    }
     tokio::spawn(async move {
         // Brief startup grace period so containers finish booting before first check.
         tokio::time::sleep(Duration::from_secs(45)).await;
@@ -619,17 +618,93 @@ pub fn start_performance_monitor(db: SharedDatabase) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            if !crate::infra::capabilities::current().projects_enabled() {
+                continue;
+            }
             evaluate_performance_alerts(db.as_ref()).await;
         }
     });
 }
 
 async fn evaluate_performance_alerts(db: &DbPool) {
-    tokio::join!(
-        evaluate_traffic_alerts(db),
-        evaluate_container_resource_alerts(db),
-        evaluate_host_disk_alerts(db),
-    );
+    let caps = crate::infra::capabilities::current();
+    if caps.local_docker_workloads_enabled() {
+        tokio::join!(
+            evaluate_traffic_alerts(db),
+            evaluate_container_resource_alerts(db),
+            evaluate_host_disk_alerts(db),
+            evaluate_fleet_node_alerts(db),
+        );
+    } else {
+        tokio::join!(evaluate_traffic_alerts(db), evaluate_fleet_node_alerts(db),);
+    }
+}
+
+/// Alerts platform admins whenever a connected Fleet compute node runs low on
+/// free disk space (< 2 GiB) or free RAM (< 512 MiB).
+async fn evaluate_fleet_node_alerts(db: &DbPool) {
+    let Ok(nodes) = crate::domain::fleet::FleetNode::list_all(db).await else {
+        return;
+    };
+    let pressured: Vec<_> = nodes
+        .into_iter()
+        .filter(|n| {
+            n.is_online()
+                && ((n.free_disk_mib > 0 && n.free_disk_mib < 2048)
+                    || (n.ram_mib > 0 && n.free_ram_mib > 0 && n.free_ram_mib < 512))
+        })
+        .collect();
+    if pressured.is_empty() {
+        return;
+    }
+    let admin_ids: Vec<PrimaryKey> =
+        sqlx::query_scalar!("SELECT id FROM users WHERE role = 'admin'")
+            .fetch_all(db)
+            .await
+            .unwrap_or_default();
+    if admin_ids.is_empty() {
+        return;
+    }
+    for n in pressured {
+        if n.free_disk_mib > 0 && n.free_disk_mib < 2048 {
+            let title = format!("Low disk space on Fleet node {}", n.name);
+            let body = format!(
+                "{} ({}) has only {} MiB free disk space remaining.",
+                n.name, n.region, n.free_disk_mib
+            );
+            for &admin_id in &admin_ids {
+                let _ = emit_for_user_now(
+                    db,
+                    admin_id,
+                    AlertEvent::LowDisk,
+                    &title,
+                    &body,
+                    "/node#homebody_fleet_card",
+                    &format!("fleet-disk-{}", n.id),
+                )
+                .await;
+            }
+        }
+        if n.ram_mib > 0 && n.free_ram_mib > 0 && n.free_ram_mib < 512 {
+            let title = format!("High memory pressure on Fleet node {}", n.name);
+            let body = format!(
+                "{} ({}) has only {} MiB free RAM remaining (of {} MiB).",
+                n.name, n.region, n.free_ram_mib, n.ram_mib
+            );
+            for &admin_id in &admin_ids {
+                let _ = emit_for_user_now(
+                    db,
+                    admin_id,
+                    AlertEvent::HighMemory,
+                    &title,
+                    &body,
+                    "/node#homebody_fleet_card",
+                    &format!("fleet-ram-{}", n.id),
+                )
+                .await;
+            }
+        }
+    }
 }
 
 async fn evaluate_traffic_alerts(db: &DbPool) {
@@ -744,6 +819,8 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
         SELECT s.id AS service_id,
                s.name AS service_name,
                s.runtime_id,
+               s.cpu_limit_millicores,
+               s.replicas,
                s.project_id,
                s.environment_id,
                p.name AS project_name,
@@ -767,11 +844,16 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
     let mut user_ids: Vec<PrimaryKey> = running.iter().map(|r| r.user_id).collect();
     user_ids.sort_unstable();
     user_ids.dedup();
+    let runtime_ids: Vec<String> = running.iter().map(|r| r.runtime_id.clone()).collect();
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(1.0);
+    let caps = crate::infra::capabilities::current();
 
-    // Reuse the shared 10s cached Docker stats snapshot and batch-load all
-    // user preferences in parallel (1 DB query instead of 2N per tick).
+    // Reuse the shared 10s cached Docker stats snapshot (aggregated across all
+    // replicas 1..8) and batch-load all user preferences in parallel.
     let (stats_opt, prefs_res) = tokio::join!(
-        project_metrics::cached_local_cpu_mem_map(),
+        project_metrics::cached_local_replica_cpu_mem(&runtime_ids),
         notification_event::get_effective_preferences_for_users(
             db,
             &user_ids,
@@ -784,12 +866,19 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
     let prefs = prefs_res.unwrap_or_default();
 
     for r in running {
-        let rid = r.runtime_id.trim();
-        let short = if rid.len() >= 12 { &rid[..12] } else { rid };
-        let Some(&(cpu_pct, mem_pct)) = stats_by_key.get(rid).or_else(|| stats_by_key.get(short))
-        else {
+        let Some(&(raw_cpu_pct, mem_pct)) = stats_by_key.get(&r.runtime_id) else {
             continue;
         };
+        let eff_cpu_mc = r.cpu_limit_millicores.or_else(|| {
+            caps.cloud_compute_enabled
+                .then_some(caps.default_cpu_limit_millicores)
+                .flatten()
+        });
+        let max_cpu_pct = match eff_cpu_mc {
+            Some(mc) if mc > 0 => (f64::from(mc) / 10.0) * f64::from(r.replicas.max(1)),
+            _ => host_cores * 100.0,
+        };
+        let normalized_cpu_pct = ((raw_cpu_pct / max_cpu_pct) * 100.0).clamp(0.0, 100.0);
         let deep_link = format!(
             "/projects/{}?env={}&tab=usage",
             r.project_id, r.environment_id
@@ -799,11 +888,11 @@ async fn evaluate_container_resource_alerts(db: &DbPool) {
             && pref.enabled
         {
             let limit = f64::from(pref.threshold.unwrap_or(85).clamp(20, 100));
-            if cpu_pct >= limit {
+            if normalized_cpu_pct >= limit {
                 let title = format!("High CPU on {}", r.service_name);
                 let body = format!(
-                    "{}: container CPU is at {:.1}% (threshold: {:.0}%).",
-                    r.project_name, cpu_pct, limit
+                    "{}: container CPU is at {:.1}% of quota ({:.1}% raw, threshold: {:.0}%).",
+                    r.project_name, normalized_cpu_pct, raw_cpu_pct, limit
                 );
                 let _ = emit_for_user_now(
                     db,

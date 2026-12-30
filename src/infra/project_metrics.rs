@@ -66,19 +66,39 @@ impl MetricChart {
 struct TrafficBucket {
     total_lifetime: u64,
     samples: VecDeque<RequestSample>,
+    /// Fixed 1-minute sliding counters (`(minute_epoch, total, err_4xx, err_5xx)`)
+    /// so high traffic (>2000 reqs/5m) never truncates `requests_per_min` or
+    /// drops HTTP 4xx/5xx error counts while latency percentiles stay bounded.
+    minute_counts: VecDeque<(u64, u64, u64, u64)>,
 }
 
 impl TrafficBucket {
+    fn minute_key(at: DateTime<Utc>) -> u64 {
+        (at.timestamp().max(0) / 60) as u64
+    }
+
     fn push(&mut self, sample: RequestSample) {
         self.total_lifetime = self.total_lifetime.saturating_add(1);
-        self.prune(sample.at);
+        self.prune(sample.at, sample.wall_at);
+        let mk = Self::minute_key(sample.wall_at);
+        let is_4xx = u64::from((400..500).contains(&sample.status));
+        let is_5xx = u64::from(sample.status >= 500);
+        if let Some(last) = self.minute_counts.back_mut()
+            && last.0 == mk
+        {
+            last.1 = last.1.saturating_add(1);
+            last.2 = last.2.saturating_add(is_4xx);
+            last.3 = last.3.saturating_add(is_5xx);
+        } else {
+            self.minute_counts.push_back((mk, 1, is_4xx, is_5xx));
+        }
         if self.samples.len() == MAX_TRAFFIC_SAMPLES {
             self.samples.pop_front();
         }
         self.samples.push_back(sample);
     }
 
-    fn prune(&mut self, now: Instant) {
+    fn prune(&mut self, now: Instant, wall_now: DateTime<Utc>) {
         while let Some(front) = self.samples.front() {
             if now.saturating_duration_since(front.at) > TRAFFIC_WINDOW {
                 self.samples.pop_front();
@@ -86,11 +106,20 @@ impl TrafficBucket {
                 break;
             }
         }
+        let cutoff_min = Self::minute_key(wall_now).saturating_sub(5);
+        while let Some(&(mk, _, _, _)) = self.minute_counts.front() {
+            if mk < cutoff_min {
+                self.minute_counts.pop_front();
+            } else {
+                break;
+            }
+        }
     }
 
     fn summarize_light(&mut self, now: Instant) -> TrafficStats {
-        self.prune(now);
-        if self.samples.is_empty() {
+        let wall_now = Utc::now();
+        self.prune(now, wall_now);
+        if self.samples.is_empty() && self.minute_counts.is_empty() {
             return TrafficStats {
                 total_requests: self.total_lifetime,
                 ..Default::default()
@@ -99,22 +128,44 @@ impl TrafficBucket {
 
         let mut latencies: Vec<u64> = Vec::with_capacity(self.samples.len());
         let mut sum_ms = 0u64;
-        let mut reqs_1m = 0u64;
-        let mut errors_4xx = 0u64;
-        let mut errors_5xx = 0u64;
+        let mut sample_reqs_1m = 0u64;
+        let mut sample_4xx = 0u64;
+        let mut sample_5xx = 0u64;
 
         for s in &self.samples {
             latencies.push(s.latency_ms);
             sum_ms = sum_ms.saturating_add(s.latency_ms);
             if now.saturating_duration_since(s.at) <= TRAFFIC_RATE_WINDOW {
-                reqs_1m += 1;
+                sample_reqs_1m += 1;
             }
             if (400..500).contains(&s.status) {
-                errors_4xx += 1;
+                sample_4xx += 1;
             } else if s.status >= 500 {
-                errors_5xx += 1;
+                sample_5xx += 1;
             }
         }
+
+        let cur_min = Self::minute_key(wall_now);
+        let prev_min = cur_min.saturating_sub(1);
+        let secs_into_cur_min = (wall_now.timestamp().rem_euclid(60)) as f64;
+        let prev_weight = (60.0 - secs_into_cur_min) / 60.0;
+        let mut bucket_recent = 0u64;
+        let mut cur_min_reqs = 0u64;
+        let mut prev_min_reqs = 0u64;
+        let mut bucket_4xx = 0u64;
+        let mut bucket_5xx = 0u64;
+        for &(mk, total, e4, e5) in &self.minute_counts {
+            bucket_recent = bucket_recent.saturating_add(total);
+            bucket_4xx = bucket_4xx.saturating_add(e4);
+            bucket_5xx = bucket_5xx.saturating_add(e5);
+            if mk == cur_min {
+                cur_min_reqs = cur_min_reqs.saturating_add(total);
+            } else if mk == prev_min {
+                prev_min_reqs = prev_min_reqs.saturating_add(total);
+            }
+        }
+        let bucket_reqs_1m =
+            cur_min_reqs.saturating_add(((prev_min_reqs as f64) * prev_weight).round() as u64);
 
         let avg_latency_ms = sum_ms.checked_div(latencies.len() as u64);
         latencies.sort_unstable();
@@ -123,12 +174,12 @@ impl TrafficBucket {
 
         TrafficStats {
             total_requests: self.total_lifetime,
-            recent_requests: self.samples.len() as u64,
-            requests_per_min: reqs_1m,
+            recent_requests: bucket_recent.max(self.samples.len() as u64),
+            requests_per_min: bucket_reqs_1m.max(sample_reqs_1m),
             avg_latency_ms,
             p95_latency_ms,
-            errors_4xx,
-            errors_5xx,
+            errors_4xx: bucket_4xx.max(sample_4xx),
+            errors_5xx: bucket_5xx.max(sample_5xx),
             latency_sparkline: String::new(),
             latency_chart: MetricChart::default(),
         }
@@ -231,7 +282,7 @@ pub fn record_user_request(
         let mut guard = PROJECT_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 256 {
             guard.retain(|_, b| {
-                b.prune(sample.at);
+                b.prune(sample.at, sample.wall_at);
                 !b.samples.is_empty()
             });
         }
@@ -244,7 +295,7 @@ pub fn record_user_request(
         let mut guard = SERVICE_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 512 {
             guard.retain(|_, b| {
-                b.prune(sample.at);
+                b.prune(sample.at, sample.wall_at);
                 !b.samples.is_empty()
             });
         }
@@ -504,7 +555,7 @@ impl ProjectUsageSnapshot {
         match self.p95_latency_ms {
             Some(0) => "<1 ms".to_string(),
             Some(ms) => format!("{ms} ms"),
-            None => "—".to_string(),
+            None => "-".to_string(),
         }
     }
 }
@@ -529,9 +580,15 @@ struct RawDockerStats {
     pids: String,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct ParsedContainerStats {
+    container_id: String,
+    container_name: String,
     cpu_pct: f64,
+    /// Exact monotonic cumulative CPU time in nanoseconds (when available via
+    /// Docker Engine Unix socket `/containers/{id}/stats`), avoiding 1-second
+    /// sampling alias spikes in billing calculations.
+    cpu_total_ns: Option<u64>,
     mem_used_bytes: u64,
     mem_limit_bytes: u64,
     mem_pct: f64,
@@ -548,7 +605,10 @@ impl From<&RawDockerStats> for ParsedContainerStats {
         let (net_ingress_bytes, net_egress_bytes) = parse_size_pair(&st.net_io);
         let (block_read_bytes, block_write_bytes) = parse_size_pair(&st.block_io);
         Self {
+            container_id: st.id.trim().chars().take(12).collect(),
+            container_name: st.name.trim().trim_start_matches('/').to_string(),
             cpu_pct: parse_percent(&st.cpu_perc),
+            cpu_total_ns: None,
             mem_used_bytes,
             mem_limit_bytes,
             mem_pct: parse_percent(&st.mem_perc),
@@ -563,9 +623,38 @@ impl From<&RawDockerStats> for ParsedContainerStats {
 
 #[derive(Clone, Default)]
 struct ContainerDiskInfo {
+    container_name: String,
     writable_bytes: u64,
     virtual_bytes: u64,
     uptime: String,
+}
+
+fn is_hex_container_id(raw: &str) -> bool {
+    raw.len() >= 12 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_stat_entry<'a>(
+    key: &str,
+    stats_map: &'a HashMap<String, ParsedContainerStats>,
+) -> Option<&'a ParsedContainerStats> {
+    stats_map.get(key).or_else(|| {
+        // Only allow prefix fallback on >= 12-char hex container IDs so a
+        // stopped `hb-app-prod-api` can never collide with `hb-app-prod-api-worker`.
+        if is_hex_container_id(key) {
+            let short = &key[..12];
+            stats_map.get(short).or_else(|| {
+                stats_map
+                    .iter()
+                    .find(|(k, _)| {
+                        is_hex_container_id(k)
+                            && (k.starts_with(short) || key.starts_with(k.as_str()))
+                    })
+                    .map(|(_, v)| v)
+            })
+        } else {
+            None
+        }
+    })
 }
 
 /// Returns the primary container ref plus any active sibling replica container
@@ -589,30 +678,76 @@ fn replica_container_refs(runtime_id: &str) -> Vec<String> {
     out
 }
 
+static HOST_TOTAL_RAM_BYTES: LazyLock<u64> = LazyLock::new(|| {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    0
+});
+
+fn host_total_ram_bytes() -> u64 {
+    *HOST_TOTAL_RAM_BYTES
+}
+
 fn aggregate_replica_stats(
     runtime_id: &str,
     stats_map: &HashMap<String, ParsedContainerStats>,
 ) -> Option<(ParsedContainerStats, usize)> {
-    let refs = replica_container_refs(runtime_id);
+    let trimmed = runtime_id.trim();
+    // Resolve a 12-char hex container ID to its canonical `-blue`/`-green`
+    // container name so sibling replicas `-r2`..`-r8` are always aggregated.
+    let canonical = resolve_stat_entry(trimmed, stats_map)
+        .map(|s| s.container_name.as_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(trimmed);
+    let refs = replica_container_refs(canonical);
+
     let mut acc = ParsedContainerStats::default();
+    let mut seen_ids = std::collections::HashSet::new();
     let mut count = 0usize;
+    let host_ram = host_total_ram_bytes();
+    let mut sum_limits = 0u64;
+    let mut max_limit = 0u64;
+
     for r in &refs {
-        let found = stats_map.get(r.as_str()).copied().or_else(|| {
-            if r == runtime_id.trim() {
-                stats_map
-                    .iter()
-                    .find(|(k, _)| k.starts_with(r.as_str()) || r.starts_with(k.as_str()))
-                    .map(|(_, v)| *v)
+        let found = resolve_stat_entry(r.as_str(), stats_map).or_else(|| {
+            if r == canonical && canonical != trimmed {
+                resolve_stat_entry(trimmed, stats_map)
             } else {
                 None
             }
         });
         if let Some(st) = found {
+            let dedup_key = if !st.container_id.is_empty() {
+                st.container_id.clone()
+            } else {
+                st.container_name.clone()
+            };
+            if !dedup_key.is_empty() && !seen_ids.insert(dedup_key) {
+                continue;
+            }
             count += 1;
+            if acc.container_id.is_empty() {
+                acc.container_id = st.container_id.clone();
+                acc.container_name = st.container_name.clone();
+            }
             acc.cpu_pct += st.cpu_pct;
             acc.mem_used_bytes = acc.mem_used_bytes.saturating_add(st.mem_used_bytes);
-            if st.mem_limit_bytes > acc.mem_limit_bytes {
-                acc.mem_limit_bytes = st.mem_limit_bytes;
+            sum_limits = sum_limits.saturating_add(st.mem_limit_bytes);
+            if st.mem_limit_bytes > max_limit {
+                max_limit = st.mem_limit_bytes;
             }
             acc.net_ingress_bytes = acc.net_ingress_bytes.saturating_add(st.net_ingress_bytes);
             acc.net_egress_bytes = acc.net_egress_bytes.saturating_add(st.net_egress_bytes);
@@ -624,6 +759,15 @@ fn aggregate_replica_stats(
     if count == 0 {
         return None;
     }
+    // Sum explicit per-replica limits capped at host RAM so 4x 512 MiB replicas
+    // display `1.6 GiB / 2.0 GiB (80%)` instead of `312.5%`.
+    acc.mem_limit_bytes = if host_ram > 0 {
+        sum_limits.min(host_ram)
+    } else if count > 1 && max_limit > 0 {
+        sum_limits
+    } else {
+        max_limit
+    };
     if acc.mem_limit_bytes > 0 {
         acc.mem_pct = (acc.mem_used_bytes as f64 / acc.mem_limit_bytes as f64) * 100.0;
     }
@@ -634,14 +778,35 @@ fn aggregate_replica_disk(
     runtime_id: &str,
     disk_map: &HashMap<String, ContainerDiskInfo>,
 ) -> Option<ContainerDiskInfo> {
-    let refs = replica_container_refs(runtime_id);
+    let trimmed = runtime_id.trim();
+    let canonical = disk_map
+        .get(trimmed)
+        .or_else(|| {
+            if is_hex_container_id(trimmed) {
+                disk_map.get(&trimmed[..12])
+            } else {
+                None
+            }
+        })
+        .map(|d| d.container_name.as_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(trimmed);
+    let refs = replica_container_refs(canonical);
     let mut acc = ContainerDiskInfo::default();
     let mut found_any = false;
     for r in &refs {
-        if let Some(d) = disk_map.get(r.as_str()) {
+        let entry = disk_map.get(r.as_str()).or_else(|| {
+            if r == canonical && canonical != trimmed {
+                disk_map.get(trimmed)
+            } else {
+                None
+            }
+        });
+        if let Some(d) = entry {
             found_any = true;
             acc.writable_bytes = acc.writable_bytes.saturating_add(d.writable_bytes);
-            acc.virtual_bytes = acc.virtual_bytes.saturating_add(d.virtual_bytes);
+            // Shared read-only image layers are stored once on disk across replicas.
+            acc.virtual_bytes = acc.virtual_bytes.max(d.virtual_bytes);
             if acc.uptime.is_empty() && !d.uptime.is_empty() {
                 acc.uptime = d.uptime.clone();
             }
@@ -932,6 +1097,8 @@ pub async fn collect_project_card_usages(
         Err(()) => (false, std::sync::Arc::new(HashMap::new())),
     };
 
+    let local_docker = crate::infra::capabilities::current().local_docker_workloads_enabled();
+    let host_ram = host_total_ram_bytes();
     let mut out = HashMap::with_capacity(by_project.len());
     for (project_id, svcs) in by_project {
         let mut usage = ProjectCardUsage {
@@ -941,17 +1108,19 @@ pub async fn collect_project_card_usages(
         };
         let mut latency_sum = 0u64;
         let mut latency_count = 0u64;
+        let mut sum_limits = 0u64;
+        let mut max_limit = 0u64;
 
         for s in svcs {
             let rt = s.runtime_id.trim();
             let is_builtin = rt.starts_with("builtin:");
-            let parsed = if !rt.is_empty() && !is_builtin {
+            let parsed = if local_docker && !rt.is_empty() && !is_builtin {
                 aggregate_replica_stats(rt, stats.as_ref()).map(|(st, _)| st)
             } else {
                 None
             };
 
-            let running = if is_builtin {
+            let running = if is_builtin || !local_docker {
                 s.status == ServiceStatus::Running
             } else {
                 parsed.is_some()
@@ -962,8 +1131,9 @@ pub async fn collect_project_card_usages(
             if let Some(st) = parsed {
                 usage.cpu_pct += st.cpu_pct;
                 usage.mem_used_bytes = usage.mem_used_bytes.saturating_add(st.mem_used_bytes);
-                if st.mem_limit_bytes > usage.mem_limit_bytes {
-                    usage.mem_limit_bytes = st.mem_limit_bytes;
+                if st.mem_limit_bytes > 0 {
+                    sum_limits = sum_limits.saturating_add(st.mem_limit_bytes);
+                    max_limit = max_limit.max(st.mem_limit_bytes);
                 }
                 usage.net_egress_bytes = usage.net_egress_bytes.saturating_add(st.net_egress_bytes);
             }
@@ -973,11 +1143,19 @@ pub async fn collect_project_card_usages(
             usage.total_requests = usage.total_requests.saturating_add(t.total_requests);
             usage.errors_5xx = usage.errors_5xx.saturating_add(t.errors_5xx);
             if let Some(ms) = t.avg_latency_ms {
-                latency_sum = latency_sum.saturating_add(ms);
-                latency_count += 1;
+                let weight = t.recent_requests.max(1);
+                latency_sum = latency_sum.saturating_add(ms.saturating_mul(weight));
+                latency_count = latency_count.saturating_add(weight);
             }
         }
 
+        usage.mem_limit_bytes = if host_ram > 0 && sum_limits > host_ram {
+            host_ram
+        } else if sum_limits > 0 {
+            sum_limits
+        } else {
+            max_limit
+        };
         if usage.mem_limit_bytes > 0 {
             usage.mem_pct = (usage.mem_used_bytes as f64 / usage.mem_limit_bytes as f64) * 100.0;
         }
@@ -1043,33 +1221,43 @@ pub fn warm_caches() {
     });
 }
 
-/// Returns parsed `(cpu_pct, mem_pct)` keyed by container ID / 12-char short ID / name
-/// from the shared 10s local Docker stats cache (reused by `alerts.rs`).
-pub async fn cached_local_cpu_mem_map() -> Option<HashMap<String, (f64, f64)>> {
+/// Returns replica-aggregated `(cpu_pct, mem_pct)` for each requested
+/// `runtime_id` from the shared 10s local Docker stats cache (reused by `alerts.rs`).
+pub async fn cached_local_replica_cpu_mem(
+    runtime_ids: &[String],
+) -> Option<HashMap<String, (f64, f64)>> {
     let stats = fetch_local_docker_stats_cached(true).await.ok()?;
-    let mut out = HashMap::with_capacity(stats.len());
-    for (k, v) in stats.iter() {
-        out.insert(k.clone(), (v.cpu_pct, v.mem_pct));
+    let mut out = HashMap::with_capacity(runtime_ids.len());
+    for rid in runtime_ids {
+        if let Some((st, _)) = aggregate_replica_stats(rid, stats.as_ref()) {
+            out.insert(rid.clone(), (st.cpu_pct, st.mem_pct));
+        }
     }
     Some(out)
 }
 
-/// Aggregated (replica-summed) live container snapshot used by the 60-second
-/// background `usage_meter` ledger writer.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MeteringContainerSnapshot {
+/// Individual Docker container snapshot keyed by exact container ID so
+/// `usage_meter` and Fleet agents compute monotonic per-container CPU & network
+/// deltas without scale-down phantom egress spikes or replica double-counting.
+#[derive(Debug, Clone, Default)]
+pub struct PerContainerMeterSample {
+    pub container_id: String,
+    pub container_name: String,
     pub cpu_pct: f64,
+    pub cpu_total_ns: Option<u64>,
     pub mem_used_bytes: u64,
+    pub mem_pct: f64,
     pub disk_writable_bytes: u64,
     pub net_ingress_bytes: u64,
     pub net_egress_bytes: u64,
 }
 
-/// Samples live CPU, RAM, writable disk, and cumulative network counters across
-/// all replicas of each `runtime_id` using the shared local Docker caches.
-pub async fn sample_for_metering(
+/// Samples per-container live metrics (resolving all sibling replicas `1..8`
+/// for each `runtime_id`) using exact Docker Engine Unix socket stats when
+/// available, with automatic fallback to `docker stats --no-stream`.
+pub async fn sample_containers_for_metering(
     runtime_ids: &[String],
-) -> Option<HashMap<String, MeteringContainerSnapshot>> {
+) -> Option<HashMap<String, Vec<PerContainerMeterSample>>> {
     if runtime_ids.is_empty() {
         return Some(HashMap::new());
     }
@@ -1078,24 +1266,57 @@ pub async fn sample_for_metering(
         fetch_container_disk_and_uptime(runtime_ids),
     );
     let stats = stats_res.ok()?;
-    let mut out = HashMap::with_capacity(runtime_ids.len());
+    let mut out: HashMap<String, Vec<PerContainerMeterSample>> =
+        HashMap::with_capacity(runtime_ids.len());
+
     for rid in runtime_ids {
-        let Some((st, _count)) = aggregate_replica_stats(rid, stats.as_ref()) else {
-            continue;
-        };
-        let disk_writable_bytes = aggregate_replica_disk(rid, disk_map.as_ref())
-            .map(|d| d.writable_bytes)
-            .unwrap_or(0);
-        out.insert(
-            rid.clone(),
-            MeteringContainerSnapshot {
+        let trimmed = rid.trim();
+        let canonical = resolve_stat_entry(trimmed, stats.as_ref())
+            .map(|s| s.container_name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(trimmed);
+        let refs = replica_container_refs(canonical);
+        let mut seen = std::collections::HashSet::new();
+        let mut containers = Vec::new();
+        for r in &refs {
+            let found = resolve_stat_entry(r.as_str(), stats.as_ref()).or_else(|| {
+                if r == canonical && canonical != trimmed {
+                    resolve_stat_entry(trimmed, stats.as_ref())
+                } else {
+                    None
+                }
+            });
+            let Some(st) = found else {
+                continue;
+            };
+            let cid = if !st.container_id.is_empty() {
+                st.container_id.clone()
+            } else {
+                st.container_name.clone()
+            };
+            if cid.is_empty() || !seen.insert(cid.clone()) {
+                continue;
+            }
+            let disk_writable = disk_map
+                .get(st.container_name.as_str())
+                .or_else(|| disk_map.get(cid.as_str()))
+                .map(|d| d.writable_bytes)
+                .unwrap_or(0);
+            containers.push(PerContainerMeterSample {
+                container_id: cid,
+                container_name: st.container_name.clone(),
                 cpu_pct: st.cpu_pct,
+                cpu_total_ns: st.cpu_total_ns,
                 mem_used_bytes: st.mem_used_bytes,
-                disk_writable_bytes,
+                mem_pct: st.mem_pct,
+                disk_writable_bytes: disk_writable,
                 net_ingress_bytes: st.net_ingress_bytes,
                 net_egress_bytes: st.net_egress_bytes,
-            },
-        );
+            });
+        }
+        if !containers.is_empty() {
+            out.insert(rid.clone(), containers);
+        }
     }
     Some(out)
 }
@@ -1106,25 +1327,25 @@ async fn refresh_local_docker_stats()
     // Double-check if another caller refreshed while we waited for the lock.
     if let Some(cached) = LOCAL_STATS_CACHE.read().await.as_ref()
         && cached.fetched_at.elapsed() < LOCAL_STATS_FRESH_TTL
+        && cached.ok
     {
-        return if cached.ok {
-            Ok(std::sync::Arc::clone(&cached.map))
-        } else {
-            Err(())
-        };
+        return Ok(std::sync::Arc::clone(&cached.map));
     }
 
-    let res = run_docker_stats_cmd().await;
-    let (ok, map) = match res {
-        Ok(m) => (true, std::sync::Arc::new(m)),
-        Err(()) => (false, std::sync::Arc::new(HashMap::new())),
-    };
-    *LOCAL_STATS_CACHE.write().await = Some(CachedDockerStats {
-        fetched_at: Instant::now(),
-        ok,
-        map: std::sync::Arc::clone(&map),
-    });
-    if ok { Ok(map) } else { Err(()) }
+    match run_docker_stats_cmd().await {
+        Ok(m) => {
+            let map = std::sync::Arc::new(m);
+            *LOCAL_STATS_CACHE.write().await = Some(CachedDockerStats {
+                fetched_at: Instant::now(),
+                ok: true,
+                map: std::sync::Arc::clone(&map),
+            });
+            Ok(map)
+        }
+        // Never poison the cache with transient CLI timeouts; preserve any
+        // previous healthy snapshot and let the next tick retry immediately.
+        Err(()) => Err(()),
+    }
 }
 
 async fn fetch_local_docker_stats_cached(
@@ -1165,10 +1386,81 @@ async fn fetch_local_docker_stats_cached(
 async fn fetch_docker_stats(
     containers: &[String],
 ) -> std::result::Result<std::sync::Arc<HashMap<String, ParsedContainerStats>>, ()> {
-    if containers.is_empty() {
+    if containers.is_empty()
+        || !crate::infra::capabilities::current().local_docker_workloads_enabled()
+    {
         return Ok(std::sync::Arc::new(HashMap::new()));
     }
     fetch_local_docker_stats_cached(true).await
+}
+
+/// Attempts to read exact byte-level RAM, monotonic 1-byte network counters,
+/// and monotonic nanosecond CPU time directly from `/var/run/docker.sock` for
+/// each running container (eliminating 1s CPU spike aliasing and 3-digit
+/// `docker stats` rounding loss). Falls back seamlessly when unavailable.
+#[cfg(unix)]
+async fn fetch_exact_docker_socket_stats(container_id: &str) -> Option<(u64, u64, u64, u64, u64)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::time::timeout(
+        Duration::from_millis(800),
+        tokio::net::UnixStream::connect("/var/run/docker.sock"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    // HTTP/1.0 forbids chunked transfer-encoding (RFC 7230), preventing Go's
+    // Docker Engine HTTP server from injecting chunk-size lines into large
+    // stats JSON responses (>4 KiB).
+    let req = format!(
+        "GET /containers/{container_id}/stats?stream=false&one-shot=true HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    tokio::time::timeout(Duration::from_millis(800), stream.write_all(req.as_bytes()))
+        .await
+        .ok()?
+        .ok()?;
+    let mut buf = Vec::with_capacity(8192);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        stream.take(512 * 1024).read_to_end(&mut buf),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    let (headers, body) = raw.split_once("\r\n\r\n")?;
+    let status_line = headers.lines().next()?;
+    if !status_line.contains(" 200 ") {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+
+    let cpu_total_ns = val.pointer("/cpu_stats/cpu_usage/total_usage")?.as_u64()?;
+    let raw_mem = val
+        .pointer("/memory_stats/usage")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_mem = val
+        .pointer("/memory_stats/stats/inactive_file")
+        .or_else(|| val.pointer("/memory_stats/stats/cache"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let mem_used = raw_mem.saturating_sub(cache_mem);
+    let mem_limit = val
+        .pointer("/memory_stats/limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let mut rx_bytes = 0u64;
+    let mut tx_bytes = 0u64;
+    if let Some(nets) = val.get("networks").and_then(|n| n.as_object()) {
+        for iface in nets.values() {
+            rx_bytes = rx_bytes
+                .saturating_add(iface.get("rx_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
+            tx_bytes = tx_bytes
+                .saturating_add(iface.get("tx_bytes").and_then(|v| v.as_u64()).unwrap_or(0));
+        }
+    }
+    Some((cpu_total_ns, mem_used, mem_limit, rx_bytes, tx_bytes))
 }
 
 async fn run_docker_stats_cmd() -> std::result::Result<HashMap<String, ParsedContainerStats>, ()> {
@@ -1182,7 +1474,7 @@ async fn run_docker_stats_cmd() -> std::result::Result<HashMap<String, ParsedCon
     if !out.status.success() && out.stdout.is_empty() {
         return Err(());
     }
-    let mut map = HashMap::new();
+    let mut rows: Vec<(String, String, ParsedContainerStats)> = Vec::new();
     let stdout = String::from_utf8_lossy(&out.stdout);
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -1193,11 +1485,50 @@ async fn run_docker_stats_cmd() -> std::result::Result<HashMap<String, ParsedCon
             let parsed = ParsedContainerStats::from(&raw);
             let name_key = raw.name.trim_start_matches('/').to_string();
             let id_key: String = raw.id.trim().chars().take(12).collect();
-            if !id_key.is_empty() && id_key != name_key {
-                map.insert(id_key, parsed);
-            }
-            map.insert(name_key, parsed);
+            rows.push((id_key, name_key, parsed));
         }
+    }
+
+    // Enrich `hb-*` containers with bounded concurrency using exact Docker Engine
+    // Unix-socket counters (`one-shot=true` returns in <15ms!) for billing-grade accuracy.
+    #[cfg(unix)]
+    if std::path::Path::new("/var/run/docker.sock").exists() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, (id_key, name_key, _)) in rows.iter().enumerate() {
+            if name_key.starts_with("hb-") && !id_key.is_empty() {
+                let cid = id_key.clone();
+                let sem_permit = std::sync::Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = sem_permit.acquire_owned().await.ok();
+                    (idx, fetch_exact_docker_socket_stats(&cid).await)
+                });
+            }
+        }
+        while let Some(Ok((idx, Some((cpu_ns, mem_used, mem_limit, rx, tx))))) =
+            join_set.join_next().await
+        {
+            if let Some((_, _, parsed)) = rows.get_mut(idx) {
+                parsed.cpu_total_ns = Some(cpu_ns);
+                if mem_used > 0 {
+                    parsed.mem_used_bytes = mem_used;
+                }
+                if mem_limit > 0 {
+                    parsed.mem_limit_bytes = mem_limit;
+                    parsed.mem_pct = (parsed.mem_used_bytes as f64 / mem_limit as f64) * 100.0;
+                }
+                parsed.net_ingress_bytes = rx;
+                parsed.net_egress_bytes = tx;
+            }
+        }
+    }
+
+    let mut map = HashMap::with_capacity(rows.len() * 2);
+    for (id_key, name_key, parsed) in rows {
+        if !id_key.is_empty() && id_key != name_key {
+            map.insert(id_key, parsed.clone());
+        }
+        map.insert(name_key, parsed);
     }
     Ok(map)
 }
@@ -1209,7 +1540,7 @@ async fn fetch_container_disk_and_uptime(
         return std::sync::Arc::new(HashMap::new());
     }
 
-    // `docker ps -a --size` walks overlay2 container layers on disk — cache for
+    // `docker ps -a --size` walks overlay2 container layers on disk; cache for
     // 60s on local Docker hosts to protect Raspberry Pi SD-card / eMMC I/O.
     let mut cache = LOCAL_DISK_PS_CACHE.lock().await;
     if let Some(cached) = cache.as_ref()
@@ -1217,16 +1548,23 @@ async fn fetch_container_disk_and_uptime(
     {
         return std::sync::Arc::clone(&cached.map);
     }
-    let fresh = std::sync::Arc::new(run_container_disk_ps().await);
-    *cache = Some(CachedContainerDisks {
-        fetched_at: Instant::now(),
-        map: std::sync::Arc::clone(&fresh),
-    });
-    fresh
+    match run_container_disk_ps().await {
+        Some(fresh_map) => {
+            let fresh = std::sync::Arc::new(fresh_map);
+            *cache = Some(CachedContainerDisks {
+                fetched_at: Instant::now(),
+                map: std::sync::Arc::clone(&fresh),
+            });
+            fresh
+        }
+        None => cache
+            .as_ref()
+            .map(|c| std::sync::Arc::clone(&c.map))
+            .unwrap_or_else(|| std::sync::Arc::new(HashMap::new())),
+    }
 }
 
-async fn run_container_disk_ps() -> HashMap<String, ContainerDiskInfo> {
-    let mut map = HashMap::new();
+async fn run_container_disk_ps() -> Option<HashMap<String, ContainerDiskInfo>> {
     let mut cmd = Command::new("docker");
     cmd.args([
         "ps",
@@ -1236,12 +1574,14 @@ async fn run_container_disk_ps() -> HashMap<String, ContainerDiskInfo> {
         "{{.ID}}\t{{.Names}}\t{{.Size}}\t{{.Status}}",
     ])
     .kill_on_drop(true);
-    let Ok(Ok(out)) = tokio::time::timeout(DOCKER_CMD_TIMEOUT, cmd.output()).await else {
-        return map;
-    };
+    let out = tokio::time::timeout(DOCKER_CMD_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !out.status.success() {
-        return map;
+        return None;
     }
+    let mut map = HashMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut parts = line.split('\t');
         let Some(raw_id) = parts.next() else {
@@ -1256,6 +1596,7 @@ async fn run_container_disk_ps() -> HashMap<String, ContainerDiskInfo> {
         let uptime = parts.next().unwrap_or("").trim().to_string();
         let (writable_bytes, virtual_bytes) = parse_docker_ps_size(size_str);
         let info = ContainerDiskInfo {
+            container_name: name.to_string(),
             writable_bytes,
             virtual_bytes,
             uptime,
@@ -1265,7 +1606,7 @@ async fn run_container_disk_ps() -> HashMap<String, ContainerDiskInfo> {
         }
         map.insert(name.to_string(), info);
     }
-    map
+    Some(map)
 }
 
 async fn fetch_host_disk_stats() -> Option<HostDiskStats> {
@@ -1682,5 +2023,55 @@ mod tests {
         assert_eq!(stats.latency_chart.min_label, "10 ms");
         assert_eq!(stats.latency_chart.max_label, "100 ms");
         assert!(stats.latency_chart.points_json.contains("HTTP 500"));
+    }
+
+    #[test]
+    fn sliding_minute_rpm_smooths_across_minute_boundaries_and_aggregates_replicas() {
+        let mut bucket = TrafficBucket::default();
+        let now = Instant::now();
+        let wall_now = Utc::now();
+        let cur_min = TrafficBucket::minute_key(wall_now);
+        // Simulate 120 requests in the previous minute and 10 in the current minute.
+        bucket.minute_counts.push_back((cur_min - 1, 120, 2, 1));
+        bucket.minute_counts.push_back((cur_min, 10, 0, 0));
+        bucket.total_lifetime = 130;
+
+        let stats = bucket.summarize_light(now);
+        assert_eq!(stats.recent_requests, 130);
+        assert_eq!(stats.errors_4xx, 2);
+        assert_eq!(stats.errors_5xx, 1);
+        assert!(stats.requests_per_min >= 10 && stats.requests_per_min <= 130);
+
+        // Multi-replica memory aggregation sums per-replica limits cleanly.
+        let mut stats_map = HashMap::new();
+        let r1 = ParsedContainerStats {
+            container_id: "aaaaaaaaaaaa".to_string(),
+            container_name: "hb-app-prod-web-blue".to_string(),
+            cpu_pct: 12.5,
+            mem_used_bytes: 128 * 1024 * 1024,
+            mem_limit_bytes: 512 * 1024 * 1024,
+            net_egress_bytes: 1_000,
+            ..Default::default()
+        };
+        let r2 = ParsedContainerStats {
+            container_id: "bbbbbbbbbbbb".to_string(),
+            container_name: "hb-app-prod-web-r2-blue".to_string(),
+            cpu_pct: 7.5,
+            mem_used_bytes: 128 * 1024 * 1024,
+            mem_limit_bytes: 512 * 1024 * 1024,
+            net_egress_bytes: 2_000,
+            ..Default::default()
+        };
+        stats_map.insert(r1.container_name.clone(), r1.clone());
+        stats_map.insert(r1.container_id.clone(), r1);
+        stats_map.insert(r2.container_name.clone(), r2);
+
+        let (agg, count) = aggregate_replica_stats("aaaaaaaaaaaa", &stats_map).unwrap();
+        assert_eq!(count, 2);
+        assert!((agg.cpu_pct - 20.0).abs() < 0.01);
+        assert_eq!(agg.mem_used_bytes, 256 * 1024 * 1024);
+        assert_eq!(agg.mem_limit_bytes, 1024 * 1024 * 1024);
+        assert!((agg.mem_pct - 25.0).abs() < 0.01);
+        assert_eq!(agg.net_egress_bytes, 3_000);
     }
 }

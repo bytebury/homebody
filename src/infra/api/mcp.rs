@@ -20,8 +20,15 @@ use crate::domain::status_page::{StatusIncident, StatusPage};
 use crate::domain::user::User;
 use crate::domain::value_objects::markdown::Markdown;
 use crate::domain::value_objects::orchestrator::ServiceSourceKind;
+use crate::infra::api::extract::real_ip::RealIp;
+use crate::infra::rate_limit::RateLimiter;
 use crate::infra::{backups, connect, db_viewer, docs, log_format, node, origin, self_update};
 use crate::prelude::*;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+static MCP_RATE_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(240, Duration::from_secs(60)));
 use axum::extract::{Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
@@ -57,10 +64,16 @@ struct CliDumpQuery {
 /// Bearer-authenticated SQL dump endpoint used by `homebody db dump`.
 async fn cli_dump_database(
     State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
     headers: HeaderMap,
     Path(service_id): Path<PrimaryKey>,
     Query(query): Query<CliDumpQuery>,
 ) -> Result<impl IntoResponse> {
+    if !MCP_RATE_LIMITER.allow(&client_ip, Instant::now()) {
+        return Err(AppError::TooManyRequests(
+            "Too many CLI requests. Please try again shortly.".into(),
+        ));
+    }
     let raw_token = extract_bearer(&headers).ok_or(AppError::Unauthorized)?;
     let (_token, user) = ApiToken::authenticate(state.db.as_ref(), raw_token).await?;
     crate::infra::api::ensure_local_host_admin(&user)?;
@@ -199,9 +212,24 @@ async fn mcp_discovery(headers: HeaderMap) -> impl IntoResponse {
 
 async fn mcp_rpc(
     State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
+    if !MCP_RATE_LIMITER.allow(&client_ip, Instant::now()) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": req.id.unwrap_or(Value::Null),
+                "error": {
+                    "code": -32029,
+                    "message": "Too many MCP requests. Please slow down."
+                }
+            })),
+        )
+            .into_response();
+    }
     let Some(raw_token) = extract_bearer(&headers) else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1061,7 +1089,15 @@ async fn dispatch_tool(
     name: &str,
     args: &Value,
 ) -> Value {
-    let requires_local_host = matches!(
+    let requires_host_admin = matches!(
+        name,
+        "get_node_status" | "list_fleet_nodes" | "list_worm_events" | "verify_worm_chain"
+    );
+    if requires_host_admin && let Err(e) = crate::infra::api::ensure_local_host_admin(user) {
+        return tool_err(e.to_string());
+    }
+
+    let requires_projects_access = matches!(
         name,
         "list_projects"
             | "get_project"
@@ -1088,15 +1124,11 @@ async fn dispatch_tool(
             | "scale_service_replicas"
             | "get_load_balancer"
             | "configure_load_balancer"
-            | "list_worm_events"
-            | "verify_worm_chain"
-            | "list_fleet_nodes"
             | "set_service_fleet_targets"
             | "create_project_from_template"
             | "apply_template"
-            | "get_node_status"
     );
-    if requires_local_host && let Err(e) = crate::infra::api::ensure_local_host_admin(user) {
+    if requires_projects_access && let Err(e) = crate::infra::api::ensure_projects_access(user) {
         return tool_err(e.to_string());
     }
 
@@ -2448,8 +2480,16 @@ async fn tool_query_database(
     };
 
     let enforce_read_only = !can_write_db;
-    let view =
-        db_viewer::run_query_with_mode(&project, &env, &service, query, enforce_read_only).await;
+    let view = db_viewer::run_query_for_service(
+        state.db.as_ref(),
+        &project,
+        &env,
+        &service,
+        query,
+        enforce_read_only,
+        false,
+    )
+    .await;
     if let Some(err) = view.error {
         return tool_err(err);
     }
@@ -4092,5 +4132,194 @@ mod tests {
         assert!(arr.iter().any(|t| t["name"] == "deploy_environment"));
         let resources = resource_definitions();
         assert!(resources.as_array().unwrap().len() > docs::all_pages().len());
+    }
+
+    #[sqlx::test]
+    async fn mcp_enforces_pat_auth_read_write_scopes_admin_gates_and_project_idor(
+        pool: sqlx::PgPool,
+    ) {
+        use crate::AppState;
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::slug::Slug;
+        use crate::test_support::insert_user;
+        use std::sync::Arc;
+
+        let state = Arc::new(AppState::new_for_test(Arc::new(pool.clone())).await);
+        let alice = insert_user(&pool, "mcp-alice@example.com", Role::Free, "127.0.0.1").await;
+        let bob = insert_user(&pool, "mcp-bob@example.com", Role::Free, "127.0.0.1").await;
+        let admin = insert_user(&pool, "mcp-admin@example.com", Role::Admin, "127.0.0.1").await;
+
+        let alice_proj = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: alice.id,
+                name: "Alice Secret".to_string(),
+                slug: Slug::parse("alice-secret").unwrap(),
+                description: String::new(),
+                logo: "rocket".to_string(),
+                team_id: None,
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let bob_proj = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: bob.id,
+                name: "Bob Vault".to_string(),
+                slug: Slug::parse("bob-vault").unwrap(),
+                description: String::new(),
+                logo: "rocket".to_string(),
+                team_id: None,
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let (alice_read_tok, alice_read_pat) =
+            ApiToken::create(&pool, alice.id, "read-only", "read")
+                .await
+                .unwrap();
+        let (_, alice_rw_pat) = ApiToken::create(&pool, alice.id, "read-write", "read,write")
+            .await
+            .unwrap();
+        let (_, admin_read_pat) = ApiToken::create(&pool, admin.id, "admin-read", "read")
+            .await
+            .unwrap();
+        let (_, admin_rw_pat) = ApiToken::create(&pool, admin.id, "admin-rw", "read,write")
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/mcp");
+
+        // 1. Unauthenticated and invalid tokens get HTTP 401.
+        let unauth = client
+            .post(&url)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let bogus = client
+            .post(&url)
+            .bearer_auth("hb_pat_not_a_real_token")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bogus.status(), StatusCode::UNAUTHORIZED);
+
+        // Helper to invoke an MCP tool over real HTTP and return its JSON-RPC payload.
+        let call_tool = |pat: &str, name: &str, args: Value| {
+            let client = client.clone();
+            let url = url.clone();
+            let pat = pat.to_string();
+            let name = name.to_string();
+            async move {
+                let res = client
+                    .post(&url)
+                    .bearer_auth(&pat)
+                    .json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": args }
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                res.json::<Value>().await.unwrap()
+            }
+        };
+
+        // 2. Read-only PAT is blocked from mutating tools (`create_project`) even for an admin.
+        let write_denied = call_tool(
+            &admin_read_pat,
+            "create_project",
+            json!({ "name": "Blocked" }),
+        )
+        .await;
+        assert_eq!(write_denied["result"]["isError"], json!(true));
+        let write_msg = write_denied["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(write_msg.contains("write") || write_msg.contains("scope"));
+
+        // 3. Direct tool-level Cloud Compute multi-tenant isolation:
+        //    - Alice lists ONLY Alice's projects (never leaks Bob's).
+        //    - Alice with read-only PAT cannot create a project.
+        //    - Alice cannot read Bob's project (IDOR blocked), CAN read her own.
+        let alice_list = tool_list_projects(&state, &alice).await;
+        let alice_list_text = alice_list["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(alice_list_text.contains("Alice Secret"));
+        assert!(!alice_list_text.contains("Bob Vault"));
+
+        let alice_write_denied = tool_create_project(
+            &state,
+            &alice_read_tok,
+            &alice,
+            &json!({ "name": "Blocked" }),
+        )
+        .await;
+        assert_eq!(alice_write_denied["isError"], json!(true));
+
+        let idor_res =
+            tool_get_project(&state, &alice, &json!({ "project_id": bob_proj.id })).await;
+        assert_eq!(idor_res["isError"], json!(true));
+        assert!(
+            !idor_res.to_string().contains("Bob Vault"),
+            "IDOR leaked Bob's project name"
+        );
+        let own_res =
+            tool_get_project(&state, &alice, &json!({ "project_id": alice_proj.id })).await;
+        assert_ne!(own_res["isError"], json!(true));
+        assert!(own_res.to_string().contains("Alice Secret"));
+
+        // 4. Over HTTP, non-admin PATs (both read and read+write) are strictly blocked
+        //    from admin-only MCP tools (`get_node_status`, `list_pending_plugins`,
+        //    `list_fleet_nodes`, `create_release`), while an admin PAT succeeds.
+        for pat in [&alice_read_pat, &alice_rw_pat] {
+            for admin_tool in [
+                "get_node_status",
+                "list_fleet_nodes",
+                "list_pending_plugins",
+                "create_release",
+            ] {
+                let denied = call_tool(pat, admin_tool, json!({})).await;
+                assert_eq!(
+                    denied["result"]["isError"],
+                    json!(true),
+                    "non-admin should be blocked from {admin_tool}"
+                );
+            }
+        }
+        let admin_ok = call_tool(&admin_rw_pat, "list_fleet_nodes", json!({})).await;
+        assert_ne!(admin_ok["result"]["isError"], json!(true));
+
+        server.abort();
     }
 }

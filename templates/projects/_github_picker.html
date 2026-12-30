@@ -75,26 +75,96 @@
       <p class="font-mono text-[11px] text-zinc-500">No repositories found on this GitHub account. You can paste any Git URL below.</p>
     {% endif %}
   {% else %}
-    <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-      <div>
-        <div class="font-mono text-xs font-medium text-zinc-100">Sign in to GitHub to browse your repos</div>
-        <p class="mt-0.5 text-[11px] text-zinc-400">
-          Pick private or public repositories in one click, or just paste any public Git URL below.
-        </p>
+    <div class="space-y-3">
+      <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <div class="font-mono text-xs font-medium text-zinc-100">Connect your GitHub account to browse your repos</div>
+          <p class="mt-0.5 text-[11px] text-zinc-400">
+            Pick private or public repositories in one click and enable automatic push-to-deploy webhooks.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
+          {% if gh.oauth_configured %}
+            <a href="/settings/github/connect" class="btn-primary px-3 py-1.5 text-xs">
+              Connect GitHub
+            </a>
+          {% endif %}
+          {% if gh.can_use_gh_cli && gh.gh_installed %}
+            <button
+              type="button"
+              hx-post="/projects/github/login"
+              hx-target="closest [data-github-picker-slot]"
+              hx-swap="innerHTML"
+              hx-disabled-elt="this"
+              class="{% if gh.oauth_configured %}btn-secondary{% else %}btn-primary{% endif %} px-3 py-1.5 text-xs"
+            >
+              Sign in with GitHub CLI
+            </button>
+          {% endif %}
+        </div>
       </div>
-      {% if gh.gh_installed %}
-        <button
-          type="button"
-          hx-post="/projects/github/login"
-          hx-target="closest [data-github-picker-slot]"
-          hx-swap="innerHTML"
-          hx-disabled-elt="this"
-          class="btn-primary shrink-0 px-3 py-1.5 text-xs"
-        >
-          Sign in to GitHub
-        </button>
+
+      {% if let Some(err) = gh.error %}
+        <div role="alert" class="border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 font-mono text-[11px] text-rose-300">
+          {{ err }}
+        </div>
+      {% endif %}
+
+      {% if gh.oauth_configured || (gh.can_use_gh_cli && gh.gh_installed) %}
+        <details class="border-t border-zinc-800/80 pt-2.5">
+          <summary class="inline-flex cursor-pointer list-none items-center gap-1.5 font-mono text-[11px] cozy-muted hover:underline [&::-webkit-details-marker]:hidden">
+            Or connect with a GitHub Personal Access Token
+          </summary>
+          <div data-gh-pat-box class="mt-2.5 flex flex-col gap-2 sm:flex-row">
+            <input
+              type="password"
+              name="token"
+              placeholder="ghp_... or github_pat_..."
+              autocomplete="off"
+              class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
+            />
+            <button
+              type="button"
+              hx-post="/projects/github/token"
+              hx-include="closest [data-gh-pat-box]"
+              hx-target="closest [data-github-picker-slot]"
+              hx-swap="innerHTML"
+              hx-disabled-elt="this"
+              class="btn-secondary shrink-0 px-3 py-1.5 text-xs"
+            >
+              Save Token
+            </button>
+          </div>
+          <p class="mt-1.5 text-[11px] cozy-muted">
+            Need one? <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Create a GitHub token &nearr;</a> (encrypted at rest, private to your account).
+          </p>
+        </details>
       {% else %}
-        <span class="badge-neutral shrink-0">paste public url below</span>
+        <div class="space-y-2 border-t border-zinc-800/80 pt-3">
+          <div data-gh-pat-box class="flex flex-col gap-2 sm:flex-row">
+            <input
+              type="password"
+              name="token"
+              placeholder="Paste GitHub token (ghp_... or github_pat_...)"
+              autocomplete="off"
+              class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
+            />
+            <button
+              type="button"
+              hx-post="/projects/github/token"
+              hx-include="closest [data-gh-pat-box]"
+              hx-target="closest [data-github-picker-slot]"
+              hx-swap="innerHTML"
+              hx-disabled-elt="this"
+              class="btn-primary shrink-0 px-3 py-1.5 text-xs"
+            >
+              Connect GitHub
+            </button>
+          </div>
+          <p class="text-[11px] cozy-muted">
+            <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Generate a GitHub token &nearr;</a> with <code class="font-mono">repo</code> + <code class="font-mono">admin:repo_hook</code> scopes (encrypted at rest, private to your account).
+          </p>
+        </div>
       {% endif %}
     </div>
   {% endif %}

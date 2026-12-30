@@ -263,17 +263,36 @@ impl Capabilities {
     }
 
     /// Applies strict-mode fallback resource caps for any field the service
-    /// left unset (`None`). Never weakens an explicit tighter cap.
+    /// left unset (`None`). In Cloud Compute mode, also enforces hard upper
+    /// ceilings (`4 vCPU`, `4 GiB RAM`, `512 PIDs`) so a tenant can never
+    /// bypass strict-isolation defaults to starve shared Fleet nodes.
     pub fn effective_limits(&self, requested: ServiceLimits) -> ServiceLimits {
         if !self.strict_isolation {
             return requested;
         }
-        ServiceLimits {
-            cpu_limit_millicores: requested
-                .cpu_limit_millicores
-                .or(self.default_cpu_limit_millicores),
-            memory_limit_mb: requested.memory_limit_mb.or(self.default_memory_limit_mb),
-            pids_limit: requested.pids_limit.or(self.default_pids_limit),
+        let cpu = requested
+            .cpu_limit_millicores
+            .or(self.default_cpu_limit_millicores);
+        let mem = requested.memory_limit_mb.or(self.default_memory_limit_mb);
+        let pids = requested.pids_limit.or(self.default_pids_limit);
+        if self.cloud_compute_enabled {
+            let max_cpu = self
+                .default_cpu_limit_millicores
+                .unwrap_or(1_000)
+                .max(4_000);
+            let max_mem = self.default_memory_limit_mb.unwrap_or(512).max(4_096);
+            let max_pids = self.default_pids_limit.unwrap_or(256).max(512);
+            ServiceLimits {
+                cpu_limit_millicores: cpu.map(|v| v.min(max_cpu)),
+                memory_limit_mb: mem.map(|v| v.min(max_mem)),
+                pids_limit: pids.map(|v| v.min(max_pids)),
+            }
+        } else {
+            ServiceLimits {
+                cpu_limit_millicores: cpu,
+                memory_limit_mb: mem,
+                pids_limit: pids,
+            }
         }
     }
 

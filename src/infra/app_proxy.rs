@@ -2061,6 +2061,12 @@ fn branded_waking_response(host: &str, accept: Option<&str>) -> Response {
 /// discovers its fresh loopback/bridge upstream, waits for its TCP port to
 /// accept connections, and updates its live proxy routes.
 pub async fn wake_service(db: &PgPool, service_id: PrimaryKey) -> Result<Option<String>> {
+    if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+        return Err(AppError::Forbidden(
+            "Local container wake is disabled on Cloud Compute control planes. Deploy to start on Fleet."
+                .into(),
+        ));
+    }
     let lock = wake_lock_for(service_id);
     let _guard = lock.lock().await;
 

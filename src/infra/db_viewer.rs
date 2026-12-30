@@ -80,6 +80,15 @@ impl DatabaseKind {
         }
     }
 
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" => Some(Self::Postgres),
+            "sqlite" => Some(Self::Sqlite),
+            "redis" | "valkey" => Some(Self::Redis),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Postgres => "postgres",
@@ -129,7 +138,7 @@ impl TableInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -490,6 +499,124 @@ fn tokenize_redis_command(line: &str) -> std::result::Result<Vec<String>, String
     Ok(args)
 }
 
+/// Executes a database query directly inside a known local Docker container
+/// (used by both local self-hosted DB Viewer/MCP and remote Fleet `node-agent`
+/// workers executing encrypted `db_query` jobs).
+pub async fn execute_query_on_local_container(
+    kind: DatabaseKind,
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    raw_query: &str,
+    read_only: bool,
+) -> QueryResult {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return QueryResult::from_error("Query cannot be empty.".to_string(), Instant::now());
+    }
+    if read_only && !is_safe_read_only_query(kind, trimmed) {
+        return QueryResult::from_error(
+            "Query blocked by read-only database guard.".to_string(),
+            Instant::now(),
+        );
+    }
+    match kind {
+        DatabaseKind::Postgres => {
+            run_postgres_sql_env(container, env_vars, trimmed, read_only).await
+        }
+        DatabaseKind::Sqlite => run_sqlite_sql_env(container, env_vars, trimmed, read_only).await,
+        DatabaseKind::Redis => run_redis_command(container, trimmed, read_only).await,
+    }
+}
+
+/// Executes an ad-hoc SQL query or Redis command for a service, automatically
+/// routing to the local Docker host in self-hosted mode or dispatching an
+/// encrypted zero-port Fleet query job in Cloud Compute mode.
+pub async fn run_query_for_service(
+    db: &sqlx::PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    raw_query: &str,
+    read_only: bool,
+    refresh_tables: bool,
+) -> DatabaseView {
+    if crate::infra::capabilities::current().local_docker_workloads_enabled() {
+        return run_query_with_options(project, env, service, raw_query, read_only, refresh_tables)
+            .await;
+    }
+
+    let kind = DatabaseKind::detect(service).unwrap_or(DatabaseKind::Postgres);
+    let db_name = display_db_name(kind, service);
+    let connection_internal = connection_hint(kind, service);
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        return DatabaseView {
+            kind,
+            db_name,
+            connection_internal,
+            tables: Vec::new(),
+            selected_table: None,
+            page: 0,
+            has_prev: false,
+            has_next: false,
+            sql_query: String::new(),
+            result: None,
+            error: None,
+        };
+    }
+    if read_only && !is_safe_read_only_query(kind, trimmed) {
+        return DatabaseView {
+            kind,
+            db_name,
+            connection_internal,
+            tables: Vec::new(),
+            selected_table: None,
+            page: 0,
+            has_prev: false,
+            has_next: false,
+            sql_query: trimmed.to_string(),
+            result: Some(QueryResult::from_error(
+                "Query blocked by read-only database guard.".to_string(),
+                Instant::now(),
+            )),
+            error: None,
+        };
+    }
+
+    match crate::infra::fleet::run_remote_db_query(
+        db, project, env, service, kind, trimmed, read_only,
+    )
+    .await
+    {
+        Ok(result) => DatabaseView {
+            kind,
+            db_name,
+            connection_internal,
+            tables: Vec::new(),
+            selected_table: None,
+            page: 0,
+            has_prev: false,
+            has_next: false,
+            sql_query: trimmed.to_string(),
+            result: Some(result),
+            error: None,
+        },
+        Err(err) => DatabaseView {
+            kind,
+            db_name,
+            connection_internal,
+            tables: Vec::new(),
+            selected_table: None,
+            page: 0,
+            has_prev: false,
+            has_next: false,
+            sql_query: trimmed.to_string(),
+            result: None,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
 /// Executes an ad-hoc SQL query (or Redis command) entered by an authorized user
 /// and refreshes the table list (so `CREATE TABLE` / `DROP TABLE` shows up immediately).
 pub async fn run_query(
@@ -634,6 +761,12 @@ async fn resolve_running_container(
     env: &Environment,
     service: &Service,
 ) -> Result<String> {
+    if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+        return Err(AppError::Forbidden(
+            "In-browser local Docker database exec is disabled on Cloud Compute control planes."
+                .into(),
+        ));
+    }
     let mut candidates = Vec::new();
     if !service.runtime_id.trim().is_empty() && !service.runtime_id.starts_with("builtin:") {
         candidates.push(service.runtime_id.trim().to_string());
@@ -738,14 +871,21 @@ async fn run_postgres_sql(
     sql: &str,
     read_only: bool,
 ) -> QueryResult {
-    let pg_user = service
-        .env_vars
+    run_postgres_sql_env(container, &service.env_vars, sql, read_only).await
+}
+
+async fn run_postgres_sql_env(
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    sql: &str,
+    read_only: bool,
+) -> QueryResult {
+    let pg_user = env_vars
         .get("POSTGRES_USER")
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("postgres");
-    let pg_db = service
-        .env_vars
+    let pg_db = env_vars
         .get("POSTGRES_DB")
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
@@ -861,10 +1001,18 @@ async fn run_sqlite_sql(
     sql: &str,
     read_only: bool,
 ) -> QueryResult {
-    let db_path = service
-        .env_vars
+    run_sqlite_sql_env(container, &service.env_vars, sql, read_only).await
+}
+
+async fn run_sqlite_sql_env(
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    sql: &str,
+    read_only: bool,
+) -> QueryResult {
+    let db_path = env_vars
         .get("SQLITE_DB_PATH")
-        .or_else(|| service.env_vars.get("SQLITE_PATH"))
+        .or_else(|| env_vars.get("SQLITE_PATH"))
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
         .unwrap_or("/data/app.db");

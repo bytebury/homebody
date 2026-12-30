@@ -107,6 +107,8 @@ struct SettingsQuery {
     connected: String,
     #[serde(default)]
     channel_err: String,
+    #[serde(default)]
+    github_err: String,
 }
 
 #[derive(Template, WebTemplate)]
@@ -126,6 +128,8 @@ struct SettingsTemplate {
     slack_oauth_enabled: bool,
     channel_notice: Option<String>,
     channel_error: Option<String>,
+    github_notice: Option<String>,
+    github_error: Option<String>,
     recent_alerts: Vec<NotificationEvent>,
     unread_alert_count: usize,
     api_tokens: Vec<ApiToken>,
@@ -179,7 +183,7 @@ async fn settings_page(
         "rules" | "events" => "rules",
         "history" | "alerts" => "history",
         "api" | "mcp" | "tokens" => "api",
-        "github" | "integrations" if shared.can_manage_local_host() => "github",
+        "github" | "integrations" if shared.can_use_projects() => "github",
         _ => "profile",
     };
     let channel_notice = match query.connected.trim().to_ascii_lowercase().as_str() {
@@ -190,6 +194,16 @@ async fn settings_page(
             Some("Connected Slack channel! Click Test below to send a sample message.".into())
         }
         _ => None,
+    };
+    let github_notice = (query.connected.trim().eq_ignore_ascii_case("github"))
+        .then(|| "Connected your GitHub account! Your repositories are ready to deploy.".into());
+    let github_error = match query.github_err.trim() {
+        "" => None,
+        "state" => Some("GitHub authorization expired or did not match. Please try again.".into()),
+        "exchange" => {
+            Some("Could not complete GitHub authorization. Please try connecting again.".into())
+        }
+        _ => Some("Could not connect your GitHub account.".into()),
     };
     let channel_error = match query.channel_err.trim() {
         "" => None,
@@ -215,6 +229,8 @@ async fn settings_page(
         slack_oauth_enabled: channel_oauth::slack_oauth_enabled(),
         channel_notice,
         channel_error,
+        github_notice,
+        github_error,
         recent_alerts,
         unread_alert_count,
         api_tokens,

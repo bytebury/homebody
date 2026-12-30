@@ -1188,6 +1188,60 @@ impl FleetDeployJob {
         .await?;
         Ok(row)
     }
+
+    pub async fn action_for_node(
+        db: &PgPool,
+        job_id: PrimaryKey,
+        fleet_node_id: PrimaryKey,
+    ) -> Result<Option<String>> {
+        let action = sqlx::query_scalar!(
+            "SELECT action FROM fleet_deploy_jobs WHERE id = $1 AND fleet_node_id = $2",
+            job_id,
+            fleet_node_id,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(action)
+    }
+
+    pub async fn find_by_id(db: &PgPool, job_id: PrimaryKey) -> Result<Option<Self>> {
+        let row = sqlx::query_as!(
+            FleetDeployJob,
+            r#"
+            SELECT id, fleet_node_id, service_id, deployment_id, action, spec_json_encrypted,
+                   status, logs, runtime_ref, access_url, error_message, created_at, updated_at
+              FROM fleet_deploy_jobs
+             WHERE id = $1
+            "#,
+            job_id,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+
+    /// Wipes ephemeral remote `logs` / `db_query` payloads immediately after
+    /// the caller reads them (plus any orphaned ephemeral rows older than 2m)
+    /// so customer runtime logs and DB query results never linger in Postgres.
+    pub async fn wipe_ephemeral_output(db: &PgPool, job_id: PrimaryKey) {
+        let _ = sqlx::query!(
+            r#"
+            UPDATE fleet_deploy_jobs
+               SET spec_json_encrypted = '',
+                   logs = '',
+                   error_message = ''
+             WHERE id = $1
+                OR (
+                    action IN ('logs', 'db_query')
+                    AND (logs <> '' OR error_message <> '')
+                    AND updated_at < NOW() - INTERVAL '2 minutes'
+                )
+            "#,
+            job_id,
+        )
+        .execute(db)
+        .await;
+    }
 }
 
 /// Pure scheduler scoring function for choosing the best healthy Fleet compute

@@ -696,9 +696,26 @@ pub fn validate_pushed_image_for_service(
     }
 
     let lower = clean.to_ascii_lowercase();
+    let expected_ecr_tag_prefix =
+        format!("{}-s{}-", service.slug.as_str(), service.id).to_ascii_lowercase();
+    let cloud_compute = crate::infra::capabilities::current().cloud_compute_enabled;
     let matches_allowed = allowed_prefixes.iter().any(|repo_ref| {
         let repo_lower = repo_ref.to_ascii_lowercase();
-        lower.starts_with(&format!("{repo_lower}:")) || lower.starts_with(&format!("{repo_lower}@"))
+        if is_aws_ecr_repo_uri(repo_ref) {
+            if cloud_compute {
+                lower.starts_with(&format!("{repo_lower}:{expected_ecr_tag_prefix}"))
+            } else {
+                lower.starts_with(&format!("{repo_lower}:{expected_ecr_tag_prefix}"))
+                    || lower.starts_with(&format!(
+                        "{repo_lower}:{}-",
+                        service.slug.as_str().to_ascii_lowercase()
+                    ))
+                    || lower.starts_with(&format!("{repo_lower}@"))
+            }
+        } else {
+            lower.starts_with(&format!("{repo_lower}:"))
+                || lower.starts_with(&format!("{repo_lower}@"))
+        }
     });
     if !matches_allowed {
         return Err(format!(
@@ -1395,7 +1412,12 @@ async fn run_aws_codebuild_build(
 
     let tag = format!("hb-{}", Utc::now().format("%Y%m%d%H%M%S"));
     let prefix = config.remote_registry_prefix.trim().trim_end_matches('/');
-    let full_image = build_target_image_ref(prefix, service.slug.as_str(), &tag);
+    let scoped_slug = if is_aws_ecr_repo_uri(prefix) {
+        format!("{}-s{}", service.slug.as_str(), service.id)
+    } else {
+        service.slug.to_string()
+    };
+    let full_image = build_target_image_ref(prefix, &scoped_slug, &tag);
 
     let mut env_overrides = vec![
         json!({ "name": "HB_GIT_REPO", "value": repo_url, "type": "PLAINTEXT" }),
@@ -1417,20 +1439,33 @@ async fn run_aws_codebuild_build(
             "type": "PLAINTEXT"
         }));
     }
-    if repo_url.starts_with("https://github.com/")
-        && let Some(gh_token) = source_picker::resolve_github_token(db).await
-    {
-        env_overrides.push(json!({
-            "name": "HB_GIT_TOKEN",
-            "value": gh_token,
-            "type": "PLAINTEXT"
-        }));
+    let allow_host_gh = !crate::infra::capabilities::current().cloud_compute_enabled;
+    let tenant_gh_token = spec
+        .git_auth_token
+        .as_deref()
+        .or_else(|| spec.env_vars.get("GITHUB_TOKEN").map(String::as_str))
+        .or_else(|| spec.env_vars.get("GH_TOKEN").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if repo_url.starts_with("https://github.com/") {
+        let resolved_gh = if let Some(tok) = tenant_gh_token {
+            Some(tok)
+        } else if allow_host_gh {
+            source_picker::resolve_github_token(db).await
+        } else {
+            None
+        };
+        if let Some(gh_token) = resolved_gh {
+            env_overrides.push(json!({
+                "name": "HB_GIT_TOKEN",
+                "value": gh_token,
+                "type": "PLAINTEXT"
+            }));
+        }
     }
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = crate::infra::plugins::hooks::trusted_http_client();
 
     let effective_compute = AwsBuildComputeType::resolve_effective(
         &service.build_compute_type,
@@ -1452,7 +1487,7 @@ async fn run_aws_codebuild_build(
         start_payload["computeTypeOverride"] = json!(effective_compute.as_str());
     }
 
-    let started = aws_codebuild_rpc(&client, config, "StartBuild", &start_payload).await?;
+    let started = aws_codebuild_rpc(client, config, "StartBuild", &start_payload).await?;
 
     let build_id = started
         .pointer("/build/id")
@@ -1472,7 +1507,7 @@ async fn run_aws_codebuild_build(
         tokio::time::sleep(BUILD_POLL_INTERVAL).await;
 
         let poll = aws_codebuild_rpc(
-            &client,
+            client,
             config,
             "BatchGetBuilds",
             &json!({ "ids": [&build_id] }),
@@ -1556,19 +1591,29 @@ async fn run_github_actions_build(
     };
     crate::infra::docker::validate_git_source(spec.git_repo.trim(), branch)?;
 
-    let token = spec
+    let allow_host_gh = !crate::infra::capabilities::current().cloud_compute_enabled;
+    let mut token = spec
         .env_vars
         .get("GITHUB_TOKEN")
         .or_else(|| spec.env_vars.get("GH_TOKEN"))
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(source_picker::cached_github_token)
-        .or(source_picker::resolve_github_token(db).await)
-        .ok_or_else(|| {
-            let msg = "Not signed in to GitHub — sign in on /node → Homebody Builds or Settings → GitHub Account.".to_string();
-            log(full_logs, &format!("[homebody:builds] {msg}"));
-            msg
-        })?;
+        .filter(|s| !s.is_empty());
+    if token.is_none() && allow_host_gh {
+        token = source_picker::cached_github_token();
+        if token.is_none() {
+            token = source_picker::resolve_github_token(db).await;
+        }
+    }
+    let token = token.ok_or_else(|| {
+        let msg = if allow_host_gh {
+            "Not signed in to GitHub: sign in on /node -> Homebody Builds or set GITHUB_TOKEN."
+        } else {
+            "Private GitHub builds require a GITHUB_TOKEN environment variable on this service."
+        }
+        .to_string();
+        log(full_logs, &format!("[homebody:builds] {msg}"));
+        msg
+    })?;
 
     let client = crate::infra::plugins::hooks::trusted_http_client();
 

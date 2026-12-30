@@ -24,6 +24,8 @@ pub enum AlertEvent {
     PluginSecurityUpdate,
     ServiceDown,
     ServiceRecovered,
+    BudgetWarning,
+    BudgetExceeded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +63,7 @@ pub struct AlertEventSpec {
     pub cooldown_secs: u64,
 }
 
-pub const ALERT_EVENT_SPECS: [AlertEventSpec; 14] = [
+pub const ALERT_EVENT_SPECS: [AlertEventSpec; 16] = [
     AlertEventSpec {
         event: AlertEvent::SignIn,
         key: "auth.sign_in",
@@ -257,6 +259,34 @@ pub const ALERT_EVENT_SPECS: [AlertEventSpec; 14] = [
         threshold_min: 0,
         threshold_max: 0,
         cooldown_secs: 0,
+    },
+    AlertEventSpec {
+        event: AlertEvent::BudgetWarning,
+        key: "billing.budget_warning",
+        category: "Billing & Usage",
+        title: "Cloud Spend Warning",
+        description: "Notify when your monthly Cloud Compute spend crosses your soft warning limit or 80% of starter credits.",
+        default_enabled: true,
+        default_severity: AlertSeverity::Warning,
+        default_threshold: None,
+        threshold_unit: "",
+        threshold_min: 0,
+        threshold_max: 0,
+        cooldown_secs: 3600,
+    },
+    AlertEventSpec {
+        event: AlertEvent::BudgetExceeded,
+        key: "billing.budget_exceeded",
+        category: "Billing & Usage",
+        title: "Cloud Spend Cap Reached",
+        description: "Critical alert when your monthly hard spend cap or credit balance is reached and Cloud Compute services are paused.",
+        default_enabled: true,
+        default_severity: AlertSeverity::Critical,
+        default_threshold: None,
+        threshold_unit: "",
+        threshold_min: 0,
+        threshold_max: 0,
+        cooldown_secs: 3600,
     },
 ];
 

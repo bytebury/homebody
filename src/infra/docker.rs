@@ -2953,6 +2953,15 @@ pub fn validate_git_source(repo: &str, branch: &str) -> std::result::Result<(), 
             }
         }
     }
+    let cloud_compute = crate::infra::capabilities::current().cloud_compute_enabled;
+    if cloud_compute {
+        if !repo.starts_with("https://") {
+            return Err(
+                "Cloud Compute repositories must use a public https:// Git URL.".to_string(),
+            );
+        }
+        return validate_git_branch(branch);
+    }
     let is_remote =
         repo.starts_with("https://") || repo.starts_with("http://") || repo.starts_with("git@");
     let is_local_dir = repo.starts_with('/') && !repo.contains("..") && Path::new(repo).is_dir();
@@ -2974,6 +2983,11 @@ async fn resolve_github_token(
         .filter(|s| !s.is_empty())
     {
         return Some(tok);
+    }
+    // Never fall back to the host operator's GitHub credentials in multi-tenant
+    // Cloud Compute mode; tenants must supply their own GITHUB_TOKEN env var.
+    if crate::infra::capabilities::current().cloud_compute_enabled {
+        return None;
     }
     if let Some(tok) = crate::infra::source_picker::cached_github_token() {
         return Some(tok);

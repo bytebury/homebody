@@ -476,53 +476,115 @@ pub struct UsageBucket;
 
 impl UsageBucket {
     /// Atomically upserts a batch of hourly usage deltas in a single query.
+    /// Pre-aggregates any duplicate `(project_id, environment_id, service_id, bucket_hour)`
+    /// keys in memory first so Postgres `ON CONFLICT DO UPDATE` never hits
+    /// `SQLSTATE 21000` ("cannot affect row a second time").
     pub async fn record_samples(db: &PgPool, samples: &[UsageSample]) -> Result<()> {
         if samples.is_empty() {
             return Ok(());
         }
 
-        let mut owner_ids: Vec<PrimaryKey> = Vec::with_capacity(samples.len());
-        let mut team_ids: Vec<Option<PrimaryKey>> = Vec::with_capacity(samples.len());
-        let mut project_ids: Vec<PrimaryKey> = Vec::with_capacity(samples.len());
-        let mut env_ids: Vec<PrimaryKey> = Vec::with_capacity(samples.len());
-        let mut service_ids: Vec<PrimaryKey> = Vec::with_capacity(samples.len());
-        let mut service_names = Vec::with_capacity(samples.len());
-        let mut bucket_hours = Vec::with_capacity(samples.len());
-        let mut vcpus = Vec::with_capacity(samples.len());
-        let mut mems = Vec::with_capacity(samples.len());
-        let mut disks = Vec::with_capacity(samples.len());
-        let mut egress = Vec::with_capacity(samples.len());
-        let mut ingress = Vec::with_capacity(samples.len());
-        let mut builds = Vec::with_capacity(samples.len());
-        let mut counts = Vec::with_capacity(samples.len());
-
+        let mut merged: std::collections::BTreeMap<
+            (PrimaryKey, PrimaryKey, PrimaryKey, DateTime<Utc>),
+            UsageSample,
+        > = std::collections::BTreeMap::new();
         for s in samples {
+            let hour = truncate_to_hour(s.bucket_hour);
+            let key = (s.project_id, s.environment_id, s.service_id, hour);
+            merged
+                .entry(key)
+                .and_modify(|e| {
+                    e.owner_user_id = s.owner_user_id;
+                    e.team_id = s.team_id;
+                    if !s.service_name.is_empty() {
+                        e.service_name = s.service_name.clone();
+                    }
+                    e.vcpu_millis_seconds = e
+                        .vcpu_millis_seconds
+                        .saturating_add(s.vcpu_millis_seconds.max(0));
+                    e.memory_mib_seconds = e
+                        .memory_mib_seconds
+                        .saturating_add(s.memory_mib_seconds.max(0));
+                    e.disk_mib_seconds =
+                        e.disk_mib_seconds.saturating_add(s.disk_mib_seconds.max(0));
+                    e.egress_bytes = e.egress_bytes.saturating_add(s.egress_bytes.max(0));
+                    e.ingress_bytes = e.ingress_bytes.saturating_add(s.ingress_bytes.max(0));
+                    e.build_seconds = e.build_seconds.saturating_add(s.build_seconds.max(0));
+                    e.sample_count = e.sample_count.saturating_add(s.sample_count.max(0));
+                })
+                .or_insert_with(|| UsageSample {
+                    bucket_hour: hour,
+                    vcpu_millis_seconds: s.vcpu_millis_seconds.max(0),
+                    memory_mib_seconds: s.memory_mib_seconds.max(0),
+                    disk_mib_seconds: s.disk_mib_seconds.max(0),
+                    egress_bytes: s.egress_bytes.max(0),
+                    ingress_bytes: s.ingress_bytes.max(0),
+                    build_seconds: s.build_seconds.max(0),
+                    sample_count: s.sample_count.max(0),
+                    ..s.clone()
+                });
+        }
+
+        let deduped: Vec<UsageSample> = merged.into_values().collect();
+        let mut owner_ids: Vec<PrimaryKey> = Vec::with_capacity(deduped.len());
+        let mut team_ids: Vec<Option<PrimaryKey>> = Vec::with_capacity(deduped.len());
+        let mut project_ids: Vec<PrimaryKey> = Vec::with_capacity(deduped.len());
+        let mut env_ids: Vec<PrimaryKey> = Vec::with_capacity(deduped.len());
+        let mut service_ids: Vec<PrimaryKey> = Vec::with_capacity(deduped.len());
+        let mut service_names = Vec::with_capacity(deduped.len());
+        let mut bucket_hours = Vec::with_capacity(deduped.len());
+        let mut vcpus = Vec::with_capacity(deduped.len());
+        let mut mems = Vec::with_capacity(deduped.len());
+        let mut disks = Vec::with_capacity(deduped.len());
+        let mut egress = Vec::with_capacity(deduped.len());
+        let mut ingress = Vec::with_capacity(deduped.len());
+        let mut builds = Vec::with_capacity(deduped.len());
+        let mut counts = Vec::with_capacity(deduped.len());
+
+        for s in &deduped {
             owner_ids.push(s.owner_user_id);
             team_ids.push(s.team_id);
             project_ids.push(s.project_id);
             env_ids.push(s.environment_id);
             service_ids.push(s.service_id);
             service_names.push(s.service_name.clone());
-            bucket_hours.push(truncate_to_hour(s.bucket_hour));
-            vcpus.push(s.vcpu_millis_seconds.max(0));
-            mems.push(s.memory_mib_seconds.max(0));
-            disks.push(s.disk_mib_seconds.max(0));
-            egress.push(s.egress_bytes.max(0));
-            ingress.push(s.ingress_bytes.max(0));
-            builds.push(s.build_seconds.max(0));
-            counts.push(s.sample_count.max(0));
+            bucket_hours.push(s.bucket_hour);
+            vcpus.push(s.vcpu_millis_seconds);
+            mems.push(s.memory_mib_seconds);
+            disks.push(s.disk_mib_seconds);
+            egress.push(s.egress_bytes);
+            ingress.push(s.ingress_bytes);
+            builds.push(s.build_seconds);
+            counts.push(s.sample_count);
         }
 
         sqlx::query(
             r#"
             INSERT INTO usage_buckets (
                 owner_user_id, team_id, project_id, environment_id,
-                service_id, service_name, bucket_hour,
+                service_id, project_name, environment_name, service_name,
+                bucket_hour,
                 vcpu_millis_seconds, memory_mib_seconds, disk_mib_seconds,
                 egress_bytes, ingress_bytes, build_seconds, sample_count,
                 updated_at
             )
-            SELECT *
+            SELECT p.user_id,
+                   p.team_id,
+                   p.id,
+                   e.id,
+                   s.id,
+                   p.name,
+                   e.name,
+                   COALESCE(NULLIF(s.name, ''), t.service_name),
+                   t.bucket_hour,
+                   t.vcpu_millis_seconds,
+                   t.memory_mib_seconds,
+                   t.disk_mib_seconds,
+                   t.egress_bytes,
+                   t.ingress_bytes,
+                   t.build_seconds,
+                   t.sample_count,
+                   NOW()
               FROM UNNEST(
                 $1::INTEGER[],
                 $2::INTEGER[],
@@ -543,12 +605,16 @@ impl UsageBucket {
                 service_id, service_name, bucket_hour,
                 vcpu_millis_seconds, memory_mib_seconds, disk_mib_seconds,
                 egress_bytes, ingress_bytes, build_seconds, sample_count
-              ),
-              LATERAL (SELECT NOW() AS updated_at) ts
+              )
+              JOIN projects p ON p.id = t.project_id
+              JOIN environments e ON e.id = t.environment_id AND e.project_id = p.id
+              JOIN services s ON s.id = t.service_id AND s.environment_id = e.id
             ON CONFLICT (project_id, environment_id, service_id, bucket_hour)
             DO UPDATE SET
                 owner_user_id = EXCLUDED.owner_user_id,
                 team_id = EXCLUDED.team_id,
+                project_name = EXCLUDED.project_name,
+                environment_name = EXCLUDED.environment_name,
                 service_name = EXCLUDED.service_name,
                 vcpu_millis_seconds = usage_buckets.vcpu_millis_seconds + EXCLUDED.vcpu_millis_seconds,
                 memory_mib_seconds = usage_buckets.memory_mib_seconds + EXCLUDED.memory_mib_seconds,
@@ -622,7 +688,7 @@ impl UsageBucket {
         let rows = sqlx::query!(
             r#"
             SELECT ub.service_id,
-                   COALESCE(s.name, ub.service_name, 'Deleted service') AS "service_name!",
+                   COALESCE(s.name, NULLIF(ub.service_name, ''), 'Deleted service') AS "service_name!",
                    COALESCE(SUM(ub.vcpu_millis_seconds), 0)::BIGINT AS "vcpu_millis_seconds!",
                    COALESCE(SUM(ub.memory_mib_seconds), 0)::BIGINT AS "memory_mib_seconds!",
                    COALESCE(SUM(ub.disk_mib_seconds), 0)::BIGINT AS "disk_mib_seconds!",
@@ -636,7 +702,7 @@ impl UsageBucket {
                AND ub.environment_id = $2
                AND ub.bucket_hour >= $3
                AND ub.bucket_hour <= $4
-             GROUP BY ub.service_id, COALESCE(s.name, ub.service_name, 'Deleted service')
+             GROUP BY ub.service_id, COALESCE(s.name, NULLIF(ub.service_name, ''), 'Deleted service')
              ORDER BY COALESCE(SUM(ub.vcpu_millis_seconds), 0) DESC,
                       COALESCE(SUM(ub.memory_mib_seconds), 0) DESC,
                       COALESCE(SUM(ub.build_seconds), 0) DESC
@@ -868,6 +934,99 @@ impl UsageBucket {
         Ok(summary)
     }
 
+    /// Batched current-month usage totals keyed by `team_id` (1 SQL query for
+    /// `/teams`, zero N+1 queries) so organizations can compare spend across
+    /// every team at a glance.
+    pub async fn current_month_totals_by_teams(
+        db: &PgPool,
+        team_ids: &[PrimaryKey],
+    ) -> Result<std::collections::HashMap<PrimaryKey, (i64, i64, i64, i64, i64)>> {
+        let mut out = std::collections::HashMap::new();
+        if team_ids.is_empty() {
+            return Ok(out);
+        }
+        let (since, until, _) = current_month_window(Utc::now());
+        let rows = sqlx::query!(
+            r#"
+            SELECT CASE WHEN ub.project_id IS NOT NULL THEN p.team_id ELSE ub.team_id END AS "team_id!",
+                   COALESCE(SUM(ub.vcpu_millis_seconds), 0)::BIGINT AS "vcpu!",
+                   COALESCE(SUM(ub.memory_mib_seconds), 0)::BIGINT AS "mem!",
+                   COALESCE(SUM(ub.disk_mib_seconds), 0)::BIGINT AS "disk!",
+                   COALESCE(SUM(ub.egress_bytes), 0)::BIGINT AS "egress!",
+                   COALESCE(SUM(ub.build_seconds), 0)::BIGINT AS "builds!"
+              FROM usage_buckets ub
+              LEFT JOIN projects p ON p.id = ub.project_id
+             WHERE (CASE WHEN ub.project_id IS NOT NULL THEN p.team_id ELSE ub.team_id END) = ANY($1)
+               AND ub.bucket_hour >= $2
+               AND ub.bucket_hour <= $3
+             GROUP BY CASE WHEN ub.project_id IS NOT NULL THEN p.team_id ELSE ub.team_id END
+            "#,
+            team_ids,
+            since,
+            until,
+        )
+        .fetch_all(db)
+        .await?;
+
+        for r in rows {
+            out.insert(r.team_id, (r.vcpu, r.mem, r.disk, r.egress, r.builds));
+        }
+        Ok(out)
+    }
+
+    /// Summarizes all usage belonging to a specific team for a period (covering
+    /// both active team projects and any deleted projects whose historical
+    /// buckets retain `team_id = $1`).
+    pub async fn summarize_for_team(
+        db: &PgPool,
+        team_id: PrimaryKey,
+        team_projects: &[crate::domain::project::Project],
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        period_key: &str,
+        period_label: impl Into<String>,
+    ) -> Result<AccountUsageSummary> {
+        let mut summary =
+            Self::summarize_for_projects(db, team_projects, since, until, period_key, period_label)
+                .await?;
+
+        // Also fold in historical usage from deleted projects (`project_id IS NULL`)
+        // that belonged to this team so deleted projects never drop off a team's bill.
+        let deleted = sqlx::query!(
+            r#"
+            SELECT COALESCE(SUM(vcpu_millis_seconds), 0)::BIGINT AS "vcpu!",
+                   COALESCE(SUM(memory_mib_seconds), 0)::BIGINT AS "mem!",
+                   COALESCE(SUM(disk_mib_seconds), 0)::BIGINT AS "disk!",
+                   COALESCE(SUM(egress_bytes), 0)::BIGINT AS "egress!",
+                   COALESCE(SUM(ingress_bytes), 0)::BIGINT AS "ingress!",
+                   COALESCE(SUM(build_seconds), 0)::BIGINT AS "builds!",
+                   COALESCE(SUM(sample_count), 0)::BIGINT AS "samples!"
+              FROM usage_buckets
+             WHERE team_id = $1
+               AND project_id IS NULL
+               AND bucket_hour >= $2
+               AND bucket_hour <= $3
+            "#,
+            team_id,
+            since,
+            until,
+        )
+        .fetch_one(db)
+        .await?;
+
+        if deleted.samples > 0 || deleted.builds > 0 || deleted.egress > 0 {
+            summary.vcpu_millis_seconds = summary.vcpu_millis_seconds.saturating_add(deleted.vcpu);
+            summary.memory_mib_seconds = summary.memory_mib_seconds.saturating_add(deleted.mem);
+            summary.disk_mib_seconds = summary.disk_mib_seconds.saturating_add(deleted.disk);
+            summary.egress_bytes = summary.egress_bytes.saturating_add(deleted.egress);
+            summary.ingress_bytes = summary.ingress_bytes.saturating_add(deleted.ingress);
+            summary.build_seconds = summary.build_seconds.saturating_add(deleted.builds);
+            summary.sample_count = summary.sample_count.saturating_add(deleted.samples);
+        }
+
+        Ok(summary)
+    }
+
     pub async fn detail_for_project(
         db: &PgPool,
         project: &crate::domain::project::Project,
@@ -878,7 +1037,7 @@ impl UsageBucket {
         let (daily_rows, service_rows) = tokio::join!(
             sqlx::query!(
                 r#"
-                SELECT DATE_TRUNC('day', bucket_hour) AS "day!",
+                SELECT DATE_TRUNC('day', bucket_hour, 'UTC') AS "day!",
                        COALESCE(SUM(vcpu_millis_seconds), 0)::BIGINT AS "vcpu_millis_seconds!",
                        COALESCE(SUM(memory_mib_seconds), 0)::BIGINT AS "memory_mib_seconds!",
                        COALESCE(SUM(egress_bytes), 0)::BIGINT AS "egress_bytes!",
@@ -887,8 +1046,8 @@ impl UsageBucket {
                  WHERE project_id = $1
                    AND bucket_hour >= $2
                    AND bucket_hour <= $3
-                 GROUP BY DATE_TRUNC('day', bucket_hour)
-                 ORDER BY DATE_TRUNC('day', bucket_hour) ASC
+                 GROUP BY DATE_TRUNC('day', bucket_hour, 'UTC')
+                 ORDER BY DATE_TRUNC('day', bucket_hour, 'UTC') ASC
                 "#,
                 project.id,
                 since,
@@ -897,9 +1056,9 @@ impl UsageBucket {
             .fetch_all(db),
             sqlx::query!(
                 r#"
-                SELECT COALESCE(e.name, 'environment') AS "environment_name!",
+                SELECT COALESCE(e.name, NULLIF(ub.environment_name, ''), 'Deleted environment') AS "environment_name!",
                        ub.service_id,
-                       COALESCE(s.name, ub.service_name, 'Deleted service') AS "service_name!",
+                       COALESCE(s.name, NULLIF(ub.service_name, ''), 'Deleted service') AS "service_name!",
                        COALESCE(SUM(ub.vcpu_millis_seconds), 0)::BIGINT AS "vcpu_millis_seconds!",
                        COALESCE(SUM(ub.memory_mib_seconds), 0)::BIGINT AS "memory_mib_seconds!",
                        COALESCE(SUM(ub.disk_mib_seconds), 0)::BIGINT AS "disk_mib_seconds!",
@@ -911,7 +1070,10 @@ impl UsageBucket {
                  WHERE ub.project_id = $1
                    AND ub.bucket_hour >= $2
                    AND ub.bucket_hour <= $3
-                 GROUP BY e.name, ub.service_id, COALESCE(s.name, ub.service_name, 'Deleted service')
+                 GROUP BY ub.environment_id,
+                          COALESCE(e.name, NULLIF(ub.environment_name, ''), 'Deleted environment'),
+                          ub.service_id,
+                          COALESCE(s.name, NULLIF(ub.service_name, ''), 'Deleted service')
                 "#,
                 project.id,
                 since,
@@ -1111,28 +1273,33 @@ impl UsageBucket {
             (
                 "Compute",
                 format_resource_hours(tot_vcpu.max(0) as f64 / 3_600_000.0, "vCPU-hr"),
-                "#34d399",
+                "var(--hb-success)",
                 wc,
             ),
             (
                 "Memory",
                 format_resource_hours(tot_mem.max(0) as f64 / (1024.0 * 3600.0), "GiB-hr"),
-                "#60a5fa",
+                "var(--hb-info)",
                 wm,
             ),
             (
                 "Disk",
                 format_resource_hours(tot_disk.max(0) as f64 / (1024.0 * 3600.0), "GiB-hr"),
-                "#fbbf24",
+                "var(--hb-amber)",
                 wd,
             ),
             (
                 "Egress",
                 format_usage_bytes(tot_egress.max(0) as u64),
-                "#38bdf8",
+                "var(--hb-accent)",
                 we,
             ),
-            ("Builds", format_build_duration(tot_builds), "#a78bfa", wb),
+            (
+                "Builds",
+                format_build_duration(tot_builds),
+                "var(--hb-sleep)",
+                wb,
+            ),
         ];
         let mut mix_segments = Vec::new();
         if mix_total > 0.0 {
@@ -1141,8 +1308,12 @@ impl UsageBucket {
                 if w <= 0.0 {
                     continue;
                 }
+                let remaining = (100.0 - cursor_x).max(0.0);
+                if remaining <= 0.0 {
+                    break;
+                }
                 let share = (w / mix_total) * 100.0;
-                let width = share.min(100.0 - cursor_x).max(0.8);
+                let width = share.max(0.8).min(remaining);
                 let pct_display = if share < 1.0 {
                     "<1%".to_string()
                 } else {
@@ -1380,5 +1551,217 @@ mod tests {
         assert_eq!(detail.services.len(), 1);
         assert_eq!(detail.services[0].share_pct, 100);
         assert!(detail.services[0].is_deleted());
+    }
+
+    #[sqlx::test]
+    async fn team_usage_tracks_deleted_and_reassigned_projects_and_survives_deleted_services_in_batch(
+        db: PgPool,
+    ) {
+        use crate::domain::environment::Environment;
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::service::{CreateService, Service};
+        use crate::domain::team::Team;
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
+        use crate::domain::value_objects::slug::Slug;
+        use crate::test_support::insert_user;
+        use std::collections::BTreeMap;
+
+        let owner = insert_user(
+            &db,
+            "team-usage@example.com",
+            Role::Professional,
+            "127.0.0.1",
+        )
+        .await;
+        let team_a = Team::create(&db, &owner, "Alpha", "rocket").await.unwrap();
+        let team_b = Team::create(&db, &owner, "Beta", "bolt").await.unwrap();
+
+        let mk_proj = |name: &str, slug: &str, tid: PrimaryKey| CreateProject {
+            user_id: owner.id,
+            name: name.to_string(),
+            slug: Slug::parse(slug).unwrap(),
+            description: String::new(),
+            logo: "rocket".to_string(),
+            team_id: Some(tid),
+            auto_deploy: false,
+            pr_environments: false,
+            cdn_caching: false,
+        };
+        let proj_stay = Project::create(&db, &mk_proj("Stay", "stay-app", team_a.id))
+            .await
+            .unwrap();
+        let proj_move = Project::create(&db, &mk_proj("Move", "move-app", team_a.id))
+            .await
+            .unwrap();
+        let proj_del = Project::create(&db, &mk_proj("Doomed", "doomed-app", team_a.id))
+            .await
+            .unwrap();
+
+        let env_stay = Environment::create(
+            &db,
+            proj_stay.id,
+            "Production",
+            &Slug::parse("prod").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let env_move = Environment::create(
+            &db,
+            proj_move.id,
+            "Production",
+            &Slug::parse("prod").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let env_del = Environment::create(
+            &db,
+            proj_del.id,
+            "Production",
+            &Slug::parse("prod").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mk_svc = |pid: PrimaryKey, eid: PrimaryKey, slug: &str| CreateService {
+            project_id: pid,
+            environment_id: eid,
+            plugin_id: None,
+            plugin_version: String::new(),
+            auto_upgrade: AutoUpgradePolicy::Security,
+            name: slug.to_string(),
+            slug: Slug::parse(slug).unwrap(),
+            source_kind: ServiceSourceKind::Image,
+            image: "nginx:alpine".to_string(),
+            git_repo: String::new(),
+            git_branch: "main".to_string(),
+            start_command: String::new(),
+            internal_port: 80,
+            public_domain: String::new(),
+            env_vars: BTreeMap::new(),
+            plugin_config_json: "{}".to_string(),
+        };
+        let svc_stay = Service::create(&db, &mk_svc(proj_stay.id, env_stay.id, "stay-web"))
+            .await
+            .unwrap();
+        let svc_move = Service::create(&db, &mk_svc(proj_move.id, env_move.id, "move-web"))
+            .await
+            .unwrap();
+        let svc_del = Service::create(&db, &mk_svc(proj_del.id, env_del.id, "del-web"))
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let (since, until, label) = current_month_window(now);
+        // Include a nonexistent service_id (999_999) in the same batch to verify
+        // the INNER JOIN skips concurrently deleted services without aborting valid rows.
+        UsageBucket::record_samples(
+            &db,
+            &[
+                UsageSample {
+                    owner_user_id: owner.id,
+                    team_id: Some(team_a.id),
+                    project_id: proj_stay.id,
+                    environment_id: env_stay.id,
+                    service_id: svc_stay.id,
+                    service_name: "stay-web".to_string(),
+                    bucket_hour: now,
+                    vcpu_millis_seconds: 10_000,
+                    memory_mib_seconds: 1_000,
+                    disk_mib_seconds: 0,
+                    egress_bytes: 100,
+                    ingress_bytes: 0,
+                    build_seconds: 0,
+                    sample_count: 1,
+                },
+                UsageSample {
+                    owner_user_id: owner.id,
+                    team_id: Some(team_a.id),
+                    project_id: proj_move.id,
+                    environment_id: env_move.id,
+                    service_id: svc_move.id,
+                    service_name: "move-web".to_string(),
+                    bucket_hour: now,
+                    vcpu_millis_seconds: 20_000,
+                    memory_mib_seconds: 2_000,
+                    disk_mib_seconds: 0,
+                    egress_bytes: 200,
+                    ingress_bytes: 0,
+                    build_seconds: 0,
+                    sample_count: 1,
+                },
+                UsageSample {
+                    owner_user_id: owner.id,
+                    team_id: Some(team_a.id),
+                    project_id: proj_del.id,
+                    environment_id: env_del.id,
+                    service_id: svc_del.id,
+                    service_name: "del-web".to_string(),
+                    bucket_hour: now,
+                    vcpu_millis_seconds: 30_000,
+                    memory_mib_seconds: 3_000,
+                    disk_mib_seconds: 0,
+                    egress_bytes: 300,
+                    ingress_bytes: 0,
+                    build_seconds: 0,
+                    sample_count: 1,
+                },
+                UsageSample {
+                    owner_user_id: owner.id,
+                    team_id: Some(team_a.id),
+                    project_id: proj_stay.id,
+                    environment_id: env_stay.id,
+                    service_id: 999_999,
+                    service_name: "vanished".to_string(),
+                    bucket_hour: now,
+                    vcpu_millis_seconds: 50_000,
+                    memory_mib_seconds: 0,
+                    disk_mib_seconds: 0,
+                    egress_bytes: 0,
+                    ingress_bytes: 0,
+                    build_seconds: 0,
+                    sample_count: 1,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Reassign proj_move from Team A -> Team B, and delete proj_del!
+        sqlx::query!(
+            "UPDATE projects SET team_id = $2 WHERE id = $1",
+            proj_move.id,
+            team_b.id
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        Project::delete(&db, proj_del.id).await.unwrap();
+
+        // Team A should have proj_stay (10k) + deleted proj_del (30k) = 40k vcpu (NOT proj_move!).
+        // Team B should have reassigned proj_move = 20k vcpu.
+        let by_team = UsageBucket::current_month_totals_by_teams(&db, &[team_a.id, team_b.id])
+            .await
+            .unwrap();
+        assert_eq!(by_team.get(&team_a.id).unwrap().0, 40_000);
+        assert_eq!(by_team.get(&team_b.id).unwrap().0, 20_000);
+
+        let team_a_projects = Project::list_for_team(&db, team_a.id).await.unwrap();
+        let sum_a = UsageBucket::summarize_for_team(
+            &db,
+            team_a.id,
+            &team_a_projects,
+            since,
+            until,
+            "this-month",
+            &label,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sum_a.vcpu_millis_seconds, 40_000);
+        assert_eq!(sum_a.egress_bytes, 400);
     }
 }

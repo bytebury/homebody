@@ -37,6 +37,175 @@ pub fn cached_github_token() -> Option<String> {
         .clone()
 }
 
+/// Returns the connected GitHub `@login` for `user_id` if present.
+pub async fn user_github_account(db: &PgPool, user_id: PrimaryKey) -> Option<String> {
+    sqlx::query_scalar!(
+        "SELECT account FROM user_github_connections WHERE user_id = $1",
+        user_id
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .map(|a| a.trim().to_string())
+    .filter(|a| !a.is_empty())
+}
+
+/// Loads a user's own encrypted GitHub connection `(account, token)`.
+pub async fn load_user_github_auth(db: &PgPool, user_id: PrimaryKey) -> Option<(String, String)> {
+    let row = sqlx::query!(
+        "SELECT account, token_encrypted FROM user_github_connections WHERE user_id = $1",
+        user_id
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
+    let token = encryption::decrypt(&row.token_encrypted).ok()?;
+    if token.trim().is_empty() {
+        return None;
+    }
+    Some((row.account, token))
+}
+
+/// Encrypts and persists a user's own GitHub OAuth or PAT token.
+pub async fn save_user_github_auth(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    account: &str,
+    token: &str,
+) -> Result<()> {
+    let clean = token.trim();
+    if clean.is_empty() || clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(AppError::BadRequest(
+            "Enter a valid GitHub access token.".to_string(),
+        ));
+    }
+    let encrypted = encryption::encrypt(clean)?;
+    sqlx::query!(
+        r#"
+        INSERT INTO user_github_connections (user_id, account, token_encrypted, updated_at)
+        VALUES ($1, $2, $3, NOW())
+        ON CONFLICT (user_id) DO UPDATE SET
+            account = EXCLUDED.account,
+            token_encrypted = EXCLUDED.token_encrypted,
+            updated_at = NOW()
+        "#,
+        user_id,
+        account.trim(),
+        encrypted,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Validates a user-supplied GitHub Personal Access Token against GitHub's
+/// `/user` API and stores it encrypted for `user_id`.
+pub async fn connect_user_github_pat(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    raw_token: &str,
+) -> Result<String> {
+    let token = raw_token.trim();
+    if token.len() < 16
+        || token.len() > 255
+        || token.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(AppError::BadRequest(
+            "Paste a valid GitHub Personal Access Token (ghp_... or github_pat_...).".to_string(),
+        ));
+    }
+    let resp = GITHUB_HTTP_CLIENT
+        .get("https://api.github.com/user")
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| {
+            AppError::BadRequest("Could not reach GitHub to verify your token.".to_string())
+        })?;
+    if !resp.status().is_success() {
+        return Err(AppError::BadRequest(
+            "GitHub rejected that token. Make sure it is active and has repo access.".to_string(),
+        ));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| AppError::BadRequest("GitHub returned an unexpected response.".to_string()))?;
+    let login = body
+        .get("login")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest("Could not read GitHub username for that token.".to_string())
+        })?;
+    save_user_github_auth(db, user_id, login, token).await?;
+    Ok(login.to_string())
+}
+
+/// Disconnects a user's personal GitHub connection. Only clears the host-wide
+/// `github_auth` / `gh` CLI credentials when `also_clear_host` is true (self-hosted admin).
+pub async fn disconnect_user_github(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    also_clear_host: bool,
+) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM user_github_connections WHERE user_id = $1",
+        user_id
+    )
+    .execute(db)
+    .await?;
+    if also_clear_host {
+        disconnect_github(db).await?;
+    }
+    Ok(())
+}
+
+/// Resolves the best GitHub token for a specific user (their own encrypted
+/// connection first, falling back to host credentials ONLY when allowed).
+pub async fn resolve_github_token_for_user(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    allow_host_fallback: bool,
+) -> Option<String> {
+    if let Some((_, tok)) = load_user_github_auth(db, user_id).await {
+        return Some(tok);
+    }
+    if allow_host_fallback {
+        return resolve_github_token(db).await;
+    }
+    None
+}
+
+/// Resolves the best GitHub token for a project deploy or webhook sync:
+/// acting user's connection first, then project owner's connection, then host
+/// credentials only when `allow_host_fallback` is true.
+pub async fn resolve_github_token_for_project(
+    db: &PgPool,
+    actor_user_id: Option<PrimaryKey>,
+    project_owner_id: PrimaryKey,
+    allow_host_fallback: bool,
+) -> Option<String> {
+    if let Some(uid) = actor_user_id
+        && let Some((_, tok)) = load_user_github_auth(db, uid).await
+    {
+        return Some(tok);
+    }
+    if actor_user_id != Some(project_owner_id)
+        && let Some((_, tok)) = load_user_github_auth(db, project_owner_id).await
+    {
+        return Some(tok);
+    }
+    if allow_host_fallback {
+        return resolve_github_token(db).await;
+    }
+    None
+}
+
 /// Resolves the best available GitHub OAuth token from the in-memory cache,
 /// Postgres `github_auth`, or host `gh` CLI (hydrating the cache if found).
 pub async fn resolve_github_token(db: &PgPool) -> Option<String> {
@@ -275,6 +444,8 @@ pub struct GitHubRepo {
 
 #[derive(Debug, Clone, Default)]
 pub struct GitHubReposState {
+    pub oauth_configured: bool,
+    pub can_use_gh_cli: bool,
     pub gh_installed: bool,
     pub authenticated: bool,
     pub account: Option<String>,
@@ -496,59 +667,84 @@ pub async fn pick_native_folder(start_dir: Option<&str>) -> NativePickOutcome {
     NativePickOutcome::Unavailable
 }
 
-/// Checks host `gh` CLI or persisted Postgres GitHub OAuth authentication and
-/// lists ALL repositories the user can access (personal, organization, and
-/// collaborator — both private and public), sorted by most recently updated.
-pub async fn fetch_github_repos(db: &PgPool) -> GitHubReposState {
-    let mut state = GitHubReposState::default();
-
-    let status_out = match tokio::time::timeout(
-        Duration::from_secs(4),
-        Command::new("gh").args(["auth", "status"]).output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) => out,
-        _ => return state,
+/// Lists GitHub repositories for a specific signed-in user. Always checks the
+/// user's own `user_github_connections` row first, and only falls back to host
+/// `gh` CLI / `github_auth` when `allow_host_fallback` is true (self-hosted admin).
+pub async fn fetch_github_repos_for_user(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    allow_host_fallback: bool,
+) -> GitHubReposState {
+    let mut state = GitHubReposState {
+        oauth_configured: crate::infra::auth::github::is_configured(),
+        can_use_gh_cli: allow_host_fallback,
+        ..Default::default()
     };
 
-    state.gh_installed = true;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&status_out.stdout),
-        String::from_utf8_lossy(&status_out.stderr)
-    );
-
-    let token = if status_out.status.success() {
-        state.authenticated = true;
-        state.account = parse_gh_active_account(&combined);
-        if let Some(tok) = read_gh_cli_token().await {
-            save_github_auth(db, state.account.as_deref().unwrap_or_default(), &tok).await;
-            Some(tok)
-        } else {
-            load_github_auth(db).await.map(|(_, t)| t)
-        }
-    } else if let Some((acct, tok)) = load_github_auth(db).await {
+    let mut persist_to_user = false;
+    let token = if let Some((acct, tok)) = load_user_github_auth(db, user_id).await {
         state.authenticated = true;
         state.account = (!acct.trim().is_empty()).then_some(acct);
-        *GITHUB_TOKEN_CACHE
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
+        persist_to_user = true;
         Some(tok)
+    } else if allow_host_fallback {
+        let status_out = tokio::time::timeout(
+            Duration::from_secs(4),
+            Command::new("gh").args(["auth", "status"]).output(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+
+        if let Some(status_out) = status_out {
+            state.gh_installed = true;
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&status_out.stdout),
+                String::from_utf8_lossy(&status_out.stderr)
+            );
+            if status_out.status.success() {
+                state.authenticated = true;
+                state.account = parse_gh_active_account(&combined);
+                if let Some(tok) = read_gh_cli_token().await {
+                    save_github_auth(db, state.account.as_deref().unwrap_or_default(), &tok).await;
+                    Some(tok)
+                } else {
+                    load_github_auth(db).await.map(|(_, t)| t)
+                }
+            } else if let Some((acct, tok)) = load_github_auth(db).await {
+                state.authenticated = true;
+                state.account = (!acct.trim().is_empty()).then_some(acct);
+                *GITHUB_TOKEN_CACHE
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
+                Some(tok)
+            } else {
+                return state;
+            }
+        } else if let Some((acct, tok)) = load_github_auth(db).await {
+            state.authenticated = true;
+            state.account = (!acct.trim().is_empty()).then_some(acct);
+            *GITHUB_TOKEN_CACHE
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(tok.clone());
+            Some(tok)
+        } else {
+            return state;
+        }
     } else {
         return state;
     };
 
     let Some(token) = token else {
-        state.error = Some(
-            "GitHub token unavailable: click sign out and sign in again to refresh.".to_string(),
-        );
+        state.error =
+            Some("GitHub token unavailable: disconnect and connect again to refresh.".to_string());
         return state;
     };
 
     let client = &*GITHUB_HTTP_CLIENT;
 
-    // Resolve GitHub username if we didn't get it from `gh auth status`.
+    // Resolve GitHub username if we didn't have it stored yet.
     if state.account.is_none()
         && let Ok(resp) = client
             .get("https://api.github.com/user")
@@ -562,7 +758,11 @@ pub async fn fetch_github_repos(db: &PgPool) -> GitHubReposState {
         && !login.is_empty()
     {
         state.account = Some(login.to_string());
-        save_github_auth(db, login, &token).await;
+        if persist_to_user {
+            let _ = save_user_github_auth(db, user_id, login, &token).await;
+        } else {
+            save_github_auth(db, login, &token).await;
+        }
     }
 
     // Fetch personal + organization + collaborator repos (public AND private),
@@ -587,8 +787,7 @@ pub async fn fetch_github_repos(db: &PgPool) -> GitHubReposState {
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             state.error = Some(
-                "GitHub token expired or was revoked — click sign out and sign in again."
-                    .to_string(),
+                "GitHub token expired or was revoked. Disconnect and connect again.".to_string(),
             );
             break;
         }
@@ -1057,16 +1256,33 @@ async fn sync_single_repo_webhook(
     }
 }
 
+/// Parameters for syncing GitHub webhooks across a project's Git repositories.
+pub struct ProjectWebhookSyncInput<'a> {
+    pub project_id: PrimaryKey,
+    pub actor_user_id: Option<PrimaryKey>,
+    pub project_owner_id: PrimaryKey,
+    pub webhook_url: &'a str,
+    pub webhook_secret: &'a str,
+    pub force_update: bool,
+    pub allow_host_github_token: bool,
+}
+
 /// Automatically ensures the project's GitHub webhook (`push` + `pull_request`
 /// with HMAC-SHA256 secret) is installed on every GitHub repository attached to
-/// active services in `project_id`.
+/// active services in `input.project_id`.
 pub async fn sync_project_github_webhooks(
     db: &PgPool,
-    project_id: PrimaryKey,
-    webhook_url: &str,
-    webhook_secret: &str,
-    force_update: bool,
+    input: ProjectWebhookSyncInput<'_>,
 ) -> ProjectWebhookSyncReport {
+    let ProjectWebhookSyncInput {
+        project_id,
+        actor_user_id,
+        project_owner_id,
+        webhook_url,
+        webhook_secret,
+        force_update,
+        allow_host_github_token,
+    } = input;
     let mut report = ProjectWebhookSyncReport {
         github_connected: false,
         webhook_url_public: webhook_url.starts_with("https://"),
@@ -1099,7 +1315,13 @@ pub async fn sync_project_github_webhooks(
         }
     }
 
-    let token = resolve_github_token(db).await;
+    let token = resolve_github_token_for_project(
+        db,
+        actor_user_id,
+        project_owner_id,
+        allow_host_github_token,
+    )
+    .await;
     report.github_connected = token.is_some();
 
     if repos.is_empty() || !report.webhook_url_public {
@@ -1146,19 +1368,40 @@ pub async fn sync_project_github_webhooks(
 pub async fn project_webhook_status_preview(
     db: &PgPool,
     project_id: PrimaryKey,
+    actor_user_id: Option<PrimaryKey>,
+    project_owner_id: PrimaryKey,
     webhook_url: &str,
+    allow_host_github_token: bool,
 ) -> ProjectWebhookSyncReport {
     let is_public = webhook_url.starts_with("https://")
         && !webhook_url.contains("localhost")
         && !webhook_url.contains("127.0.0.1");
-    let github_connected = cached_github_token().is_some()
-        || sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM app_secrets WHERE key = 'github_oauth_token'",
+    let user_has_conn = {
+        let ids: Vec<PrimaryKey> = match actor_user_id {
+            Some(uid) if uid != project_owner_id => vec![uid, project_owner_id],
+            _ => vec![project_owner_id],
+        };
+        sqlx::query_scalar!(
+            "SELECT COUNT(*)::BIGINT FROM user_github_connections WHERE user_id = ANY($1)",
+            &ids,
         )
         .fetch_one(db)
         .await
+        .ok()
+        .flatten()
         .unwrap_or(0)
-            > 0;
+            > 0
+    };
+    let host_has_conn = allow_host_github_token
+        && (cached_github_token().is_some()
+            || sqlx::query_scalar!("SELECT COUNT(*)::BIGINT FROM github_auth WHERE id = 1")
+                .fetch_one(db)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                > 0);
+    let github_connected = user_has_conn || host_has_conn;
 
     let git_urls: Vec<String> = sqlx::query_scalar!(
         r#"
@@ -1269,5 +1512,51 @@ github.com
     fn detects_rust_project_in_workspace() {
         let tags = detect_project_tags(Path::new(env!("CARGO_MANIFEST_DIR")));
         assert!(tags.contains(&"Rust"));
+    }
+
+    #[sqlx::test]
+    async fn per_user_github_connections_are_encrypted_and_strictly_isolated(pool: PgPool) {
+        use crate::domain::user::Role;
+        use crate::test_support::insert_user;
+
+        let alice = insert_user(&pool, "alice-gh@example.com", Role::Free, "127.0.0.1").await;
+        let bob = insert_user(&pool, "bob-gh@example.com", Role::Free, "127.0.0.1").await;
+
+        // Save Alice's token and verify ciphertext at rest
+        save_user_github_auth(&pool, alice.id, "alice-gh", "ghp_alice_secret_token_123456")
+            .await
+            .unwrap();
+        let stored_cipher: String = sqlx::query_scalar!(
+            "SELECT token_encrypted FROM user_github_connections WHERE user_id = $1",
+            alice.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(encryption::is_encrypted(&stored_cipher));
+        assert!(!stored_cipher.contains("ghp_alice_secret_token_123456"));
+
+        // Alice resolves her own token; Bob gets None when host fallback is false
+        assert_eq!(
+            resolve_github_token_for_user(&pool, alice.id, false).await,
+            Some("ghp_alice_secret_token_123456".to_string())
+        );
+        assert_eq!(
+            resolve_github_token_for_user(&pool, bob.id, false).await,
+            None
+        );
+        assert_eq!(
+            user_github_account(&pool, alice.id).await,
+            Some("alice-gh".to_string())
+        );
+        assert_eq!(user_github_account(&pool, bob.id).await, None);
+
+        // Disconnecting Bob does not affect Alice; disconnecting Alice clears only Alice
+        disconnect_user_github(&pool, bob.id, false).await.unwrap();
+        assert!(load_user_github_auth(&pool, alice.id).await.is_some());
+        disconnect_user_github(&pool, alice.id, false)
+            .await
+            .unwrap();
+        assert!(load_user_github_auth(&pool, alice.id).await.is_none());
     }
 }

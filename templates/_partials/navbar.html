@@ -23,6 +23,12 @@
               </svg>
               <span>Teams</span>
             </a>
+            <a href="/usage" class="navbar-link hidden items-center gap-1.5 md:inline-flex">
+              <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                <path fill="currentColor" d="M1 7h2v4H1V7zm4-3h2v7H5V4zm4-3h2v10H9V1z" />
+              </svg>
+              <span>Usage</span>
+            </a>
             <a href="/plugins" class="navbar-link hidden items-center gap-1.5 md:inline-flex">
               <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
                 <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
@@ -54,6 +60,12 @@
                   <path fill="currentColor" d="M1 1h4v4H1V1zm6 0h4v4H7V1zM1 7h4v4H1V7zm6 0h4v4H7V7z" />
                 </svg>
                 <span>Projects</span>
+              </a>
+              <a href="/usage" class="navbar-link hidden items-center gap-1.5 md:inline-flex">
+                <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                  <path fill="currentColor" d="M1 7h2v4H1V7zm4-3h2v7H5V4zm4-3h2v10H9V1z" />
+                </svg>
+                <span>Usage</span>
               </a>
             {% endif %}
             <a href="/teams" class="navbar-link hidden items-center gap-1.5 md:inline-flex">
@@ -173,7 +185,7 @@
             <summary class="flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-xs border border-zinc-700 bg-zinc-900 p-0.5 transition hover:border-zinc-500 [&::-webkit-details-marker]:hidden" aria-label="Account menu">
               <img src="{{ user.image_url }}" alt="" width="28" height="28" class="h-full w-full rounded-xs bg-zinc-800 object-cover" referrerpolicy="no-referrer" />
             </summary>
-            <div class="menu-items absolute right-0 top-full z-50 mt-2 flex w-60 flex-col gap-0.5 p-2">
+            <div class="menu-items absolute right-0 top-full z-50 mt-2 flex max-h-[calc(100vh-5rem)] w-60 flex-col gap-0.5 overflow-y-auto p-2">
               <div class="border-b border-zinc-800 px-2.5 pb-2 text-xs">
                 <div class="truncate font-medium text-zinc-100">{{ user.full_name }}</div>
                 <div class="truncate text-zinc-400">{{ user.email }}</div>
@@ -332,12 +344,14 @@
                 <div class="my-1 border-t border-zinc-800"></div>
               {% endif %}
 
-              <a href="/usage" class="navbar-link flex items-center gap-2">
-                <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-                  <path fill="currentColor" d="M1 7h2v4H1V7zm4-3h2v7H5V4zm4-3h2v10H9V1z" />
-                </svg>
-                <span>Usage</span>
-              </a>
+              {% if shared.can_use_projects() %}
+                <a href="/usage" class="navbar-link flex items-center gap-2">
+                  <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                    <path fill="currentColor" d="M1 7h2v4H1V7zm4-3h2v7H5V4zm4-3h2v10H9V1z" />
+                  </svg>
+                  <span>Usage</span>
+                </a>
+              {% endif %}
               <a href="/settings" class="navbar-link flex items-center gap-2">
                 <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
                   <path fill="currentColor" d="M5 1h2v2h2v2h2v2H9v2H7v2H5V9H3V7H1V5h2V3h2V1zm0 4v2h2V5H5z" />

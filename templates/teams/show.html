@@ -26,6 +26,122 @@
     {% endif %}
   </div>
 
+  {# Team Usage & Estimated Spend #}
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Team Usage &amp; Spend</h2>
+        <p class="card-subtitle">
+          Aggregated spend across all projects owned by {{ team.name }} for {{ team_usage.period_label }}.
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <a
+          href="/teams/{{ team.id }}?period=this-month"
+          class="{% if team_usage.period_key == "this-month" %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+        >
+          This Month
+        </a>
+        <a
+          href="/teams/{{ team.id }}?period=last-month"
+          class="{% if team_usage.period_key == "last-month" %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+        >
+          Last Month
+        </a>
+        <a
+          href="/teams/{{ team.id }}?period=30d"
+          class="{% if team_usage.period_key == "30d" %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+        >
+          Last 30 Days
+        </a>
+      </div>
+    </div>
+
+    <div class="card-body space-y-4">
+      <div class="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <div class="border border-zinc-800 bg-[#0d0d11] p-3">
+          <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">
+            {% if cloud_compute_enabled %}Est. Spend{% else %}Cloud Est.{% endif %}
+          </div>
+          <div class="mt-1 font-mono text-base font-semibold cozy-accent">{{ team_cost.total_display() }}</div>
+          <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ team_usage.sample_count }} samples</div>
+        </div>
+        <div class="border border-zinc-800 bg-[#0d0d11] p-3">
+          <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Compute</div>
+          <div class="mt-1 font-mono text-sm font-semibold">{{ team_usage.vcpu_hours_display() }}</div>
+          <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ team_cost.compute_display() }}</div>
+        </div>
+        <div class="border border-zinc-800 bg-[#0d0d11] p-3">
+          <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Memory</div>
+          <div class="mt-1 font-mono text-sm font-semibold">{{ team_usage.memory_gib_hours_display() }}</div>
+          <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ team_cost.memory_display() }}</div>
+        </div>
+        <div class="border border-zinc-800 bg-[#0d0d11] p-3">
+          <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Disk</div>
+          <div class="mt-1 font-mono text-sm font-semibold">{{ team_usage.disk_gib_hours_display() }}</div>
+          <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ team_cost.disk_display() }}</div>
+        </div>
+        <div class="border border-zinc-800 bg-[#0d0d11] p-3">
+          <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Egress</div>
+          <div class="mt-1 font-mono text-sm font-semibold">{{ team_usage.egress_human() }}</div>
+          <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ team_cost.egress_display() }}</div>
+        </div>
+        <div class="border border-zinc-800 bg-[#0d0d11] p-3">
+          <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Builds</div>
+          <div class="mt-1 font-mono text-sm font-semibold">{{ team_usage.build_minutes_display() }}</div>
+          <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ team_cost.build_display() }}</div>
+        </div>
+      </div>
+
+      {% if !team_project_usage.is_empty() %}
+        <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0a0a0d]">
+          <div class="hidden items-center gap-3 bg-[#111116] px-3.5 py-2 font-mono text-[10px] uppercase tracking-wider cozy-muted md:flex">
+            <span class="w-[11px] shrink-0" aria-hidden="true"></span>
+            <div class="grid flex-1 grid-cols-[minmax(140px,1.5fr)_repeat(5,minmax(68px,0.85fr))_minmax(70px,0.8fr)] items-center gap-2">
+              <span>Project</span>
+              <span>Compute</span>
+              <span>Memory</span>
+              <span>Disk</span>
+              <span>Egress</span>
+              <span>Builds</span>
+              <span class="text-right">Est. Cost</span>
+            </div>
+          </div>
+
+          {% for item in &team_project_usage %}
+            <details class="group">
+              <summary
+                hx-get="/usage/projects/{{ item.row.project_id }}?period={{ team_usage.period_key }}"
+                hx-trigger="click once"
+                hx-target="#team-usage-project-detail-{{ item.row.project_id }}"
+                hx-swap="innerHTML"
+                hx-disinherit="*"
+                class="flex cursor-pointer list-none items-center gap-3 px-3.5 py-2.5 font-mono text-xs transition-colors hover:bg-zinc-900/40"
+              >
+                <div class="grid flex-1 grid-cols-2 items-center gap-x-2 gap-y-1 md:grid-cols-[minmax(140px,1.5fr)_repeat(5,minmax(68px,0.85fr))_minmax(70px,0.8fr)]">
+                  <span class="col-span-2 truncate font-medium md:col-span-1">{{ item.row.project_name }}</span>
+                  <span class="{% if item.row.has_usage() %}text-zinc-200{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">CPU </span>{{ item.row.vcpu_hours_display() }}</span>
+                  <span class="{% if item.row.has_usage() %}text-zinc-200{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">RAM </span>{{ item.row.memory_gib_hours_display() }}</span>
+                  <span class="{% if item.row.has_usage() %}text-zinc-300{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">Disk </span>{{ item.row.disk_gib_hours_display() }}</span>
+                  <span class="{% if item.row.egress_bytes > 0 %}text-sky-300{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">Egress </span>{{ item.row.egress_human() }}</span>
+                  <span class="{% if item.row.build_seconds > 0 %}text-zinc-200{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">Builds </span>{{ item.row.build_minutes_display() }}</span>
+                  <span class="md:text-right {% if item.row.has_usage() %}cozy-accent font-semibold{% else %}cozy-muted{% endif %}"><span class="text-[10px] font-normal cozy-muted md:hidden">Cost </span>{{ item.cost_display }}</span>
+                </div>
+              </summary>
+              <div id="team-usage-project-detail-{{ item.row.project_id }}" class="border-t border-zinc-800/80 bg-[#0d0d11] px-4 py-4">
+                <div class="py-3 text-center font-mono text-[11px] cozy-muted">Loading usage charts...</div>
+              </div>
+            </details>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="font-mono text-xs cozy-muted">
+          Assign projects to {{ team.name }} below to track team-level usage and spend (rates: ${{ pricing.vcpu_rate_dollars_display() }}/vCPU-hr, ${{ pricing.memory_rate_dollars_display() }}/GiB-hr RAM).
+        </p>
+      {% endif %}
+    </div>
+  </section>
+
   {# Team Members #}
   <section class="card">
     <div class="card-header">

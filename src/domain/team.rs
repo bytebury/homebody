@@ -830,3 +830,81 @@ impl Team {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::project::{CreateProject, Project};
+    use crate::domain::user::Role;
+    use crate::domain::value_objects::slug::Slug;
+    use crate::test_support::insert_user;
+
+    #[sqlx::test]
+    async fn team_rbac_owner_protection_and_project_preservation_on_delete(pool: PgPool) {
+        let owner = insert_user(
+            &pool,
+            "t-owner@example.com",
+            Role::Professional,
+            "127.0.0.1",
+        )
+        .await;
+        let teammate = insert_user(&pool, "t-member@example.com", Role::Free, "127.0.0.1").await;
+        let outsider = insert_user(&pool, "t-outsider@example.com", Role::Free, "127.0.0.1").await;
+
+        let team = Team::create(&pool, &owner, "Platform Ops", "bolt")
+            .await
+            .unwrap();
+        assert!(Team::is_owner(&pool, &team, &owner).await.unwrap());
+        assert!(Team::can_manage(&pool, &team, &owner).await.unwrap());
+        assert!(!Team::is_member(&pool, team.id, &outsider).await.unwrap());
+
+        // Add member -> read access only (`can_manage == false`).
+        let added = Team::add_member(&pool, team.id, &teammate.email, "member")
+            .await
+            .unwrap();
+        assert!(Team::is_member(&pool, team.id, &teammate).await.unwrap());
+        assert!(!Team::can_manage(&pool, &team, &teammate).await.unwrap());
+
+        // Promote member to admin -> gains management rights.
+        Team::update_member_role(&pool, team.id, added.id, "admin")
+            .await
+            .unwrap();
+        assert!(Team::can_manage(&pool, &team, &teammate).await.unwrap());
+
+        // Owner cannot be demoted or removed.
+        let members = Team::list_members(&pool, team.id).await.unwrap();
+        let owner_member = members.iter().find(|m| m.is_owner()).unwrap();
+        assert!(
+            Team::update_member_role(&pool, team.id, owner_member.id, "member")
+                .await
+                .is_err()
+        );
+        assert!(
+            Team::remove_member(&pool, team.id, owner_member.id)
+                .await
+                .is_err()
+        );
+
+        // Assign a project to the team; deleting the team leaves the project intact as personal.
+        let proj = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: owner.id,
+                name: "Shared API".to_string(),
+                slug: Slug::parse("shared-api").unwrap(),
+                description: String::new(),
+                logo: "rocket".to_string(),
+                team_id: Some(team.id),
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        Team::delete(&pool, team.id).await.unwrap();
+        let surviving = Project::find_by_id(&pool, proj.id).await.unwrap();
+        assert_eq!(surviving.team_id, None);
+    }
+}

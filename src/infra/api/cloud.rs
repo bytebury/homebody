@@ -26,6 +26,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/admin/cloud/aws/scale", post(scale_aws_asg))
         .route("/admin/cloud/aws/pause", post(pause_aws_asg))
         .route("/admin/cloud/aws/disconnect", post(disconnect_aws))
+        .route("/admin/cloud/pricing", post(save_billing_pricing))
         .route(
             "/admin/cloud/enrollment/rotate",
             post(rotate_fleet_enrollment_token),
@@ -35,6 +36,7 @@ pub fn routes() -> Router<SharedState> {
 #[derive(Deserialize, Default)]
 struct CloudPageQuery {
     saved: Option<String>,
+    pricing_saved: Option<String>,
     enrollment: Option<String>,
     scaled: Option<String>,
     paused: Option<String>,
@@ -60,6 +62,7 @@ struct CloudProviderTemplate {
     enrollment: FleetEnrollmentView,
     builds_backend_label: String,
     builds_aws_ready: bool,
+    pricing: crate::domain::billing::BillingPricingConfig,
     notice: Option<String>,
     error: Option<String>,
 }
@@ -173,13 +176,15 @@ async fn render_cloud_page(
     error: Option<String>,
     provision_steps: Vec<String>,
 ) -> Result<CloudProviderTemplate> {
-    let (db_cfg_res, fleet_res, builds_res, enrollment, resolved_url) = tokio::join!(
+    let (db_cfg_res, fleet_res, builds_res, enrollment, resolved_url, pricing_res) = tokio::join!(
         capabilities::load_db_config(state.db.as_ref()),
         FleetNode::list_all(state.db.as_ref()),
         builds::load_config(state.db.as_ref()),
         fleet::load_enrollment_view(state.db.as_ref()),
         resolve_server_url(state.db.as_ref()),
+        crate::domain::billing::BillingPricingConfig::load(state.db.as_ref()),
     );
+    let pricing = pricing_res.unwrap_or_default();
 
     let db_cfg = db_cfg_res.unwrap_or(None);
     let caps = capabilities::current();
@@ -253,6 +258,7 @@ async fn render_cloud_page(
         enrollment,
         builds_backend_label,
         builds_aws_ready,
+        pricing,
         notice,
         error,
     })
@@ -265,6 +271,8 @@ async fn cloud_provider_page(
 ) -> Result<CloudProviderTemplate> {
     let notice = if query.saved.is_some() {
         Some("Workload placement updated live (no restart needed).".to_string())
+    } else if query.pricing_saved.is_some() {
+        Some("Cloud pricing rates, trial credits, and anti-abuse quotas updated live.".to_string())
     } else if query.paused.is_some() {
         Some(
             "Paused AWS EC2 compute: scaled Auto Scaling Group to 0 (AWS is terminating all running EC2 instances so hourly EC2 billing stops) and switched to Home Server mode. Click +1 Server anytime to resume."
@@ -470,11 +478,13 @@ async fn provision_aws_stack(
             .to_string()
     };
 
-    let updated_cloud = CloudProviderConfig {
-        cloud_compute_enabled: true,
+    // Persist credentials & sizing first WITHOUT flipping `cloud_compute_enabled`
+    // to `true` yet: only activate Cloud Compute mode after AWS provisioning succeeds.
+    let staged_cloud = CloudProviderConfig {
+        cloud_compute_enabled: existing_cloud.cloud_compute_enabled,
         cloud_provider: "aws".to_string(),
         strict_isolation: true,
-        require_strict_compute_nodes: true,
+        require_strict_compute_nodes: existing_cloud.require_strict_compute_nodes,
         aws_region: region.clone(),
         aws_access_key_id: access_key.clone(),
         aws_secret_access_key: secret_key.clone(),
@@ -482,11 +492,11 @@ async fn provision_aws_stack(
         aws_instance_type: instance_type.clone(),
         aws_min_nodes: min_nodes,
         aws_max_nodes: max_nodes,
-        aws_auto_scale_enabled: true,
+        aws_auto_scale_enabled: existing_cloud.aws_auto_scale_enabled,
         public_server_url: server_url.clone(),
-        ..existing_cloud
+        ..existing_cloud.clone()
     };
-    if let Err(err) = capabilities::save_db_config(state.db.as_ref(), updated_cloud).await {
+    if let Err(err) = capabilities::save_db_config(state.db.as_ref(), staged_cloud.clone()).await {
         return Ok(
             render_cloud_page(&state, admin, None, Some(err.to_string()), Vec::new())
                 .await?
@@ -547,6 +557,15 @@ async fn provision_aws_stack(
             );
         }
     };
+
+    // Provisioning succeeded: now activate Cloud Compute mode and auto-scaling.
+    let active_cloud = CloudProviderConfig {
+        cloud_compute_enabled: true,
+        require_strict_compute_nodes: true,
+        aws_auto_scale_enabled: true,
+        ..staged_cloud
+    };
+    let _ = capabilities::save_db_config(state.db.as_ref(), active_cloud).await;
 
     let _ = builds::save_config(
         state.db.as_ref(),
@@ -721,6 +740,7 @@ async fn disconnect_aws(
         }
     }
 
+    aws::clear_ecr_token_cache();
     capabilities::clear_db_config(state.db.as_ref()).await?;
 
     if let Ok(existing_enroll) =
@@ -738,16 +758,27 @@ async fn disconnect_aws(
         .await;
     }
 
-    if let Ok(existing_builds) = builds::load_config(state.db.as_ref()).await
-        && existing_builds.backend == BuildsBackend::AwsCodeBuild
-    {
+    if let Ok(existing_builds) = builds::load_config(state.db.as_ref()).await {
+        let next_backend = if existing_builds.backend == BuildsBackend::AwsCodeBuild {
+            BuildsBackend::GithubActions
+        } else {
+            existing_builds.backend
+        };
+        let next_prefix = if existing_builds
+            .remote_registry_prefix
+            .contains(".amazonaws.com")
+        {
+            String::new()
+        } else {
+            existing_builds.remote_registry_prefix
+        };
         let _ = builds::save_config(
             state.db.as_ref(),
             UpdateBuildsConfig {
-                backend: BuildsBackend::GithubActions,
-                auto_offload_small_host: true,
+                backend: next_backend,
+                auto_offload_small_host: existing_builds.auto_offload_small_host,
                 remote_builder_endpoint: existing_builds.remote_builder_endpoint,
-                remote_registry_prefix: String::new(),
+                remote_registry_prefix: next_prefix,
                 registry_username: existing_builds.registry_username,
                 registry_token: None,
                 aws_region: String::new(),
@@ -790,4 +821,74 @@ async fn rotate_fleet_enrollment_token(
     .await?;
     info!(user_id = admin.id, "fleet auto-enrollment token rotated");
     Ok(redirect!("/admin/cloud?enrollment=rotated", &headers).into_response())
+}
+
+#[derive(Deserialize)]
+struct SaveBillingPricingForm {
+    vcpu_dollars_per_hr: f64,
+    memory_dollars_per_gib_hr: f64,
+    disk_dollars_per_gib_hr: f64,
+    egress_dollars_per_gib: f64,
+    build_dollars_per_min: f64,
+    free_trial_credit_dollars: i64,
+    default_soft_limit_dollars: i64,
+    default_hard_limit_dollars: i64,
+    #[serde(default)]
+    require_payment_method_for_cloud: Option<String>,
+    max_cloud_services_free: i32,
+    max_cloud_services_pro: i32,
+    max_builds_per_hour_free: i32,
+    max_builds_per_hour_pro: i32,
+    #[serde(default)]
+    stripe_meter_event_name: String,
+}
+
+impl Validate for SaveBillingPricingForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn save_billing_pricing(
+    State(state): State<SharedState>,
+    Admin(admin): Admin,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<SaveBillingPricingForm>,
+) -> Result<impl IntoResponse> {
+    let to_micro = |dollars: f64| -> i64 {
+        if !dollars.is_finite() || dollars < 0.0 {
+            0
+        } else {
+            (dollars * 1_000_000.0).round() as i64
+        }
+    };
+    let soft_cents = form.default_soft_limit_dollars.clamp(1, 100_000) * 100;
+    let hard_cents = form
+        .default_hard_limit_dollars
+        .clamp(1, 100_000)
+        .max(form.default_soft_limit_dollars.clamp(1, 100_000))
+        * 100;
+    let cfg = crate::domain::billing::BillingPricingConfig {
+        vcpu_microdollars_per_hr: to_micro(form.vcpu_dollars_per_hr),
+        memory_microdollars_per_gib_hr: to_micro(form.memory_dollars_per_gib_hr),
+        disk_microdollars_per_gib_hr: to_micro(form.disk_dollars_per_gib_hr),
+        egress_microdollars_per_gib: to_micro(form.egress_dollars_per_gib),
+        build_microdollars_per_min: to_micro(form.build_dollars_per_min),
+        free_trial_credit_cents: form.free_trial_credit_dollars.clamp(0, 10_000) * 100,
+        default_soft_limit_cents: soft_cents,
+        default_hard_limit_cents: hard_cents,
+        require_payment_method_for_cloud: form.require_payment_method_for_cloud.is_some(),
+        max_cloud_services_free: form.max_cloud_services_free.clamp(0, 500),
+        max_cloud_services_pro: form.max_cloud_services_pro.clamp(1, 5000),
+        max_builds_per_hour_free: form.max_builds_per_hour_free.clamp(1, 500),
+        max_builds_per_hour_pro: form.max_builds_per_hour_pro.clamp(1, 5000),
+        stripe_meter_event_name: form.stripe_meter_event_name.trim().to_string(),
+    };
+    cfg.save(state.db.as_ref()).await?;
+    info!(
+        user_id = admin.id,
+        require_payment = cfg.require_payment_method_for_cloud,
+        "updated cloud billing pricing and anti-abuse guardrails"
+    );
+    Ok(redirect!("/admin/cloud?pricing_saved=1", &headers).into_response())
 }
