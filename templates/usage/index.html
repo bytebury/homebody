@@ -103,14 +103,17 @@
       {% else %}
         <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0a0a0d]">
           {# Column Header Row (desktop) #}
-          <div class="hidden grid-cols-[minmax(140px,1.5fr)_minmax(100px,1fr)_repeat(5,minmax(72px,0.9fr))] items-center gap-3 bg-[#111116] px-3.5 py-2 font-mono text-[10px] uppercase tracking-wider text-zinc-500 md:grid">
-            <span class="pl-5">Project</span>
-            <span>Owner</span>
-            <span>Compute</span>
-            <span>Memory</span>
-            <span>Disk</span>
-            <span>Egress</span>
-            <span class="text-right">Builds</span>
+          <div class="hidden items-center gap-3 bg-[#111116] px-3.5 py-2 font-mono text-[10px] uppercase tracking-wider text-zinc-500 md:flex">
+            <span class="w-[11px] shrink-0" aria-hidden="true"></span>
+            <div class="grid flex-1 grid-cols-[minmax(140px,1.5fr)_minmax(100px,1fr)_repeat(5,minmax(72px,0.9fr))] items-center gap-3">
+              <span>Project</span>
+              <span>Owner</span>
+              <span>Compute</span>
+              <span>Memory</span>
+              <span>Disk</span>
+              <span>Egress</span>
+              <span class="text-right">Builds</span>
+            </div>
           </div>
 
           {% for row in &usage.projects %}
@@ -121,7 +124,7 @@
                 hx-target="#usage-project-detail-{{ row.project_id }}"
                 hx-swap="innerHTML"
                 hx-disinherit="*"
-                class="cursor-pointer list-none px-3.5 py-2.5 font-mono text-xs transition-colors hover:bg-zinc-900/40"
+                class="flex cursor-pointer list-none items-center gap-3 px-3.5 py-2.5 font-mono text-xs transition-colors hover:bg-zinc-900/40"
               >
                 <div class="grid flex-1 grid-cols-2 items-center gap-x-3 gap-y-1.5 md:grid-cols-[minmax(140px,1.5fr)_minmax(100px,1fr)_repeat(5,minmax(72px,0.9fr))]">
                   <span class="truncate font-medium text-zinc-100">{{ row.project_name }}</span>

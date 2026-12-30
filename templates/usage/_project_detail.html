@@ -1,7 +1,7 @@
 <div class="space-y-4">
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div>
-      <div class="text-xs font-semibold text-zinc-100">{{ detail.project_name }} Breakdown</div>
+      <div class="text-xs font-semibold text-zinc-100">Breakdown</div>
       <div class="font-mono text-[11px] text-zinc-500">
         Daily timeline and per-service resource share for {{ detail.period_label }}.
       </div>
@@ -13,7 +13,7 @@
 
   {% if !detail.has_data %}
     <div class="border border-zinc-800 bg-[#08080b] px-4 py-6 text-center font-mono text-xs text-zinc-500">
-      No compute, memory, disk, egress, or build activity recorded for {{ detail.project_name }} in {{ detail.period_label }}.
+      No compute, memory, disk, egress, or build activity recorded in {{ detail.period_label }}.
     </div>
   {% else %}
     {# 1. Resource Mix Proportional Bar (where usage weight is going) #}
