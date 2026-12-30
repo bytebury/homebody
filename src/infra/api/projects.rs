@@ -76,6 +76,8 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/projects/{id}/webhook/sync", post(sync_project_webhook))
         .route("/projects/{id}/usage", get(project_usage_partial))
+        .route("/usage", get(account_usage_page))
+        .route("/usage/projects/{id}", get(account_usage_project_detail))
         .route(
             "/projects/{id}/environments/new",
             get(new_environment_modal),
@@ -148,6 +150,10 @@ pub fn routes() -> Router<SharedState> {
         .route(
             "/projects/{id}/services/{service_id}/builds",
             post(toggle_service_builds),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/build-runner",
+            post(update_service_build_runner),
         )
         .route(
             "/projects/{id}/services/{service_id}/backups",
@@ -228,6 +234,10 @@ pub fn routes() -> Router<SharedState> {
         .route(
             "/projects/{id}/services/{service_id}/replicas",
             post(update_service_replicas),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/limits",
+            post(update_service_resource_limits),
         )
         .route(
             "/projects/{id}/services/{service_id}/fleet",
@@ -847,7 +857,7 @@ async fn github_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if connect::is_relay_enabled() {
+    if !crate::infra::capabilities::current().projects_enabled() {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Webhooks are handled by self-hosted Homebody nodes." })),
@@ -1353,12 +1363,83 @@ async fn delete_project(
     Ok(redirect!("/projects", &headers))
 }
 
+#[derive(Deserialize, Default)]
+struct UsagePeriodQuery {
+    #[serde(default)]
+    period: String,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "usage/index.html")]
+struct AccountUsageTemplate {
+    shared: SharedContext,
+    usage: crate::domain::usage::AccountUsageSummary,
+}
+
+async fn account_usage_page(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Query(query): Query<UsagePeriodQuery>,
+) -> Result<impl IntoResponse> {
+    let (period_key, since, until, period_label) =
+        crate::domain::usage::usage_period_window(&query.period, Utc::now());
+    let (shared_base, projects) = tokio::join!(
+        SharedContext::new(&state),
+        Project::list_visible(state.db.as_ref(), &user),
+    );
+    let projects = projects?;
+    let usage = crate::domain::usage::UsageBucket::summarize_for_projects(
+        state.db.as_ref(),
+        &projects,
+        since,
+        until,
+        period_key,
+        period_label,
+    )
+    .await?;
+
+    let shared = shared_base
+        .with_user(Some(user))
+        .with_canonical_path("/usage")
+        .with_meta(PageMeta::private("Usage"));
+
+    Ok(AccountUsageTemplate { shared, usage })
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "usage/_project_detail.html")]
+struct AccountUsageProjectDetailPartial {
+    detail: crate::domain::usage::ProjectUsageDetail,
+}
+
+async fn account_usage_project_detail(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    Query(query): Query<UsagePeriodQuery>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
+    let (_key, since, until, period_label) =
+        crate::domain::usage::usage_period_window(&query.period, Utc::now());
+    let detail = crate::domain::usage::UsageBucket::detail_for_project(
+        state.db.as_ref(),
+        &project,
+        since,
+        until,
+        period_label,
+    )
+    .await?;
+    Ok(AccountUsageProjectDetailPartial { detail })
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "projects/_project_usage.html")]
 struct ProjectUsagePartial {
     project: Project,
     active_env: Environment,
     usage: ProjectUsageSnapshot,
+    monthly: crate::domain::usage::UsageSummary,
 }
 
 async fn project_usage_partial(
@@ -1386,19 +1467,35 @@ async fn project_usage_partial(
     let attached_ids: std::collections::HashSet<PrimaryKey> = active_tel
         .map(|t| t.telemetry_attached_ids().into_iter().collect())
         .unwrap_or_default();
-    let usage = project_metrics::collect_project_usage(
-        project.id,
-        active_env.id,
-        &services,
-        telemetry_service_id,
-        &attached_ids,
-    )
-    .await;
+    let (month_since, month_until, month_label) =
+        crate::domain::usage::current_month_window(Utc::now());
+    let (usage, monthly_res) = tokio::join!(
+        project_metrics::collect_project_usage(
+            project.id,
+            active_env.id,
+            &services,
+            telemetry_service_id,
+            &attached_ids,
+        ),
+        crate::domain::usage::UsageBucket::summarize_for_project_env(
+            state.db.as_ref(),
+            project.id,
+            active_env.id,
+            month_since,
+            month_until,
+            month_label.clone(),
+        ),
+    );
+    let monthly = monthly_res.unwrap_or_else(|_| crate::domain::usage::UsageSummary {
+        period_label: month_label,
+        ..Default::default()
+    });
 
     Ok(ProjectUsagePartial {
         project,
         active_env,
         usage,
+        monthly,
     })
 }
 
@@ -1409,6 +1506,7 @@ struct ServiceUsagePartial {
     service: Service,
     usage: ServiceUsageRow,
     host_disk: Option<HostDiskStats>,
+    monthly: crate::domain::usage::UsageSummary,
 }
 
 async fn service_usage_partial(
@@ -1431,13 +1529,28 @@ async fn service_usage_partial(
     let is_attached = active_tel
         .as_ref()
         .is_some_and(|t| t.telemetry_attached_ids().contains(&service.id));
-    let (usage, host_disk) =
-        project_metrics::collect_service_usage(&service, telemetry_service_id, is_attached).await;
+    let (month_since, month_until, month_label) =
+        crate::domain::usage::current_month_window(Utc::now());
+    let ((usage, host_disk), monthly_res) = tokio::join!(
+        project_metrics::collect_service_usage(&service, telemetry_service_id, is_attached),
+        crate::domain::usage::UsageBucket::summarize_for_service(
+            state.db.as_ref(),
+            service.id,
+            month_since,
+            month_until,
+            month_label.clone(),
+        ),
+    );
+    let monthly = monthly_res.unwrap_or_else(|_| crate::domain::usage::UsageSummary {
+        period_label: month_label,
+        ..Default::default()
+    });
     Ok(ServiceUsagePartial {
         project,
         service,
         usage,
         host_disk,
+        monthly,
     })
 }
 
@@ -2167,6 +2280,7 @@ struct BuildsTargetOption {
     git_repo: String,
     webhook_url: String,
     is_attached: bool,
+    build_compute_type: String,
 }
 
 struct BackupsTargetOption {
@@ -2218,6 +2332,7 @@ struct CronJobView {
 struct CronRunView {
     run: crate::domain::cron_job::CronRun,
     job_name: String,
+    log_lines: Vec<FormattedLogLine>,
 }
 
 struct FleetTargetChoice {
@@ -2240,6 +2355,9 @@ struct InspectServiceModal {
     builds_attached: bool,
     builds_target_platform: String,
     builds_backend_label: String,
+    builds_is_aws_codebuild: bool,
+    builds_default_compute_label: String,
+    builds_allow_high_tier_runner: bool,
     builds_webhook_url: String,
     backups_targets: Vec<BackupsTargetOption>,
     backups_attached: bool,
@@ -2440,6 +2558,11 @@ async fn load_inspect_modal_ext(
     };
     let builds_cfg = builds_cfg_res.unwrap_or_default();
     let builds_backend_label = builds_cfg.backend.label().to_string();
+    let builds_is_aws_codebuild =
+        builds_cfg.backend == crate::infra::builds::BuildsBackend::AwsCodeBuild;
+    let builds_default_compute_label = builds_cfg.aws_compute_short_label().to_string();
+    let builds_allow_high_tier_runner =
+        user.is_admin() || !crate::infra::capabilities::current().cloud_compute_enabled;
     let builds_base_url = connect_client
         .as_ref()
         .map(|hc| hc.dashboard_url.trim_end_matches('/').to_string())
@@ -2462,6 +2585,7 @@ async fn load_inspect_modal_ext(
                 git_repo: s.git_repo.clone(),
                 webhook_url: format!("{builds_base_url}/api/webhooks/builds/{}", s.id),
                 is_attached: attached_set.contains(&s.id),
+                build_compute_type: s.build_compute_type.clone(),
             })
             .collect()
     } else {
@@ -2912,7 +3036,12 @@ async fn load_inspect_modal_ext(
                     .get(&run.job_id)
                     .cloned()
                     .unwrap_or_else(|| format!("Job #{}", run.job_id));
-                CronRunView { run, job_name }
+                let log_lines = log_format::format_log_lines(&run.output);
+                CronRunView {
+                    run,
+                    job_name,
+                    log_lines,
+                }
             })
             .collect();
 
@@ -3053,6 +3182,9 @@ async fn load_inspect_modal_ext(
         builds_attached,
         builds_target_platform,
         builds_backend_label,
+        builds_is_aws_codebuild,
+        builds_default_compute_label,
+        builds_allow_high_tier_runner,
         builds_webhook_url,
         backups_targets,
         backups_attached,
@@ -3423,6 +3555,67 @@ async fn toggle_service_builds(
     ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
 ) -> Result<impl IntoResponse> {
     toggle_native_plugin_attachment(user, state, project_id, service_id, form, "builds").await
+}
+
+#[derive(Deserialize)]
+struct UpdateServiceBuildRunnerForm {
+    #[serde(default)]
+    target_service_id: PrimaryKey,
+    #[serde(default)]
+    build_compute_type: String,
+    #[serde(default)]
+    return_tab: String,
+}
+
+impl Validate for UpdateServiceBuildRunnerForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn update_service_build_runner(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<UpdateServiceBuildRunnerForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let inspected_service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if inspected_service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    let target_id = if form.target_service_id > 0 {
+        form.target_service_id
+    } else {
+        service_id
+    };
+    let target_service = Service::find_by_id(state.db.as_ref(), target_id).await?;
+    if target_service.project_id != project.id
+        || target_service.environment_id != inspected_service.environment_id
+    {
+        return Err(AppError::NotFound("Target service not found.".into()));
+    }
+
+    let parsed = crate::infra::builds::AwsBuildComputeType::parse(&form.build_compute_type)?;
+    if parsed.is_high_tier()
+        && crate::infra::capabilities::current().cloud_compute_enabled
+        && !user.is_admin()
+    {
+        return Err(AppError::Forbidden(
+            "XL and 2XL build runners require administrator approval on Cloud Compute.".into(),
+        ));
+    }
+
+    Service::update_build_compute_type(state.db.as_ref(), target_service.id, parsed.as_str())
+        .await?;
+    let tab = if form.return_tab.trim() == "settings" {
+        "settings"
+    } else {
+        "overview"
+    };
+    load_inspect_modal(&state, &user, project, service_id, tab, None).await
 }
 
 async fn toggle_service_backups(
@@ -4080,7 +4273,7 @@ async fn homebody_builds_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if connect::is_relay_enabled() {
+    if !crate::infra::capabilities::current().projects_enabled() {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Homebody Builds webhooks are handled by self-hosted nodes." })),
@@ -4392,6 +4585,48 @@ async fn update_service_replicas(
 }
 
 #[derive(Deserialize)]
+struct UpdateResourceLimitsForm {
+    #[serde(default)]
+    cpu_cores: String,
+    #[serde(default)]
+    memory_mb: String,
+    #[serde(default)]
+    pids_limit: String,
+}
+
+async fn update_service_resource_limits(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<UpdateResourceLimitsForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let limits = crate::domain::service::ServiceLimits::parse_inputs(
+        &form.cpu_cores,
+        &form.memory_mb,
+        &form.pids_limit,
+    )?;
+    let rolled_out = state
+        .orchestrator
+        .update_service_resource_limits(&user, project.id, service_id, limits)
+        .await?;
+    let target_tab = if rolled_out.is_some() {
+        "logs"
+    } else {
+        "settings"
+    };
+    let modal = load_inspect_modal(&state, &user, project, service_id, target_tab, None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
 struct UpdateLoadBalancerConfigForm {
     algorithm: String,
     health_path: String,
@@ -4640,7 +4875,12 @@ async fn cron_runs_partial_handler(
                 .get(&run.job_id)
                 .cloned()
                 .unwrap_or_else(|| format!("Job #{}", run.job_id));
-            CronRunView { run, job_name }
+            let log_lines = log_format::format_log_lines(&run.output);
+            CronRunView {
+                run,
+                job_name,
+                log_lines,
+            }
         })
         .collect();
     let has_running_cron_runs = cron_runs.iter().any(|r| r.run.status == "running");

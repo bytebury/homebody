@@ -24,6 +24,7 @@ pub mod status_page;
 pub mod system_status;
 pub mod team;
 pub mod upload;
+pub mod usage;
 pub mod user;
 pub mod user_activity;
 pub mod user_flag;

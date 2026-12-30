@@ -1,0 +1,543 @@
+{% extends "_layouts/base.html" %}
+
+{% block title %}{{ shared.title_tag() }}{% endblock %}
+
+{% block content %}
+  <header class="page-header">
+    <div>
+      <h1 class="page-title">Cloud Provider</h1>
+      <p class="page-subtitle">
+        Switch this server between self-hosted Docker and Cloud Compute mode live. No environment variables or server restart required.
+      </p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      {% if caps.cloud_compute_enabled %}
+        <span class="badge-success">Cloud Compute Active</span>
+      {% else %}
+        <span class="badge-neutral">Self-Hosted Mode</span>
+      {% endif %}
+      {% if has_db_override %}
+        <span class="badge-neutral">Admin Panel Config</span>
+      {% else %}
+        <span class="badge-neutral">Env Defaults</span>
+      {% endif %}
+    </div>
+  </header>
+
+  {% if let Some(err) = error %}
+    <div class="mb-5 border border-rose-500/40 bg-rose-950/40 px-4 py-3 font-mono text-xs text-rose-200" role="alert">
+      {{ err }}
+    </div>
+  {% endif %}
+  {% if let Some(msg) = notice %}
+    <div class="mb-5 border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 font-mono text-xs text-emerald-300" role="status">
+      {{ msg }}
+    </div>
+  {% endif %}
+
+  {# Live readiness overview #}
+  <section class="mb-5 grid gap-3 sm:grid-cols-3">
+    <div class="card p-4">
+      <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Compute Mode</div>
+      <div class="mt-1.5 flex items-center gap-2">
+        <span class="led {% if caps.cloud_compute_enabled %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+        <span class="text-sm font-semibold">
+          {% if caps.cloud_compute_enabled %}
+            {{ config.provider_label() }}
+          {% else %}
+            Local Docker Host
+          {% endif %}
+        </span>
+      </div>
+      <p class="mt-1 text-xs cozy-muted">
+        {% if caps.cloud_compute_enabled %}
+          Workloads schedule onto Fleet compute nodes only.
+        {% else %}
+          Workloads run on this server&rsquo;s local Docker engine.
+        {% endif %}
+      </p>
+    </div>
+
+    <div class="card p-4">
+      <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Fleet Compute Nodes</div>
+      <div class="mt-1.5 flex items-center justify-between gap-2">
+        <span class="font-mono text-sm font-semibold">
+          {{ fleet_online }} online / {{ fleet_total }} paired
+        </span>
+        {% if caps.fleet_enabled() %}
+          <a href="/node#fleet_card" class="font-mono text-[11px] cozy-accent hover:underline">Manage &rarr;</a>
+        {% endif %}
+      </div>
+      <p class="mt-1 text-xs cozy-muted">
+        Pair cloud VMs (AWS EC2, Hetzner, GCP) with 1 command on Node &amp; Security.
+      </p>
+    </div>
+
+    <div class="card p-4">
+      <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Serverless Builds</div>
+      <div class="mt-1.5 flex items-center justify-between gap-2">
+        <span class="truncate text-sm font-semibold">{{ builds_backend_label }}</span>
+        {% if caps.fleet_enabled() %}
+          <a href="/node#homebody_builds_card" class="font-mono text-[11px] cozy-accent hover:underline">Configure &rarr;</a>
+        {% endif %}
+      </div>
+      <p class="mt-1 text-xs cozy-muted">
+        {% if builds_aws_ready %}
+          AWS CodeBuild connected and ready for auto-scaled builds.
+        {% else %}
+          Configure AWS CodeBuild, GitHub Cloud, or Build Machines on /node.
+        {% endif %}
+      </p>
+    </div>
+  </section>
+
+  <section class="card">
+    <form
+      hx-post="/admin/cloud"
+      hx-swap="outerHTML"
+      hx-target="body"
+      hx-disabled-elt="find button[type='submit']"
+      class="card-body space-y-6"
+    >
+
+      {# Master Cloud Compute Toggle #}
+      <div class="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800/80 pb-5">
+        <div class="max-w-2xl space-y-1">
+          <h2 class="card-title">Enable Cloud Provider Mode</h2>
+          <p class="text-xs leading-relaxed cozy-muted">
+            Turns this Homebody server into a multi-tenant Cloud PaaS control plane. App deploys are scheduled strictly onto paired Fleet compute nodes instead of local Docker, and signed-in users can create and manage their own projects.
+          </p>
+        </div>
+        <label class="inline-flex shrink-0 cursor-pointer items-center gap-2.5">
+          <input
+            type="checkbox"
+            class="toggle"
+            name="cloud_compute_enabled"
+            value="1"
+            {% if config.cloud_compute_enabled %}checked{% endif %}
+          />
+          <span class="font-mono text-xs font-medium">
+            {% if config.cloud_compute_enabled %}Enabled{% else %}Off{% endif %}
+          </span>
+        </label>
+      </div>
+
+      {# Cloud Provider Radio Tiles #}
+      <div class="space-y-2.5">
+        <div>
+          <div class="font-mono text-[10px] font-medium uppercase tracking-wider cozy-muted">
+            Primary Cloud Provider
+          </div>
+          <p class="mt-0.5 text-xs cozy-muted">
+            Tags this control plane and sets the default provider label for compute orchestration and reporting.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5" role="radiogroup" aria-label="Primary cloud provider">
+          {# AWS #}
+          <label class="radio-tile gap-2 p-3">
+            <input
+              type="radio"
+              name="cloud_provider"
+              value="aws"
+              class="sr-only"
+              {% if config.cloud_provider == "aws" || config.cloud_provider.is_empty() %}checked{% endif %}
+            />
+            <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+              <svg width="22" height="22" viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+                <rect x="5" y="2" width="6" height="2" fill="#fdba74" />
+                <rect x="3" y="4" width="10" height="5" fill="#f97316" />
+                <rect x="4" y="5" width="8" height="3" fill="#ea580c" />
+                <rect x="6" y="4" width="4" height="2" fill="#fed7aa" />
+                <rect x="4" y="9" width="8" height="1" fill="#c2410c" />
+                <rect x="2" y="11" width="2" height="1" fill="#ff9900" />
+                <rect x="4" y="12" width="7" height="1" fill="#ff9900" />
+                <rect x="11" y="11" width="2" height="1" fill="#ff9900" />
+                <rect x="12" y="10" width="2" height="1" fill="#ff9900" />
+                <rect x="13" y="11" width="1" height="2" fill="#ff9900" />
+              </svg>
+            </div>
+            <div>
+              <div class="radio-tile-label font-mono text-xs font-semibold">AWS</div>
+              <div class="font-mono text-[10px] cozy-muted">EC2 &middot; CodeBuild &middot; ECR</div>
+            </div>
+          </label>
+
+          {# Hetzner #}
+          <label class="radio-tile gap-2 p-3">
+            <input
+              type="radio"
+              name="cloud_provider"
+              value="hetzner"
+              class="sr-only"
+              {% if config.cloud_provider == "hetzner" %}checked{% endif %}
+            />
+            <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+              <svg width="22" height="22" viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+                <rect x="2" y="2" width="12" height="12" fill="#dc2626" />
+                <rect x="4" y="4" width="2" height="8" fill="#fef2f2" />
+                <rect x="10" y="4" width="2" height="8" fill="#fef2f2" />
+                <rect x="6" y="7" width="4" height="2" fill="#fef2f2" />
+              </svg>
+            </div>
+            <div>
+              <div class="radio-tile-label font-mono text-xs font-semibold">Hetzner</div>
+              <div class="font-mono text-[10px] cozy-muted">EU &amp; US Cloud VMs</div>
+            </div>
+          </label>
+
+          {# Google Cloud #}
+          <label class="radio-tile gap-2 p-3">
+            <input
+              type="radio"
+              name="cloud_provider"
+              value="gcp"
+              class="sr-only"
+              {% if config.cloud_provider == "gcp" %}checked{% endif %}
+            />
+            <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+              <svg width="22" height="22" viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+                <rect x="5" y="3" width="6" height="2" fill="#ef4444" />
+                <rect x="3" y="5" width="3" height="4" fill="#facc15" />
+                <rect x="10" y="5" width="3" height="4" fill="#3b82f6" />
+                <rect x="3" y="9" width="10" height="3" fill="#22c55e" />
+                <rect x="6" y="6" width="4" height="3" fill="#e4e4e7" />
+              </svg>
+            </div>
+            <div>
+              <div class="radio-tile-label font-mono text-xs font-semibold">Google Cloud</div>
+              <div class="font-mono text-[10px] cozy-muted">Compute Engine</div>
+            </div>
+          </label>
+
+          {# DigitalOcean #}
+          <label class="radio-tile gap-2 p-3">
+            <input
+              type="radio"
+              name="cloud_provider"
+              value="digitalocean"
+              class="sr-only"
+              {% if config.cloud_provider == "digitalocean" %}checked{% endif %}
+            />
+            <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+              <svg width="22" height="22" viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+                <rect x="5" y="2" width="6" height="2" fill="#38bdf8" />
+                <rect x="3" y="4" width="2" height="4" fill="#38bdf8" />
+                <rect x="11" y="4" width="2" height="6" fill="#0284c7" />
+                <rect x="6" y="10" width="5" height="2" fill="#0284c7" />
+                <rect x="4" y="10" width="2" height="2" fill="#7dd3fc" />
+                <rect x="2" y="12" width="2" height="2" fill="#bae6fd" />
+              </svg>
+            </div>
+            <div>
+              <div class="radio-tile-label font-mono text-xs font-semibold">DigitalOcean</div>
+              <div class="font-mono text-[10px] cozy-muted">Droplets &amp; Spaces</div>
+            </div>
+          </label>
+
+          {# Bare Metal / Custom #}
+          <label class="radio-tile gap-2 p-3">
+            <input
+              type="radio"
+              name="cloud_provider"
+              value="bare-metal"
+              class="sr-only"
+              {% if config.cloud_provider == "bare-metal" || (!config.cloud_provider.is_empty() && config.cloud_provider != "aws" && config.cloud_provider != "hetzner" && config.cloud_provider != "gcp" && config.cloud_provider != "digitalocean") %}checked{% endif %}
+            />
+            <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+              <svg width="22" height="22" viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+                <rect x="2" y="3" width="12" height="4" fill="#71717a" />
+                <rect x="3" y="4" width="2" height="2" fill="#34d399" />
+                <rect x="7" y="4" width="5" height="2" fill="#27272a" />
+                <rect x="2" y="9" width="12" height="4" fill="#52525b" />
+                <rect x="3" y="10" width="2" height="2" fill="#38bdf8" />
+                <rect x="7" y="10" width="5" height="2" fill="#27272a" />
+              </svg>
+            </div>
+            <div>
+              <div class="radio-tile-label font-mono text-xs font-semibold">Bare Metal</div>
+              <div class="font-mono text-[10px] cozy-muted">Own hardware / VPS</div>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      {# Region / Availability Zone #}
+      <div class="grid gap-4 sm:grid-cols-2">
+        <label class="block space-y-1">
+          <span class="label">Default Region / Availability Zone</span>
+          <input
+            type="text"
+            name="availability_zone"
+            value="{{ config.availability_zone }}"
+            maxlength="40"
+            placeholder="us-east-2a (or fsn1-dc14, us-central1-a)"
+            class="input font-mono text-xs"
+          />
+          <span class="block text-[11px] cozy-muted">
+            Optional default zone label shown for this control plane. Paired Fleet nodes auto-detect their own zone from cloud metadata.
+          </span>
+        </label>
+
+        <label class="block space-y-1">
+          <span class="label">Container Sandbox Runtime</span>
+          <select name="container_runtime" class="input font-mono text-xs">
+            <option value="" {% if config.container_runtime.is_empty() || config.container_runtime == "runc" %}selected{% endif %}>Standard Docker (runc)</option>
+            <option value="runsc" {% if config.container_runtime == "runsc" %}selected{% endif %}>gVisor Sandbox (runsc, recommended for multi-tenant)</option>
+            <option value="kata" {% if config.container_runtime == "kata" %}selected{% endif %}>Kata Containers (kata)</option>
+            <option value="crun" {% if config.container_runtime == "crun" %}selected{% endif %}>crun (lightweight OCI)</option>
+          </select>
+          <span class="block text-[11px] cozy-muted">
+            Compute nodes installed via the 1-line Fleet script auto-detect gVisor when present.
+          </span>
+        </label>
+      </div>
+
+      {# Multi-tenant Isolation & Fallback Caps #}
+      <details class="border-t border-zinc-800/80 pt-4" {% if config.cloud_compute_enabled %}open{% endif %}>
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 font-mono text-xs cozy-muted [&::-webkit-details-marker]:hidden">
+          <span>Multi-Tenant Isolation &amp; Default Resource Caps</span>
+          <span class="text-[11px]">
+            {% if config.strict_isolation %}Strict isolation on{% else %}Standard isolation{% endif %}
+          </span>
+        </summary>
+
+        <div class="mt-4 space-y-4">
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="flex cursor-pointer items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] px-3.5 py-3">
+              <div class="space-y-0.5">
+                <div class="text-xs font-medium">Strict Container Isolation</div>
+                <div class="text-[11px] cozy-muted">
+                  Drops Linux capabilities (<code class="font-mono">--cap-drop ALL</code>) and enforces default CPU, RAM, and PID caps on every container.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                class="toggle shrink-0"
+                name="strict_isolation"
+                value="1"
+                {% if config.strict_isolation %}checked{% endif %}
+              />
+            </label>
+
+            <label class="flex cursor-pointer items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] px-3.5 py-3">
+              <div class="space-y-0.5">
+                <div class="text-xs font-medium">Require Hardened Compute Nodes</div>
+                <div class="text-[11px] cozy-muted">
+                  Only schedule Cloud Compute workloads onto Fleet nodes that report strict isolation enabled.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                class="toggle shrink-0"
+                name="require_strict_compute_nodes"
+                value="1"
+                {% if config.require_strict_compute_nodes %}checked{% endif %}
+              />
+            </label>
+          </div>
+
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label class="block space-y-1">
+              <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Fallback CPU Cap (vCPU)</span>
+              <input
+                type="text"
+                name="default_cpu_cores"
+                value="{{ config.cpu_cores_input() }}"
+                placeholder="0.5"
+                class="input py-1.5 font-mono text-xs"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Fallback RAM Cap (MiB)</span>
+              <input
+                type="text"
+                name="default_memory_mb"
+                value="{{ config.memory_mb_input() }}"
+                placeholder="512"
+                class="input py-1.5 font-mono text-xs"
+              />
+            </label>
+            <label class="block space-y-1">
+              <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Fallback PIDs Cap</span>
+              <input
+                type="text"
+                name="default_pids_limit"
+                value="{{ config.pids_limit_input() }}"
+                placeholder="256"
+                class="input py-1.5 font-mono text-xs"
+              />
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <div class="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-4">
+        <div class="text-xs cozy-muted">
+          {% if let Some(ts) = config.updated_at %}
+            Last updated <time data-utc="{{ ts }}"></time>
+          {% else %}
+            Using environment defaults (not yet saved in admin panel).
+          {% endif %}
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="submit" class="btn-primary">Save Cloud Provider Settings</button>
+        </div>
+      </div>
+    </form>
+
+    {% if has_db_override %}
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 px-5 py-3">
+        <span class="text-[11px] cozy-muted">
+          Want to go back to your server&rsquo;s environment variables?
+        </span>
+        <form
+          hx-post="/admin/cloud/reset"
+          hx-swap="none"
+          hx-disabled-elt="find button[type='submit']"
+        >
+          <button type="submit" class="btn-ghost px-2.5 py-1 font-mono text-xs">
+            Reset to Env Defaults
+          </button>
+        </form>
+      </div>
+    {% endif %}
+  </section>
+
+  {# Fleet Auto-Enrollment & 1-Click AWS CloudFormation Stack #}
+  <section id="auto-enrollment" class="card mt-6">
+    <div class="card-body space-y-5">
+      <div class="flex flex-wrap items-start justify-between gap-4 border-b border-zinc-800/80 pb-4">
+        <div class="max-w-2xl space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="card-title">Fleet Auto-Enrollment &amp; AWS Auto-Scaling</h2>
+            {% if enrollment.enabled %}
+              <span class="badge-success text-[10px]">Active</span>
+            {% else %}
+              <span class="badge-neutral text-[10px]">Off</span>
+            {% endif %}
+          </div>
+          <p class="text-xs leading-relaxed cozy-muted">
+            Let AWS Auto Scaling Groups (or any cloud VM) join your Fleet automatically on boot using one revocable cluster token. Reboots and retries deduplicate by cloud instance ID so servers never double-register.
+          </p>
+        </div>
+        {% if enrollment.enabled %}
+          <form
+            hx-post="/admin/cloud/enrollment/rotate"
+            hx-swap="none"
+            hx-confirm="Rotate the cluster auto-enrollment token? Existing paired nodes stay connected, and new VMs must use the new token."
+            hx-disabled-elt="find button[type='submit']"
+          >
+            <button type="submit" class="btn-secondary px-3 py-1.5 text-xs">Rotate Token</button>
+          </form>
+        {% endif %}
+      </div>
+
+      <form
+        hx-post="/admin/cloud/enrollment"
+        hx-swap="none"
+        hx-disabled-elt="find button[type='submit']"
+        class="space-y-4"
+      >
+        <div class="grid gap-3 sm:grid-cols-2">
+          <label class="flex cursor-pointer items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] px-3.5 py-3">
+            <div class="space-y-0.5">
+              <div class="text-xs font-medium">Allow Cluster Auto-Enrollment</div>
+              <div class="text-[11px] cozy-muted">
+                Mints a dedicated per-node token when a new VM calls <code class="font-mono">POST /api/fleet/enroll</code>.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              class="toggle shrink-0"
+              name="enabled"
+              value="1"
+              {% if enrollment.enabled %}checked{% endif %}
+            />
+          </label>
+
+          <label class="flex cursor-pointer items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] px-3.5 py-3">
+            <div class="space-y-0.5">
+              <div class="text-xs font-medium">Enforce Hardened Isolation on Enrolled Nodes</div>
+              <div class="text-[11px] cozy-muted">
+                Automatically applies <code class="font-mono">DOCKER-USER</code> firewall, gVisor detection, and strict caps on boot.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              class="toggle shrink-0"
+              name="strict_isolation"
+              value="1"
+              {% if enrollment.strict_isolation %}checked{% endif %}
+            />
+          </label>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <label class="block space-y-1">
+            <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Fallback Region Tag</span>
+            <select name="default_region" class="input py-1.5 font-mono text-xs">
+              {% for reg in fleet_regions %}
+                <option value="{{ reg.0 }}" {% if enrollment.default_region == reg.0 %}selected{% endif %}>{{ reg.0 }}</option>
+              {% endfor %}
+            </select>
+            <span class="block text-[11px] cozy-muted">
+              AWS/Hetzner/GCP availability zones auto-map to their Homebody region tag; this is used when a host has no cloud metadata.
+            </span>
+          </label>
+
+          <label class="block space-y-1">
+            <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Max Auto-Enrolled Fleet Nodes</span>
+            <input
+              type="number"
+              name="max_nodes"
+              min="1"
+              max="32"
+              value="{{ enrollment.max_nodes }}"
+              class="input py-1.5 font-mono text-xs"
+            />
+            <span class="block text-[11px] cozy-muted">
+              Safety cap preventing runaway Auto Scaling Groups from exceeding your cluster budget (max 32).
+            </span>
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-mono text-[11px] cozy-muted">
+            {% if !enrollment.token_prefix.is_empty() %}
+              Active token prefix: <code class="text-zinc-200">{{ enrollment.token_prefix }}...</code>
+            {% else %}
+              Enabling auto-enrollment generates a secure cluster token automatically.
+            {% endif %}
+          </span>
+          <button type="submit" class="btn-primary px-3.5 py-1.5 text-xs">
+            {% if enrollment.enabled %}Save Auto-Enrollment{% else %}Enable Auto-Enrollment{% endif %}
+          </button>
+        </div>
+      </form>
+
+      {% if enrollment.enabled && !enrollment.token.is_empty() %}
+        <div class="space-y-4 border-t border-zinc-800/80 pt-4">
+          {# 1-Click AWS CloudFormation Stack Download #}
+          <div class="flex flex-wrap items-center justify-between gap-4 border border-emerald-500/30 bg-[#0d0d11] p-4">
+            <div class="max-w-2xl space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="badge-success text-[10px]">1-Click AWS Provisioning</span>
+                <span class="text-xs font-semibold">AWS CloudFormation Infrastructure Stack</span>
+              </div>
+              <p class="text-xs leading-relaxed cozy-muted">
+                No manual IAM policies or EC2 clicking needed. Upload this single YAML file in <strong>AWS Console &rarr; CloudFormation &rarr; Create stack</strong> and AWS automatically creates your immutable ECR repo, serverless CodeBuild project (with ECR push permissions), zero-inbound compute Security Group, IAM instance role, Launch Template, and Auto Scaling Group wired straight back to this server.
+              </p>
+            </div>
+            <a
+              href="/admin/cloud/aws-cloudformation.yaml"
+              class="btn-primary shrink-0 px-3.5 py-2 text-xs"
+            >
+              Download AWS Stack (.yaml)
+            </a>
+          </div>
+        </div>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

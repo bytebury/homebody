@@ -33,6 +33,9 @@
               {% endif %}
             {% endif %}
           {% endif %}
+          {% if u.is_admin() %}
+            <a href="/admin/cloud" class="btn-secondary">Cloud Provider</a>
+          {% endif %}
           <a href="/settings#push-notifications" class="btn-secondary">Mobile Push Alerts</a>
         </div>
       {% when None %}
@@ -102,7 +105,7 @@
     {% endif %}
 
     {# Multi-Server / Multi-Region Fleet Nodes #}
-    {% if is_admin && !connect_relay_enabled %}
+    {% if is_admin && fleet_enabled %}
       <section class="space-y-3">
         <div class="flex flex-wrap items-baseline justify-between gap-2">
           <div>

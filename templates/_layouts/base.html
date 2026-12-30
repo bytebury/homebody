@@ -39,7 +39,6 @@
     <script type="application/ld+json">{{ shared.structured_data_json()|safe }}</script>
     <link rel="stylesheet" href="{{ shared.asset("/assets/styles.css") }}" />
     {% include "_partials/scripts.html" %}
-    {% include "_partials/google_analytics.html" %}
     {% if shared.web_app.service_worker_enabled %}
       <script src="{{ shared.asset("/assets/scripts/service_worker.js") }}" defer></script>
     {% endif %}
