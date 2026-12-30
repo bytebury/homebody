@@ -507,6 +507,33 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
+    // 20. cloud_provider_config (aws_secret_access_key_encrypted)
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, aws_secret_access_key_encrypted
+              FROM cloud_provider_config
+             WHERE aws_secret_access_key_encrypted <> ''
+               AND ($1 OR aws_secret_access_key_encrypted NOT LIKE 'enc:v1:%')
+            "#,
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            if let Some(enc) = rotate_non_empty(ring, &row.aws_secret_access_key_encrypted)? {
+                sqlx::query!(
+                    "UPDATE cloud_provider_config SET aws_secret_access_key_encrypted = $1 WHERE id = $2",
+                    enc,
+                    row.id
+                )
+                .execute(&mut *tx)
+                .await?;
+                updated += 1;
+            }
+        }
+    }
+
     // 19. fleet_nodes (tunnel_token_encrypted, tunnel_api_token_encrypted)
     {
         let rows = sqlx::query!(

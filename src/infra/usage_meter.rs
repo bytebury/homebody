@@ -34,6 +34,7 @@ pub fn start(db: Arc<PgPool>) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
+            crate::infra::aws::maybe_autoscale_fleet(db.as_ref()).await;
             if crate::infra::connect::is_relay_enabled() {
                 continue;
             }

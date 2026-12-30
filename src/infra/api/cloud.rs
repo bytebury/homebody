@@ -1,43 +1,44 @@
-use crate::domain::fleet::{COMMON_REGIONS, FleetNode};
-use crate::domain::service::ServiceLimits;
+use crate::domain::fleet::FleetNode;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::admin::Admin;
 use crate::infra::api::extract::validated_form::ValidatedForm;
-use crate::infra::builds::{self, BuildsBackend};
+use crate::infra::aws::{
+    self, ALLOWED_EC2_INSTANCE_TYPES, AwsAsgStatus, AwsCredentials, ProvisionAwsInput,
+};
+use crate::infra::builds::{self, BuildsBackend, UpdateBuildsConfig};
 use crate::infra::capabilities::{self, Capabilities, CloudProviderConfig};
 use crate::infra::connect;
-use crate::infra::fleet::{self, AwsCloudFormationInput, FleetEnrollmentView};
+use crate::infra::fleet::{self, FleetEnrollmentView};
 use crate::infra::origin;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/admin/cloud", get(cloud_provider_page))
-        .route("/admin/cloud", post(save_cloud_provider_config))
-        .route("/admin/cloud/reset", post(reset_cloud_provider_config))
-        .route("/admin/cloud/enrollment", post(save_fleet_enrollment))
+        .route("/admin/cloud", post(save_workload_mode))
+        .route("/admin/cloud/aws/provision", post(provision_aws_stack))
+        .route("/admin/cloud/aws/scale", post(scale_aws_asg))
+        .route("/admin/cloud/aws/pause", post(pause_aws_asg))
+        .route("/admin/cloud/aws/disconnect", post(disconnect_aws))
         .route(
             "/admin/cloud/enrollment/rotate",
             post(rotate_fleet_enrollment_token),
-        )
-        .route(
-            "/admin/cloud/aws-cloudformation.yaml",
-            get(download_aws_cloudformation_stack),
         )
 }
 
 #[derive(Deserialize, Default)]
 struct CloudPageQuery {
     saved: Option<String>,
-    reset: Option<String>,
     enrollment: Option<String>,
+    scaled: Option<String>,
+    paused: Option<String>,
+    disconnected: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -46,10 +47,16 @@ struct CloudProviderTemplate {
     shared: SharedContext,
     caps: Capabilities,
     config: CloudProviderConfig,
-    has_db_override: bool,
+    has_aws_secret: bool,
+    effective_server_url: String,
+    needs_public_url_input: bool,
+    aws_instance_types: &'static [&'static str],
+    aws_asg: Option<AwsAsgStatus>,
+    aws_asg_error: Option<String>,
+    aws_required_policy_json: String,
+    provision_steps: Vec<String>,
     fleet_total: usize,
     fleet_online: usize,
-    fleet_regions: &'static [(&'static str, &'static str)],
     enrollment: FleetEnrollmentView,
     builds_backend_label: String,
     builds_aws_ready: bool,
@@ -57,7 +64,100 @@ struct CloudProviderTemplate {
     error: Option<String>,
 }
 
+fn is_public_https_url(url: &str) -> bool {
+    let clean = url.trim().to_ascii_lowercase();
+    clean.starts_with("https://") && !clean.contains("127.0.0.1") && !clean.contains("localhost")
+}
+
+fn render_required_iam_policy(region: &str) -> String {
+    let r = if region.trim().is_empty() {
+        "us-east-2"
+    } else {
+        region.trim()
+    };
+    serde_json::to_string_pretty(&serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "HomebodyGlobalReadAndEcrLogin",
+                "Effect": "Allow",
+                "Action": [
+                    "sts:GetCallerIdentity",
+                    "ecr:GetAuthorizationToken",
+                    "autoscaling:DescribeAutoScalingGroups",
+                    "ec2:DescribeVpcs",
+                    "ec2:DescribeSubnets",
+                    "ec2:DescribeSecurityGroups",
+                    "ec2:DescribeLaunchTemplates",
+                    "ec2:CreateSecurityGroup",
+                    "ec2:CreateLaunchTemplate",
+                    "ec2:CreateLaunchTemplateVersion",
+                    "ec2:CreateTags",
+                    "ec2:RunInstances"
+                ],
+                "Resource": "*"
+            },
+            {
+                "Sid": "HomebodyUbuntuAmiLookup",
+                "Effect": "Allow",
+                "Action": ["ssm:GetParameter"],
+                "Resource": format!("arn:aws:ssm:{r}::parameter/aws/service/canonical/ubuntu/*")
+            },
+            {
+                "Sid": "HomebodyEcrRepos",
+                "Effect": "Allow",
+                "Action": ["ecr:CreateRepository", "ecr:DescribeRepositories"],
+                "Resource": format!("arn:aws:ecr:{r}:*:repository/homebody/*")
+            },
+            {
+                "Sid": "HomebodyCodeBuild",
+                "Effect": "Allow",
+                "Action": [
+                    "codebuild:BatchGetProjects",
+                    "codebuild:CreateProject",
+                    "codebuild:StartBuild",
+                    "codebuild:BatchGetBuilds"
+                ],
+                "Resource": format!("arn:aws:codebuild:{r}:*:project/homebody-*")
+            },
+            {
+                "Sid": "HomebodyCodeBuildRoleOnly",
+                "Effect": "Allow",
+                "Action": ["iam:GetRole", "iam:CreateRole", "iam:PutRolePolicy", "iam:PassRole"],
+                "Resource": "arn:aws:iam::*:role/homebody-cb-role-*"
+            },
+            {
+                "Sid": "HomebodyAsgServiceLinkedRole",
+                "Effect": "Allow",
+                "Action": ["iam:CreateServiceLinkedRole"],
+                "Resource": "arn:aws:iam::*:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling"
+            },
+            {
+                "Sid": "HomebodyAutoScalingGroup",
+                "Effect": "Allow",
+                "Action": [
+                    "autoscaling:CreateAutoScalingGroup",
+                    "autoscaling:UpdateAutoScalingGroup",
+                    "autoscaling:SetDesiredCapacity",
+                    "autoscaling:PutScalingPolicy"
+                ],
+                "Resource": format!("arn:aws:autoscaling:{r}:*:autoScalingGroup:*:autoScalingGroupName/homebody-*")
+            }
+        ]
+    }))
+    .unwrap_or_default()
+}
+
 async fn resolve_server_url(db: &sqlx::PgPool) -> String {
+    if let Ok(Some(cloud)) = capabilities::load_db_config(db).await
+        && !cloud.public_server_url.trim().is_empty()
+    {
+        return cloud
+            .public_server_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+    }
     if let Ok(Some(hc)) = connect::load_client(db).await
         && !hc.dashboard_url.trim().is_empty()
     {
@@ -69,28 +169,65 @@ async fn resolve_server_url(db: &sqlx::PgPool) -> String {
 async fn render_cloud_page(
     state: &SharedState,
     admin: crate::domain::user::User,
-    override_form_config: Option<CloudProviderConfig>,
     notice: Option<String>,
     error: Option<String>,
+    provision_steps: Vec<String>,
 ) -> Result<CloudProviderTemplate> {
-    let (db_cfg_res, fleet_res, builds_res, enrollment) = tokio::join!(
+    let (db_cfg_res, fleet_res, builds_res, enrollment, resolved_url) = tokio::join!(
         capabilities::load_db_config(state.db.as_ref()),
         FleetNode::list_all(state.db.as_ref()),
         builds::load_config(state.db.as_ref()),
         fleet::load_enrollment_view(state.db.as_ref()),
+        resolve_server_url(state.db.as_ref()),
     );
 
     let db_cfg = db_cfg_res.unwrap_or(None);
-    let has_db_override = db_cfg.is_some();
     let caps = capabilities::current();
-    let config = override_form_config
-        .unwrap_or_else(|| db_cfg.unwrap_or_else(|| CloudProviderConfig::from_capabilities(&caps)));
+    let builds_cfg = builds_res.unwrap_or_default();
+
+    let mut config = db_cfg.unwrap_or_else(|| CloudProviderConfig::from_capabilities(&caps));
+
+    // Pre-fill AWS region / key from Homebody Builds if already saved there.
+    if config.aws_region.trim().is_empty() && !builds_cfg.aws_region.trim().is_empty() {
+        config.aws_region = builds_cfg.aws_region.clone();
+    }
+    if config.aws_access_key_id.trim().is_empty() && !builds_cfg.aws_access_key_id.trim().is_empty()
+    {
+        config.aws_access_key_id = builds_cfg.aws_access_key_id.clone();
+    }
+    if config.aws_secret_access_key.trim().is_empty()
+        && !builds_cfg.aws_secret_access_key.trim().is_empty()
+    {
+        config.aws_secret_access_key = builds_cfg.aws_secret_access_key.clone();
+    }
+    let has_aws_secret = !config.aws_secret_access_key.trim().is_empty();
+    let effective_server_url = if config.public_server_url.trim().is_empty() {
+        resolved_url
+    } else {
+        config.public_server_url.clone()
+    };
+    let needs_public_url_input = !is_public_https_url(&effective_server_url);
+
+    let (aws_asg, aws_asg_error) = if config.is_aws_connected() && !config.aws_asg_name.is_empty() {
+        let creds = AwsCredentials {
+            region: config.aws_region.clone(),
+            access_key_id: config.aws_access_key_id.clone(),
+            secret_access_key: config.aws_secret_access_key.clone(),
+        };
+        match aws::describe_asg(&creds, &config.aws_asg_name).await {
+            Ok(status) => (status, None),
+            Err(err) => (None, Some(err.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+
+    let aws_required_policy_json = render_required_iam_policy(&config.aws_region);
 
     let fleet_nodes = fleet_res.unwrap_or_default();
     let fleet_total = fleet_nodes.len();
     let fleet_online = fleet_nodes.iter().filter(|n| n.is_online()).count();
 
-    let builds_cfg = builds_res.unwrap_or_default();
     let builds_backend_label = builds_cfg.backend.label().to_string();
     let builds_aws_ready =
         builds_cfg.backend == BuildsBackend::AwsCodeBuild && builds_cfg.is_aws_configured();
@@ -100,13 +237,19 @@ async fn render_cloud_page(
             .await
             .with_user(Some(admin))
             .with_canonical_path("/admin/cloud")
-            .with_meta(PageMeta::private("Cloud Provider")),
+            .with_meta(PageMeta::private("Cloud Providers")),
         caps,
         config,
-        has_db_override,
+        has_aws_secret,
+        effective_server_url,
+        needs_public_url_input,
+        aws_instance_types: ALLOWED_EC2_INSTANCE_TYPES,
+        aws_asg,
+        aws_asg_error,
+        aws_required_policy_json,
+        provision_steps,
         fleet_total,
         fleet_online,
-        fleet_regions: COMMON_REGIONS,
         enrollment,
         builds_backend_label,
         builds_aws_ready,
@@ -121,178 +264,513 @@ async fn cloud_provider_page(
     Query(query): Query<CloudPageQuery>,
 ) -> Result<CloudProviderTemplate> {
     let notice = if query.saved.is_some() {
-        Some("Cloud provider settings saved and applied live (no restart needed).".to_string())
-    } else if query.reset.is_some() {
-        Some("Cleared admin override. Server is now using environment defaults.".to_string())
-    } else if query.enrollment.as_deref() == Some("rotated") {
+        Some("Workload placement updated live (no restart needed).".to_string())
+    } else if query.paused.is_some() {
         Some(
-            "Rotated Fleet auto-enrollment token. Update your AWS Launch Template User Data with the new token."
+            "Paused AWS EC2 compute: scaled Auto Scaling Group to 0 (AWS is terminating all running EC2 instances so hourly EC2 billing stops) and switched to Home Server mode. Click +1 Server anytime to resume."
                 .to_string(),
         )
-    } else if query.enrollment.is_some() {
-        Some("Fleet auto-enrollment settings saved.".to_string())
+    } else if query.disconnected.as_deref() == Some("torn_down") {
+        Some(
+            "Disconnected AWS, terminated all running EC2 Auto Scaling servers (desired = 0), and returned to Home Server mode."
+                .to_string(),
+        )
+    } else if query.disconnected.as_deref() == Some("warn") {
+        Some(
+            "Disconnected AWS and returned to Home Server mode. Could not reach AWS to scale the Auto Scaling Group to 0, so verify your EC2 instances in AWS Console."
+                .to_string(),
+        )
+    } else if query.disconnected.is_some() {
+        Some("Disconnected AWS and returned to Home Server mode.".to_string())
+    } else if let Some(cap) = query.scaled {
+        if cap == "0" {
+            Some(
+                "Scaled AWS Auto Scaling Group to 0 servers. AWS is terminating running EC2 instances and auto-scaling is paused until you scale back up."
+                    .to_string(),
+            )
+        } else {
+            Some(format!(
+                "Updated AWS Auto Scaling desired capacity to {cap} server(s). New EC2 nodes enroll into Fleet within ~60 seconds."
+            ))
+        }
+    } else if query.enrollment.as_deref() == Some("rotated") {
+        Some(
+            "Rotated Fleet auto-enrollment token. Click Sync AWS Stack to update your Launch Template."
+                .to_string(),
+        )
     } else {
         None
     };
-    render_cloud_page(&state, admin, None, notice, None).await
+    render_cloud_page(&state, admin, notice, None, Vec::new()).await
 }
 
 #[derive(Deserialize)]
-struct UpdateCloudProviderForm {
+struct SaveWorkloadModeForm {
     #[serde(default)]
-    cloud_compute_enabled: Option<String>,
-    #[serde(default)]
-    cloud_provider: String,
-    #[serde(default)]
-    availability_zone: String,
-    #[serde(default)]
-    strict_isolation: Option<String>,
-    #[serde(default)]
-    require_strict_compute_nodes: Option<String>,
-    #[serde(default)]
-    container_runtime: String,
-    #[serde(default)]
-    default_cpu_cores: String,
-    #[serde(default)]
-    default_memory_mb: String,
-    #[serde(default)]
-    default_pids_limit: String,
+    workload_mode: String,
 }
 
-impl Validate for UpdateCloudProviderForm {
+impl Validate for SaveWorkloadModeForm {
     fn validate(&self) -> Result<()> {
         Ok(())
     }
 }
 
-async fn save_cloud_provider_config(
+/// Switches live between `cloud_only` (strict multi-tenant Fleet scheduling,
+/// zero containers on the control plane) and `home_with_backup` (home server
+/// local Docker primary, with connected cloud Fleet servers available for
+/// extra regions and failover).
+async fn save_workload_mode(
     State(state): State<SharedState>,
     Admin(admin): Admin,
     headers: HeaderMap,
-    ValidatedForm(form): ValidatedForm<UpdateCloudProviderForm>,
+    ValidatedForm(form): ValidatedForm<SaveWorkloadModeForm>,
 ) -> Result<impl IntoResponse> {
-    let cloud_compute_enabled = form.cloud_compute_enabled.is_some();
-    let strict_isolation = form.strict_isolation.is_some();
-    let require_strict_compute_nodes = form.require_strict_compute_nodes.is_some();
+    let existing = capabilities::load_db_config(state.db.as_ref())
+        .await
+        .unwrap_or(None)
+        .unwrap_or_else(|| CloudProviderConfig::from_capabilities(&capabilities::current()));
 
-    let limits = match ServiceLimits::parse_inputs(
-        &form.default_cpu_cores,
-        &form.default_memory_mb,
-        &form.default_pids_limit,
-    ) {
-        Ok(l) => l,
-        Err(err) => {
-            let attempted = CloudProviderConfig {
-                cloud_compute_enabled,
-                cloud_provider: form.cloud_provider,
-                availability_zone: form.availability_zone,
-                strict_isolation,
-                require_strict_compute_nodes,
-                container_runtime: form.container_runtime,
-                default_cpu_limit_millicores: None,
-                default_memory_limit_mb: None,
-                default_pids_limit: None,
-                updated_at: None,
-            };
-            return Ok(render_cloud_page(
-                &state,
-                admin,
-                Some(attempted),
-                None,
-                Some(err.to_string()),
-            )
-            .await?
-            .into_response());
-        }
+    let cloud_only = form.workload_mode.trim() == "cloud_only";
+    let provider = if existing.cloud_provider.trim().is_empty() {
+        "aws".to_string()
+    } else {
+        existing.cloud_provider.clone()
+    };
+
+    let aws_auto_scale_enabled = if cloud_only {
+        true
+    } else {
+        existing.aws_auto_scale_enabled
     };
 
     let candidate = CloudProviderConfig {
-        cloud_compute_enabled,
-        cloud_provider: form.cloud_provider,
-        availability_zone: form.availability_zone,
-        strict_isolation,
-        require_strict_compute_nodes,
-        container_runtime: form.container_runtime,
-        default_cpu_limit_millicores: limits.cpu_limit_millicores,
-        default_memory_limit_mb: limits.memory_limit_mb,
-        default_pids_limit: limits.pids_limit,
-        updated_at: None,
+        cloud_compute_enabled: cloud_only,
+        cloud_provider: provider,
+        strict_isolation: true,
+        require_strict_compute_nodes: cloud_only,
+        aws_auto_scale_enabled,
+        ..existing
     };
 
-    match capabilities::save_db_config(state.db.as_ref(), candidate.clone()).await {
-        Ok(saved) => {
-            info!(
-                user_id = admin.id,
-                cloud_compute_enabled = saved.cloud_compute_enabled,
-                cloud_provider = %saved.cloud_provider,
-                "cloud provider settings updated"
-            );
-            Ok(redirect!("/admin/cloud?saved=1", &headers).into_response())
-        }
-        Err(err) => {
-            Ok(
-                render_cloud_page(&state, admin, Some(candidate), None, Some(err.to_string()))
-                    .await?
-                    .into_response(),
-            )
-        }
-    }
-}
-
-async fn reset_cloud_provider_config(
-    State(state): State<SharedState>,
-    Admin(admin): Admin,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse> {
-    capabilities::clear_db_config(state.db.as_ref()).await?;
+    capabilities::save_db_config(state.db.as_ref(), candidate).await?;
     info!(
         user_id = admin.id,
-        "cloud provider settings reset to env defaults"
+        cloud_only, "cloud workload placement mode updated"
     );
-    Ok(redirect!("/admin/cloud?reset=1", &headers).into_response())
+    Ok(redirect!("/admin/cloud?saved=1", &headers).into_response())
 }
 
 #[derive(Deserialize)]
-struct SaveFleetEnrollmentForm {
+struct ProvisionAwsForm {
     #[serde(default)]
-    enabled: Option<String>,
+    aws_region: String,
     #[serde(default)]
-    default_region: String,
+    aws_access_key_id: String,
     #[serde(default)]
-    max_nodes: String,
+    aws_secret_access_key: String,
     #[serde(default)]
-    strict_isolation: Option<String>,
+    public_server_url: String,
+    #[serde(default)]
+    aws_instance_type: String,
+    #[serde(default)]
+    aws_min_nodes: String,
+    #[serde(default)]
+    aws_max_nodes: String,
 }
 
-impl Validate for SaveFleetEnrollmentForm {
+impl Validate for ProvisionAwsForm {
     fn validate(&self) -> Result<()> {
         Ok(())
     }
 }
 
-async fn save_fleet_enrollment(
+/// 1-click automatic AWS infrastructure setup with smart defaults:
+/// saves credentials, enables Fleet Auto-Enrollment, idempotently creates or
+/// reuses ECR (`homebody/release`), CodeBuild (`homebody-cloud-builder`) + IAM
+/// Role, Zero-Inbound SG, Ubuntu 24.04 Launch Template, and EC2 Auto Scaling
+/// Group (`homebody-fleet-asg`), and wires Homebody Builds automatically.
+async fn provision_aws_stack(
     State(state): State<SharedState>,
     Admin(admin): Admin,
-    headers: HeaderMap,
-    ValidatedForm(form): ValidatedForm<SaveFleetEnrollmentForm>,
+    ValidatedForm(form): ValidatedForm<ProvisionAwsForm>,
 ) -> Result<impl IntoResponse> {
-    let enabled = form.enabled.is_some();
-    let strict_isolation = form.strict_isolation.is_some();
-    let max_nodes = form.max_nodes.trim().parse::<i32>().unwrap_or(20);
-    fleet::save_enrollment_settings(
+    let existing_cloud = capabilities::load_db_config(state.db.as_ref())
+        .await
+        .unwrap_or(None)
+        .unwrap_or_else(|| CloudProviderConfig::from_capabilities(&capabilities::current()));
+    let existing_builds = builds::load_config(state.db.as_ref())
+        .await
+        .unwrap_or_default();
+
+    let region = if form.aws_region.trim().is_empty() {
+        "us-east-2".to_string()
+    } else {
+        form.aws_region.trim().to_ascii_lowercase()
+    };
+    let access_key = if form.aws_access_key_id.trim().is_empty() {
+        if !existing_cloud.aws_access_key_id.is_empty() {
+            existing_cloud.aws_access_key_id.clone()
+        } else {
+            existing_builds.aws_access_key_id.clone()
+        }
+    } else {
+        form.aws_access_key_id.trim().to_string()
+    };
+    let secret_key = if form.aws_secret_access_key.trim().is_empty() {
+        if !existing_cloud.aws_secret_access_key.is_empty() {
+            existing_cloud.aws_secret_access_key.clone()
+        } else {
+            existing_builds.aws_secret_access_key.clone()
+        }
+    } else {
+        form.aws_secret_access_key.trim().to_string()
+    };
+
+    if access_key.is_empty() || secret_key.is_empty() {
+        return Ok(render_cloud_page(
+            &state,
+            admin,
+            None,
+            Some("Enter your AWS Access Key ID and Secret Access Key first.".to_string()),
+            Vec::new(),
+        )
+        .await?
+        .into_response());
+    }
+
+    let min_nodes = form
+        .aws_min_nodes
+        .trim()
+        .parse::<i32>()
+        .unwrap_or(existing_cloud.aws_min_nodes)
+        .clamp(0, 32);
+    let max_nodes = form
+        .aws_max_nodes
+        .trim()
+        .parse::<i32>()
+        .unwrap_or(existing_cloud.aws_max_nodes)
+        .clamp(min_nodes.max(1), 32);
+    let asg_name = if existing_cloud.aws_asg_name.trim().is_empty() {
+        "homebody-fleet-asg".to_string()
+    } else {
+        existing_cloud.aws_asg_name.clone()
+    };
+    let instance_type = if form.aws_instance_type.trim().is_empty() {
+        existing_cloud.aws_instance_type.clone()
+    } else {
+        form.aws_instance_type.trim().to_string()
+    };
+    let server_url = if form.public_server_url.trim().is_empty() {
+        resolve_server_url(state.db.as_ref()).await
+    } else {
+        form.public_server_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string()
+    };
+
+    let updated_cloud = CloudProviderConfig {
+        cloud_compute_enabled: true,
+        cloud_provider: "aws".to_string(),
+        strict_isolation: true,
+        require_strict_compute_nodes: true,
+        aws_region: region.clone(),
+        aws_access_key_id: access_key.clone(),
+        aws_secret_access_key: secret_key.clone(),
+        aws_asg_name: asg_name.clone(),
+        aws_instance_type: instance_type.clone(),
+        aws_min_nodes: min_nodes,
+        aws_max_nodes: max_nodes,
+        aws_auto_scale_enabled: true,
+        public_server_url: server_url.clone(),
+        ..existing_cloud
+    };
+    if let Err(err) = capabilities::save_db_config(state.db.as_ref(), updated_cloud).await {
+        return Ok(
+            render_cloud_page(&state, admin, None, Some(err.to_string()), Vec::new())
+                .await?
+                .into_response(),
+        );
+    }
+
+    let region_tag = crate::domain::fleet::infer_homebody_region(&region, "", "us-east");
+    let _ = fleet::save_enrollment_settings(
         state.db.as_ref(),
-        enabled,
-        &form.default_region,
+        true,
+        &region_tag,
         max_nodes,
-        strict_isolation,
+        true,
         false,
     )
     .await?;
+    let enrollment = fleet::load_enrollment_view(state.db.as_ref()).await;
+
+    let ecr_repo_name = existing_builds
+        .remote_registry_prefix
+        .trim()
+        .split_once(".amazonaws.com/")
+        .map(|(_, repo)| repo.trim_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| "homebody/release".to_string());
+    let cb_project_name = if existing_builds.aws_codebuild_project.trim().is_empty() {
+        "homebody-cloud-builder".to_string()
+    } else {
+        existing_builds.aws_codebuild_project.trim().to_string()
+    };
+
+    let report = match aws::provision_aws_infrastructure(&ProvisionAwsInput {
+        creds: AwsCredentials {
+            region: region.clone(),
+            access_key_id: access_key.clone(),
+            secret_access_key: secret_key.clone(),
+        },
+        server_url,
+        enroll_token: enrollment.token,
+        region_tag,
+        ecr_repo_name,
+        codebuild_project_name: cb_project_name,
+        asg_name,
+        instance_type,
+        min_nodes,
+        max_nodes,
+        strict_isolation: true,
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return Ok(
+                render_cloud_page(&state, admin, None, Some(err.to_string()), Vec::new())
+                    .await?
+                    .into_response(),
+            );
+        }
+    };
+
+    let _ = builds::save_config(
+        state.db.as_ref(),
+        UpdateBuildsConfig {
+            backend: BuildsBackend::AwsCodeBuild,
+            auto_offload_small_host: true,
+            remote_builder_endpoint: existing_builds.remote_builder_endpoint,
+            remote_registry_prefix: report.ecr_repo_uri.clone(),
+            registry_username: existing_builds.registry_username,
+            registry_token: None,
+            aws_region: region.clone(),
+            aws_codebuild_project: report.codebuild_project.clone(),
+            aws_access_key_id: access_key,
+            aws_secret_access_key: Some(secret_key),
+            aws_compute_type: existing_builds.aws_compute_type,
+        },
+    )
+    .await;
+
     info!(
         user_id = admin.id,
-        enabled, max_nodes, "fleet auto-enrollment settings updated"
+        account_id = %report.account_id,
+        asg_name = %report.asg_name,
+        "auto-provisioned AWS Cloud PaaS infrastructure"
     );
-    Ok(redirect!("/admin/cloud?enrollment=1#auto-enrollment", &headers).into_response())
+
+    render_cloud_page(
+        &state,
+        admin,
+        Some(format!(
+            "AWS is ready in {region} (Account {}). Builds, ECR, and auto-scaling Fleet are wired automatically.",
+            report.account_id
+        )),
+        None,
+        report.steps,
+    )
+    .await
+    .map(IntoResponse::into_response)
+}
+
+#[derive(Deserialize)]
+struct ScaleAwsAsgForm {
+    desired: i32,
+}
+
+impl Validate for ScaleAwsAsgForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn scale_aws_asg(
+    State(state): State<SharedState>,
+    Admin(admin): Admin,
+    headers: HeaderMap,
+    ValidatedForm(form): ValidatedForm<ScaleAwsAsgForm>,
+) -> Result<impl IntoResponse> {
+    let cfg = capabilities::load_db_config(state.db.as_ref())
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Connect AWS first.".into()))?;
+    if !cfg.is_aws_connected() || cfg.aws_asg_name.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "Connect AWS and run Auto-Setup before scaling.".into(),
+        ));
+    }
+    let creds = AwsCredentials {
+        region: cfg.aws_region.clone(),
+        access_key_id: cfg.aws_access_key_id.clone(),
+        secret_access_key: cfg.aws_secret_access_key.clone(),
+    };
+    let clamped = form.desired.clamp(0, cfg.aws_max_nodes.max(1));
+    aws::set_asg_desired_capacity(&creds, &cfg.aws_asg_name, clamped).await?;
+
+    if clamped == 0 {
+        let updated = CloudProviderConfig {
+            aws_min_nodes: 0,
+            aws_auto_scale_enabled: false,
+            ..cfg.clone()
+        };
+        let _ = capabilities::save_db_config(state.db.as_ref(), updated).await;
+    } else if !cfg.aws_auto_scale_enabled {
+        let updated = CloudProviderConfig {
+            aws_auto_scale_enabled: true,
+            ..cfg.clone()
+        };
+        let _ = capabilities::save_db_config(state.db.as_ref(), updated).await;
+    }
+
+    info!(
+        user_id = admin.id,
+        asg_name = %cfg.aws_asg_name,
+        desired = clamped,
+        "scaled AWS Auto Scaling Group from admin panel"
+    );
+    let dest = format!("/admin/cloud?scaled={clamped}");
+    Ok(redirect!(dest.as_str(), &headers).into_response())
+}
+
+/// Pauses AWS EC2 compute: sets Auto Scaling Group `MinSize=0, DesiredCapacity=0`
+/// so AWS immediately terminates all running EC2 instances ($0/hr EC2 cost),
+/// pauses background auto-scaling, and switches placement back to Home Server
+/// mode while keeping AWS credentials connected for 1-click resume.
+async fn pause_aws_asg(
+    State(state): State<SharedState>,
+    Admin(admin): Admin,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let cfg = capabilities::load_db_config(state.db.as_ref())
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Connect AWS first.".into()))?;
+    if !cfg.is_aws_connected() || cfg.aws_asg_name.trim().is_empty() {
+        return Err(AppError::BadRequest(
+            "Connect AWS and run Auto-Setup before pausing.".into(),
+        ));
+    }
+    let creds = AwsCredentials {
+        region: cfg.aws_region.clone(),
+        access_key_id: cfg.aws_access_key_id.clone(),
+        secret_access_key: cfg.aws_secret_access_key.clone(),
+    };
+    aws::pause_asg(&creds, &cfg.aws_asg_name).await?;
+
+    let updated = CloudProviderConfig {
+        cloud_compute_enabled: false,
+        require_strict_compute_nodes: false,
+        aws_min_nodes: 0,
+        aws_auto_scale_enabled: false,
+        ..cfg.clone()
+    };
+    capabilities::save_db_config(state.db.as_ref(), updated).await?;
+
+    info!(
+        user_id = admin.id,
+        asg_name = %cfg.aws_asg_name,
+        "paused AWS Auto Scaling Group (scaled to 0) and switched to Home Server mode"
+    );
+    Ok(redirect!("/admin/cloud?paused=1", &headers).into_response())
+}
+
+/// Disconnects AWS from Homebody: automatically scales the AWS EC2 Auto Scaling
+/// Group down to 0 (terminating running EC2 instances so hourly compute billing
+/// stops), clears stored AWS keys from Cloud Provider and Homebody Builds,
+/// disables auto-enrollment and Cloud Compute mode, and returns cleanly to Home
+/// Server mode with zero restart.
+async fn disconnect_aws(
+    State(state): State<SharedState>,
+    Admin(admin): Admin,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let mut teardown_status = "1";
+    if let Ok(Some(cfg)) = capabilities::load_db_config(state.db.as_ref()).await
+        && cfg.is_aws_connected()
+        && !cfg.aws_asg_name.trim().is_empty()
+    {
+        let creds = AwsCredentials {
+            region: cfg.aws_region.clone(),
+            access_key_id: cfg.aws_access_key_id.clone(),
+            secret_access_key: cfg.aws_secret_access_key.clone(),
+        };
+        match aws::pause_asg(&creds, &cfg.aws_asg_name).await {
+            Ok(true) => teardown_status = "torn_down",
+            Ok(false) => {}
+            Err(err) => {
+                warn!(
+                    user_id = admin.id,
+                    asg_name = %cfg.aws_asg_name,
+                    error = %err,
+                    "failed to scale AWS ASG to 0 during disconnect"
+                );
+                teardown_status = "warn";
+            }
+        }
+    }
+
+    capabilities::clear_db_config(state.db.as_ref()).await?;
+
+    if let Ok(existing_enroll) =
+        crate::domain::fleet::FleetEnrollmentConfig::load(state.db.as_ref()).await
+        && existing_enroll.enabled
+    {
+        let _ = fleet::save_enrollment_settings(
+            state.db.as_ref(),
+            false,
+            &existing_enroll.default_region,
+            existing_enroll.max_nodes,
+            existing_enroll.strict_isolation,
+            false,
+        )
+        .await;
+    }
+
+    if let Ok(existing_builds) = builds::load_config(state.db.as_ref()).await
+        && existing_builds.backend == BuildsBackend::AwsCodeBuild
+    {
+        let _ = builds::save_config(
+            state.db.as_ref(),
+            UpdateBuildsConfig {
+                backend: BuildsBackend::GithubActions,
+                auto_offload_small_host: true,
+                remote_builder_endpoint: existing_builds.remote_builder_endpoint,
+                remote_registry_prefix: String::new(),
+                registry_username: existing_builds.registry_username,
+                registry_token: None,
+                aws_region: String::new(),
+                aws_codebuild_project: String::new(),
+                aws_access_key_id: String::new(),
+                aws_secret_access_key: None,
+                aws_compute_type: String::new(),
+            },
+        )
+        .await;
+        let _ = sqlx::query!(
+            "UPDATE homebody_builds_config SET aws_secret_access_key_encrypted = '' WHERE id = 1"
+        )
+        .execute(state.db.as_ref())
+        .await;
+    }
+
+    info!(
+        user_id = admin.id,
+        teardown_status, "disconnected AWS and returned to Home Server mode"
+    );
+    let dest = format!("/admin/cloud?disconnected={teardown_status}");
+    Ok(redirect!(dest.as_str(), &headers).into_response())
 }
 
 async fn rotate_fleet_enrollment_token(
@@ -306,55 +784,10 @@ async fn rotate_fleet_enrollment_token(
         true,
         &existing.default_region,
         existing.max_nodes,
-        existing.strict_isolation,
+        true,
         true,
     )
     .await?;
     info!(user_id = admin.id, "fleet auto-enrollment token rotated");
-    Ok(redirect!("/admin/cloud?enrollment=rotated#auto-enrollment", &headers).into_response())
-}
-
-async fn download_aws_cloudformation_stack(
-    State(state): State<SharedState>,
-    Admin(_admin): Admin,
-) -> Result<impl IntoResponse> {
-    let server_url = resolve_server_url(state.db.as_ref()).await;
-    let (enrollment, builds_cfg) = tokio::join!(
-        fleet::load_enrollment_view(state.db.as_ref()),
-        builds::load_config(state.db.as_ref()),
-    );
-    if !enrollment.enabled || enrollment.token.is_empty() {
-        return Err(AppError::BadRequest(
-            "Enable Fleet Auto-Enrollment first so the CloudFormation stack can embed your cluster token."
-                .into(),
-        ));
-    }
-    let builds_cfg = builds_cfg.unwrap_or_default();
-    let ecr_repo_name = builds_cfg
-        .remote_registry_prefix
-        .trim()
-        .split_once(".amazonaws.com/")
-        .map(|(_, repo)| repo.trim_matches('/'))
-        .filter(|r| !r.is_empty())
-        .unwrap_or("homebody/release");
-    let yaml = fleet::render_aws_cloudformation_template(&AwsCloudFormationInput {
-        server_url: &server_url,
-        enroll_token: &enrollment.token,
-        default_region: &enrollment.default_region,
-        ecr_repo_name,
-        codebuild_project_name: &builds_cfg.aws_codebuild_project,
-        codebuild_compute_type: &builds_cfg.aws_compute_type,
-        max_nodes: enrollment.max_nodes,
-        strict_isolation: enrollment.strict_isolation,
-    });
-    Ok((
-        [
-            (CONTENT_TYPE, "application/yaml; charset=utf-8"),
-            (
-                CONTENT_DISPOSITION,
-                "attachment; filename=\"homebody-aws-stack.yaml\"",
-            ),
-        ],
-        yaml,
-    ))
+    Ok(redirect!("/admin/cloud?enrollment=rotated", &headers).into_response())
 }

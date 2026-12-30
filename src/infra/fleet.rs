@@ -98,6 +98,8 @@ pub struct FleetJobSpec {
     pub env_vars: BTreeMap<String, String>,
     #[serde(default)]
     pub github_token: Option<String>,
+    #[serde(default)]
+    pub registry_auth: Option<crate::infra::docker::RegistryPullAuth>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,361 +239,6 @@ fn generate_enrollment_token_triple() -> Result<(String, String, String, String)
     let token_prefix: String = token.chars().take(18).collect();
     let token_encrypted = encryption::encrypt(&token)?;
     Ok((token, token_hash, token_prefix, token_encrypted))
-}
-
-pub struct AwsCloudFormationInput<'a> {
-    pub server_url: &'a str,
-    pub enroll_token: &'a str,
-    pub default_region: &'a str,
-    pub ecr_repo_name: &'a str,
-    pub codebuild_project_name: &'a str,
-    pub codebuild_compute_type: &'a str,
-    pub max_nodes: i32,
-    pub strict_isolation: bool,
-}
-
-/// Renders a complete, least-privilege AWS CloudFormation template that stands
-/// up Homebody's private immutable ECR repo, serverless AWS CodeBuild project
-/// (with ECR push permissions), zero-inbound compute Security Group, EC2 IAM
-/// instance profile (`AmazonEC2ContainerRegistryReadOnly`), Ubuntu 24.04 Launch
-/// Template wired to Fleet Auto-Enrollment, and an EC2 Auto Scaling Group.
-pub fn render_aws_cloudformation_template(input: &AwsCloudFormationInput<'_>) -> String {
-    let clean_server = input.server_url.trim().trim_end_matches('/');
-    let clean_repo = if input.ecr_repo_name.trim().is_empty() {
-        "homebody/release"
-    } else {
-        input.ecr_repo_name.trim()
-    };
-    let clean_cb = if input.codebuild_project_name.trim().is_empty() {
-        "homebody-cloud-builder"
-    } else {
-        input.codebuild_project_name.trim()
-    };
-    let _ = input.codebuild_compute_type;
-    let max_size = input.max_nodes.clamp(1, 32);
-    let strict = if input.strict_isolation {
-        "true"
-    } else {
-        "false"
-    };
-    let region_tag = if input.default_region.trim().is_empty() {
-        "us-east"
-    } else {
-        input.default_region.trim()
-    };
-    // YAML single-quoted string escaping: double any single quote.
-    let yq = |s: &str| format!("'{}'", s.replace('\'', "''"));
-
-    format!(
-        r#"AWSTemplateFormatVersion: '2010-09-09'
-Description: >-
-  Homebody Cloud PaaS Infrastructure: isolated VPC, immutable ECR repository,
-  serverless AWS CodeBuild project, zero-inbound compute security group, and
-  EC2 Auto Scaling Group pre-wired for Homebody Fleet Auto-Enrollment.
-
-Parameters:
-  HomebodyServerUrl:
-    Type: String
-    Default: {server_url}
-    Description: Public HTTPS URL of your Homebody control plane (must be reachable from AWS).
-  FleetEnrollToken:
-    Type: String
-    NoEcho: true
-    Default: {enroll_token}
-    Description: Homebody Fleet cluster auto-enrollment token (hb_enroll_...).
-  FleetRegionTag:
-    Type: String
-    Default: {region_tag}
-    Description: Fallback Homebody region tag (us-east, us-west, eu-central, etc.).
-  ComputeInstanceType:
-    Type: String
-    Default: t3.large
-    AllowedValues:
-      - t3.medium
-      - t3.large
-      - t3.xlarge
-      - m7i-flex.large
-      - m7i-flex.xlarge
-      - c7i.large
-      - c7i.xlarge
-    Description: EC2 instance type for Fleet compute nodes.
-  MinComputeNodes:
-    Type: Number
-    Default: 1
-    MinValue: 0
-    MaxValue: 32
-  MaxComputeNodes:
-    Type: Number
-    Default: {max_size}
-    MinValue: 1
-    MaxValue: 32
-  EcrRepositoryName:
-    Type: String
-    Default: {ecr_repo}
-  CodeBuildProjectName:
-    Type: String
-    Default: {cb_project}
-  UbuntuAmiId:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
-
-Resources:
-  # Dedicated zero-cost VPC with 2 AZ subnets (no NAT Gateway fee; outbound
-  # HTTPS only via Internet Gateway + zero-inbound Security Group).
-  HomebodyVpc:
-    Type: AWS::EC2::VPC
-    Properties:
-      CidrBlock: 10.42.0.0/16
-      EnableDnsSupport: true
-      EnableDnsHostnames: true
-      Tags:
-        - Key: Name
-          Value: !Sub ${{AWS::StackName}}-vpc
-
-  HomebodyIgw:
-    Type: AWS::EC2::InternetGateway
-    Properties:
-      Tags:
-        - Key: Name
-          Value: !Sub ${{AWS::StackName}}-igw
-
-  HomebodyIgwAttachment:
-    Type: AWS::EC2::VPCGatewayAttachment
-    Properties:
-      VpcId: !Ref HomebodyVpc
-      InternetGatewayId: !Ref HomebodyIgw
-
-  HomebodySubnetA:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref HomebodyVpc
-      CidrBlock: 10.42.1.0/24
-      AvailabilityZone: !Select [0, !GetAZs '']
-      MapPublicIpOnLaunch: true
-      Tags:
-        - Key: Name
-          Value: !Sub ${{AWS::StackName}}-subnet-a
-
-  HomebodySubnetB:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref HomebodyVpc
-      CidrBlock: 10.42.2.0/24
-      AvailabilityZone: !Select [1, !GetAZs '']
-      MapPublicIpOnLaunch: true
-      Tags:
-        - Key: Name
-          Value: !Sub ${{AWS::StackName}}-subnet-b
-
-  HomebodyRouteTable:
-    Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref HomebodyVpc
-      Tags:
-        - Key: Name
-          Value: !Sub ${{AWS::StackName}}-rt
-
-  HomebodyDefaultRoute:
-    Type: AWS::EC2::Route
-    DependsOn: HomebodyIgwAttachment
-    Properties:
-      RouteTableId: !Ref HomebodyRouteTable
-      DestinationCidrBlock: 0.0.0.0/0
-      GatewayId: !Ref HomebodyIgw
-
-  HomebodySubnetARouteAssoc:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref HomebodySubnetA
-      RouteTableId: !Ref HomebodyRouteTable
-
-  HomebodySubnetBRouteAssoc:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref HomebodySubnetB
-      RouteTableId: !Ref HomebodyRouteTable
-
-  HomebodyReleaseEcr:
-    Type: AWS::ECR::Repository
-    Properties:
-      RepositoryName: !Ref EcrRepositoryName
-      ImageTagMutability: IMMUTABLE
-      ImageScanningConfiguration:
-        ScanOnPush: true
-      LifecyclePolicy:
-        LifecyclePolicyText: >-
-          {{"rules":[{{"rulePriority":1,"description":"Keep last 200 images","selection":{{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":200}},"action":{{"type":"expire"}}}}]}}
-
-  CodeBuildServiceRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: codebuild.amazonaws.com
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: HomebodyCodeBuildLogsAndEcrPush
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - logs:CreateLogGroup
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                Resource:
-                  - !Sub arn:${{AWS::Partition}}:logs:${{AWS::Region}}:${{AWS::AccountId}}:log-group:/aws/codebuild/${{CodeBuildProjectName}}
-                  - !Sub arn:${{AWS::Partition}}:logs:${{AWS::Region}}:${{AWS::AccountId}}:log-group:/aws/codebuild/${{CodeBuildProjectName}}:*
-              - Effect: Allow
-                Action:
-                  - ecr:GetAuthorizationToken
-                Resource: '*'
-              - Effect: Allow
-                Action:
-                  - ecr:BatchCheckLayerAvailability
-                  - ecr:CompleteLayerUpload
-                  - ecr:InitiateLayerUpload
-                  - ecr:PutImage
-                  - ecr:UploadLayerPart
-                  - ecr:BatchGetImage
-                  - ecr:GetDownloadUrlForLayer
-                Resource: !GetAtt HomebodyReleaseEcr.Arn
-
-  HomebodyCodeBuildProject:
-    Type: AWS::CodeBuild::Project
-    Properties:
-      Name: !Ref CodeBuildProjectName
-      Description: Serverless Docker image builder managed by Homebody Builds.
-      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
-      Artifacts:
-        Type: NO_ARTIFACTS
-      Source:
-        Type: NO_SOURCE
-        BuildSpec: |
-          version: 0.2
-          phases:
-            build:
-              commands:
-                - echo "Homebody overrides this buildspec per deploy."
-      Environment:
-        Type: LINUX_CONTAINER
-        ComputeType: BUILD_GENERAL1_SMALL
-        Image: aws/codebuild/standard:7.0
-        PrivilegedMode: true
-      TimeoutInMinutes: 30
-
-  FleetNodeRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ec2.amazonaws.com
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
-
-  FleetNodeInstanceProfile:
-    Type: AWS::IAM::InstanceProfile
-    Properties:
-      Roles:
-        - !Ref FleetNodeRole
-
-  FleetNodeSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Zero-inbound Homebody Fleet compute nodes (outbound HTTPS only).
-      VpcId: !Ref HomebodyVpc
-      SecurityGroupEgress:
-        - IpProtocol: '-1'
-          CidrIp: 0.0.0.0/0
-
-  FleetNodeLaunchTemplate:
-    Type: AWS::EC2::LaunchTemplate
-    Properties:
-      LaunchTemplateData:
-        ImageId: !Ref UbuntuAmiId
-        InstanceType: !Ref ComputeInstanceType
-        IamInstanceProfile:
-          Arn: !GetAtt FleetNodeInstanceProfile.Arn
-        SecurityGroupIds:
-          - !Ref FleetNodeSecurityGroup
-        MetadataOptions:
-          HttpTokens: required
-          HttpPutResponseHopLimit: 1
-        BlockDeviceMappings:
-          - DeviceName: /dev/sda1
-            Ebs:
-              VolumeSize: 40
-              VolumeType: gp3
-              Encrypted: true
-        UserData:
-          Fn::Base64: !Sub |
-            #!/bin/sh
-            set -eu
-            export HOMEBODY_SERVER_URL="${{HomebodyServerUrl}}"
-            export HOMEBODY_ENROLL_TOKEN="${{FleetEnrollToken}}"
-            export HOMEBODY_NODE_REGION="${{FleetRegionTag}}"
-            export HOMEBODY_STRICT_ISOLATION="{strict}"
-            curl -fsSL --retry 5 --retry-delay 5 "${{HomebodyServerUrl}}/api/fleet/agent.sh" | sh
-
-  FleetAutoScalingGroup:
-    Type: AWS::AutoScaling::AutoScalingGroup
-    DependsOn:
-      - HomebodySubnetARouteAssoc
-      - HomebodySubnetBRouteAssoc
-    Properties:
-      VPCZoneIdentifier:
-        - !Ref HomebodySubnetA
-        - !Ref HomebodySubnetB
-      MinSize: !Ref MinComputeNodes
-      DesiredCapacity: !Ref MinComputeNodes
-      MaxSize: !Ref MaxComputeNodes
-      LaunchTemplate:
-        LaunchTemplateId: !Ref FleetNodeLaunchTemplate
-        Version: !GetAtt FleetNodeLaunchTemplate.LatestVersionNumber
-      Tags:
-        - Key: Name
-          Value: homebody-fleet-compute
-          PropagateAtLaunch: true
-
-  FleetCpuScalingPolicy:
-    Type: AWS::AutoScaling::ScalingPolicy
-    Properties:
-      AutoScalingGroupName: !Ref FleetAutoScalingGroup
-      PolicyType: TargetTrackingScaling
-      TargetTrackingConfiguration:
-        PredefinedMetricSpecification:
-          PredefinedMetricType: ASGAverageCPUUtilization
-        TargetValue: 65.0
-
-Outputs:
-  AwsRegion:
-    Description: Paste into Homebody Builds -> AWS Region
-    Value: !Ref AWS::Region
-  CodeBuildProjectName:
-    Description: Paste into Homebody Builds -> CodeBuild Project Name
-    Value: !Ref HomebodyCodeBuildProject
-  EcrRepositoryUri:
-    Description: Paste into Homebody Builds -> ECR Repo URI
-    Value: !Sub ${{AWS::AccountId}}.dkr.ecr.${{AWS::Region}}.amazonaws.com/${{EcrRepositoryName}}
-  AutoScalingGroupName:
-    Description: AWS EC2 Auto Scaling Group managing your Homebody Fleet nodes
-    Value: !Ref FleetAutoScalingGroup
-"#,
-        server_url = yq(clean_server),
-        enroll_token = yq(input.enroll_token),
-        region_tag = yq(region_tag),
-        max_size = max_size,
-        ecr_repo = yq(clean_repo),
-        cb_project = yq(clean_cb),
-        strict = strict,
-    )
 }
 
 pub async fn load_enrollment_view(db: &PgPool) -> FleetEnrollmentView {
@@ -1335,6 +982,8 @@ pub async fn enqueue_service_deploy(
 
     let caps = crate::infra::capabilities::current();
     let effective_limits = caps.effective_limits(service.resource_limits());
+    let registry_auth =
+        crate::infra::aws::resolve_ecr_pull_auth_for_image(db, &service.image).await;
 
     let mut queued = 0usize;
     for target in targets {
@@ -1357,6 +1006,7 @@ pub async fn enqueue_service_deploy(
             pids_limit: effective_limits.pids_limit,
             env_vars: resolved_env.clone(),
             github_token: github_token.clone(),
+            registry_auth: registry_auth.clone(),
         };
         let Ok(raw_json) = serde_json::to_string(&spec) else {
             continue;
@@ -1427,6 +1077,7 @@ pub async fn enqueue_service_stop(
         pids_limit: None,
         env_vars: BTreeMap::new(),
         github_token: None,
+        registry_auth: None,
     };
     let Ok(raw_json) = serde_json::to_string(&spec) else {
         return;
@@ -2647,6 +2298,7 @@ async fn execute_claimed_job(
         git_repo: job.spec.git_repo.clone(),
         git_branch: job.spec.git_branch.clone(),
         git_auth_token: job.spec.github_token.clone(),
+        registry_auth: job.spec.registry_auth.clone(),
         start_command: job.spec.start_command.clone(),
         internal_port: job.spec.internal_port,
         public_domain: String::new(),
@@ -3226,23 +2878,6 @@ mod tests {
             "agent.sh failed sh -n syntax check: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-
-        let cfn = render_aws_cloudformation_template(&AwsCloudFormationInput {
-            server_url: "https://cloud.homebody.dev",
-            enroll_token: "hb_enroll_test123",
-            default_region: "us-east",
-            ecr_repo_name: "homebody/release",
-            codebuild_project_name: "homebody-cloud-builder",
-            codebuild_compute_type: "BUILD_GENERAL1_SMALL",
-            max_nodes: 10,
-            strict_isolation: true,
-        });
-        assert!(cfn.contains("AWS::ECR::Repository"));
-        assert!(cfn.contains("AWS::CodeBuild::Project"));
-        assert!(cfn.contains("ecr:GetAuthorizationToken"));
-        assert!(cfn.contains("AmazonEC2ContainerRegistryReadOnly"));
-        assert!(cfn.contains("AWS::AutoScaling::AutoScalingGroup"));
-        assert!(cfn.contains("hb_enroll_test123"));
     }
 
     #[sqlx::test]

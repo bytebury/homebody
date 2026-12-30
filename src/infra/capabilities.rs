@@ -36,6 +36,15 @@ pub struct CloudProviderConfig {
     pub default_cpu_limit_millicores: Option<i32>,
     pub default_memory_limit_mb: Option<i32>,
     pub default_pids_limit: Option<i32>,
+    pub aws_region: String,
+    pub aws_access_key_id: String,
+    pub aws_secret_access_key: String,
+    pub aws_asg_name: String,
+    pub aws_instance_type: String,
+    pub aws_min_nodes: i32,
+    pub aws_max_nodes: i32,
+    pub aws_auto_scale_enabled: bool,
+    pub public_server_url: String,
     pub updated_at: Option<DateTime<Utc>>,
 }
 
@@ -51,8 +60,23 @@ impl CloudProviderConfig {
             default_cpu_limit_millicores: caps.default_cpu_limit_millicores,
             default_memory_limit_mb: caps.default_memory_limit_mb,
             default_pids_limit: caps.default_pids_limit,
+            aws_region: String::new(),
+            aws_access_key_id: String::new(),
+            aws_secret_access_key: String::new(),
+            aws_asg_name: "homebody-fleet-asg".to_string(),
+            aws_instance_type: "t3.large".to_string(),
+            aws_min_nodes: 1,
+            aws_max_nodes: 10,
+            aws_auto_scale_enabled: true,
+            public_server_url: String::new(),
             updated_at: None,
         }
+    }
+
+    pub fn is_aws_connected(&self) -> bool {
+        !self.aws_region.trim().is_empty()
+            && !self.aws_access_key_id.trim().is_empty()
+            && !self.aws_secret_access_key.trim().is_empty()
     }
 
     pub fn provider_label(&self) -> &'static str {
@@ -304,7 +328,10 @@ pub async fn load_db_config(db: &PgPool) -> Result<Option<CloudProviderConfig>> 
         SELECT cloud_compute_enabled, cloud_provider, availability_zone,
                strict_isolation, require_strict_compute_nodes, container_runtime,
                default_cpu_limit_millicores, default_memory_limit_mb,
-               default_pids_limit, updated_at
+               default_pids_limit, aws_region, aws_access_key_id,
+               aws_secret_access_key_encrypted, aws_asg_name, aws_instance_type,
+               aws_min_nodes, aws_max_nodes, aws_auto_scale_enabled,
+               public_server_url, updated_at
           FROM cloud_provider_config
          WHERE id = 1
         "#
@@ -312,17 +339,42 @@ pub async fn load_db_config(db: &PgPool) -> Result<Option<CloudProviderConfig>> 
     .fetch_optional(db)
     .await?;
 
-    Ok(row.map(|r| CloudProviderConfig {
-        cloud_compute_enabled: r.cloud_compute_enabled,
-        cloud_provider: r.cloud_provider,
-        availability_zone: r.availability_zone,
-        strict_isolation: r.strict_isolation,
-        require_strict_compute_nodes: r.require_strict_compute_nodes,
-        container_runtime: r.container_runtime,
-        default_cpu_limit_millicores: r.default_cpu_limit_millicores,
-        default_memory_limit_mb: r.default_memory_limit_mb,
-        default_pids_limit: r.default_pids_limit,
-        updated_at: Some(r.updated_at),
+    Ok(row.map(|r| {
+        let aws_secret = if r.aws_secret_access_key_encrypted.is_empty() {
+            String::new()
+        } else {
+            crate::infra::encryption::decrypt(&r.aws_secret_access_key_encrypted)
+                .unwrap_or_default()
+        };
+        CloudProviderConfig {
+            cloud_compute_enabled: r.cloud_compute_enabled,
+            cloud_provider: r.cloud_provider,
+            availability_zone: r.availability_zone,
+            strict_isolation: r.strict_isolation,
+            require_strict_compute_nodes: r.require_strict_compute_nodes,
+            container_runtime: r.container_runtime,
+            default_cpu_limit_millicores: r.default_cpu_limit_millicores,
+            default_memory_limit_mb: r.default_memory_limit_mb,
+            default_pids_limit: r.default_pids_limit,
+            aws_region: r.aws_region,
+            aws_access_key_id: r.aws_access_key_id,
+            aws_secret_access_key: aws_secret,
+            aws_asg_name: if r.aws_asg_name.is_empty() {
+                "homebody-fleet-asg".to_string()
+            } else {
+                r.aws_asg_name
+            },
+            aws_instance_type: if r.aws_instance_type.is_empty() {
+                "t3.large".to_string()
+            } else {
+                r.aws_instance_type
+            },
+            aws_min_nodes: r.aws_min_nodes,
+            aws_max_nodes: r.aws_max_nodes,
+            aws_auto_scale_enabled: r.aws_auto_scale_enabled,
+            public_server_url: r.public_server_url,
+            updated_at: Some(r.updated_at),
+        }
     }))
 }
 
@@ -378,15 +430,85 @@ pub async fn save_db_config(
     };
     limits.validate()?;
 
+    let existing = load_db_config(db).await.unwrap_or(None);
+    let aws_region = if input.aws_region.trim().is_empty() {
+        existing
+            .as_ref()
+            .map(|e| e.aws_region.clone())
+            .unwrap_or_default()
+    } else {
+        let r = input.aws_region.trim().to_ascii_lowercase();
+        crate::infra::aws::validate_aws_region(&r)?;
+        r
+    };
+    let aws_access_key_id = if input.aws_access_key_id.trim().is_empty() {
+        existing
+            .as_ref()
+            .map(|e| e.aws_access_key_id.clone())
+            .unwrap_or_default()
+    } else {
+        input.aws_access_key_id.trim().to_string()
+    };
+    let aws_secret_access_key = if input.aws_secret_access_key.trim().is_empty() {
+        existing
+            .as_ref()
+            .map(|e| e.aws_secret_access_key.clone())
+            .unwrap_or_default()
+    } else {
+        input.aws_secret_access_key.trim().to_string()
+    };
+    let encrypted_aws_secret = if aws_secret_access_key.is_empty() {
+        String::new()
+    } else {
+        crate::infra::encryption::encrypt(&aws_secret_access_key)?
+    };
+    let aws_asg_name = if input.aws_asg_name.trim().is_empty() {
+        existing
+            .as_ref()
+            .map(|e| e.aws_asg_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "homebody-fleet-asg".to_string())
+    } else {
+        input.aws_asg_name.trim().chars().take(64).collect()
+    };
+    let aws_instance_type = if input.aws_instance_type.trim().is_empty() {
+        existing
+            .as_ref()
+            .map(|e| e.aws_instance_type.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "t3.large".to_string())
+    } else {
+        crate::infra::aws::validate_ec2_instance_type(&input.aws_instance_type)?
+    };
+    let aws_min_nodes = input.aws_min_nodes.clamp(0, 32);
+    let aws_max_nodes = input.aws_max_nodes.clamp(aws_min_nodes.max(1), 32);
+    let public_server_url = if input.public_server_url.trim().is_empty() {
+        existing
+            .as_ref()
+            .map(|e| e.public_server_url.clone())
+            .unwrap_or_default()
+    } else {
+        input
+            .public_server_url
+            .trim()
+            .trim_end_matches('/')
+            .chars()
+            .take(255)
+            .collect()
+    };
+
     let updated_at: DateTime<Utc> = sqlx::query_scalar!(
         r#"
         INSERT INTO cloud_provider_config (
             id, cloud_compute_enabled, cloud_provider, availability_zone,
             strict_isolation, require_strict_compute_nodes, container_runtime,
             default_cpu_limit_millicores, default_memory_limit_mb,
-            default_pids_limit, updated_at
+            default_pids_limit, aws_region, aws_access_key_id,
+            aws_secret_access_key_encrypted, aws_asg_name, aws_instance_type,
+            aws_min_nodes, aws_max_nodes, aws_auto_scale_enabled,
+            public_server_url, updated_at
         )
-        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
         ON CONFLICT (id) DO UPDATE SET
             cloud_compute_enabled = EXCLUDED.cloud_compute_enabled,
             cloud_provider = EXCLUDED.cloud_provider,
@@ -397,6 +519,15 @@ pub async fn save_db_config(
             default_cpu_limit_millicores = EXCLUDED.default_cpu_limit_millicores,
             default_memory_limit_mb = EXCLUDED.default_memory_limit_mb,
             default_pids_limit = EXCLUDED.default_pids_limit,
+            aws_region = EXCLUDED.aws_region,
+            aws_access_key_id = EXCLUDED.aws_access_key_id,
+            aws_secret_access_key_encrypted = EXCLUDED.aws_secret_access_key_encrypted,
+            aws_asg_name = EXCLUDED.aws_asg_name,
+            aws_instance_type = EXCLUDED.aws_instance_type,
+            aws_min_nodes = EXCLUDED.aws_min_nodes,
+            aws_max_nodes = EXCLUDED.aws_max_nodes,
+            aws_auto_scale_enabled = EXCLUDED.aws_auto_scale_enabled,
+            public_server_url = EXCLUDED.public_server_url,
             updated_at = NOW()
         RETURNING updated_at
         "#,
@@ -409,6 +540,15 @@ pub async fn save_db_config(
         limits.cpu_limit_millicores,
         limits.memory_limit_mb,
         limits.pids_limit,
+        aws_region,
+        aws_access_key_id,
+        encrypted_aws_secret,
+        aws_asg_name,
+        aws_instance_type,
+        aws_min_nodes,
+        aws_max_nodes,
+        input.aws_auto_scale_enabled,
+        public_server_url,
     )
     .fetch_one(db)
     .await?;
@@ -423,6 +563,15 @@ pub async fn save_db_config(
         default_cpu_limit_millicores: limits.cpu_limit_millicores,
         default_memory_limit_mb: limits.memory_limit_mb,
         default_pids_limit: limits.pids_limit,
+        aws_region,
+        aws_access_key_id,
+        aws_secret_access_key,
+        aws_asg_name,
+        aws_instance_type,
+        aws_min_nodes,
+        aws_max_nodes,
+        aws_auto_scale_enabled: input.aws_auto_scale_enabled,
+        public_server_url,
         updated_at: Some(updated_at),
     };
     set_cached_override(Some(saved.clone()));
@@ -525,6 +674,15 @@ mod tests {
             default_cpu_limit_millicores: None,
             default_memory_limit_mb: None,
             default_pids_limit: None,
+            aws_region: String::new(),
+            aws_access_key_id: String::new(),
+            aws_secret_access_key: String::new(),
+            aws_asg_name: "homebody-fleet-asg".to_string(),
+            aws_instance_type: "t3.large".to_string(),
+            aws_min_nodes: 1,
+            aws_max_nodes: 10,
+            aws_auto_scale_enabled: true,
+            public_server_url: String::new(),
             updated_at: None,
         });
         assert!(updated.cloud_compute_enabled);
