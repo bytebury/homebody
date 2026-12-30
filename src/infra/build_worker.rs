@@ -358,6 +358,15 @@ pub async fn has_online_worker(db: &PgPool) -> bool {
     list_workers(db).await.iter().any(|w| w.is_online)
 }
 
+/// True when at least one online paired Build Machine currently has a free
+/// concurrent build slot (`active_builds < max_concurrent_builds`).
+pub async fn has_available_worker_slot(db: &PgPool) -> bool {
+    list_workers(db)
+        .await
+        .iter()
+        .any(|w| w.is_online && w.active_builds < i64::from(w.max_concurrent_builds))
+}
+
 pub async fn delete_worker(db: &PgPool, worker_id: PrimaryKey) -> Result<()> {
     sqlx::query!(
         "DELETE FROM homebody_build_workers WHERE id = $1",

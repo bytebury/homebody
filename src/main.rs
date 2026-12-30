@@ -315,6 +315,7 @@ async fn run_server() {
     let address = format!("{bind_host}:{port}");
 
     let db = Arc::new(Database::init().await);
+    homebody_server::infra::capabilities::hydrate_from_db(db.as_ref()).await;
     let state = Arc::new(AppState::new(db).await);
     homebody_server::infra::build_worker::cleanup_stale_artifact_dirs();
     homebody_server::infra::backups::recover_interrupted_backups(state.db.as_ref()).await;
@@ -329,6 +330,7 @@ async fn run_server() {
     homebody_server::infra::status_monitor::start(state.db.clone());
     homebody_server::infra::load_balancer::start_health_prober(state.db.clone());
     homebody_server::infra::cron_runner::start_scheduler(state.db.clone());
+    homebody_server::infra::usage_meter::start(state.db.clone());
     self_update::start_checker();
     homebody_server::infra::project_metrics::warm_caches();
 

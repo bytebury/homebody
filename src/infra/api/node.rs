@@ -27,6 +27,11 @@ pub fn routes() -> Router<SharedState> {
         .route("/node", get(node_page))
         .route("/node/telemetry", get(node_telemetry_partial))
         .route("/node/builds/config", post(update_node_builds_config))
+        .route(
+            "/node/builds/aws-compute",
+            post(update_node_builds_aws_compute),
+        )
+        .route("/node/builds/test-aws", post(test_node_builds_aws))
         .route("/node/backups/config", post(update_node_backups_config))
         .route("/node/backups/test", post(test_node_backups_s3))
         .route(
@@ -51,6 +56,10 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/node/fleet/nodes", post(pair_fleet_node))
         .route("/node/fleet/nodes/{id}/poll", get(poll_fleet_node))
+        .route(
+            "/node/fleet/nodes/{id}/drain",
+            post(toggle_fleet_node_drain),
+        )
         .route("/node/fleet/nodes/{id}/delete", post(delete_fleet_node))
         .route("/node/inspect/{section}", get(inspect_section_modal))
         .route("/node/connect/start", post(start_node_connect))
@@ -98,6 +107,7 @@ struct NodeIndexTemplate {
     fleet_online_count: usize,
     fleet_regions: &'static [(&'static str, &'static str)],
     fleet_error: Option<String>,
+    fleet_enabled: bool,
     cloudflare: Option<CloudflareConfig>,
     connect_client: Option<ConnectClientConfig>,
     connect_domain: String,
@@ -238,7 +248,7 @@ async fn node_page(
     };
     let cloudflared_running = posture.as_ref().is_some_and(|p| p.cloudflared.running);
 
-    let fleet_nodes = if is_admin && !connect::is_relay_enabled() {
+    let fleet_nodes = if is_admin && crate::infra::capabilities::current().fleet_enabled() {
         crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
             .await
             .unwrap_or_default()
@@ -260,6 +270,7 @@ async fn node_page(
         fleet_online_count,
         fleet_regions: crate::domain::fleet::COMMON_REGIONS,
         fleet_error: None,
+        fleet_enabled: crate::infra::capabilities::current().fleet_enabled(),
         cloudflare,
         connect_client,
         connect_domain,
@@ -288,8 +299,6 @@ struct UpdateBuildsConfigForm {
     #[serde(default)]
     backend: String,
     #[serde(default)]
-    auto_offload_small_host: Option<String>,
-    #[serde(default)]
     remote_builder_endpoint: String,
     #[serde(default)]
     remote_registry_prefix: String,
@@ -297,6 +306,16 @@ struct UpdateBuildsConfigForm {
     registry_username: String,
     #[serde(default)]
     registry_token: String,
+    #[serde(default)]
+    aws_region: String,
+    #[serde(default)]
+    aws_codebuild_project: String,
+    #[serde(default)]
+    aws_access_key_id: String,
+    #[serde(default)]
+    aws_secret_access_key: String,
+    #[serde(default)]
+    aws_compute_type: String,
 }
 
 impl Validate for UpdateBuildsConfigForm {
@@ -315,23 +334,86 @@ async fn update_node_builds_config(
             "Admin privileges are required to configure Homebody Builds.".into(),
         ));
     }
-    let err = match builds::save_config(
+    let (notice, err) = match builds::save_config(
         state.db.as_ref(),
         UpdateBuildsConfig {
             backend: BuildsBackend::parse(&form.backend),
-            auto_offload_small_host: form.auto_offload_small_host.is_some(),
+            auto_offload_small_host: true,
             remote_builder_endpoint: form.remote_builder_endpoint,
             remote_registry_prefix: form.remote_registry_prefix,
             registry_username: form.registry_username,
             registry_token: (!form.registry_token.trim().is_empty()).then_some(form.registry_token),
+            aws_region: form.aws_region,
+            aws_codebuild_project: form.aws_codebuild_project,
+            aws_access_key_id: form.aws_access_key_id,
+            aws_secret_access_key: (!form.aws_secret_access_key.trim().is_empty())
+                .then_some(form.aws_secret_access_key),
+            aws_compute_type: form.aws_compute_type,
         },
     )
     .await
     {
-        Ok(_) => None,
-        Err(e) => Some(e.to_string()),
+        Ok(_) => (Some("Build settings saved.".to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
     };
-    let b = builds::inspect_status(state.db.as_ref(), err).await;
+    let mut b = builds::inspect_status(state.db.as_ref(), err).await;
+    b.notice = notice;
+    Ok(BuildsCardTemplate { b, is_admin: true })
+}
+
+#[derive(Deserialize)]
+struct UpdateAwsComputeForm {
+    #[serde(default)]
+    aws_compute_type: String,
+}
+
+impl Validate for UpdateAwsComputeForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn update_node_builds_aws_compute(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    ValidatedForm(form): ValidatedForm<UpdateAwsComputeForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to configure Homebody Builds.".into(),
+        ));
+    }
+    let (notice, err) =
+        match builds::update_aws_compute_type(state.db.as_ref(), &form.aws_compute_type).await {
+            Ok(size) => (
+                Some(format!(
+                    "Default CodeBuild runner updated: {}.",
+                    size.label()
+                )),
+                None,
+            ),
+            Err(e) => (None, Some(e.to_string())),
+        };
+    let mut b = builds::inspect_status(state.db.as_ref(), err).await;
+    b.notice = notice;
+    Ok(BuildsCardTemplate { b, is_admin: true })
+}
+
+async fn test_node_builds_aws(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to test AWS CodeBuild.".into(),
+        ));
+    }
+    let (notice, err) = match builds::test_aws_codebuild_connection(state.db.as_ref()).await {
+        Ok(msg) => (Some(msg), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let mut b = builds::inspect_status(state.db.as_ref(), err).await;
+    b.notice = notice;
     Ok(BuildsCardTemplate { b, is_admin: true })
 }
 
@@ -704,6 +786,41 @@ async fn poll_fleet_node(
         is_admin: true,
     }
     .into_response())
+}
+
+#[derive(Deserialize)]
+struct DrainFleetNodeForm {
+    accepts_workloads: bool,
+}
+
+async fn toggle_fleet_node_drain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(node_id): Path<PrimaryKey>,
+    axum::Form(form): axum::Form<DrainFleetNodeForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to drain or resume Fleet Servers.".into(),
+        ));
+    }
+    let _ = crate::domain::fleet::FleetNode::set_accepts_workloads(
+        state.db.as_ref(),
+        node_id,
+        form.accepts_workloads,
+    )
+    .await?;
+    let fleet_nodes = crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
+        .await
+        .unwrap_or_default();
+    let fleet_online_count = fleet_nodes.iter().filter(|n| n.is_online()).count();
+    Ok(FleetCardTemplate {
+        fleet_nodes,
+        fleet_online_count,
+        fleet_regions: crate::domain::fleet::COMMON_REGIONS,
+        fleet_error: None,
+        is_admin: true,
+    })
 }
 
 async fn delete_fleet_node(

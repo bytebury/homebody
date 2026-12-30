@@ -9,27 +9,17 @@ use crate::prelude::*;
 /// and its value, if it takes one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
-    /// Loads Google Analytics on every page, measuring into `value`.
-    GoogleAnalytics,
     /// Lets the addresses listed in `value` sign in with no emailed code.
     ReviewerSignIn,
-    /// Lets email accounts upload their own profile photo in Settings.
-    ProfilePhotoUploads,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 3] = [
-        Feature::GoogleAnalytics,
-        Feature::ReviewerSignIn,
-        Feature::ProfilePhotoUploads,
-    ];
+    pub const ALL: [Feature; 1] = [Feature::ReviewerSignIn];
 
     /// The row's `key` column.
     pub fn key(self) -> &'static str {
         match self {
-            Feature::GoogleAnalytics => "google_analytics",
             Feature::ReviewerSignIn => "reviewer_sign_in",
-            Feature::ProfilePhotoUploads => "profile_photo_uploads",
         }
     }
 
@@ -39,22 +29,14 @@ impl Feature {
 
     pub fn name(self) -> &'static str {
         match self {
-            Feature::GoogleAnalytics => "Google Analytics",
             Feature::ReviewerSignIn => "Reviewer sign-in (no code)",
-            Feature::ProfilePhotoUploads => "Profile photo uploads",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Feature::GoogleAnalytics => {
-                "Loads Google Analytics on every page. Mention it in your privacy policy."
-            }
             Feature::ReviewerSignIn => {
                 "Lets the listed addresses sign in with no emailed code, for an outside reviewer (Google's OAuth verification, an app store) who can't read the inbox. Anyone who knows a listed address can use that account: use one nobody could guess, and switch this off when the review is over."
-            }
-            Feature::ProfilePhotoUploads => {
-                "Lets people who sign in with an emailed code upload or remove their own profile photo in Settings. Google accounts always show their Google photo and never see this."
             }
         }
     }
@@ -62,45 +44,21 @@ impl Feature {
     /// The label for the value field, or `None` if the feature takes no value.
     pub fn value_label(self) -> Option<&'static str> {
         match self {
-            Feature::GoogleAnalytics => Some("Measurement ID (e.g. G-XXXXXXXXXX)"),
             Feature::ReviewerSignIn => Some("Reviewer email addresses (comma-separated)"),
-            Feature::ProfilePhotoUploads => None,
         }
     }
 
     /// The value to store, parsed from the form. An empty value is allowed,
     /// even while the toggle is on, so it can be filled in later: until then
-    /// the feature does nothing (no tag to load, nobody listed).
+    /// the feature does nothing.
     pub fn parse_value(self, raw: &str) -> Result<Option<String>> {
         let raw = raw.trim();
         Ok(match self {
             _ if raw.is_empty() => None,
-            Feature::ProfilePhotoUploads => None,
             // Stored tidied: trimmed, lower-cased, duplicates dropped.
             Feature::ReviewerSignIn => Some(ReviewerEmails::parse(raw)?.to_string()),
-            // Rendered into a <script> tag, so only the ID's own characters
-            // are let through.
-            Feature::GoogleAnalytics => {
-                let tag = raw.to_ascii_uppercase();
-                if !is_google_tag(&tag) {
-                    return Err(AppError::BadRequest(
-                        "Enter a Google tag ID like G-XXXXXXXXXX.".to_string(),
-                    ));
-                }
-                Some(tag)
-            }
         })
     }
-}
-
-/// `G-…` (GA4), `GT-…`, `AW-…` (Ads) or `DC-…`, then letters and digits.
-fn is_google_tag(tag: &str) -> bool {
-    let Some((prefix, id)) = tag.split_once('-') else {
-        return false;
-    };
-    matches!(prefix, "G" | "GT" | "AW" | "DC")
-        && (4..=20).contains(&id.len())
-        && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -233,7 +191,7 @@ impl FeatureToggles {
             .any(|toggle| toggle.enabled && toggle.feature() == Some(feature))
     }
 
-    /// The feature's value when it is on, e.g. the measurement ID.
+    /// The feature's value when it is on.
     pub fn value(&self, feature: Feature) -> Option<&str> {
         self.0
             .iter()
@@ -249,51 +207,10 @@ mod tests {
     fn toggle(enabled: bool, value: Option<&str>) -> FeatureToggle {
         FeatureToggle {
             id: 1,
-            key: Feature::GoogleAnalytics.key().to_string(),
+            key: Feature::ReviewerSignIn.key().to_string(),
             enabled,
             value: value.map(str::to_string),
             updated_at: Utc::now(),
-        }
-    }
-
-    #[test]
-    fn profile_photo_uploads_switch_on_without_a_value() {
-        let photos = Feature::ProfilePhotoUploads;
-        assert_eq!(photos.value_label(), None);
-        assert_eq!(photos.parse_value("").unwrap(), None);
-        let toggles = FeatureToggles::new(vec![FeatureToggle {
-            key: photos.key().to_string(),
-            ..toggle(true, None)
-        }]);
-        assert!(toggles.is_on(photos));
-        assert!(!toggles.is_on(Feature::GoogleAnalytics));
-    }
-
-    #[test]
-    fn accepts_google_tag_ids_and_normalises_case() {
-        let ga = Feature::GoogleAnalytics;
-        assert_eq!(
-            ga.parse_value(" g-ab12cd34ef ").unwrap().as_deref(),
-            Some("G-AB12CD34EF")
-        );
-        assert_eq!(
-            ga.parse_value("AW-123456789").unwrap().as_deref(),
-            Some("AW-123456789")
-        );
-    }
-
-    #[test]
-    fn rejects_anything_that_could_break_out_of_the_script() {
-        let ga = Feature::GoogleAnalytics;
-        for raw in [
-            "G-ABC'); alert(1); //",
-            "G-AB CD",
-            "UA-12345-1",
-            "X-ABCDEF",
-            "G-",
-            "GABCDEF",
-        ] {
-            assert!(ga.parse_value(raw).is_err(), "{raw:?}");
         }
     }
 
@@ -303,18 +220,21 @@ mod tests {
             assert_eq!(feature.parse_value("  ").unwrap(), None);
         }
         let toggles = FeatureToggles::new(vec![toggle(true, None)]);
-        assert!(toggles.is_on(Feature::GoogleAnalytics));
-        assert_eq!(toggles.value(Feature::GoogleAnalytics), None);
+        assert!(toggles.is_on(Feature::ReviewerSignIn));
+        assert_eq!(toggles.value(Feature::ReviewerSignIn), None);
     }
 
     #[test]
     fn a_value_only_counts_while_the_toggle_is_on() {
-        let on = FeatureToggles::new(vec![toggle(true, Some("G-AB12CD34EF"))]);
-        let off = FeatureToggles::new(vec![toggle(false, Some("G-AB12CD34EF"))]);
-        assert_eq!(on.value(Feature::GoogleAnalytics), Some("G-AB12CD34EF"));
-        assert_eq!(off.value(Feature::GoogleAnalytics), None);
+        let on = FeatureToggles::new(vec![toggle(true, Some("reviewer@example.com"))]);
+        let off = FeatureToggles::new(vec![toggle(false, Some("reviewer@example.com"))]);
         assert_eq!(
-            FeatureToggles::default().value(Feature::GoogleAnalytics),
+            on.value(Feature::ReviewerSignIn),
+            Some("reviewer@example.com")
+        );
+        assert_eq!(off.value(Feature::ReviewerSignIn), None);
+        assert_eq!(
+            FeatureToggles::default().value(Feature::ReviewerSignIn),
             None
         );
     }
@@ -325,6 +245,8 @@ mod tests {
             assert_eq!(Feature::from_key(feature.key()), Some(feature));
         }
         assert_eq!(Feature::from_key("removed_feature"), None);
+        assert_eq!(Feature::from_key("google_analytics"), None);
+        assert_eq!(Feature::from_key("profile_photo_uploads"), None);
     }
 }
 
@@ -334,21 +256,24 @@ mod db_tests {
     use sqlx::PgPool;
 
     #[sqlx::test]
-    async fn google_analytics_ships_off_and_turns_on_with_its_id(db: PgPool) {
+    async fn reviewer_sign_in_ships_off_and_updates_value(db: PgPool) {
         let toggles = FeatureToggle::all(&db).await.unwrap();
-        let ga = toggles
+        let reviewer = toggles
             .iter()
-            .find(|t| t.feature() == Some(Feature::GoogleAnalytics))
+            .find(|t| t.feature() == Some(Feature::ReviewerSignIn))
             .unwrap();
-        assert!(!ga.enabled && ga.value.is_none(), "off by default");
+        assert!(
+            !reviewer.enabled && reviewer.value.is_none(),
+            "off by default"
+        );
 
-        FeatureToggle::update(&db, ga.id, true, Some("G-AB12CD34EF"))
+        FeatureToggle::update(&db, reviewer.id, true, Some("reviewer@example.com"))
             .await
             .unwrap();
         let toggles = FeatureToggles::new(FeatureToggle::all(&db).await.unwrap());
         assert_eq!(
-            toggles.value(Feature::GoogleAnalytics),
-            Some("G-AB12CD34EF")
+            toggles.value(Feature::ReviewerSignIn),
+            Some("reviewer@example.com")
         );
     }
 }

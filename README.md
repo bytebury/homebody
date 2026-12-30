@@ -152,10 +152,11 @@ Every contribution to Homebody is evaluated on three principles, in order:
 2. **Security**: Strict IDOR/RBAC enforcement across every web route and MCP tool, strict CSP (no inline scripts/styles), CSRF protection, SSRF validation, and encryption at rest.
 3. **Performance**: Low memory footprint (~18 MB idle), parallel async fetches, compact MCP payloads, and immutable content-hashed static assets.
 
-**Contributors and AI agents**: read [AGENTS.md](AGENTS.md) before opening a pull request. Commits and PR titles use [Conventional Commits](https://www.conventionalcommits.org/).
+**Contributors and AI agents**: read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request. Commits and PR titles use [Conventional Commits](https://www.conventionalcommits.org/). To report a security issue privately, see [SECURITY.md](SECURITY.md).
 
 ---
 
 ## License
 
-MIT License. Copyright (c) 2026 Bytebury LLC. See [LICENSE](LICENSE).
+- **Homebody Server (`homebody-server`)**: [Elastic License 2.0 (ELv2)](LICENSE). Copyright (c) 2026 Bytebury LLC. Free to self-host, modify, and use for personal or internal business projects. Providing Homebody to third parties as a hosted or managed service, or circumventing license controls, requires a commercial license.
+- **Homebody CLI (`crates/homebody-cli`)**: [MIT License](crates/homebody-cli/LICENSE). Copyright (c) 2026 Bytebury LLC.

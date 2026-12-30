@@ -51,3 +51,7 @@ For AI coding agents or desktop clients that prefer a local stdio MCP server:
 ```
 
 `homebody mcp` forwards newline-delimited JSON-RPC 2.0 messages over stdio straight to your configured server's `/mcp` endpoint using the credentials saved by `homebody login`.
+
+## License
+
+MIT License. Copyright (c) 2026 Bytebury LLC. See [LICENSE](LICENSE).

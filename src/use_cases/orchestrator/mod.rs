@@ -2318,6 +2318,243 @@ impl OrchestratorUseCases {
         .await?;
         tx.commit().await?;
 
+        // Cloud Compute control-plane path: never execute untrusted tenant
+        // containers on the control plane host. Automatically assign the best
+        // healthy compute node if none is assigned yet and enqueue on the Fleet.
+        let caps = crate::infra::capabilities::current();
+        if !caps.local_docker_workloads_enabled() {
+            let existing_targets = crate::domain::fleet::ServiceFleetTarget::list_for_service(
+                self.db.as_ref(),
+                service.id,
+            )
+            .await
+            .unwrap_or_default();
+            if existing_targets.is_empty() {
+                let effective = caps.effective_limits(service.resource_limits());
+                let required_ram = i64::from(effective.memory_limit_mb.unwrap_or(512));
+                match crate::domain::fleet::FleetNode::select_best_node(
+                    self.db.as_ref(),
+                    None,
+                    required_ram,
+                    caps.require_strict_compute_nodes,
+                )
+                .await?
+                {
+                    Some(node) => {
+                        let _ = crate::domain::fleet::ServiceFleetTarget::replace_for_service(
+                            self.db.as_ref(),
+                            service.id,
+                            &[node.id],
+                            service.effective_replicas(),
+                        )
+                        .await;
+                        let _ = Deployment::append_log(
+                            self.db.as_ref(),
+                            deployment.id,
+                            &format!(
+                                "[cloud] auto-scheduled onto compute node '{}' ({}, runtime={})\n",
+                                node.name, node.region, node.container_runtime
+                            ),
+                        )
+                        .await;
+                    }
+                    None => {
+                        let msg = "No healthy hardened Fleet compute nodes have enough capacity. Pair or resume a compute node in /node.";
+                        let _ = Deployment::finish(
+                            self.db.as_ref(),
+                            deployment.id,
+                            DeploymentStatus::Failed,
+                            msg,
+                            &format!("[cloud] {msg}\n"),
+                            "",
+                        )
+                        .await;
+                        let _ = Service::update_runtime_state(
+                            self.db.as_ref(),
+                            service.id,
+                            ServiceStatus::Failed,
+                            &service.runtime_id,
+                            false,
+                        )
+                        .await;
+                        return Err(AppError::Conflict(msg.to_string()));
+                    }
+                }
+            }
+
+            let needs_gh_token = (service.source_kind == ServiceSourceKind::Git
+                && service.git_repo.starts_with("https://github.com/"))
+                || service.image.trim().starts_with("ghcr.io/");
+            let fleet_gh_token = if needs_gh_token {
+                crate::infra::source_picker::cached_github_token()
+            } else {
+                None
+            };
+
+            // If AWS CodeBuild (or another serverless build backend) is ready for
+            // this Git service on Cloud Compute, build the image in an isolated
+            // ephemeral build VM first and then hand the finished image to the
+            // Fleet compute node so untrusted Dockerfiles never build on shared
+            // runtime hosts.
+            let builds_cfg = crate::infra::builds::load_config(self.db.as_ref())
+                .await
+                .unwrap_or_default();
+            if service.source_kind == ServiceSourceKind::Git
+                && !service.git_repo.trim().is_empty()
+                && builds_cfg.backend == crate::infra::builds::BuildsBackend::AwsCodeBuild
+                && builds_cfg.is_aws_configured()
+            {
+                let bg_db = self.db.clone();
+                let bg_project = project.clone();
+                let bg_env = env.clone();
+                let mut bg_service = service.clone();
+                let dep_id = deployment.id;
+                let resolved_env_map = resolved_env.resolved.clone();
+                let effective = caps.effective_limits(service.resource_limits());
+                let build_spec = DeploySpec {
+                    service_id: service.id,
+                    project_slug: project.slug.to_string(),
+                    environment_slug: env.slug.to_string(),
+                    service_slug: service.slug.to_string(),
+                    image: String::new(),
+                    git_repo: service.git_repo.clone(),
+                    git_branch: service.git_branch.clone(),
+                    git_auth_token: fleet_gh_token.clone(),
+                    start_command: service.start_command.clone(),
+                    internal_port: service.internal_port,
+                    public_domain: service.public_domain.clone(),
+                    expose_loopback: true,
+                    reuse_cached_image: false,
+                    build_only: service.build_only,
+                    cdn_caching: project.cdn_caching,
+                    replicas: service.effective_replicas(),
+                    cpu_limit_millicores: effective.cpu_limit_millicores,
+                    memory_limit_mb: effective.memory_limit_mb,
+                    pids_limit: effective.pids_limit,
+                    env_vars: resolved_env_map.clone(),
+                    volumes: Vec::new(),
+                };
+                tokio::spawn(async move {
+                    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let log_db = bg_db.clone();
+                    let flusher = tokio::spawn(async move {
+                        while let Some(line) = log_rx.recv().await {
+                            let _ = Deployment::append_log(log_db.as_ref(), dep_id, &line).await;
+                        }
+                    });
+                    let build_started = std::time::Instant::now();
+                    let res = crate::infra::builds::run_offloaded_build(
+                        bg_db.as_ref(),
+                        &builds_cfg,
+                        &bg_service,
+                        &build_spec,
+                        &Some(log_tx),
+                    )
+                    .await;
+                    let _ = flusher.await;
+                    let elapsed = build_started.elapsed().as_secs() as i64;
+                    if elapsed > 0 {
+                        let _ = crate::domain::usage::UsageBucket::record_build_seconds(
+                            bg_db.as_ref(),
+                            &bg_project,
+                            &bg_service,
+                            elapsed,
+                        )
+                        .await;
+                    }
+                    match res {
+                        Ok((built_image, _)) => {
+                            bg_service.source_kind = ServiceSourceKind::Image;
+                            bg_service.image = built_image;
+                            let queued = crate::infra::fleet::enqueue_service_deploy(
+                                bg_db.as_ref(),
+                                &bg_project,
+                                &bg_env,
+                                &bg_service,
+                                Some(dep_id),
+                                &resolved_env_map,
+                                fleet_gh_token,
+                            )
+                            .await;
+                            if queued == 0 {
+                                let msg = "Built image in AWS CodeBuild, but failed to enqueue on Fleet compute nodes.";
+                                let _ = Deployment::finish(
+                                    bg_db.as_ref(),
+                                    dep_id,
+                                    DeploymentStatus::Failed,
+                                    msg,
+                                    msg,
+                                    "",
+                                )
+                                .await;
+                                let _ = Service::update_runtime_state(
+                                    bg_db.as_ref(),
+                                    bg_service.id,
+                                    ServiceStatus::Failed,
+                                    &bg_service.runtime_id,
+                                    false,
+                                )
+                                .await;
+                            }
+                        }
+                        Err(err_msg) => {
+                            let _ = Deployment::finish(
+                                bg_db.as_ref(),
+                                dep_id,
+                                DeploymentStatus::Failed,
+                                &err_msg,
+                                &err_msg,
+                                "",
+                            )
+                            .await;
+                            let _ = Service::update_runtime_state(
+                                bg_db.as_ref(),
+                                bg_service.id,
+                                ServiceStatus::Failed,
+                                &bg_service.runtime_id,
+                                false,
+                            )
+                            .await;
+                        }
+                    }
+                });
+                return Ok(deployment);
+            }
+
+            let queued = crate::infra::fleet::enqueue_service_deploy(
+                self.db.as_ref(),
+                &project,
+                &env,
+                &service,
+                Some(deployment.id),
+                &resolved_env.resolved,
+                fleet_gh_token,
+            )
+            .await;
+            if queued == 0 {
+                let msg = "Failed to enqueue deployment onto Fleet compute nodes.";
+                let _ = Deployment::finish(
+                    self.db.as_ref(),
+                    deployment.id,
+                    DeploymentStatus::Failed,
+                    msg,
+                    &format!("[cloud] {msg}\n"),
+                    "",
+                )
+                .await;
+                let _ = Service::update_runtime_state(
+                    self.db.as_ref(),
+                    service.id,
+                    ServiceStatus::Failed,
+                    &service.runtime_id,
+                    false,
+                )
+                .await;
+                return Err(AppError::Internal(msg.to_string()));
+            }
+            return Ok(deployment);
+        }
+
         let expose_loopback = service.source_kind != ServiceSourceKind::Plugin;
         let volumes = plugin_manifest
             .as_ref()
@@ -2341,6 +2578,9 @@ impl OrchestratorUseCases {
             build_only: service.build_only,
             cdn_caching: project.cdn_caching,
             replicas: service.replicas,
+            cpu_limit_millicores: service.cpu_limit_millicores,
+            memory_limit_mb: service.memory_limit_mb,
+            pids_limit: service.pids_limit,
             env_vars: resolved_env.resolved,
             volumes,
         };
@@ -2352,6 +2592,7 @@ impl OrchestratorUseCases {
         let deployment_id = deployment.id;
 
         tokio::spawn(async move {
+            let deploy_started_at = std::time::Instant::now();
             let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
             // Periodic flusher streams live build lines to Postgres every 400ms.
@@ -2540,6 +2781,19 @@ impl OrchestratorUseCases {
 
             drop(log_tx);
             let _ = flusher.await;
+
+            // Record build/deploy wall-clock seconds into the persistent Usage Ledger
+            // (non-critical write: ignore errors so deployments are never disrupted).
+            let build_secs = deploy_started_at.elapsed().as_secs() as i64;
+            if build_secs > 0 {
+                let _ = crate::domain::usage::UsageBucket::record_build_seconds(
+                    db.as_ref(),
+                    &project,
+                    &service,
+                    build_secs,
+                )
+                .await;
+            }
 
             // Re-read the live service row so we respect mid-deploy stops/deletes
             // and never re-register stale domains or resurrect a stopped service.
@@ -3995,6 +4249,60 @@ impl OrchestratorUseCases {
             && (service.status == ServiceStatus::Running
                 || (clamped > 1 && service.status == ServiceStatus::Sleeping));
         if should_rollout {
+            let deployment = self
+                .deploy_service_with_options(user, service.id, true)
+                .await?;
+            return Ok(Some(deployment));
+        }
+        Ok(None)
+    }
+
+    /// Updates optional container CPU, memory, and PIDs caps for a service and
+    /// triggers a cached-image rollout when the service is currently running.
+    pub async fn update_service_resource_limits(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        service_id: PrimaryKey,
+        limits: crate::domain::service::ServiceLimits,
+    ) -> Result<Option<Deployment>> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        if service.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
+        if !service.supports_resource_limits() {
+            return Err(AppError::BadRequest(
+                "Built-in native plugins run inside Homebody and do not use container resource limits.".into(),
+            ));
+        }
+        limits.validate()?;
+        let previous = service.resource_limits();
+        let changed = previous != limits;
+        Service::update_resource_limits(self.db.as_ref(), service.id, limits).await?;
+        if changed {
+            crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+                self.db.clone(),
+                service.environment_id,
+                crate::domain::worm_audit::AppendWormEvent {
+                    source: "platform".to_string(),
+                    event_type: "service.limits_updated".to_string(),
+                    severity: "notice".to_string(),
+                    actor: format!("user:{}", user.id),
+                    resource: format!("service:{}", service.slug),
+                    service_id: Some(service.id),
+                    service_name: service.name.clone(),
+                    idempotency_key: None,
+                    payload: serde_json::json!({
+                        "cpu_limit_millicores": limits.cpu_limit_millicores,
+                        "memory_limit_mb": limits.memory_limit_mb,
+                        "pids_limit": limits.pids_limit,
+                    }),
+                },
+            );
+        }
+        if changed && service.status == ServiceStatus::Running {
             let deployment = self
                 .deploy_service_with_options(user, service.id, true)
                 .await?;
@@ -6545,5 +6853,75 @@ plugin = "does-not-exist-plugin"
             .unwrap();
         let cleared = Service::find_by_id(&pool, svc.id).await.unwrap();
         assert_eq!(cleared.start_command, "");
+    }
+
+    #[sqlx::test]
+    async fn update_service_resource_limits_enforces_idor_and_persists(pool: sqlx::PgPool) {
+        let owner = insert_user(&pool, "limits-owner@example.com", Role::Free, "127.0.0.1").await;
+        let intruder = insert_user(
+            &pool,
+            "limits-intruder@example.com",
+            Role::Free,
+            "127.0.0.2",
+        )
+        .await;
+        let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
+
+        let project = uc.create_project(&owner, "Capped App", "").await.unwrap();
+        let env_id = Environment::list_for_project(&pool, project.id)
+            .await
+            .unwrap()[0]
+            .id;
+
+        let svc = uc
+            .create_service(
+                &owner,
+                project.id,
+                env_id,
+                "Web",
+                ServiceSourceKind::Image,
+                "nginx:alpine",
+                "",
+                "main",
+                "",
+                80,
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+
+        let limits = crate::domain::service::ServiceLimits {
+            cpu_limit_millicores: Some(500),
+            memory_limit_mb: Some(512),
+            pids_limit: Some(256),
+        };
+
+        // Intruder cannot change another user's container limits.
+        assert!(matches!(
+            uc.update_service_resource_limits(&intruder, project.id, svc.id, limits)
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Owner can set and later clear limits.
+        let rolled = uc
+            .update_service_resource_limits(&owner, project.id, svc.id, limits)
+            .await
+            .unwrap();
+        assert!(rolled.is_none());
+        let saved = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert_eq!(saved.resource_limits(), limits);
+
+        uc.update_service_resource_limits(
+            &owner,
+            project.id,
+            svc.id,
+            crate::domain::service::ServiceLimits::default(),
+        )
+        .await
+        .unwrap();
+        let cleared = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert!(!cleared.has_resource_limits());
     }
 }
