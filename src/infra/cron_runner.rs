@@ -332,6 +332,9 @@ async fn run_service_command_job(
                 env_vars: resolved.resolved,
                 volumes,
                 timeout_secs: job.timeout_secs.clamp(5, 1800) as u64,
+                cpu_limit_millicores: target.cpu_limit_millicores,
+                memory_limit_mb: target.memory_limit_mb,
+                pids_limit: target.pids_limit,
             },
             Some(log_tx),
         )

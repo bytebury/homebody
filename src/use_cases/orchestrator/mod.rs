@@ -2341,6 +2341,9 @@ impl OrchestratorUseCases {
             build_only: service.build_only,
             cdn_caching: project.cdn_caching,
             replicas: service.replicas,
+            cpu_limit_millicores: service.cpu_limit_millicores,
+            memory_limit_mb: service.memory_limit_mb,
+            pids_limit: service.pids_limit,
             env_vars: resolved_env.resolved,
             volumes,
         };
@@ -2352,6 +2355,7 @@ impl OrchestratorUseCases {
         let deployment_id = deployment.id;
 
         tokio::spawn(async move {
+            let deploy_started_at = std::time::Instant::now();
             let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
             // Periodic flusher streams live build lines to Postgres every 400ms.
@@ -2540,6 +2544,19 @@ impl OrchestratorUseCases {
 
             drop(log_tx);
             let _ = flusher.await;
+
+            // Record build/deploy wall-clock seconds into the persistent Usage Ledger
+            // (non-critical write: ignore errors so deployments are never disrupted).
+            let build_secs = deploy_started_at.elapsed().as_secs() as i64;
+            if build_secs > 0 {
+                let _ = crate::domain::usage::UsageBucket::record_build_seconds(
+                    db.as_ref(),
+                    &project,
+                    &service,
+                    build_secs,
+                )
+                .await;
+            }
 
             // Re-read the live service row so we respect mid-deploy stops/deletes
             // and never re-register stale domains or resurrect a stopped service.
@@ -3995,6 +4012,60 @@ impl OrchestratorUseCases {
             && (service.status == ServiceStatus::Running
                 || (clamped > 1 && service.status == ServiceStatus::Sleeping));
         if should_rollout {
+            let deployment = self
+                .deploy_service_with_options(user, service.id, true)
+                .await?;
+            return Ok(Some(deployment));
+        }
+        Ok(None)
+    }
+
+    /// Updates optional container CPU, memory, and PIDs caps for a service and
+    /// triggers a cached-image rollout when the service is currently running.
+    pub async fn update_service_resource_limits(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        service_id: PrimaryKey,
+        limits: crate::domain::service::ServiceLimits,
+    ) -> Result<Option<Deployment>> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        if service.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
+        if !service.supports_resource_limits() {
+            return Err(AppError::BadRequest(
+                "Built-in native plugins run inside Homebody and do not use container resource limits.".into(),
+            ));
+        }
+        limits.validate()?;
+        let previous = service.resource_limits();
+        let changed = previous != limits;
+        Service::update_resource_limits(self.db.as_ref(), service.id, limits).await?;
+        if changed {
+            crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+                self.db.clone(),
+                service.environment_id,
+                crate::domain::worm_audit::AppendWormEvent {
+                    source: "platform".to_string(),
+                    event_type: "service.limits_updated".to_string(),
+                    severity: "notice".to_string(),
+                    actor: format!("user:{}", user.id),
+                    resource: format!("service:{}", service.slug),
+                    service_id: Some(service.id),
+                    service_name: service.name.clone(),
+                    idempotency_key: None,
+                    payload: serde_json::json!({
+                        "cpu_limit_millicores": limits.cpu_limit_millicores,
+                        "memory_limit_mb": limits.memory_limit_mb,
+                        "pids_limit": limits.pids_limit,
+                    }),
+                },
+            );
+        }
+        if changed && service.status == ServiceStatus::Running {
             let deployment = self
                 .deploy_service_with_options(user, service.id, true)
                 .await?;
@@ -6545,5 +6616,75 @@ plugin = "does-not-exist-plugin"
             .unwrap();
         let cleared = Service::find_by_id(&pool, svc.id).await.unwrap();
         assert_eq!(cleared.start_command, "");
+    }
+
+    #[sqlx::test]
+    async fn update_service_resource_limits_enforces_idor_and_persists(pool: sqlx::PgPool) {
+        let owner = insert_user(&pool, "limits-owner@example.com", Role::Free, "127.0.0.1").await;
+        let intruder = insert_user(
+            &pool,
+            "limits-intruder@example.com",
+            Role::Free,
+            "127.0.0.2",
+        )
+        .await;
+        let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
+
+        let project = uc.create_project(&owner, "Capped App", "").await.unwrap();
+        let env_id = Environment::list_for_project(&pool, project.id)
+            .await
+            .unwrap()[0]
+            .id;
+
+        let svc = uc
+            .create_service(
+                &owner,
+                project.id,
+                env_id,
+                "Web",
+                ServiceSourceKind::Image,
+                "nginx:alpine",
+                "",
+                "main",
+                "",
+                80,
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+
+        let limits = crate::domain::service::ServiceLimits {
+            cpu_limit_millicores: Some(500),
+            memory_limit_mb: Some(512),
+            pids_limit: Some(256),
+        };
+
+        // Intruder cannot change another user's container limits.
+        assert!(matches!(
+            uc.update_service_resource_limits(&intruder, project.id, svc.id, limits)
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Owner can set and later clear limits.
+        let rolled = uc
+            .update_service_resource_limits(&owner, project.id, svc.id, limits)
+            .await
+            .unwrap();
+        assert!(rolled.is_none());
+        let saved = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert_eq!(saved.resource_limits(), limits);
+
+        uc.update_service_resource_limits(
+            &owner,
+            project.id,
+            svc.id,
+            crate::domain::service::ServiceLimits::default(),
+        )
+        .await
+        .unwrap();
+        let cleared = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert!(!cleared.has_resource_limits());
     }
 }

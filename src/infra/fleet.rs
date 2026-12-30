@@ -89,6 +89,12 @@ pub struct FleetJobSpec {
     pub internal_port: i32,
     pub replicas: i32,
     #[serde(default)]
+    pub cpu_limit_millicores: Option<i32>,
+    #[serde(default)]
+    pub memory_limit_mb: Option<i32>,
+    #[serde(default)]
+    pub pids_limit: Option<i32>,
+    #[serde(default)]
     pub env_vars: BTreeMap<String, String>,
     #[serde(default)]
     pub github_token: Option<String>,
@@ -667,6 +673,9 @@ pub async fn enqueue_service_deploy(
             replicas: target
                 .replicas
                 .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS),
+            cpu_limit_millicores: service.cpu_limit_millicores,
+            memory_limit_mb: service.memory_limit_mb,
+            pids_limit: service.pids_limit,
             env_vars: resolved_env.clone(),
             github_token: github_token.clone(),
         };
@@ -734,6 +743,9 @@ pub async fn enqueue_service_stop(
         start_command: String::new(),
         internal_port: service.internal_port,
         replicas: 1,
+        cpu_limit_millicores: None,
+        memory_limit_mb: None,
+        pids_limit: None,
         env_vars: BTreeMap::new(),
         github_token: None,
     };
@@ -1725,6 +1737,9 @@ async fn execute_claimed_job(
             .spec
             .replicas
             .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS),
+        cpu_limit_millicores: job.spec.cpu_limit_millicores,
+        memory_limit_mb: job.spec.memory_limit_mb,
+        pids_limit: job.spec.pids_limit,
         env_vars: job.spec.env_vars.clone(),
         volumes: Vec::new(),
     };

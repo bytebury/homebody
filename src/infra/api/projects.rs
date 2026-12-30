@@ -230,6 +230,10 @@ pub fn routes() -> Router<SharedState> {
             post(update_service_replicas),
         )
         .route(
+            "/projects/{id}/services/{service_id}/limits",
+            post(update_service_resource_limits),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/fleet",
             post(update_service_fleet_targets),
         )
@@ -1359,6 +1363,7 @@ struct ProjectUsagePartial {
     project: Project,
     active_env: Environment,
     usage: ProjectUsageSnapshot,
+    monthly: crate::domain::usage::UsageSummary,
 }
 
 async fn project_usage_partial(
@@ -1386,19 +1391,35 @@ async fn project_usage_partial(
     let attached_ids: std::collections::HashSet<PrimaryKey> = active_tel
         .map(|t| t.telemetry_attached_ids().into_iter().collect())
         .unwrap_or_default();
-    let usage = project_metrics::collect_project_usage(
-        project.id,
-        active_env.id,
-        &services,
-        telemetry_service_id,
-        &attached_ids,
-    )
-    .await;
+    let (month_since, month_until, month_label) =
+        crate::domain::usage::current_month_window(Utc::now());
+    let (usage, monthly_res) = tokio::join!(
+        project_metrics::collect_project_usage(
+            project.id,
+            active_env.id,
+            &services,
+            telemetry_service_id,
+            &attached_ids,
+        ),
+        crate::domain::usage::UsageBucket::summarize_for_project_env(
+            state.db.as_ref(),
+            project.id,
+            active_env.id,
+            month_since,
+            month_until,
+            month_label.clone(),
+        ),
+    );
+    let monthly = monthly_res.unwrap_or_else(|_| crate::domain::usage::UsageSummary {
+        period_label: month_label,
+        ..Default::default()
+    });
 
     Ok(ProjectUsagePartial {
         project,
         active_env,
         usage,
+        monthly,
     })
 }
 
@@ -1409,6 +1430,7 @@ struct ServiceUsagePartial {
     service: Service,
     usage: ServiceUsageRow,
     host_disk: Option<HostDiskStats>,
+    monthly: crate::domain::usage::UsageSummary,
 }
 
 async fn service_usage_partial(
@@ -1431,13 +1453,28 @@ async fn service_usage_partial(
     let is_attached = active_tel
         .as_ref()
         .is_some_and(|t| t.telemetry_attached_ids().contains(&service.id));
-    let (usage, host_disk) =
-        project_metrics::collect_service_usage(&service, telemetry_service_id, is_attached).await;
+    let (month_since, month_until, month_label) =
+        crate::domain::usage::current_month_window(Utc::now());
+    let ((usage, host_disk), monthly_res) = tokio::join!(
+        project_metrics::collect_service_usage(&service, telemetry_service_id, is_attached),
+        crate::domain::usage::UsageBucket::summarize_for_service(
+            state.db.as_ref(),
+            service.id,
+            month_since,
+            month_until,
+            month_label.clone(),
+        ),
+    );
+    let monthly = monthly_res.unwrap_or_else(|_| crate::domain::usage::UsageSummary {
+        period_label: month_label,
+        ..Default::default()
+    });
     Ok(ServiceUsagePartial {
         project,
         service,
         usage,
         host_disk,
+        monthly,
     })
 }
 
@@ -2218,6 +2255,7 @@ struct CronJobView {
 struct CronRunView {
     run: crate::domain::cron_job::CronRun,
     job_name: String,
+    log_lines: Vec<FormattedLogLine>,
 }
 
 struct FleetTargetChoice {
@@ -2912,7 +2950,12 @@ async fn load_inspect_modal_ext(
                     .get(&run.job_id)
                     .cloned()
                     .unwrap_or_else(|| format!("Job #{}", run.job_id));
-                CronRunView { run, job_name }
+                let log_lines = log_format::format_log_lines(&run.output);
+                CronRunView {
+                    run,
+                    job_name,
+                    log_lines,
+                }
             })
             .collect();
 
@@ -4392,6 +4435,48 @@ async fn update_service_replicas(
 }
 
 #[derive(Deserialize)]
+struct UpdateResourceLimitsForm {
+    #[serde(default)]
+    cpu_cores: String,
+    #[serde(default)]
+    memory_mb: String,
+    #[serde(default)]
+    pids_limit: String,
+}
+
+async fn update_service_resource_limits(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<UpdateResourceLimitsForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let limits = crate::domain::service::ServiceLimits::parse_inputs(
+        &form.cpu_cores,
+        &form.memory_mb,
+        &form.pids_limit,
+    )?;
+    let rolled_out = state
+        .orchestrator
+        .update_service_resource_limits(&user, project.id, service_id, limits)
+        .await?;
+    let target_tab = if rolled_out.is_some() {
+        "logs"
+    } else {
+        "settings"
+    };
+    let modal = load_inspect_modal(&state, &user, project, service_id, target_tab, None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
 struct UpdateLoadBalancerConfigForm {
     algorithm: String,
     health_path: String,
@@ -4640,7 +4725,12 @@ async fn cron_runs_partial_handler(
                 .get(&run.job_id)
                 .cloned()
                 .unwrap_or_else(|| format!("Job #{}", run.job_id));
-            CronRunView { run, job_name }
+            let log_lines = log_format::format_log_lines(&run.output);
+            CronRunView {
+                run,
+                job_name,
+                log_lines,
+            }
         })
         .collect();
     let has_running_cron_runs = cron_runs.iter().any(|r| r.run.status == "running");

@@ -189,5 +189,82 @@
         </table>
       </div>
     {% endif %}
+
+    {# Month-to-Date Persistent Usage Ledger #}
+    <div class="space-y-3 border-t border-zinc-800/80 pt-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 class="text-xs font-semibold text-zinc-100">Month-to-Date Usage ({{ monthly.period_label }})</h3>
+          <p class="text-[11px] text-zinc-400">
+            Persistent hourly resource ledger recorded automatically every 60 seconds.
+          </p>
+        </div>
+        <span class="badge-neutral font-mono text-[10px]">{{ monthly.sample_count }} samples</span>
+      </div>
+
+      <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+        <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-2.5">
+          <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Compute</div>
+          <div class="mt-1 font-mono text-sm font-semibold text-zinc-100">{{ monthly.vcpu_hours_display() }}</div>
+        </div>
+        <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-2.5">
+          <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Memory</div>
+          <div class="mt-1 font-mono text-sm font-semibold text-zinc-100">{{ monthly.memory_gib_hours_display() }}</div>
+        </div>
+        <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-2.5">
+          <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Writable Disk</div>
+          <div class="mt-1 font-mono text-sm font-semibold text-zinc-100">{{ monthly.disk_gib_hours_display() }}</div>
+        </div>
+        <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-2.5">
+          <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+            <span>Net Egress</span>
+            <span class="text-sky-400">RX {{ monthly.ingress_human() }}</span>
+          </div>
+          <div class="mt-1 font-mono text-sm font-semibold text-zinc-100">{{ monthly.egress_human() }}</div>
+        </div>
+        <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-2.5">
+          <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Build Time</div>
+          <div class="mt-1 font-mono text-sm font-semibold text-zinc-100">{{ monthly.build_minutes_display() }}</div>
+        </div>
+      </div>
+
+      {% if !monthly.services.is_empty() %}
+        <div class="overflow-x-auto border border-zinc-800 bg-[#0a0a0d]">
+          <table class="w-full whitespace-nowrap text-left font-mono text-xs">
+            <thead class="border-b border-zinc-800 bg-[#111116] text-[10px] uppercase tracking-wider text-zinc-500">
+              <tr>
+                <th class="px-3.5 py-2">Service</th>
+                <th class="px-3.5 py-2">Compute</th>
+                <th class="px-3.5 py-2">Memory</th>
+                <th class="px-3.5 py-2">Disk</th>
+                <th class="px-3.5 py-2">Egress</th>
+                <th class="px-3.5 py-2 text-right">Builds</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-zinc-800/70">
+              {% for row in &monthly.services %}
+                <tr class="hover:bg-zinc-900/40">
+                  <td class="px-3.5 py-2 text-zinc-200">
+                    {{ row.service_name }}
+                    {% if row.is_deleted() %}
+                      <span class="ml-1.5 badge-neutral text-[9px]">deleted</span>
+                    {% endif %}
+                  </td>
+                  <td class="px-3.5 py-2 text-zinc-300">{{ row.vcpu_hours_display() }}</td>
+                  <td class="px-3.5 py-2 text-zinc-300">{{ row.memory_gib_hours_display() }}</td>
+                  <td class="px-3.5 py-2 text-zinc-300">{{ row.disk_gib_hours_display() }}</td>
+                  <td class="px-3.5 py-2 text-sky-300">{{ row.egress_human() }}</td>
+                  <td class="px-3.5 py-2 text-right text-zinc-400">{{ row.build_minutes_display() }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="font-mono text-[11px] text-zinc-500">
+          Hourly totals appear here once containers run or complete a build.
+        </p>
+      {% endif %}
+    </div>
   </div>
 </section>

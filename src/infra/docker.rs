@@ -21,8 +21,55 @@ pub struct DeploySpec {
     pub build_only: bool,
     pub cdn_caching: bool,
     pub replicas: i32,
+    pub cpu_limit_millicores: Option<i32>,
+    pub memory_limit_mb: Option<i32>,
+    pub pids_limit: Option<i32>,
     pub env_vars: BTreeMap<String, String>,
     pub volumes: Vec<String>,
+}
+
+/// Builds deterministic `docker run` resource cap flags for a container.
+/// Clamps values defensively even if callers already validated via `ServiceLimits`.
+pub fn resource_limit_docker_args(
+    cpu_limit_millicores: Option<i32>,
+    memory_limit_mb: Option<i32>,
+    pids_limit: Option<i32>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(cpu) = cpu_limit_millicores
+        && cpu > 0
+    {
+        let clamped = cpu.clamp(
+            crate::domain::service::MIN_CPU_MILLICORES,
+            crate::domain::service::MAX_CPU_MILLICORES,
+        );
+        args.push("--cpus".to_string());
+        args.push(format!("{:.2}", clamped as f64 / 1000.0));
+    }
+    if let Some(mem) = memory_limit_mb
+        && mem > 0
+    {
+        let clamped = mem.clamp(
+            crate::domain::service::MIN_MEMORY_LIMIT_MB,
+            crate::domain::service::MAX_MEMORY_LIMIT_MB,
+        );
+        let spec = format!("{clamped}m");
+        args.push("--memory".to_string());
+        args.push(spec.clone());
+        args.push("--memory-swap".to_string());
+        args.push(spec);
+    }
+    if let Some(pids) = pids_limit
+        && pids > 0
+    {
+        let clamped = pids.clamp(
+            crate::domain::service::MIN_PIDS_LIMIT,
+            crate::domain::service::MAX_PIDS_LIMIT,
+        );
+        args.push("--pids-limit".to_string());
+        args.push(clamped.to_string());
+    }
+    args
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +212,9 @@ pub struct OneshotJobSpec {
     pub env_vars: BTreeMap<String, String>,
     pub volumes: Vec<String>,
     pub timeout_secs: u64,
+    pub cpu_limit_millicores: Option<i32>,
+    pub memory_limit_mb: Option<i32>,
+    pub pids_limit: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +376,11 @@ impl DockerDriver {
             "--label",
             &format!("homebody.service={}", spec.service_slug),
         ]);
+        run.args(resource_limit_docker_args(
+            spec.cpu_limit_millicores,
+            spec.memory_limit_mb,
+            spec.pids_limit,
+        ));
 
         for (idx, mount) in spec.volumes.iter().enumerate() {
             let m = mount.trim();
@@ -1553,6 +1608,11 @@ impl DockerDriver {
                 "--label",
                 &format!("homebody.replica={replica_idx}"),
             ]);
+            run.args(resource_limit_docker_args(
+                spec.cpu_limit_millicores,
+                spec.memory_limit_mb,
+                spec.pids_limit,
+            ));
 
             for (vol_name, mount) in &valid_volumes {
                 run.arg("-v").arg(format!("{vol_name}:{mount}"));
@@ -3267,6 +3327,38 @@ mod tests {
         assert!(validate_runtime_id("hb-test-production-web").is_ok());
         assert!(validate_runtime_id("--all").is_err());
         assert!(validate_runtime_id("abc;id").is_err());
+    }
+
+    #[test]
+    fn builds_resource_limit_docker_args_cleanly() {
+        assert!(resource_limit_docker_args(None, None, None).is_empty());
+        assert_eq!(
+            resource_limit_docker_args(Some(500), Some(512), Some(256)),
+            vec![
+                "--cpus",
+                "0.50",
+                "--memory",
+                "512m",
+                "--memory-swap",
+                "512m",
+                "--pids-limit",
+                "256",
+            ]
+        );
+        // Out-of-bounds values clamp defensively to safe bounds
+        assert_eq!(
+            resource_limit_docker_args(Some(10), Some(16), Some(5)),
+            vec![
+                "--cpus",
+                "0.10",
+                "--memory",
+                "64m",
+                "--memory-swap",
+                "64m",
+                "--pids-limit",
+                "32",
+            ]
+        );
     }
 
     #[test]

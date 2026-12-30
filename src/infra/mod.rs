@@ -44,4 +44,5 @@ pub mod site;
 pub mod source_picker;
 pub mod status_monitor;
 pub mod theme;
+pub mod usage_meter;
 pub mod webhooks;

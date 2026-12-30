@@ -1054,6 +1054,52 @@ pub async fn cached_local_cpu_mem_map() -> Option<HashMap<String, (f64, f64)>> {
     Some(out)
 }
 
+/// Aggregated (replica-summed) live container snapshot used by the 60-second
+/// background `usage_meter` ledger writer.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MeteringContainerSnapshot {
+    pub cpu_pct: f64,
+    pub mem_used_bytes: u64,
+    pub disk_writable_bytes: u64,
+    pub net_ingress_bytes: u64,
+    pub net_egress_bytes: u64,
+}
+
+/// Samples live CPU, RAM, writable disk, and cumulative network counters across
+/// all replicas of each `runtime_id` using the shared local Docker caches.
+pub async fn sample_for_metering(
+    runtime_ids: &[String],
+) -> Option<HashMap<String, MeteringContainerSnapshot>> {
+    if runtime_ids.is_empty() {
+        return Some(HashMap::new());
+    }
+    let (stats_res, disk_map) = tokio::join!(
+        fetch_local_docker_stats_cached(false),
+        fetch_container_disk_and_uptime(runtime_ids),
+    );
+    let stats = stats_res.ok()?;
+    let mut out = HashMap::with_capacity(runtime_ids.len());
+    for rid in runtime_ids {
+        let Some((st, _count)) = aggregate_replica_stats(rid, stats.as_ref()) else {
+            continue;
+        };
+        let disk_writable_bytes = aggregate_replica_disk(rid, disk_map.as_ref())
+            .map(|d| d.writable_bytes)
+            .unwrap_or(0);
+        out.insert(
+            rid.clone(),
+            MeteringContainerSnapshot {
+                cpu_pct: st.cpu_pct,
+                mem_used_bytes: st.mem_used_bytes,
+                disk_writable_bytes,
+                net_ingress_bytes: st.net_ingress_bytes,
+                net_egress_bytes: st.net_egress_bytes,
+            },
+        );
+    }
+    Some(out)
+}
+
 async fn refresh_local_docker_stats()
 -> std::result::Result<std::sync::Arc<HashMap<String, ParsedContainerStats>>, ()> {
     let _guard = LOCAL_STATS_FETCH_LOCK.lock().await;

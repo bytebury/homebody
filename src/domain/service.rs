@@ -8,6 +8,114 @@ use crate::prelude::*;
 use std::collections::BTreeMap;
 
 pub const MAX_SERVICE_REPLICAS: i32 = 8;
+pub const MIN_CPU_MILLICORES: i32 = 100;
+pub const MAX_CPU_MILLICORES: i32 = 32_000;
+pub const MIN_MEMORY_LIMIT_MB: i32 = 64;
+pub const MAX_MEMORY_LIMIT_MB: i32 = 131_072;
+pub const MIN_PIDS_LIMIT: i32 = 32;
+pub const MAX_PIDS_LIMIT: i32 = 65_536;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceLimits {
+    pub cpu_limit_millicores: Option<i32>,
+    pub memory_limit_mb: Option<i32>,
+    pub pids_limit: Option<i32>,
+}
+
+impl ServiceLimits {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(cpu) = self.cpu_limit_millicores
+            && !(MIN_CPU_MILLICORES..=MAX_CPU_MILLICORES).contains(&cpu)
+        {
+            return Err(AppError::BadRequest(format!(
+                "CPU limit must be between {:.1} and {} vCPUs (or blank for unlimited).",
+                MIN_CPU_MILLICORES as f64 / 1000.0,
+                MAX_CPU_MILLICORES / 1000
+            )));
+        }
+        if let Some(mem) = self.memory_limit_mb
+            && !(MIN_MEMORY_LIMIT_MB..=MAX_MEMORY_LIMIT_MB).contains(&mem)
+        {
+            return Err(AppError::BadRequest(format!(
+                "Memory limit must be between {MIN_MEMORY_LIMIT_MB} MiB and {MAX_MEMORY_LIMIT_MB} MiB (or blank for unlimited)."
+            )));
+        }
+        if let Some(pids) = self.pids_limit
+            && !(MIN_PIDS_LIMIT..=MAX_PIDS_LIMIT).contains(&pids)
+        {
+            return Err(AppError::BadRequest(format!(
+                "PIDs limit must be between {MIN_PIDS_LIMIT} and {MAX_PIDS_LIMIT} (or blank for unlimited)."
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn parse_inputs(cpu_cores: &str, memory_mb: &str, pids_limit: &str) -> Result<Self> {
+        let cpu_raw = cpu_cores.trim();
+        let cpu_limit_millicores = if cpu_raw.is_empty() {
+            None
+        } else {
+            let v: f64 = cpu_raw.parse().map_err(|_| {
+                AppError::BadRequest(
+                    "CPU limit must be a number of vCPUs (e.g. 0.5 or 2).".to_string(),
+                )
+            })?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(AppError::BadRequest(
+                    "CPU limit must be a positive number of vCPUs.".to_string(),
+                ));
+            }
+            if v == 0.0 {
+                None
+            } else {
+                Some((v * 1000.0).round() as i32)
+            }
+        };
+
+        let mem_raw = memory_mb.trim();
+        let memory_limit_mb = if mem_raw.is_empty() {
+            None
+        } else {
+            let v: i32 = mem_raw.parse().map_err(|_| {
+                AppError::BadRequest(
+                    "Memory limit must be a whole number of MiB (e.g. 512 or 2048).".to_string(),
+                )
+            })?;
+            if v == 0 { None } else { Some(v) }
+        };
+
+        let pids_raw = pids_limit.trim();
+        let pids_limit = if pids_raw.is_empty() {
+            None
+        } else {
+            let v: i32 = pids_raw.parse().map_err(|_| {
+                AppError::BadRequest("PIDs limit must be a whole number (e.g. 256).".to_string())
+            })?;
+            if v == 0 { None } else { Some(v) }
+        };
+
+        let limits = Self {
+            cpu_limit_millicores,
+            memory_limit_mb,
+            pids_limit,
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+}
+
+/// Lightweight projection for the 60-second background usage meter (skips
+/// decrypting `env_vars_encrypted`).
+#[derive(Debug, Clone)]
+pub struct ServiceMeteringTarget {
+    pub service_id: PrimaryKey,
+    pub project_id: PrimaryKey,
+    pub environment_id: PrimaryKey,
+    pub owner_user_id: PrimaryKey,
+    pub team_id: Option<PrimaryKey>,
+    pub service_name: String,
+    pub runtime_id: String,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Service {
@@ -39,6 +147,9 @@ pub struct Service {
     pub serverless: bool,
     pub idle_timeout_minutes: i32,
     pub build_only: bool,
+    pub cpu_limit_millicores: Option<i32>,
+    pub memory_limit_mb: Option<i32>,
+    pub pids_limit: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -94,6 +205,9 @@ struct ServiceRow {
     serverless: bool,
     idle_timeout_minutes: i32,
     build_only: bool,
+    cpu_limit_millicores: Option<i32>,
+    memory_limit_mb: Option<i32>,
+    pids_limit: Option<i32>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -135,6 +249,9 @@ impl ServiceRow {
             serverless: self.serverless,
             idle_timeout_minutes: self.idle_timeout_minutes,
             build_only: self.build_only,
+            cpu_limit_millicores: self.cpu_limit_millicores,
+            memory_limit_mb: self.memory_limit_mb,
+            pids_limit: self.pids_limit,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -238,6 +355,69 @@ impl Service {
     /// container or waiting on an HTTP port readiness check.
     pub fn supports_build_only(&self) -> bool {
         !self.is_native_builtin_plugin() && self.source_kind != ServiceSourceKind::Plugin
+    }
+
+    /// True if this service runs in Docker and supports container CPU, memory,
+    /// and PIDs caps.
+    pub fn supports_resource_limits(&self) -> bool {
+        !self.is_native_builtin_plugin()
+    }
+
+    pub fn has_resource_limits(&self) -> bool {
+        self.cpu_limit_millicores.is_some()
+            || self.memory_limit_mb.is_some()
+            || self.pids_limit.is_some()
+    }
+
+    pub fn resource_limits(&self) -> ServiceLimits {
+        ServiceLimits {
+            cpu_limit_millicores: self.cpu_limit_millicores,
+            memory_limit_mb: self.memory_limit_mb,
+            pids_limit: self.pids_limit,
+        }
+    }
+
+    pub fn cpu_limit_input_value(&self) -> String {
+        match self.cpu_limit_millicores {
+            Some(m) if m % 1000 == 0 => (m / 1000).to_string(),
+            Some(m) => {
+                let s = format!("{:.2}", m as f64 / 1000.0);
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+            None => String::new(),
+        }
+    }
+
+    pub fn memory_limit_input_value(&self) -> String {
+        self.memory_limit_mb
+            .map(|mb| mb.to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn pids_limit_input_value(&self) -> String {
+        self.pids_limit.map(|p| p.to_string()).unwrap_or_default()
+    }
+
+    pub fn resource_limits_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.cpu_limit_millicores.is_some() {
+            parts.push(format!("{} vCPU", self.cpu_limit_input_value()));
+        }
+        if let Some(mb) = self.memory_limit_mb {
+            if mb >= 1024 && mb % 1024 == 0 {
+                parts.push(format!("{} GiB RAM", mb / 1024));
+            } else {
+                parts.push(format!("{mb} MiB RAM"));
+            }
+        }
+        if let Some(pids) = self.pids_limit {
+            parts.push(format!("{pids} PIDs"));
+        }
+        if parts.is_empty() {
+            "Unlimited".to_string()
+        } else {
+            parts.join(" · ")
+        }
     }
 
     /// True when a build-only job service has a built image ready for Cron or
@@ -542,6 +722,51 @@ impl Service {
             .join("\n")
     }
 
+    /// Strips matching outer `.env`-style single or double quotes from an env
+    /// var value (`"TOKEN"` / `'TOKEN'` -> `TOKEN`) without corrupting JSON
+    /// objects or multi-token quoted flags like `"--foo" "--bar"`.
+    pub fn unquote_env_value(raw: &str) -> String {
+        let v = raw.trim();
+        if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+            let inner = &v[1..v.len() - 1];
+            if !inner.contains('\'') {
+                return inner.to_string();
+            }
+        }
+        if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+            let inner = &v[1..v.len() - 1];
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            let mut valid_single_quoted = true;
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some('"') => out.push('"'),
+                        Some('\\') => out.push('\\'),
+                        Some(other) => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                        None => {
+                            // Trailing backslash escaped the closing quote itself.
+                            valid_single_quoted = false;
+                            break;
+                        }
+                    }
+                } else if c == '"' {
+                    valid_single_quoted = false;
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+            if valid_single_quoted {
+                return out;
+            }
+        }
+        v.to_string()
+    }
+
     pub fn parse_env_text(raw: &str) -> Result<BTreeMap<String, String>> {
         let mut map = BTreeMap::new();
         for line in raw.lines() {
@@ -549,7 +774,11 @@ impl Service {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let Some((k, v)) = trimmed.split_once('=') else {
+            let effective = trimmed
+                .strip_prefix("export ")
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+            let Some((k, v)) = effective.split_once('=') else {
                 return Err(AppError::BadRequest(format!(
                     "Invalid env line '{trimmed}': expected KEY=VALUE."
                 )));
@@ -560,7 +789,7 @@ impl Service {
                     "Invalid env var name '{key}': use letters, digits, and underscores."
                 )));
             }
-            map.insert(key.to_string(), v.trim().to_string());
+            map.insert(key.to_string(), Self::unquote_env_value(v));
         }
         Ok(map)
     }
@@ -625,6 +854,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit,
                    created_at, updated_at
               FROM services
              WHERE id = $1
@@ -657,6 +887,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -761,6 +992,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -796,6 +1028,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -829,6 +1062,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit,
                    created_at, updated_at
               FROM services
              WHERE scheduled_delete_at IS NOT NULL
@@ -911,6 +1145,63 @@ impl Service {
         Ok(())
     }
 
+    pub async fn update_resource_limits<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        limits: ServiceLimits,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        limits.validate()?;
+        sqlx::query!(
+            r#"
+            UPDATE services
+               SET cpu_limit_millicores = $2,
+                   memory_limit_mb = $3,
+                   pids_limit = $4
+             WHERE id = $1
+            "#,
+            id,
+            limits.cpu_limit_millicores,
+            limits.memory_limit_mb,
+            limits.pids_limit,
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
+    /// Lists all running Docker container services with project ownership for
+    /// the periodic usage meter in a single query without decrypting env vars.
+    pub async fn list_running_for_metering<'e, E>(exec: E) -> Result<Vec<ServiceMeteringTarget>>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let rows = sqlx::query_as!(
+            ServiceMeteringTarget,
+            r#"
+            SELECT s.id AS service_id,
+                   s.project_id,
+                   s.environment_id,
+                   p.user_id AS owner_user_id,
+                   p.team_id,
+                   s.name AS service_name,
+                   s.runtime_id
+              FROM services s
+              JOIN projects p ON p.id = s.project_id
+             WHERE s.status = 'running'
+               AND s.build_only = FALSE
+               AND s.runtime_id <> ''
+               AND s.runtime_id NOT LIKE 'builtin:%'
+             ORDER BY s.id ASC
+            "#
+        )
+        .fetch_all(exec)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn update_replicas<'e, E>(exec: E, id: PrimaryKey, replicas: i32) -> Result<()>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
@@ -965,6 +1256,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit,
                    created_at, updated_at
               FROM services
              WHERE plugin_id IS NOT NULL
@@ -1000,6 +1292,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1039,6 +1332,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1094,6 +1388,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1133,6 +1428,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1188,6 +1484,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1227,6 +1524,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1389,6 +1687,7 @@ impl Service {
                       runtime_id, env_vars_encrypted, plugin_config_json,
                       canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                       serverless, idle_timeout_minutes, build_only,
+                      cpu_limit_millicores, memory_limit_mb, pids_limit,
                       created_at, updated_at
             "#,
             req.project_id,
@@ -2202,6 +2501,9 @@ mod tests {
             serverless: false,
             idle_timeout_minutes: 15,
             build_only: false,
+            cpu_limit_millicores: None,
+            memory_limit_mb: None,
+            pids_limit: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -2310,5 +2612,69 @@ mod tests {
         assert_eq!(job.display_status_label(), "failed");
         assert_eq!(job.display_status_badge_class(), "badge-danger");
         assert_eq!(job.display_led_class(), "led-failed");
+    }
+
+    #[test]
+    fn parse_env_text_strips_matching_quotes_and_export_prefix_safely() {
+        let parsed = Service::parse_env_text(
+            r#"
+            # comment
+            PLAIN=hello
+            DOUBLE="TOKEN_123"
+            SINGLE='secret_value'
+            export EXPORTED="from_shell"
+            EMPTY_DOUBLE=""
+            EMPTY_SINGLE=''
+            ESCAPED="say \"hi\" \\ bye"
+            JSON_SINGLE='{"a":"b"}'
+            JSON_RAW={"a":"b"}
+            MULTI_ARGS="--foo" "--bar"
+            UNMATCHED="open_only
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.get("PLAIN").unwrap(), "hello");
+        assert_eq!(parsed.get("DOUBLE").unwrap(), "TOKEN_123");
+        assert_eq!(parsed.get("SINGLE").unwrap(), "secret_value");
+        assert_eq!(parsed.get("EXPORTED").unwrap(), "from_shell");
+        assert_eq!(parsed.get("EMPTY_DOUBLE").unwrap(), "");
+        assert_eq!(parsed.get("EMPTY_SINGLE").unwrap(), "");
+        assert_eq!(parsed.get("ESCAPED").unwrap(), r#"say "hi" \ bye"#);
+        assert_eq!(parsed.get("JSON_SINGLE").unwrap(), r#"{"a":"b"}"#);
+        assert_eq!(parsed.get("JSON_RAW").unwrap(), r#"{"a":"b"}"#);
+        assert_eq!(parsed.get("MULTI_ARGS").unwrap(), r#""--foo" "--bar""#);
+        assert_eq!(parsed.get("UNMATCHED").unwrap(), "\"open_only");
+    }
+
+    #[test]
+    fn parses_and_validates_service_resource_limits() {
+        let empty = ServiceLimits::parse_inputs("", "", "").unwrap();
+        assert_eq!(empty, ServiceLimits::default());
+
+        let parsed = ServiceLimits::parse_inputs("0.5", "512", "256").unwrap();
+        assert_eq!(parsed.cpu_limit_millicores, Some(500));
+        assert_eq!(parsed.memory_limit_mb, Some(512));
+        assert_eq!(parsed.pids_limit, Some(256));
+
+        let zeros = ServiceLimits::parse_inputs("0", "0", "0").unwrap();
+        assert_eq!(zeros, ServiceLimits::default());
+
+        // Reject out-of-range values cleanly
+        assert!(ServiceLimits::parse_inputs("0.05", "", "").is_err());
+        assert!(ServiceLimits::parse_inputs("64", "", "").is_err());
+        assert!(ServiceLimits::parse_inputs("", "32", "").is_err());
+        assert!(ServiceLimits::parse_inputs("", "", "10").is_err());
+
+        let mut svc = fake_service(1, "api", &[]);
+        assert_eq!(svc.resource_limits_summary(), "Unlimited");
+        svc.cpu_limit_millicores = Some(1500);
+        svc.memory_limit_mb = Some(2048);
+        svc.pids_limit = Some(512);
+        assert_eq!(svc.cpu_limit_input_value(), "1.5");
+        assert_eq!(
+            svc.resource_limits_summary(),
+            "1.5 vCPU · 2 GiB RAM · 512 PIDs"
+        );
     }
 }

@@ -2442,6 +2442,80 @@
       </form>
     {% endif %}
 
+    {% if service.supports_resource_limits() %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/limits"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button"
+        class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-zinc-100">Resource Limits (CPU, RAM &amp; PIDs)</div>
+            <p class="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+              Optional container caps enforced by Docker. Leave any field blank for unlimited.
+            </p>
+          </div>
+          <span class="{% if service.has_resource_limits() %}badge-info{% else %}badge-neutral{% endif %} shrink-0 text-[10px]">
+            {{ service.resource_limits_summary() }}
+          </span>
+        </div>
+
+        <div class="grid gap-3 border-t border-zinc-800/80 pt-3 sm:grid-cols-3">
+          <div class="space-y-1">
+            <label for="service-cpu-limit" class="block font-mono text-[10px] uppercase tracking-wider text-zinc-500">CPU (vCPUs)</label>
+            <input
+              id="service-cpu-limit"
+              type="text"
+              inputmode="decimal"
+              name="cpu_cores"
+              value="{{ service.cpu_limit_input_value() }}"
+              placeholder="Unlimited (e.g. 0.5)"
+              class="input w-full py-1 font-mono text-xs"
+            />
+          </div>
+          <div class="space-y-1">
+            <label for="service-mem-limit" class="block font-mono text-[10px] uppercase tracking-wider text-zinc-500">Memory (MiB)</label>
+            <input
+              id="service-mem-limit"
+              type="number"
+              min="64"
+              max="131072"
+              step="64"
+              name="memory_mb"
+              value="{{ service.memory_limit_input_value() }}"
+              placeholder="Unlimited (e.g. 512)"
+              class="input w-full py-1 font-mono text-xs"
+            />
+          </div>
+          <div class="space-y-1">
+            <label for="service-pids-limit" class="block font-mono text-[10px] uppercase tracking-wider text-zinc-500">Max PIDs</label>
+            <input
+              id="service-pids-limit"
+              type="number"
+              min="32"
+              max="65536"
+              step="32"
+              name="pids_limit"
+              value="{{ service.pids_limit_input_value() }}"
+              placeholder="Unlimited (e.g. 256)"
+              class="input w-full py-1 font-mono text-xs"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <span class="font-mono text-[10px] text-zinc-500">
+            Applies to running replicas, paired fleet nodes, and Cron jobs.
+          </span>
+          <button type="submit" class="btn-secondary px-3 py-1 text-xs">
+            {% if service.status.as_str() == "running" %}Apply &amp; Roll Out{% else %}Save Limits{% endif %}
+          </button>
+        </div>
+      </form>
+    {% endif %}
+
     {% if service.supports_replicas() %}
       <form
         hx-post="/projects/{{ project.id }}/services/{{ service.id }}/fleet"
