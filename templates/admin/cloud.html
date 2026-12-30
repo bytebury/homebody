@@ -16,7 +16,7 @@
       {% else if caps.cloud_compute_enabled %}
         <span class="badge-success">Cloud Compute Active</span>
       {% else %}
-        <span class="badge-neutral">Home Server Primary</span>
+        <span class="badge-neutral">Cloud Compute Paused</span>
       {% endif %}
     </div>
   </header>
@@ -47,17 +47,17 @@
         <span class="led {% if caps.cloud_compute_enabled %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
         <span class="text-sm font-semibold">
           {% if caps.cloud_compute_enabled %}
-            Cloud Compute Only
+            Cloud Compute Active
           {% else %}
-            Home Server + Cloud Backup
+            Cloud Compute Paused (Relay Hub Only)
           {% endif %}
         </span>
       </div>
       <p class="mt-1 text-xs cozy-muted">
         {% if caps.cloud_compute_enabled %}
-          All apps run on isolated cloud Fleet servers.
+          Users can create projects and deploy apps onto isolated cloud Fleet servers.
         {% else %}
-          Apps run on your home server; cloud Fleet handles extra regions &amp; failover.
+          Hosted projects are off; users can only link self-hosted servers over Connect.
         {% endif %}
       </p>
     </div>
@@ -150,7 +150,7 @@
               <form
                 hx-post="/admin/cloud/aws/pause"
                 hx-swap="none"
-                hx-confirm="Pause AWS EC2 compute? AWS will immediately terminate all running EC2 servers (scaling to 0 so hourly EC2 billing stops) and switch back to Home Server mode until you resume."
+                hx-confirm="Pause AWS EC2 compute? AWS will immediately terminate running EC2 servers (scaling to 0 so hourly EC2 billing stops). Hosted projects stay active on any paired bare-metal or Fleet servers."
                 hx-disabled-elt="find button"
               >
                 <button type="submit" class="btn-secondary px-2.5 py-1.5 font-mono text-xs">
@@ -363,9 +363,9 @@
   <section class="card mb-5">
     <div class="card-body space-y-4">
       <div>
-        <h2 class="card-title">Where Apps Run</h2>
+        <h2 class="card-title">Hosted Projects Mode</h2>
         <p class="mt-0.5 text-xs cozy-muted">
-          Run strictly on cloud servers for multi-tenant PaaS, or keep your home server as primary with cloud servers as backup and extra regions.
+          Allow users on this site to create and deploy projects onto any hardened Fleet servers you pair (bare metal, Hetzner, DigitalOcean, or AWS). Pausing or disconnecting AWS keeps hosted projects running on your bare-metal Fleet.
         </p>
       </div>
 
@@ -396,9 +396,9 @@
             </svg>
           </div>
           <div class="min-w-0">
-            <div class="radio-tile-label font-mono text-xs font-semibold">Cloud Compute Only</div>
+            <div class="radio-tile-label font-mono text-xs font-semibold">Hosted Projects Active (Bare Metal &amp; Cloud Fleet)</div>
             <div class="mt-0.5 text-[11px] cozy-muted">
-              Every customer app runs on isolated cloud Fleet servers (never on the control plane).
+              Users can create projects and deploy onto any paired bare-metal, Hetzner, DigitalOcean, or AWS Fleet server.
             </div>
           </div>
         </label>
@@ -421,9 +421,9 @@
             </svg>
           </div>
           <div class="min-w-0">
-            <div class="radio-tile-label font-mono text-xs font-semibold">Home Server + Cloud Backup</div>
+            <div class="radio-tile-label font-mono text-xs font-semibold">Relay Hub Only (Cloud Compute Off)</div>
             <div class="mt-0.5 text-[11px] cozy-muted">
-              Home server runs apps by default; connected AWS or Fleet servers act as backup &amp; extra regions.
+              Pauses hosted projects on this site; users can still link self-hosted servers via Connect.
             </div>
           </div>
         </label>

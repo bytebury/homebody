@@ -275,21 +275,24 @@ async fn cloud_provider_page(
         Some("Cloud pricing rates, trial credits, and anti-abuse quotas updated live.".to_string())
     } else if query.paused.is_some() {
         Some(
-            "Paused AWS EC2 compute: scaled Auto Scaling Group to 0 (AWS is terminating all running EC2 instances so hourly EC2 billing stops) and switched to Home Server mode. Click +1 Server anytime to resume."
+            "Paused AWS EC2 compute: scaled Auto Scaling Group to 0 (AWS is terminating running EC2 instances so hourly EC2 billing stops). Hosted projects continue running on any paired bare-metal or Fleet servers. Click +1 Server anytime to resume AWS."
                 .to_string(),
         )
     } else if query.disconnected.as_deref() == Some("torn_down") {
         Some(
-            "Disconnected AWS, terminated all running EC2 Auto Scaling servers (desired = 0), and returned to Home Server mode."
+            "Disconnected AWS and scaled EC2 Auto Scaling servers to 0. Hosted projects remain active on your bare-metal / Fleet servers."
                 .to_string(),
         )
     } else if query.disconnected.as_deref() == Some("warn") {
         Some(
-            "Disconnected AWS and returned to Home Server mode. Could not reach AWS to scale the Auto Scaling Group to 0, so verify your EC2 instances in AWS Console."
+            "Disconnected AWS (hosted projects remain active on your bare-metal / Fleet servers). Could not reach AWS to scale the Auto Scaling Group to 0, so verify your EC2 instances in AWS Console."
                 .to_string(),
         )
     } else if query.disconnected.is_some() {
-        Some("Disconnected AWS and returned to Home Server mode.".to_string())
+        Some(
+            "Disconnected AWS. Hosted projects remain active on your bare-metal / Fleet servers."
+                .to_string(),
+        )
     } else if let Some(cap) = query.scaled {
         if cap == "0" {
             Some(
@@ -340,17 +343,17 @@ async fn save_workload_mode(
         .unwrap_or_else(|| CloudProviderConfig::from_capabilities(&capabilities::current()));
 
     let cloud_only = form.workload_mode.trim() == "cloud_only";
-    let provider = if existing.cloud_provider.trim().is_empty() {
+    let provider = if !existing.cloud_provider.trim().is_empty() {
+        existing.cloud_provider.clone()
+    } else if existing.is_aws_connected() {
         "aws".to_string()
     } else {
-        existing.cloud_provider.clone()
+        "bare-metal".to_string()
     };
 
-    let aws_auto_scale_enabled = if cloud_only {
-        true
-    } else {
-        existing.aws_auto_scale_enabled
-    };
+    // Preserve AWS auto-scaling state (so enabling Hosted Projects for bare metal
+    // doesn't unexpectedly unpause a paused AWS Auto Scaling Group).
+    let aws_auto_scale_enabled = existing.aws_auto_scale_enabled;
 
     let candidate = CloudProviderConfig {
         cloud_compute_enabled: cloud_only,
@@ -665,9 +668,10 @@ async fn scale_aws_asg(
 }
 
 /// Pauses AWS EC2 compute: sets Auto Scaling Group `MinSize=0, DesiredCapacity=0`
-/// so AWS immediately terminates all running EC2 instances ($0/hr EC2 cost),
-/// pauses background auto-scaling, and switches placement back to Home Server
-/// mode while keeping AWS credentials connected for 1-click resume.
+/// so AWS immediately terminates all running EC2 instances ($0/hr EC2 cost) and
+/// pauses background AWS auto-scaling while keeping AWS credentials connected
+/// for 1-click resume AND keeping hosted projects active on any paired bare-metal
+/// or Fleet servers.
 async fn pause_aws_asg(
     State(state): State<SharedState>,
     Admin(admin): Admin,
@@ -689,8 +693,6 @@ async fn pause_aws_asg(
     aws::pause_asg(&creds, &cfg.aws_asg_name).await?;
 
     let updated = CloudProviderConfig {
-        cloud_compute_enabled: false,
-        require_strict_compute_nodes: false,
         aws_min_nodes: 0,
         aws_auto_scale_enabled: false,
         ..cfg.clone()
@@ -700,23 +702,29 @@ async fn pause_aws_asg(
     info!(
         user_id = admin.id,
         asg_name = %cfg.aws_asg_name,
-        "paused AWS Auto Scaling Group (scaled to 0) and switched to Home Server mode"
+        cloud_compute_enabled = cfg.cloud_compute_enabled,
+        "paused AWS Auto Scaling Group (scaled to 0); preserved hosted Cloud Compute mode for bare-metal/Fleet"
     );
     Ok(redirect!("/admin/cloud?paused=1", &headers).into_response())
 }
 
-/// Disconnects AWS from Homebody: automatically scales the AWS EC2 Auto Scaling
-/// Group down to 0 (terminating running EC2 instances so hourly compute billing
-/// stops), clears stored AWS keys from Cloud Provider and Homebody Builds,
-/// disables auto-enrollment and Cloud Compute mode, and returns cleanly to Home
-/// Server mode with zero restart.
+/// Disconnects AWS from Homebody: scales the AWS EC2 Auto Scaling Group down to
+/// 0 (terminating running EC2 instances so hourly compute billing stops) and
+/// clears stored AWS keys from Cloud Provider and Homebody Builds. Preserves
+/// `cloud_compute_enabled` (switching the primary provider tag to `bare-metal`)
+/// so hosted projects keep running on bare-metal / Hetzner / DigitalOcean Fleet
+/// servers unless the admin explicitly switches to Relay Hub Only.
 async fn disconnect_aws(
     State(state): State<SharedState>,
     Admin(admin): Admin,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let mut teardown_status = "1";
-    if let Ok(Some(cfg)) = capabilities::load_db_config(state.db.as_ref()).await
+    let existing_cfg = capabilities::load_db_config(state.db.as_ref())
+        .await
+        .ok()
+        .flatten();
+    if let Some(cfg) = existing_cfg.as_ref()
         && cfg.is_aws_connected()
         && !cfg.aws_asg_name.trim().is_empty()
     {
@@ -741,21 +749,37 @@ async fn disconnect_aws(
     }
 
     aws::clear_ecr_token_cache();
-    capabilities::clear_db_config(state.db.as_ref()).await?;
-
-    if let Ok(existing_enroll) =
-        crate::domain::fleet::FleetEnrollmentConfig::load(state.db.as_ref()).await
-        && existing_enroll.enabled
+    if let Some(cfg) = existing_cfg
+        && cfg.cloud_compute_enabled
     {
-        let _ = fleet::save_enrollment_settings(
-            state.db.as_ref(),
-            false,
-            &existing_enroll.default_region,
-            existing_enroll.max_nodes,
-            existing_enroll.strict_isolation,
-            false,
-        )
-        .await;
+        let bare_metal_cfg = CloudProviderConfig {
+            cloud_compute_enabled: true,
+            cloud_provider: "bare-metal".to_string(),
+            aws_region: String::new(),
+            aws_access_key_id: String::new(),
+            aws_secret_access_key: String::new(),
+            aws_asg_name: String::new(),
+            aws_min_nodes: 0,
+            aws_auto_scale_enabled: false,
+            ..cfg
+        };
+        capabilities::save_db_config(state.db.as_ref(), bare_metal_cfg).await?;
+    } else {
+        capabilities::clear_db_config(state.db.as_ref()).await?;
+        if let Ok(existing_enroll) =
+            crate::domain::fleet::FleetEnrollmentConfig::load(state.db.as_ref()).await
+            && existing_enroll.enabled
+        {
+            let _ = fleet::save_enrollment_settings(
+                state.db.as_ref(),
+                false,
+                &existing_enroll.default_region,
+                existing_enroll.max_nodes,
+                existing_enroll.strict_isolation,
+                false,
+            )
+            .await;
+        }
     }
 
     if let Ok(existing_builds) = builds::load_config(state.db.as_ref()).await {
