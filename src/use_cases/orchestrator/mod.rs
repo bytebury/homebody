@@ -424,6 +424,7 @@ impl OrchestratorUseCases {
                     svc,
                 )
                 .await;
+                crate::infra::fleet::cleanup_service_fleet_routes(self.db.as_ref(), svc.id).await;
                 crate::infra::fleet::enqueue_service_stop(
                     self.db.as_ref(),
                     project,
@@ -3185,6 +3186,7 @@ impl OrchestratorUseCases {
                 service,
             )
             .await;
+            crate::infra::fleet::cleanup_service_fleet_routes(self.db.as_ref(), service.id).await;
             crate::infra::fleet::enqueue_service_stop(
                 self.db.as_ref(),
                 project,
@@ -3608,6 +3610,12 @@ impl OrchestratorUseCases {
         let replicas = replicas_per_region
             .unwrap_or(service.effective_replicas())
             .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
+        let prev_targets = crate::domain::fleet::ServiceFleetTarget::list_for_service(
+            self.db.as_ref(),
+            service.id,
+        )
+        .await
+        .unwrap_or_default();
         let removed_ids = crate::domain::fleet::ServiceFleetTarget::replace_for_service(
             self.db.as_ref(),
             service.id,
@@ -3626,15 +3634,21 @@ impl OrchestratorUseCases {
                 Some(&removed_ids),
             )
             .await;
-            for node in valid_nodes
-                .iter()
-                .filter(|n| removed_ids.contains(&n.id) && !n.public_url.is_empty())
-            {
-                crate::infra::fleet::cleanup_removed_fleet_node_backends(
-                    self.db.as_ref(),
-                    &node.public_url,
-                )
-                .await;
+            for node in valid_nodes.iter().filter(|n| removed_ids.contains(&n.id)) {
+                let target_url = prev_targets
+                    .iter()
+                    .find(|t| t.fleet_node_id == node.id)
+                    .map(|t| t.public_url.as_str())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(node.public_url.as_str());
+                if !target_url.is_empty() {
+                    crate::infra::fleet::cleanup_fleet_target_route(
+                        self.db.as_ref(),
+                        node,
+                        target_url,
+                    )
+                    .await;
+                }
             }
         }
 

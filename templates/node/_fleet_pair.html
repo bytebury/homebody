@@ -6,11 +6,17 @@
   hx-swap="outerHTML"
 >
   <div class="flex flex-wrap items-center justify-between gap-2">
-    <div class="flex items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2">
       <span class="font-mono text-xs font-medium text-emerald-300">
         Pair &ldquo;{{ pairing.node.name }}&rdquo;
       </span>
-      <span class="badge-info font-mono text-[10px]">{{ pairing.node.region }}</span>
+      <span class="badge-info inline-flex items-center gap-1.5 font-mono text-[10px]">
+        <img src="/assets/images/flags/{{ pairing.node.region_flag_code() }}.svg" alt="" width="14" height="10" class="pixel-art shrink-0" />
+        <span>{{ pairing.node.region }}</span>
+      </span>
+      {% if pairing.node.has_tunnel() %}
+        <span class="badge-success font-mono text-[10px]">auto HTTPS &middot; {{ pairing.node.tunnel_badge() }}</span>
+      {% endif %}
     </div>
     <span class="badge-warning">waiting for agent...</span>
   </div>

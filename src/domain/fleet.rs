@@ -9,14 +9,14 @@ pub const FLEET_NODE_ONLINE_WINDOW_SECS: i64 = 45;
 pub const MAX_FLEET_NODES: usize = 32;
 
 pub const COMMON_REGIONS: &[(&str, &str)] = &[
-    ("us-east", "US East (Virginia / New York)"),
-    ("us-west", "US West (California / Oregon)"),
-    ("ca-central", "Canada Central (Montreal / Toronto)"),
-    ("eu-west", "EU West (London / Dublin / Paris)"),
-    ("eu-central", "EU Central (Frankfurt / Amsterdam)"),
-    ("ap-northeast", "Asia Pacific NE (Tokyo / Seoul)"),
-    ("ap-southeast", "Asia Pacific SE (Singapore / Sydney)"),
-    ("sa-east", "South America (Sao Paulo)"),
+    ("us-east", "us"),
+    ("us-west", "us"),
+    ("ca-central", "ca"),
+    ("eu-west", "eu"),
+    ("eu-central", "eu"),
+    ("ap-northeast", "jp"),
+    ("ap-southeast", "sg"),
+    ("sa-east", "br"),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +26,14 @@ pub struct FleetNode {
     pub region: String,
     pub token_prefix: String,
     pub public_url: String,
+    pub tunnel_provider: String,
+    pub tunnel_id: String,
+    pub tunnel_domain: String,
+    pub tunnel_zone_id: String,
+    #[serde(skip_serializing)]
+    pub tunnel_token_encrypted: String,
+    #[serde(skip_serializing)]
+    pub tunnel_api_token_encrypted: String,
     pub hostname: String,
     pub arch: String,
     pub cpu_cores: i32,
@@ -33,6 +41,15 @@ pub struct FleetNode {
     pub docker_version: String,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+pub struct SetFleetTunnelInput<'a> {
+    pub provider: &'a str,
+    pub tunnel_id: &'a str,
+    pub tunnel_domain: &'a str,
+    pub tunnel_zone_id: &'a str,
+    pub tunnel_token_encrypted: &'a str,
+    pub tunnel_api_token_encrypted: &'a str,
 }
 
 pub struct FleetHeartbeatInput<'a> {
@@ -45,6 +62,26 @@ pub struct FleetHeartbeatInput<'a> {
 }
 
 impl FleetNode {
+    pub fn region_flag_code(&self) -> &'static str {
+        COMMON_REGIONS
+            .iter()
+            .find(|(code, _)| code.eq_ignore_ascii_case(&self.region))
+            .map(|(_, flag)| *flag)
+            .unwrap_or("unknown")
+    }
+
+    pub fn has_tunnel(&self) -> bool {
+        !self.tunnel_provider.trim().is_empty() && !self.tunnel_token_encrypted.trim().is_empty()
+    }
+
+    pub fn tunnel_badge(&self) -> String {
+        if !self.tunnel_domain.trim().is_empty() {
+            format!("*.{}", self.tunnel_domain.trim())
+        } else {
+            "auto HTTPS".to_string()
+        }
+    }
+
     pub fn is_online(&self) -> bool {
         self.last_seen_at
             .is_some_and(|seen| (Utc::now() - seen).num_seconds() <= FLEET_NODE_ONLINE_WINDOW_SECS)
@@ -74,8 +111,11 @@ impl FleetNode {
         let rows = sqlx::query_as!(
             FleetNode,
             r#"
-            SELECT id, name, region, token_prefix, public_url, hostname, arch,
-                   cpu_cores, ram_mib, docker_version, last_seen_at, created_at
+            SELECT id, name, region, token_prefix, public_url,
+                   tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
+                   tunnel_token_encrypted, tunnel_api_token_encrypted,
+                   hostname, arch, cpu_cores, ram_mib, docker_version,
+                   last_seen_at, created_at
               FROM fleet_nodes
              ORDER BY region ASC, name ASC, id ASC
             "#
@@ -85,18 +125,75 @@ impl FleetNode {
         Ok(rows)
     }
 
+    pub async fn find_by_id(db: &PgPool, id: PrimaryKey) -> Result<Option<Self>> {
+        let row = sqlx::query_as!(
+            FleetNode,
+            r#"
+            SELECT id, name, region, token_prefix, public_url,
+                   tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
+                   tunnel_token_encrypted, tunnel_api_token_encrypted,
+                   hostname, arch, cpu_cores, ram_mib, docker_version,
+                   last_seen_at, created_at
+              FROM fleet_nodes
+             WHERE id = $1
+            "#,
+            id,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+
     pub async fn find_by_token_hash(db: &PgPool, token_hash: &str) -> Result<Option<Self>> {
         let row = sqlx::query_as!(
             FleetNode,
             r#"
-            SELECT id, name, region, token_prefix, public_url, hostname, arch,
-                   cpu_cores, ram_mib, docker_version, last_seen_at, created_at
+            SELECT id, name, region, token_prefix, public_url,
+                   tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
+                   tunnel_token_encrypted, tunnel_api_token_encrypted,
+                   hostname, arch, cpu_cores, ram_mib, docker_version,
+                   last_seen_at, created_at
               FROM fleet_nodes
              WHERE token_hash = $1
             "#,
             token_hash,
         )
         .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn set_tunnel(
+        db: &PgPool,
+        id: PrimaryKey,
+        input: SetFleetTunnelInput<'_>,
+    ) -> Result<Self> {
+        let row = sqlx::query_as!(
+            FleetNode,
+            r#"
+            UPDATE fleet_nodes
+               SET tunnel_provider = $2,
+                   tunnel_id = $3,
+                   tunnel_domain = $4,
+                   tunnel_zone_id = $5,
+                   tunnel_token_encrypted = $6,
+                   tunnel_api_token_encrypted = $7
+             WHERE id = $1
+            RETURNING id, name, region, token_prefix, public_url,
+                      tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
+                      tunnel_token_encrypted, tunnel_api_token_encrypted,
+                      hostname, arch, cpu_cores, ram_mib, docker_version,
+                      last_seen_at, created_at
+            "#,
+            id,
+            input.provider,
+            input.tunnel_id,
+            input.tunnel_domain,
+            input.tunnel_zone_id,
+            input.tunnel_token_encrypted,
+            input.tunnel_api_token_encrypted,
+        )
+        .fetch_one(db)
         .await?;
         Ok(row)
     }
@@ -135,8 +232,11 @@ impl FleetNode {
             r#"
             INSERT INTO fleet_nodes (name, region, token_hash, token_prefix, public_url)
             VALUES ($1, $2, $3, $4, $5)
-            RETURNING id, name, region, token_prefix, public_url, hostname, arch,
-                      cpu_cores, ram_mib, docker_version, last_seen_at, created_at
+            RETURNING id, name, region, token_prefix, public_url,
+                      tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
+                      tunnel_token_encrypted, tunnel_api_token_encrypted,
+                      hostname, arch, cpu_cores, ram_mib, docker_version,
+                      last_seen_at, created_at
             "#,
             clean_name,
             region,
@@ -190,8 +290,11 @@ impl FleetNode {
             r#"
             DELETE FROM fleet_nodes
              WHERE id = $1
-            RETURNING id, name, region, token_prefix, public_url, hostname, arch,
-                      cpu_cores, ram_mib, docker_version, last_seen_at, created_at
+            RETURNING id, name, region, token_prefix, public_url,
+                      tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
+                      tunnel_token_encrypted, tunnel_api_token_encrypted,
+                      hostname, arch, cpu_cores, ram_mib, docker_version,
+                      last_seen_at, created_at
             "#,
             id
         )
@@ -215,6 +318,44 @@ pub struct ServiceFleetTarget {
 }
 
 impl ServiceFleetTarget {
+    pub async fn list_for_node(db: &PgPool, fleet_node_id: PrimaryKey) -> Result<Vec<Self>> {
+        let rows = sqlx::query_as!(
+            ServiceFleetTarget,
+            r#"
+            SELECT service_id, fleet_node_id, replicas, status, runtime_ref,
+                   public_url, last_error, last_deployed_at, created_at
+              FROM service_fleet_targets
+             WHERE fleet_node_id = $1
+             ORDER BY service_id ASC
+            "#,
+            fleet_node_id,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn find(
+        db: &PgPool,
+        service_id: PrimaryKey,
+        fleet_node_id: PrimaryKey,
+    ) -> Result<Option<Self>> {
+        let row = sqlx::query_as!(
+            ServiceFleetTarget,
+            r#"
+            SELECT service_id, fleet_node_id, replicas, status, runtime_ref,
+                   public_url, last_error, last_deployed_at, created_at
+              FROM service_fleet_targets
+             WHERE service_id = $1 AND fleet_node_id = $2
+            "#,
+            service_id,
+            fleet_node_id,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+
     pub async fn list_for_service(db: &PgPool, service_id: PrimaryKey) -> Result<Vec<Self>> {
         let rows = sqlx::query_as!(
             ServiceFleetTarget,

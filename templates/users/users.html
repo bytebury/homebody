@@ -55,7 +55,7 @@
                          class="h-10 w-10 rounded-full border border-zinc-700 object-cover" referrerpolicy="no-referrer" />
                     <img src="/assets/images/flags/{{ u.country_code }}.svg" alt="{{ u.country_code }}"
                          data-tooltip="{% if let Some(city) = u.city_name %}{{ city }}, {% endif %}{% if let Some(region) = u.region_name %}{{ region }}, {% endif %}{{ u.country_name }}"
-                         width="20" height="16" class="absolute -bottom-1 -right-1 rounded-sm border border-zinc-950 shadow-sm" />
+                         width="20" height="15" class="pixel-art absolute -bottom-1 -right-1 rounded-xs border border-zinc-950 shadow-sm" />
                   </div>
                   <a href="/users/{{ u.id }}" class="user-row-name whitespace-nowrap font-medium hover:underline">{{ u.full_name }}</a>
                   {% call users_ui::status_icons(u, flagged.contains(u.id)) %}{% endcall %}
@@ -88,8 +88,8 @@
             <div class="relative shrink-0">
               <img src="{{ u.image_url }}" alt="" width="40" height="40"
                    class="h-10 w-10 rounded-full border border-zinc-700 object-cover" referrerpolicy="no-referrer" />
-              <img src="/assets/images/flags/{{ u.country_code }}.svg" alt="{{ u.country_code }}" width="20" height="16"
-                   class="absolute -bottom-1 -right-1 rounded-sm border border-zinc-950 shadow-sm" />
+              <img src="/assets/images/flags/{{ u.country_code }}.svg" alt="{{ u.country_code }}" width="20" height="15"
+                   class="pixel-art absolute -bottom-1 -right-1 rounded-xs border border-zinc-950 shadow-sm" />
             </div>
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">

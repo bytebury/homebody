@@ -1679,8 +1679,15 @@
                   />
                   <span class="led {% if choice.node.is_online() %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
                   <span class="truncate text-xs text-zinc-100">{{ choice.node.name }}</span>
-                  <span class="badge-info font-mono text-[10px]">{{ choice.node.region }}</span>
-                  {% if !choice.node.public_url.is_empty() %}
+                  <span class="badge-info inline-flex items-center gap-1.5 font-mono text-[10px]">
+                    <img src="/assets/images/flags/{{ choice.node.region_flag_code() }}.svg" alt="" width="14" height="10" class="pixel-art shrink-0" />
+                    <span>{{ choice.node.region }}</span>
+                  </span>
+                  {% if !choice.public_url.is_empty() %}
+                    <span class="badge-success font-mono text-[10px]" data-tooltip="{{ choice.public_url }}">LB sync</span>
+                  {% else if choice.node.has_tunnel() %}
+                    <span class="badge-neutral font-mono text-[10px]" data-tooltip="Auto HTTPS via {{ choice.node.tunnel_badge() }} on deploy">auto HTTPS</span>
+                  {% else if !choice.node.public_url.is_empty() %}
                     <span class="badge-neutral font-mono text-[10px]" data-tooltip="{{ choice.node.public_url }}">LB sync</span>
                   {% endif %}
                 </span>

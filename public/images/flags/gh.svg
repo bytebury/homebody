@@ -1,6 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" id="flag-icons-gh" viewBox="0 0 640 480">
-  <path fill="#006b3f" d="M0 0h640v480H0z"/>
-  <path fill="#fcd116" d="M0 0h640v320H0z"/>
-  <path fill="#ce1126" d="M0 0h640v160H0z"/>
-  <path fill="#000001" d="m320 160 52 160-136.1-98.9H404L268 320z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 12" shape-rendering="crispEdges">
+  <rect width="16" height="12" fill="#ce1126"/>
+  <rect x="0" y="4" width="16" height="1" fill="#fcd116"/>
+  <rect x="0" y="5" width="7" height="1" fill="#fcd116"/>
+  <rect x="7" y="5" width="2" height="1" fill="#000001"/>
+  <rect x="9" y="5" width="7" height="1" fill="#fcd116"/>
+  <rect x="0" y="6" width="7" height="1" fill="#fcd116"/>
+  <rect x="7" y="6" width="2" height="1" fill="#000001"/>
+  <rect x="9" y="6" width="7" height="1" fill="#fcd116"/>
+  <rect x="0" y="7" width="16" height="1" fill="#fcd116"/>
+  <rect x="0" y="8" width="16" height="1" fill="#006b3f"/>
+  <rect x="0" y="9" width="16" height="1" fill="#006b3f"/>
+  <rect x="0" y="10" width="16" height="1" fill="#006b3f"/>
+  <rect x="0" y="11" width="16" height="1" fill="#006b3f"/>
 </svg>

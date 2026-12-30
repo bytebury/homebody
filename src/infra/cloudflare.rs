@@ -519,6 +519,94 @@ pub async fn publish_hostname(
     hostname: &str,
     local_target: &str,
 ) -> Result<String> {
+    publish_hostname_on_tunnel(config, &config.tunnel_id, zone_id, hostname, local_target).await
+}
+
+/// Creates a dedicated Cloudflare Tunnel for a paired regional Fleet node and
+/// returns `(tunnel_id, connector_token)`.
+pub async fn create_fleet_tunnel(
+    config: &CloudflareConfig,
+    node_id: PrimaryKey,
+    region: &str,
+) -> Result<(String, String)> {
+    let client = cf_client()?;
+    let clean_region: String = region
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let tunnel_name = format!("homebody-fleet-{node_id}-{clean_region}");
+    let create_path = format!("/accounts/{}/cfd_tunnel", config.account_id);
+    let created = cf_post(
+        &client,
+        &config.api_token,
+        &create_path,
+        &json!({
+            "name": tunnel_name,
+            "config_src": "cloudflare"
+        }),
+    )
+    .await?;
+    let tunnel_id = created
+        .get("result")
+        .and_then(|r| r.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest("Cloudflare did not return a fleet tunnel ID.".to_string())
+        })?
+        .to_string();
+
+    let tok_path = format!(
+        "/accounts/{}/cfd_tunnel/{tunnel_id}/token",
+        config.account_id
+    );
+    let tok_resp = cf_get(&client, &config.api_token, &tok_path).await?;
+    let run_token = tok_resp
+        .get("result")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "Cloudflare did not return a connector token for the fleet tunnel.".to_string(),
+            )
+        })?
+        .to_string();
+
+    Ok((tunnel_id, run_token))
+}
+
+/// Deletes a fleet node's dedicated Cloudflare Tunnel (cascading active connections).
+pub async fn delete_fleet_tunnel(config: &CloudflareConfig, tunnel_id: &str) -> Result<()> {
+    let tid = tunnel_id.trim();
+    if tid.is_empty() {
+        return Ok(());
+    }
+    let client = cf_client()?;
+    let del_path = format!(
+        "/accounts/{}/cfd_tunnel/{tid}?cascade=true",
+        config.account_id
+    );
+    let _ = cf_delete(&client, &config.api_token, &del_path).await;
+    Ok(())
+}
+
+/// Publishes `hostname` through a specific Cloudflare Tunnel `tunnel_id` to
+/// `local_target` (`http://127.0.0.1:<port>`) and upserts the proxied DNS CNAME.
+pub async fn publish_hostname_on_tunnel(
+    config: &CloudflareConfig,
+    tunnel_id: &str,
+    zone_id: &str,
+    hostname: &str,
+    local_target: &str,
+) -> Result<String> {
     if !is_valid_dns_name(hostname) {
         return Err(AppError::BadRequest("Invalid hostname.".to_string()));
     }
@@ -527,16 +615,19 @@ pub async fn publish_hostname(
             "Deploy this service first so it has a running local port to route to.".to_string(),
         ));
     }
+    if tunnel_id.trim().is_empty() {
+        return Err(AppError::BadRequest("Missing Cloudflare tunnel ID.".into()));
+    }
 
     let client = cf_client()?;
 
     // 1. Update Cloudflare Tunnel remote ingress config (preserving other routes!)
-    upsert_tunnel_ingress(&client, config, hostname, Some(local_target)).await?;
+    upsert_tunnel_ingress(&client, config, tunnel_id, hostname, Some(local_target)).await?;
 
     // 2. Upsert proxied CNAME DNS record -> <tunnel_id>.cfargotunnel.com
     //    (If an existing A/AAAA record occupies this hostname, replace it cleanly
     //    so 1-click migration to Cloudflare Tunnel just works.)
-    let cname_target = format!("{}.cfargotunnel.com", config.tunnel_id);
+    let cname_target = format!("{tunnel_id}.cfargotunnel.com");
     let lookup_path = format!(
         "/zones/{zone_id}/dns_records?name={}",
         url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
@@ -590,11 +681,21 @@ pub async fn publish_hostname(
 /// Removes a published hostname from the Cloudflare Tunnel ingress and deletes
 /// its Homebody-managed CNAME DNS record.
 pub async fn remove_hostname(config: &CloudflareConfig, hostname: &str) -> Result<()> {
+    remove_hostname_on_tunnel(config, &config.tunnel_id, hostname).await
+}
+
+/// Removes a published hostname from a specific Cloudflare Tunnel's ingress
+/// and deletes its Homebody-managed CNAME DNS record.
+pub async fn remove_hostname_on_tunnel(
+    config: &CloudflareConfig,
+    tunnel_id: &str,
+    hostname: &str,
+) -> Result<()> {
     let client = cf_client()?;
-    upsert_tunnel_ingress(&client, config, hostname, None).await?;
+    let _ = upsert_tunnel_ingress(&client, config, tunnel_id, hostname, None).await;
 
     if let Some(zone) = config.zone_for_hostname(hostname) {
-        let cname_target = format!("{}.cfargotunnel.com", config.tunnel_id);
+        let cname_target = format!("{tunnel_id}.cfargotunnel.com");
         let lookup_path = format!(
             "/zones/{}/dns_records?type=CNAME&name={}",
             zone.id,
@@ -665,7 +766,14 @@ pub async fn sync_hostname_target(
         return Ok(false);
     };
     let client = cf_client()?;
-    upsert_tunnel_ingress(&client, &config, &hostname, Some(new_local_target)).await?;
+    upsert_tunnel_ingress(
+        &client,
+        &config,
+        &config.tunnel_id,
+        &hostname,
+        Some(new_local_target),
+    )
+    .await?;
     Ok(true)
 }
 
@@ -675,6 +783,7 @@ static TUNNEL_INGRESS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 async fn upsert_tunnel_ingress(
     client: &Client,
     config: &CloudflareConfig,
+    tunnel_id: &str,
     hostname: &str,
     target_service: Option<&str>,
 ) -> Result<()> {
@@ -682,8 +791,8 @@ async fn upsert_tunnel_ingress(
     // cannot overwrite each other's ingress rules.
     let _guard = TUNNEL_INGRESS_LOCK.lock().await;
     let cfg_path = format!(
-        "/accounts/{}/cfd_tunnel/{}/configurations",
-        config.account_id, config.tunnel_id
+        "/accounts/{}/cfd_tunnel/{tunnel_id}/configurations",
+        config.account_id
     );
     let current = cf_get(client, &config.api_token, &cfg_path).await?;
     let mut cfg_obj = current

@@ -1,5 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" id="flag-icons-mk" viewBox="0 0 640 480">
-  <path fill="#d20000" d="M0 0h640v480H0z"/>
-  <path fill="#ffe600" d="M0 0h96l224 231.4L544 0h96L0 480h96l224-231.4L544 480h96zm640 192v96L0 192v96zM280 0l40 205.7L360 0zm0 480 40-205.7L360 480z"/>
-  <circle cx="320" cy="240" r="77.1" fill="#ffe600" stroke="#d20000" stroke-width="17.1"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 12" shape-rendering="crispEdges">
+  <rect width="16" height="12" fill="#d20000"/>
+  <rect x="1" y="0" width="2" height="1" fill="#ffe600"/>
+  <rect x="7" y="0" width="2" height="1" fill="#ffe600"/>
+  <rect x="13" y="0" width="2" height="1" fill="#ffe600"/>
+  <rect x="2" y="1" width="2" height="1" fill="#ffe600"/>
+  <rect x="7" y="1" width="2" height="1" fill="#ffe600"/>
+  <rect x="12" y="1" width="2" height="1" fill="#ffe600"/>
+  <rect x="3" y="2" width="2" height="1" fill="#ffe600"/>
+  <rect x="7" y="2" width="2" height="1" fill="#ffe600"/>
+  <rect x="11" y="2" width="2" height="1" fill="#ffe600"/>
+  <rect x="5" y="3" width="1" height="1" fill="#ffe600"/>
+  <rect x="10" y="3" width="1" height="1" fill="#ffe600"/>
+  <rect x="7" y="4" width="2" height="1" fill="#ffe600"/>
+  <rect x="0" y="5" width="5" height="1" fill="#ffe600"/>
+  <rect x="6" y="5" width="4" height="1" fill="#ffe600"/>
+  <rect x="11" y="5" width="5" height="1" fill="#ffe600"/>
+  <rect x="0" y="6" width="5" height="1" fill="#ffe600"/>
+  <rect x="6" y="6" width="4" height="1" fill="#ffe600"/>
+  <rect x="11" y="6" width="5" height="1" fill="#ffe600"/>
+  <rect x="7" y="7" width="2" height="1" fill="#ffe600"/>
+  <rect x="5" y="8" width="1" height="1" fill="#ffe600"/>
+  <rect x="10" y="8" width="1" height="1" fill="#ffe600"/>
+  <rect x="3" y="9" width="2" height="1" fill="#ffe600"/>
+  <rect x="7" y="9" width="2" height="1" fill="#ffe600"/>
+  <rect x="11" y="9" width="2" height="1" fill="#ffe600"/>
+  <rect x="2" y="10" width="2" height="1" fill="#ffe600"/>
+  <rect x="7" y="10" width="2" height="1" fill="#ffe600"/>
+  <rect x="12" y="10" width="2" height="1" fill="#ffe600"/>
+  <rect x="1" y="11" width="2" height="1" fill="#ffe600"/>
+  <rect x="7" y="11" width="2" height="1" fill="#ffe600"/>
+  <rect x="13" y="11" width="2" height="1" fill="#ffe600"/>
 </svg>
