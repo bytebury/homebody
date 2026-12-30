@@ -144,7 +144,7 @@ test("admins edit a plan with an end date and delete accounts", async ({
 
   await openUserPage(page, user);
   await page.getByLabel("More actions").click();
-  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
   const modal = page.locator("#modal");
   await modal.getByLabel("Role").selectOption("professional");
   await modal.getByLabel(/Plan end date/).fill("2099-01-31");
@@ -156,7 +156,7 @@ test("admins edit a plan with an end date and delete accounts", async ({
 
   // An address another account already uses is refused with a reason.
   await page.getByLabel("More actions").click();
-  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
   await modal.locator("input[name=email]").fill(admin);
   await modal.getByRole("button", { name: "Save" }).click();
   await expect(page.locator("#toast")).toContainText(

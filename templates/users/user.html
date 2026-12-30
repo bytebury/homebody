@@ -164,6 +164,7 @@
                   <input
                     type="text"
                     name="reason"
+                    aria-label="Suspension reason"
                     placeholder="Reason (optional, e.g. Abuse / crypto mining)"
                     class="input min-w-[180px] flex-1 py-1.5 font-mono text-xs"
                   />
@@ -180,10 +181,11 @@
             class="flex flex-wrap items-center gap-2 border-t border-zinc-800/80 pt-3"
           >
             <div class="threshold-input-group">
-              <span class="threshold-addon threshold-addon-prefix">$</span>
+              <span class="threshold-addon threshold-addon-prefix" aria-hidden="true">$</span>
               <input
                 type="number"
                 name="delta_dollars"
+                aria-label="Credit amount in USD"
                 min="-10000"
                 max="10000"
                 value="10"
@@ -194,6 +196,7 @@
             <input
               type="text"
               name="reason"
+              aria-label="Credit note"
               placeholder="Credit note (e.g. Beta tester credit)"
               class="input min-w-[160px] flex-1 py-1.5 font-mono text-xs"
             />
