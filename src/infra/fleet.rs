@@ -101,6 +101,23 @@ pub struct FleetJobSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentUsageSample {
+    pub runtime_ref: String,
+    #[serde(default)]
+    pub elapsed_secs: i64,
+    #[serde(default)]
+    pub vcpu_millis_seconds: i64,
+    #[serde(default)]
+    pub memory_mib_seconds: i64,
+    #[serde(default)]
+    pub disk_mib_seconds: i64,
+    #[serde(default)]
+    pub egress_bytes: i64,
+    #[serde(default)]
+    pub ingress_bytes: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentPollRequest {
     #[serde(default)]
     pub hostname: String,
@@ -114,10 +131,28 @@ pub struct AgentPollRequest {
     pub docker_version: String,
     #[serde(default)]
     pub public_url: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub availability_zone: String,
+    #[serde(default)]
+    pub free_ram_mib: i64,
+    #[serde(default)]
+    pub free_disk_mib: i64,
+    #[serde(default)]
+    pub active_containers: i32,
+    #[serde(default)]
+    pub container_runtime: String,
+    #[serde(default)]
+    pub strict_isolation: bool,
     /// Map of running `hb-*` container names to their current loopback host
     /// port, used to automatically re-sync tunnel ingress after host reboots.
     #[serde(default)]
     pub running_ports: BTreeMap<String, u16>,
+    /// Periodic (60s) container resource usage ticks reported by remote compute
+    /// nodes to feed the control plane's `usage_buckets` ledger.
+    #[serde(default)]
+    pub usage_reports: Vec<AgentUsageSample>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -657,6 +692,9 @@ pub async fn enqueue_service_deploy(
         ServiceSourceKind::Plugin => "plugin",
     };
 
+    let caps = crate::infra::capabilities::current();
+    let effective_limits = caps.effective_limits(service.resource_limits());
+
     let mut queued = 0usize;
     for target in targets {
         let spec = FleetJobSpec {
@@ -673,9 +711,9 @@ pub async fn enqueue_service_deploy(
             replicas: target
                 .replicas
                 .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS),
-            cpu_limit_millicores: service.cpu_limit_millicores,
-            memory_limit_mb: service.memory_limit_mb,
-            pids_limit: service.pids_limit,
+            cpu_limit_millicores: effective_limits.cpu_limit_millicores,
+            memory_limit_mb: effective_limits.memory_limit_mb,
+            pids_limit: effective_limits.pids_limit,
             env_vars: resolved_env.clone(),
             github_token: github_token.clone(),
         };
@@ -781,9 +819,25 @@ pub async fn record_heartbeat(db: &PgPool, node: &FleetNode, req: &AgentPollRequ
             ram_mib: req.ram_mib,
             docker_version: &req.docker_version,
             reported_public_url: None,
+            provider: &req.provider,
+            availability_zone: &req.availability_zone,
+            free_ram_mib: req.free_ram_mib,
+            free_disk_mib: req.free_disk_mib,
+            active_containers: req.active_containers,
+            container_runtime: &req.container_runtime,
+            strict_isolation: req.strict_isolation,
         },
     )
     .await?;
+
+    if !req.usage_reports.is_empty() {
+        let bg_db = db.clone();
+        let node_id = node.id;
+        let reports = req.usage_reports.clone();
+        tokio::spawn(async move {
+            ingest_fleet_usage_reports(&bg_db, node_id, &reports).await;
+        });
+    }
 
     // Reconcile drifted ephemeral loopback ports after a remote host reboot or
     // container restart without blocking the 4-second poll hot path.
@@ -817,6 +871,77 @@ pub async fn record_heartbeat(db: &PgPool, node: &FleetNode, req: &AgentPollRequ
         }
     }
     Ok(())
+}
+
+/// Records remote fleet container usage into `usage_buckets`, strictly scoped
+/// to services actually assigned to `node_id` so a compromised agent can never
+/// fabricate usage for services on other nodes.
+async fn ingest_fleet_usage_reports(
+    db: &PgPool,
+    node_id: PrimaryKey,
+    reports: &[AgentUsageSample],
+) {
+    const MAX_REPORTS_PER_POLL: usize = 128;
+    const MAX_VCPU_MILLIS_SECS: i64 = 32_000 * 120;
+    const MAX_MEM_MIB_SECS: i64 = 262_144 * 120;
+    const MAX_DISK_MIB_SECS: i64 = 1_048_576 * 120;
+    const MAX_NET_BYTES_PER_TICK: i64 = 10 * 1024 * 1024 * 1024;
+
+    let Ok(targets) = ServiceFleetTarget::list_for_node(db, node_id).await else {
+        return;
+    };
+    if targets.is_empty() {
+        return;
+    }
+
+    let mut by_ref: HashMap<&str, PrimaryKey> = HashMap::with_capacity(targets.len());
+    for t in &targets {
+        let rt = t.runtime_ref.trim();
+        if !rt.is_empty() {
+            by_ref.insert(rt, t.service_id);
+        }
+    }
+    if by_ref.is_empty() {
+        return;
+    }
+
+    let bucket_hour = crate::domain::usage::truncate_to_hour(Utc::now());
+    let mut samples = Vec::new();
+
+    for r in reports.iter().take(MAX_REPORTS_PER_POLL) {
+        let rt = r.runtime_ref.trim();
+        let Some(&service_id) = by_ref.get(rt) else {
+            continue;
+        };
+        let Ok(svc) = Service::find_by_id(db, service_id).await else {
+            continue;
+        };
+        let Ok(project) = Project::find_by_id(db, svc.project_id).await else {
+            continue;
+        };
+        samples.push(crate::domain::usage::UsageSample {
+            owner_user_id: project.user_id,
+            team_id: project.team_id,
+            project_id: project.id,
+            environment_id: svc.environment_id,
+            service_id: svc.id,
+            service_name: svc.name.clone(),
+            bucket_hour,
+            vcpu_millis_seconds: r.vcpu_millis_seconds.clamp(0, MAX_VCPU_MILLIS_SECS),
+            memory_mib_seconds: r.memory_mib_seconds.clamp(0, MAX_MEM_MIB_SECS),
+            disk_mib_seconds: r.disk_mib_seconds.clamp(0, MAX_DISK_MIB_SECS),
+            egress_bytes: r.egress_bytes.clamp(0, MAX_NET_BYTES_PER_TICK),
+            ingress_bytes: r.ingress_bytes.clamp(0, MAX_NET_BYTES_PER_TICK),
+            build_seconds: 0,
+            sample_count: 1,
+        });
+    }
+
+    if !samples.is_empty()
+        && let Err(err) = crate::domain::usage::UsageBucket::record_samples(db, &samples).await
+    {
+        warn!(node_id, %err, "failed to record remote fleet usage samples");
+    }
 }
 
 /// Re-points a fleet node's tunnel ingress rules whenever Docker assigns new
@@ -983,6 +1108,52 @@ pub async fn complete_job(
                 )
             };
             let _ = Deployment::append_log(db, dep_id, &line).await;
+
+            // In Cloud Compute mode, the control plane does not run local Docker
+            // containers, so completing the fleet job finishes the primary
+            // deployment and updates the service state directly.
+            if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+                let deploy_status = if req.succeeded {
+                    crate::domain::value_objects::orchestrator::DeploymentStatus::Succeeded
+                } else {
+                    crate::domain::value_objects::orchestrator::DeploymentStatus::Failed
+                };
+                let summary = if req.succeeded {
+                    format!("Deployed to {} ({})", node.name, node.region)
+                } else if clean_err.is_empty() {
+                    format!("Deploy failed on {} ({})", node.name, node.region)
+                } else {
+                    clean_err.clone()
+                };
+                let full_logs = if req.logs.trim().is_empty() {
+                    line.clone()
+                } else {
+                    format!("{}\n{}", req.logs.trim_end(), line)
+                };
+                let _ =
+                    Deployment::finish(db, dep_id, deploy_status, &summary, &full_logs, &clean_ref)
+                        .await;
+
+                if let Ok(svc) = Service::find_by_id(db, job.service_id).await {
+                    let svc_status = if req.succeeded {
+                        crate::domain::value_objects::orchestrator::ServiceStatus::Running
+                    } else {
+                        crate::domain::value_objects::orchestrator::ServiceStatus::Failed
+                    };
+                    let _ = Service::update_runtime_state(db, svc.id, svc_status, &clean_ref, true)
+                        .await;
+                    if req.succeeded && !effective_url.is_empty() && svc.public_domain.is_empty() {
+                        let _ = Service::update_public_domain(db, svc.id, &effective_url).await;
+                    }
+                    let build_secs = (Utc::now() - job.created_at).num_seconds().max(1);
+                    if let Ok(project) = Project::find_by_id(db, svc.project_id).await {
+                        let _ = crate::domain::usage::UsageBucket::record_build_seconds(
+                            db, &project, &svc, build_secs,
+                        )
+                        .await;
+                    }
+                }
+            }
         }
 
         if req.succeeded && !effective_url.is_empty() {
@@ -1438,8 +1609,19 @@ pub async fn run_node_agent_cli() -> Result<()> {
     let ram_mib = read_host_ram_mib();
     let docker_version = read_docker_version().await;
 
+    let host_caps = crate::infra::capabilities::current();
+    let provider = host_caps.cloud_provider.clone();
+    let availability_zone = host_caps.availability_zone.clone();
+    let container_runtime = host_caps.runtime_label().to_string();
+    let strict_isolation = host_caps.strict_isolation;
+
     println!(
-        "Homebody Fleet Node Agent started (host={hostname}, arch={arch}, cores={cpu_cores}, server={server_url})"
+        "Homebody Fleet Node Agent started (host={hostname}, arch={arch}, cores={cpu_cores}, runtime={container_runtime}, strict={strict_isolation}, provider={}, server={server_url})",
+        if provider.is_empty() {
+            "default"
+        } else {
+            &provider
+        }
     );
 
     let poll_url = format!("{server_url}/api/fleet/agent/poll");
@@ -1447,6 +1629,7 @@ pub async fn run_node_agent_cli() -> Result<()> {
     let driver = DockerDriver;
     let mut active_tunnel_hash = String::new();
     let mut cached_running_ports = collect_agent_running_ports().await;
+    let mut prev_net: HashMap<String, (std::time::Instant, u64, u64)> = HashMap::new();
     let mut poll_tick: u64 = 0;
 
     loop {
@@ -1456,6 +1639,15 @@ pub async fn run_node_agent_cli() -> Result<()> {
         if poll_tick > 0 && poll_tick.is_multiple_of(8) {
             cached_running_ports = collect_agent_running_ports().await;
         }
+        // Sample container resource usage every ~60s (15 ticks) for remote billing/ledger.
+        let usage_reports = if poll_tick > 0 && poll_tick.is_multiple_of(15) {
+            collect_agent_usage_reports(&cached_running_ports, &mut prev_net).await
+        } else {
+            Vec::new()
+        };
+        let free_ram_mib = read_host_free_ram_mib();
+        let free_disk_mib = read_host_free_disk_mib().await;
+        let active_containers = cached_running_ports.len() as i32;
         poll_tick = poll_tick.wrapping_add(1);
 
         let payload = AgentPollRequest {
@@ -1465,7 +1657,15 @@ pub async fn run_node_agent_cli() -> Result<()> {
             ram_mib,
             docker_version: docker_version.clone(),
             public_url: public_url.clone(),
+            provider: provider.clone(),
+            availability_zone: availability_zone.clone(),
+            free_ram_mib,
+            free_disk_mib,
+            active_containers,
+            container_runtime: container_runtime.clone(),
+            strict_isolation,
             running_ports: cached_running_ports.clone(),
+            usage_reports,
         };
 
         match client
@@ -1584,6 +1784,86 @@ async fn collect_agent_running_ports() -> BTreeMap<String, u16> {
         })
         .take(MAX_REPORTED_RUNNING_PORTS)
         .collect()
+}
+
+fn read_host_free_ram_mib() -> i64 {
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kib: i64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            return kib / 1024;
+        }
+    }
+    0
+}
+
+async fn read_host_free_disk_mib() -> i64 {
+    match crate::infra::node::cached_root_disk().await {
+        Some((_, _, _, avail_bytes, _)) => (avail_bytes / (1024 * 1024)) as i64,
+        None => 0,
+    }
+}
+
+async fn collect_agent_usage_reports(
+    running_ports: &BTreeMap<String, u16>,
+    prev_net: &mut HashMap<String, (std::time::Instant, u64, u64)>,
+) -> Vec<AgentUsageSample> {
+    if running_ports.is_empty() {
+        prev_net.clear();
+        return Vec::new();
+    }
+    let refs: Vec<String> = running_ports.keys().cloned().collect();
+    let Some(snaps) = crate::infra::project_metrics::sample_for_metering(&refs).await else {
+        return Vec::new();
+    };
+    let now = std::time::Instant::now();
+    prev_net.retain(|k, _| running_ports.contains_key(k));
+
+    let mut out = Vec::with_capacity(snaps.len());
+    for (runtime_ref, snap) in snaps {
+        let (elapsed_secs, ingress_bytes, egress_bytes) = match prev_net.insert(
+            runtime_ref.clone(),
+            (now, snap.net_ingress_bytes, snap.net_egress_bytes),
+        ) {
+            Some((prev_at, prev_in, prev_out)) => {
+                let dt = now
+                    .saturating_duration_since(prev_at)
+                    .as_secs_f64()
+                    .clamp(1.0, 120.0);
+                let din = if snap.net_ingress_bytes >= prev_in {
+                    snap.net_ingress_bytes - prev_in
+                } else {
+                    snap.net_ingress_bytes
+                };
+                let dout = if snap.net_egress_bytes >= prev_out {
+                    snap.net_egress_bytes - prev_out
+                } else {
+                    snap.net_egress_bytes
+                };
+                (dt, din as i64, dout as i64)
+            }
+            None => (60.0, 0, 0),
+        };
+
+        out.push(AgentUsageSample {
+            runtime_ref,
+            elapsed_secs: elapsed_secs.round() as i64,
+            vcpu_millis_seconds: (snap.cpu_pct.max(0.0) * 10.0 * elapsed_secs).round() as i64,
+            memory_mib_seconds: ((snap.mem_used_bytes as f64 / (1024.0 * 1024.0)) * elapsed_secs)
+                .round() as i64,
+            disk_mib_seconds: ((snap.disk_writable_bytes as f64 / (1024.0 * 1024.0)) * elapsed_secs)
+                .round() as i64,
+            egress_bytes,
+            ingress_bytes,
+        });
+    }
+    out
 }
 
 async fn ensure_agent_cloudflared(tunnel_token: &str, active_token_hash: &mut String) {
@@ -2142,6 +2422,7 @@ mod tests {
                 docker_version: "27.0.0".into(),
                 public_url: "https://spoofed-heartbeat.evil.example".into(),
                 running_ports: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .await
@@ -2203,6 +2484,7 @@ mod tests {
                 docker_version: "27.0.0".into(),
                 public_url: String::new(),
                 running_ports: reboot_ports.clone(),
+                ..Default::default()
             },
         )
         .await
@@ -2238,6 +2520,7 @@ mod tests {
                 docker_version: "27.0.0".into(),
                 public_url: String::new(),
                 running_ports: reboot_ports,
+                ..Default::default()
             },
         )
         .await

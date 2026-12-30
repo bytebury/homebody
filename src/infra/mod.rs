@@ -7,6 +7,7 @@ pub mod backups;
 pub mod build_worker;
 pub mod builds;
 pub mod bytebury;
+pub mod capabilities;
 pub mod channel_oauth;
 pub mod cloudflare;
 pub mod connect;

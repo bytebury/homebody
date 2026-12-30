@@ -3690,8 +3690,10 @@ async fn tool_configure_load_balancer(
 }
 
 async fn tool_list_fleet_nodes(state: &SharedState, user: &User) -> Value {
-    if !can_access_node(user) {
-        return tool_err("Admin privileges on a self-hosted Homebody server are required.");
+    if !user.is_admin() || !crate::infra::capabilities::current().fleet_enabled() {
+        return tool_err(
+            "Admin privileges on a self-hosted or Cloud Compute Homebody server are required.",
+        );
     }
     let nodes = match crate::domain::fleet::FleetNode::list_all(state.db.as_ref()).await {
         Ok(list) => list,
@@ -3704,12 +3706,21 @@ async fn tool_list_fleet_nodes(state: &SharedState, user: &User) -> Value {
                 "id": n.id,
                 "name": n.name,
                 "region": n.region,
+                "provider": n.provider,
+                "availability_zone": n.availability_zone,
                 "online": n.is_online(),
+                "accepts_workloads": n.accepts_workloads,
+                "strict_isolation": n.strict_isolation,
+                "container_runtime": n.container_runtime,
                 "public_url": n.public_url,
                 "hostname": n.hostname,
                 "arch": n.arch,
                 "cpu_cores": n.cpu_cores,
                 "ram_mib": n.ram_mib,
+                "free_ram_mib": n.free_ram_mib,
+                "free_disk_mib": n.free_disk_mib,
+                "active_containers": n.active_containers,
+                "max_containers": n.max_containers,
                 "docker_version": n.docker_version,
                 "last_seen_at": n.last_seen_at.map(|t| t.to_rfc3339()),
             })

@@ -51,6 +51,10 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/node/fleet/nodes", post(pair_fleet_node))
         .route("/node/fleet/nodes/{id}/poll", get(poll_fleet_node))
+        .route(
+            "/node/fleet/nodes/{id}/drain",
+            post(toggle_fleet_node_drain),
+        )
         .route("/node/fleet/nodes/{id}/delete", post(delete_fleet_node))
         .route("/node/inspect/{section}", get(inspect_section_modal))
         .route("/node/connect/start", post(start_node_connect))
@@ -238,7 +242,7 @@ async fn node_page(
     };
     let cloudflared_running = posture.as_ref().is_some_and(|p| p.cloudflared.running);
 
-    let fleet_nodes = if is_admin && !connect::is_relay_enabled() {
+    let fleet_nodes = if is_admin && crate::infra::capabilities::current().fleet_enabled() {
         crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
             .await
             .unwrap_or_default()
@@ -704,6 +708,41 @@ async fn poll_fleet_node(
         is_admin: true,
     }
     .into_response())
+}
+
+#[derive(Deserialize)]
+struct DrainFleetNodeForm {
+    accepts_workloads: bool,
+}
+
+async fn toggle_fleet_node_drain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(node_id): Path<PrimaryKey>,
+    axum::Form(form): axum::Form<DrainFleetNodeForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to drain or resume Fleet Servers.".into(),
+        ));
+    }
+    let _ = crate::domain::fleet::FleetNode::set_accepts_workloads(
+        state.db.as_ref(),
+        node_id,
+        form.accepts_workloads,
+    )
+    .await?;
+    let fleet_nodes = crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
+        .await
+        .unwrap_or_default();
+    let fleet_online_count = fleet_nodes.iter().filter(|n| n.is_online()).count();
+    Ok(FleetCardTemplate {
+        fleet_nodes,
+        fleet_online_count,
+        fleet_regions: crate::domain::fleet::COMMON_REGIONS,
+        fleet_error: None,
+        is_admin: true,
+    })
 }
 
 async fn delete_fleet_node(

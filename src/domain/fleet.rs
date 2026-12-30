@@ -39,6 +39,15 @@ pub struct FleetNode {
     pub cpu_cores: i32,
     pub ram_mib: i64,
     pub docker_version: String,
+    pub provider: String,
+    pub availability_zone: String,
+    pub free_ram_mib: i64,
+    pub free_disk_mib: i64,
+    pub active_containers: i32,
+    pub max_containers: i32,
+    pub container_runtime: String,
+    pub strict_isolation: bool,
+    pub accepts_workloads: bool,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -59,6 +68,13 @@ pub struct FleetHeartbeatInput<'a> {
     pub ram_mib: i64,
     pub docker_version: &'a str,
     pub reported_public_url: Option<&'a str>,
+    pub provider: &'a str,
+    pub availability_zone: &'a str,
+    pub free_ram_mib: i64,
+    pub free_disk_mib: i64,
+    pub active_containers: i32,
+    pub container_runtime: &'a str,
+    pub strict_isolation: bool,
 }
 
 impl FleetNode {
@@ -85,6 +101,84 @@ impl FleetNode {
     pub fn is_online(&self) -> bool {
         self.last_seen_at
             .is_some_and(|seen| (Utc::now() - seen).num_seconds() <= FLEET_NODE_ONLINE_WINDOW_SECS)
+    }
+
+    pub fn is_schedulable(&self, required_ram_mib: i64, require_strict: bool) -> bool {
+        if !self.is_online() || !self.accepts_workloads {
+            return false;
+        }
+        if self.max_containers > 0 && self.active_containers >= self.max_containers {
+            return false;
+        }
+        if require_strict && !self.strict_isolation {
+            return false;
+        }
+        if required_ram_mib > 0 {
+            if self.free_ram_mib > 0 {
+                if self.free_ram_mib < required_ram_mib {
+                    return false;
+                }
+            } else if self.ram_mib > 0 && self.ram_mib < required_ram_mib {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn isolation_badge(&self) -> Option<String> {
+        let rt = self.container_runtime.trim();
+        if !rt.is_empty() && rt != "runc" {
+            let label = match rt {
+                "runsc" => "gVisor (runsc)".to_string(),
+                other => other.to_string(),
+            };
+            return Some(label);
+        }
+        if self.strict_isolation {
+            return Some("hardened".to_string());
+        }
+        None
+    }
+
+    pub fn provider_label(&self) -> Option<String> {
+        let p = self.provider.trim();
+        let az = self.availability_zone.trim();
+        match (p.is_empty(), az.is_empty()) {
+            (false, false) => Some(format!("{p} · {az}")),
+            (false, true) => Some(p.to_string()),
+            (true, false) => Some(az.to_string()),
+            (true, true) => None,
+        }
+    }
+
+    pub fn capacity_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.free_ram_mib >= 1024 {
+            parts.push(format!(
+                "{:.1} GB free RAM",
+                self.free_ram_mib as f64 / 1024.0
+            ));
+        } else if self.free_ram_mib > 0 {
+            parts.push(format!("{} MiB free RAM", self.free_ram_mib));
+        }
+        if self.free_disk_mib >= 1024 {
+            parts.push(format!(
+                "{:.0} GB free disk",
+                self.free_disk_mib as f64 / 1024.0
+            ));
+        }
+        if self.max_containers > 0 {
+            parts.push(format!(
+                "{}/{} containers",
+                self.active_containers.max(0),
+                self.max_containers
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
     }
 
     pub fn specs_summary(&self) -> String {
@@ -115,6 +209,9 @@ impl FleetNode {
                    tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
                    tunnel_token_encrypted, tunnel_api_token_encrypted,
                    hostname, arch, cpu_cores, ram_mib, docker_version,
+                   provider, availability_zone, free_ram_mib, free_disk_mib,
+                   active_containers, max_containers, container_runtime,
+                   strict_isolation, accepts_workloads,
                    last_seen_at, created_at
               FROM fleet_nodes
              ORDER BY region ASC, name ASC, id ASC
@@ -133,6 +230,9 @@ impl FleetNode {
                    tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
                    tunnel_token_encrypted, tunnel_api_token_encrypted,
                    hostname, arch, cpu_cores, ram_mib, docker_version,
+                   provider, availability_zone, free_ram_mib, free_disk_mib,
+                   active_containers, max_containers, container_runtime,
+                   strict_isolation, accepts_workloads,
                    last_seen_at, created_at
               FROM fleet_nodes
              WHERE id = $1
@@ -152,6 +252,9 @@ impl FleetNode {
                    tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
                    tunnel_token_encrypted, tunnel_api_token_encrypted,
                    hostname, arch, cpu_cores, ram_mib, docker_version,
+                   provider, availability_zone, free_ram_mib, free_disk_mib,
+                   active_containers, max_containers, container_runtime,
+                   strict_isolation, accepts_workloads,
                    last_seen_at, created_at
               FROM fleet_nodes
              WHERE token_hash = $1
@@ -183,6 +286,9 @@ impl FleetNode {
                       tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
                       tunnel_token_encrypted, tunnel_api_token_encrypted,
                       hostname, arch, cpu_cores, ram_mib, docker_version,
+                      provider, availability_zone, free_ram_mib, free_disk_mib,
+                      active_containers, max_containers, container_runtime,
+                      strict_isolation, accepts_workloads,
                       last_seen_at, created_at
             "#,
             id,
@@ -236,6 +342,9 @@ impl FleetNode {
                       tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
                       tunnel_token_encrypted, tunnel_api_token_encrypted,
                       hostname, arch, cpu_cores, ram_mib, docker_version,
+                      provider, availability_zone, free_ram_mib, free_disk_mib,
+                      active_containers, max_containers, container_runtime,
+                      strict_isolation, accepts_workloads,
                       last_seen_at, created_at
             "#,
             clean_name,
@@ -257,6 +366,11 @@ impl FleetNode {
         let clean_host: String = input.hostname.trim().chars().take(128).collect();
         let clean_arch: String = input.arch.trim().chars().take(32).collect();
         let clean_docker: String = input.docker_version.trim().chars().take(64).collect();
+        let clean_provider = crate::infra::capabilities::normalize_provider_tag(input.provider);
+        let clean_az = crate::infra::capabilities::normalize_az_tag(input.availability_zone);
+        let clean_runtime =
+            crate::infra::capabilities::normalize_container_runtime(input.container_runtime)
+                .unwrap_or_else(|| "runc".to_string());
         // Security: `public_url` is strictly admin-controlled via `/node`.
         // Never allow a remote agent heartbeat to overwrite an admin-set URL
         // or inject a rogue HTTPS origin into Load Balancers.
@@ -269,6 +383,13 @@ impl FleetNode {
                    cpu_cores = CASE WHEN $4 > 0 THEN $4 ELSE cpu_cores END,
                    ram_mib = CASE WHEN $5::BIGINT > 0 THEN $5::BIGINT ELSE ram_mib END,
                    docker_version = CASE WHEN $6 <> '' THEN $6 ELSE docker_version END,
+                   provider = CASE WHEN $7 <> '' THEN $7 ELSE provider END,
+                   availability_zone = CASE WHEN $8 <> '' THEN $8 ELSE availability_zone END,
+                   free_ram_mib = CASE WHEN $9::BIGINT >= 0 THEN $9::BIGINT ELSE free_ram_mib END,
+                   free_disk_mib = CASE WHEN $10::BIGINT >= 0 THEN $10::BIGINT ELSE free_disk_mib END,
+                   active_containers = GREATEST($11, 0),
+                   container_runtime = $12,
+                   strict_isolation = $13,
                    last_seen_at = NOW()
              WHERE id = $1
             "#,
@@ -278,10 +399,57 @@ impl FleetNode {
             input.cpu_cores.clamp(0, 1024),
             input.ram_mib.clamp(0, 16 * 1024 * 1024),
             clean_docker,
+            clean_provider,
+            clean_az,
+            input.free_ram_mib.clamp(0, 16 * 1024 * 1024),
+            input.free_disk_mib.clamp(0, 64 * 1024 * 1024),
+            input.active_containers.clamp(0, 10_000),
+            clean_runtime,
+            input.strict_isolation,
         )
         .execute(db)
         .await?;
         Ok(())
+    }
+
+    pub async fn set_accepts_workloads(
+        db: &PgPool,
+        id: PrimaryKey,
+        accepts_workloads: bool,
+    ) -> Result<Self> {
+        let row = sqlx::query_as!(
+            FleetNode,
+            r#"
+            UPDATE fleet_nodes
+               SET accepts_workloads = $2
+             WHERE id = $1
+            RETURNING id, name, region, token_prefix, public_url,
+                      tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
+                      tunnel_token_encrypted, tunnel_api_token_encrypted,
+                      hostname, arch, cpu_cores, ram_mib, docker_version,
+                      provider, availability_zone, free_ram_mib, free_disk_mib,
+                      active_containers, max_containers, container_runtime,
+                      strict_isolation, accepts_workloads,
+                      last_seen_at, created_at
+            "#,
+            id,
+            accepts_workloads,
+        )
+        .fetch_one(db)
+        .await?;
+        Ok(row)
+    }
+
+    /// Selects the highest-headroom healthy compute node matching optional
+    /// region and strict-isolation requirements.
+    pub async fn select_best_node(
+        db: &PgPool,
+        preferred_region: Option<&str>,
+        required_ram_mib: i64,
+        require_strict: bool,
+    ) -> Result<Option<Self>> {
+        let all = Self::list_all(db).await?;
+        Ok(pick_best_node(&all, preferred_region, required_ram_mib, require_strict).cloned())
     }
 
     pub async fn delete_returning(db: &PgPool, id: PrimaryKey) -> Result<Option<Self>> {
@@ -294,6 +462,9 @@ impl FleetNode {
                       tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
                       tunnel_token_encrypted, tunnel_api_token_encrypted,
                       hostname, arch, cpu_cores, ram_mib, docker_version,
+                      provider, availability_zone, free_ram_mib, free_disk_mib,
+                      active_containers, max_containers, container_runtime,
+                      strict_isolation, accepts_workloads,
                       last_seen_at, created_at
             "#,
             id
@@ -714,5 +885,111 @@ impl FleetDeployJob {
         .fetch_optional(db)
         .await?;
         Ok(row)
+    }
+}
+
+/// Pure scheduler scoring function for choosing the best healthy Fleet compute
+/// node for a new workload.
+pub fn pick_best_node<'a>(
+    nodes: &'a [FleetNode],
+    preferred_region: Option<&str>,
+    required_ram_mib: i64,
+    require_strict: bool,
+) -> Option<&'a FleetNode> {
+    let want_region = preferred_region
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(normalize_region);
+
+    nodes
+        .iter()
+        .filter(|n| n.is_schedulable(required_ram_mib, require_strict))
+        .max_by_key(|n| {
+            let region_match = want_region
+                .as_deref()
+                .is_some_and(|r| n.region.eq_ignore_ascii_case(r));
+            let sandboxed_runtime =
+                !n.container_runtime.is_empty() && n.container_runtime != "runc";
+            let effective_free_ram = if n.free_ram_mib > 0 {
+                n.free_ram_mib
+            } else {
+                n.ram_mib
+            };
+            let remaining_slots = (n.max_containers - n.active_containers).max(0);
+            (
+                region_match,
+                sandboxed_runtime,
+                n.strict_isolation,
+                effective_free_ram,
+                remaining_slots,
+                std::cmp::Reverse(n.id),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_node(
+        id: PrimaryKey,
+        region: &str,
+        free_ram_mib: i64,
+        strict: bool,
+        runtime: &str,
+    ) -> FleetNode {
+        FleetNode {
+            id,
+            name: format!("node-{id}"),
+            region: region.to_string(),
+            token_prefix: "hb_node_test".to_string(),
+            public_url: String::new(),
+            tunnel_provider: String::new(),
+            tunnel_id: String::new(),
+            tunnel_domain: String::new(),
+            tunnel_zone_id: String::new(),
+            tunnel_token_encrypted: String::new(),
+            tunnel_api_token_encrypted: String::new(),
+            hostname: format!("host-{id}"),
+            arch: "x86_64".to_string(),
+            cpu_cores: 4,
+            ram_mib: 8192,
+            docker_version: "27.0".to_string(),
+            provider: "aws".to_string(),
+            availability_zone: format!("{region}a"),
+            free_ram_mib,
+            free_disk_mib: 40_000,
+            active_containers: 5,
+            max_containers: 50,
+            container_runtime: runtime.to_string(),
+            strict_isolation: strict,
+            accepts_workloads: true,
+            last_seen_at: Some(Utc::now()),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn picks_best_compute_node_respecting_isolation_drain_and_headroom() {
+        let mut drained = fake_node(1, "us-east", 7000, true, "runsc");
+        drained.accepts_workloads = false;
+
+        let unhardened = fake_node(2, "us-east", 7000, false, "runc");
+        let small = fake_node(3, "us-east", 256, true, "runsc");
+        let good_eu = fake_node(4, "eu-central", 6000, true, "runsc");
+        let good_us = fake_node(5, "us-east", 4000, true, "runsc");
+
+        let nodes = vec![drained, unhardened, small, good_eu, good_us];
+
+        // Prefers matching region while skipping drained, unhardened, and low-RAM nodes.
+        let picked = pick_best_node(&nodes, Some("us-east"), 512, true).unwrap();
+        assert_eq!(picked.id, 5);
+
+        // Without region preference, picks highest free RAM among hardened nodes.
+        let picked_any = pick_best_node(&nodes, None, 512, true).unwrap();
+        assert_eq!(picked_any.id, 4);
+
+        // Impossible RAM requirement returns None cleanly.
+        assert!(pick_best_node(&nodes, None, 16_384, true).is_none());
     }
 }

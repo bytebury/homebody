@@ -30,7 +30,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/fleet/agent.sh", get(agent_install_script))
         .route(
             "/api/fleet/agent/poll",
-            post(agent_poll).layer(DefaultBodyLimit::max(16 * 1024)),
+            post(agent_poll).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/api/fleet/agent/heartbeat",
@@ -57,9 +57,9 @@ async fn authenticate_agent(
     client_ip: &str,
     headers: &HeaderMap,
 ) -> Result<crate::domain::fleet::FleetNode> {
-    if crate::infra::connect::is_relay_enabled() {
+    if !crate::infra::capabilities::current().fleet_enabled() {
         return Err(AppError::Forbidden(
-            "Fleet agents connect only to self-hosted Homebody servers.".into(),
+            "Fleet agents connect only to self-hosted or Cloud Compute Homebody servers.".into(),
         ));
     }
     let now = Instant::now();

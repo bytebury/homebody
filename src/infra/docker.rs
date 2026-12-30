@@ -72,6 +72,51 @@ pub fn resource_limit_docker_args(
     args
 }
 
+/// Minimal Linux capability allowlist retained after `--cap-drop=ALL` in strict
+/// multi-tenant isolation mode. Drops privileged/network-sniffing caps
+/// (`SYS_ADMIN`, `NET_RAW`, `NET_ADMIN`, `SYS_PTRACE`, `MKNOD`, etc.) while
+/// still letting standard app and database images (`nginx`, `postgres`, `redis`)
+/// drop privileges and bind ports cleanly.
+const STRICT_SAFE_CAPS: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "SETGID",
+    "SETUID",
+    "NET_BIND_SERVICE",
+];
+
+/// Builds runtime, capability-drop, and effective resource-limit flags for
+/// `docker run` based on the service's requested limits and host `Capabilities`.
+pub fn isolation_and_limit_docker_args(
+    requested: crate::domain::service::ServiceLimits,
+    caps: &crate::infra::capabilities::Capabilities,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(rt) = &caps.container_runtime
+        && let Some(clean_rt) = crate::infra::capabilities::normalize_container_runtime(rt)
+        && clean_rt != "runc"
+    {
+        args.push("--runtime".to_string());
+        args.push(clean_rt);
+    }
+    if caps.strict_isolation {
+        args.push("--cap-drop".to_string());
+        args.push("ALL".to_string());
+        for cap in STRICT_SAFE_CAPS {
+            args.push("--cap-add".to_string());
+            args.push((*cap).to_string());
+        }
+    }
+    let effective = caps.effective_limits(requested);
+    args.extend(resource_limit_docker_args(
+        effective.cpu_limit_millicores,
+        effective.memory_limit_mb,
+        effective.pids_limit,
+    ));
+    args
+}
+
 #[derive(Debug, Clone)]
 pub struct DeployOutcome {
     pub succeeded: bool,
@@ -376,10 +421,14 @@ impl DockerDriver {
             "--label",
             &format!("homebody.service={}", spec.service_slug),
         ]);
-        run.args(resource_limit_docker_args(
-            spec.cpu_limit_millicores,
-            spec.memory_limit_mb,
-            spec.pids_limit,
+        let host_caps = crate::infra::capabilities::current();
+        run.args(isolation_and_limit_docker_args(
+            crate::domain::service::ServiceLimits {
+                cpu_limit_millicores: spec.cpu_limit_millicores,
+                memory_limit_mb: spec.memory_limit_mb,
+                pids_limit: spec.pids_limit,
+            },
+            &host_caps,
         ));
 
         for (idx, mount) in spec.volumes.iter().enumerate() {
@@ -1608,10 +1657,14 @@ impl DockerDriver {
                 "--label",
                 &format!("homebody.replica={replica_idx}"),
             ]);
-            run.args(resource_limit_docker_args(
-                spec.cpu_limit_millicores,
-                spec.memory_limit_mb,
-                spec.pids_limit,
+            let host_caps = crate::infra::capabilities::current();
+            run.args(isolation_and_limit_docker_args(
+                crate::domain::service::ServiceLimits {
+                    cpu_limit_millicores: spec.cpu_limit_millicores,
+                    memory_limit_mb: spec.memory_limit_mb,
+                    pids_limit: spec.pids_limit,
+                },
+                &host_caps,
             ));
 
             for (vol_name, mount) in &valid_volumes {
@@ -3359,6 +3412,30 @@ mod tests {
                 "32",
             ]
         );
+
+        // Strict isolation adds gVisor runtime, --cap-drop ALL, safe caps, and fallback limits
+        let strict_caps = crate::infra::capabilities::Capabilities {
+            relay_enabled: false,
+            cloud_compute_enabled: true,
+            usage_billing_enabled: false,
+            strict_isolation: true,
+            require_strict_compute_nodes: true,
+            container_runtime: Some("runsc".to_string()),
+            default_cpu_limit_millicores: Some(500),
+            default_memory_limit_mb: Some(512),
+            default_pids_limit: Some(256),
+            cloud_provider: "aws".to_string(),
+            availability_zone: "us-east-1a".to_string(),
+        };
+        let strict_args = isolation_and_limit_docker_args(
+            crate::domain::service::ServiceLimits::default(),
+            &strict_caps,
+        );
+        assert!(strict_args.windows(2).any(|w| w == ["--runtime", "runsc"]));
+        assert!(strict_args.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        assert!(strict_args.windows(2).any(|w| w == ["--cpus", "0.50"]));
+        assert!(strict_args.windows(2).any(|w| w == ["--memory", "512m"]));
+        assert!(strict_args.windows(2).any(|w| w == ["--pids-limit", "256"]));
     }
 
     #[test]

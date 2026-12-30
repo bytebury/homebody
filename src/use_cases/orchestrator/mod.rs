@@ -2318,6 +2318,112 @@ impl OrchestratorUseCases {
         .await?;
         tx.commit().await?;
 
+        // Cloud Compute control-plane path: never execute untrusted tenant
+        // containers on the control plane host. Automatically assign the best
+        // healthy compute node if none is assigned yet and enqueue on the Fleet.
+        let caps = crate::infra::capabilities::current();
+        if !caps.local_docker_workloads_enabled() {
+            let existing_targets = crate::domain::fleet::ServiceFleetTarget::list_for_service(
+                self.db.as_ref(),
+                service.id,
+            )
+            .await
+            .unwrap_or_default();
+            if existing_targets.is_empty() {
+                let effective = caps.effective_limits(service.resource_limits());
+                let required_ram = i64::from(effective.memory_limit_mb.unwrap_or(512));
+                match crate::domain::fleet::FleetNode::select_best_node(
+                    self.db.as_ref(),
+                    None,
+                    required_ram,
+                    caps.require_strict_compute_nodes,
+                )
+                .await?
+                {
+                    Some(node) => {
+                        let _ = crate::domain::fleet::ServiceFleetTarget::replace_for_service(
+                            self.db.as_ref(),
+                            service.id,
+                            &[node.id],
+                            service.effective_replicas(),
+                        )
+                        .await;
+                        let _ = Deployment::append_log(
+                            self.db.as_ref(),
+                            deployment.id,
+                            &format!(
+                                "[cloud] auto-scheduled onto compute node '{}' ({}, runtime={})\n",
+                                node.name, node.region, node.container_runtime
+                            ),
+                        )
+                        .await;
+                    }
+                    None => {
+                        let msg = "No healthy hardened Fleet compute nodes have enough capacity. Pair or resume a compute node in /node.";
+                        let _ = Deployment::finish(
+                            self.db.as_ref(),
+                            deployment.id,
+                            DeploymentStatus::Failed,
+                            msg,
+                            &format!("[cloud] {msg}\n"),
+                            "",
+                        )
+                        .await;
+                        let _ = Service::update_runtime_state(
+                            self.db.as_ref(),
+                            service.id,
+                            ServiceStatus::Failed,
+                            &service.runtime_id,
+                            false,
+                        )
+                        .await;
+                        return Err(AppError::Conflict(msg.to_string()));
+                    }
+                }
+            }
+
+            let needs_gh_token = (service.source_kind == ServiceSourceKind::Git
+                && service.git_repo.starts_with("https://github.com/"))
+                || service.image.trim().starts_with("ghcr.io/");
+            let fleet_gh_token = if needs_gh_token {
+                crate::infra::source_picker::cached_github_token()
+            } else {
+                None
+            };
+            let queued = crate::infra::fleet::enqueue_service_deploy(
+                self.db.as_ref(),
+                &project,
+                &env,
+                &service,
+                Some(deployment.id),
+                &resolved_env.resolved,
+                fleet_gh_token,
+            )
+            .await;
+            if queued == 0 {
+                let msg = "Failed to enqueue deployment onto Fleet compute nodes.";
+                let _ = Deployment::finish(
+                    self.db.as_ref(),
+                    deployment.id,
+                    DeploymentStatus::Failed,
+                    msg,
+                    &format!("[cloud] {msg}\n"),
+                    "",
+                )
+                .await;
+                let _ = Service::update_runtime_state(
+                    self.db.as_ref(),
+                    service.id,
+                    ServiceStatus::Failed,
+                    &service.runtime_id,
+                    false,
+                )
+                .await;
+                return Err(AppError::Internal(msg.to_string()));
+            }
+            return Ok(deployment);
+        }
+
         let expose_loopback = service.source_kind != ServiceSourceKind::Plugin;
         let volumes = plugin_manifest
             .as_ref()

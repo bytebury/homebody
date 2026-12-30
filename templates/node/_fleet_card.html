@@ -45,9 +45,21 @@
                 <span class="{% if node.is_online() %}badge-success{% else %}badge-neutral{% endif %} text-[10px]">
                   {% if node.is_online() %}online{% else %}offline{% endif %}
                 </span>
+                {% if let Some(iso) = node.isolation_badge() %}
+                  <span class="badge-success font-mono text-[10px]" data-tooltip="Multi-tenant container isolation active">{{ iso }}</span>
+                {% endif %}
+                {% if let Some(prov) = node.provider_label() %}
+                  <span class="badge-neutral font-mono text-[10px]">{{ prov }}</span>
+                {% endif %}
+                {% if !node.accepts_workloads %}
+                  <span class="badge-warning font-mono text-[10px]" data-tooltip="Node is draining and will not accept new placements">draining</span>
+                {% endif %}
               </div>
               <div class="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400">
                 <span>{{ node.specs_summary() }}</span>
+                {% if let Some(cap) = node.capacity_summary() %}
+                  <span>&middot; {{ cap }}</span>
+                {% endif %}
                 {% if !node.public_url.is_empty() %}
                   <span class="break-all">&middot; {{ node.public_url }}</span>
                 {% endif %}
@@ -58,15 +70,28 @@
             </div>
           </div>
           {% if is_admin %}
-            <form
-              hx-post="/node/fleet/nodes/{{ node.id }}/delete"
-              hx-target="#homebody_fleet_card"
-              hx-swap="outerHTML"
-              hx-confirm="Revoke fleet node {{ node.name }}? Its agent token will stop working immediately."
-              hx-disabled-elt="find button"
-            >
-              <button type="submit" class="btn-danger px-2.5 py-1 text-[11px]">Remove</button>
-            </form>
+            <div class="flex items-center gap-1.5">
+              <form
+                hx-post="/node/fleet/nodes/{{ node.id }}/drain"
+                hx-target="#homebody_fleet_card"
+                hx-swap="outerHTML"
+                hx-disabled-elt="find button"
+              >
+                <input type="hidden" name="accepts_workloads" value="{% if node.accepts_workloads %}false{% else %}true{% endif %}" />
+                <button type="submit" class="btn-secondary px-2.5 py-1 text-[11px]">
+                  {% if node.accepts_workloads %}Drain{% else %}Resume{% endif %}
+                </button>
+              </form>
+              <form
+                hx-post="/node/fleet/nodes/{{ node.id }}/delete"
+                hx-target="#homebody_fleet_card"
+                hx-swap="outerHTML"
+                hx-confirm="Revoke fleet node {{ node.name }}? Its agent token will stop working immediately."
+                hx-disabled-elt="find button"
+              >
+                <button type="submit" class="btn-danger px-2.5 py-1 text-[11px]">Remove</button>
+              </form>
+            </div>
           {% endif %}
         </div>
       {% endfor %}
