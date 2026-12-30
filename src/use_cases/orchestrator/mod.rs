@@ -2825,7 +2825,23 @@ impl OrchestratorUseCases {
     /// Fetches container logs for a service whose project read access has
     /// already been verified by the caller (avoids duplicate DB lookups).
     pub async fn runtime_logs_for_authorized_service(&self, service: &Service) -> Option<String> {
-        if service.runtime_id.trim().is_empty() {
+        if service.build_only || crate::infra::docker::is_sentinel_runtime_id(&service.runtime_id) {
+            if service.build_only
+                && let Ok(Some(run)) =
+                    crate::domain::cron_job::CronRun::find_latest_running_for_target_service(
+                        self.db.as_ref(),
+                        service.id,
+                    )
+                    .await
+            {
+                let cname = format!("hb-cron-j{}-r{}", run.job_id, run.id);
+                if let Some(live) = self.docker.container_logs(&cname).await {
+                    return Some(live);
+                }
+                if !run.output.trim().is_empty() {
+                    return Some(run.output);
+                }
+            }
             return None;
         }
         self.docker.container_logs(&service.runtime_id).await

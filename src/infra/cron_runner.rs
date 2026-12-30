@@ -205,22 +205,60 @@ async fn run_service_command_job(
         target.start_command.trim().to_string()
     };
 
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let flush_db = db.clone();
+    let flusher = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                maybe = log_rx.recv() => {
+                    match maybe {
+                        Some(chunk) => {
+                            buf.push_str(&chunk);
+                            if buf.len() >= 2048 {
+                                let _ = CronRun::append_output(&flush_db, run_id, &buf).await;
+                                buf.clear();
+                            }
+                        }
+                        None => {
+                            if !buf.is_empty() {
+                                let _ = CronRun::append_output(&flush_db, run_id, &buf).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if !buf.is_empty() {
+                        let _ = CronRun::append_output(&flush_db, run_id, &buf).await;
+                        buf.clear();
+                    }
+                }
+            }
+        }
+    });
+
     let driver = DockerDriver;
     let outcome = driver
-        .run_oneshot_job(&OneshotJobSpec {
-            container_name: format!("hb-cron-j{}-r{run_id}", job.id),
-            service_id: target.id,
-            project_slug: project.slug.to_string(),
-            environment_slug: env.slug.to_string(),
-            service_slug: target.slug.to_string(),
-            is_git_source: target.source_kind == ServiceSourceKind::Git,
-            image: target.image.clone(),
-            command,
-            env_vars: resolved.resolved,
-            volumes,
-            timeout_secs: job.timeout_secs.clamp(5, 1800) as u64,
-        })
+        .run_oneshot_job(
+            &OneshotJobSpec {
+                container_name: format!("hb-cron-j{}-r{run_id}", job.id),
+                service_id: target.id,
+                project_slug: project.slug.to_string(),
+                environment_slug: env.slug.to_string(),
+                service_slug: target.slug.to_string(),
+                is_git_source: target.source_kind == ServiceSourceKind::Git,
+                image: target.image.clone(),
+                command,
+                env_vars: resolved.resolved,
+                volumes,
+                timeout_secs: job.timeout_secs.clamp(5, 1800) as u64,
+            },
+            Some(log_tx),
+        )
         .await;
+    let _ = flusher.await;
 
     let status = if outcome.timed_out {
         "timed_out"

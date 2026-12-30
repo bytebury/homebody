@@ -85,10 +85,11 @@ async fn claim_job(
     };
 
     match build_worker::heartbeat_and_claim_job(state.db.as_ref(), worker_id, &hb).await {
-        Ok(job) => (
+        Ok(outcome) => (
             StatusCode::OK,
             Json(json!({
-                "job": job,
+                "job": outcome.job,
+                "max_concurrent_builds": outcome.max_concurrent_builds,
                 "server_url": server_url,
                 "connect_relay_url": connect_relay_url,
                 "connect_node_id": connect_node_id,

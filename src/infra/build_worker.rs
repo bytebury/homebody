@@ -30,6 +30,9 @@ use tokio::process::Command;
 
 pub const WORKER_IMAGE: &str = "ghcr.io/bytebury/homebody:latest";
 pub const WORKER_ONLINE_WINDOW_SECS: i64 = 45;
+pub const DEFAULT_MAX_CONCURRENT_BUILDS: i32 = 2;
+pub const MIN_CONCURRENT_BUILDS: i32 = 1;
+pub const MAX_CONCURRENT_BUILDS: i32 = 16;
 pub const MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const UPLOAD_CHUNK_BYTES: usize = 12 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: u64 = 1500 * 1024 * 1024;
@@ -37,8 +40,13 @@ const MAX_JOB_LOGS_BYTES: usize = 256 * 1024;
 const WORKER_BUILD_MAX_WAIT: Duration = Duration::from_secs(25 * 60);
 const WORKER_CLAIM_WAIT: Duration = Duration::from_secs(60);
 const WORKER_ACTIVE_STALE_SECS: i64 = 120;
+const BUILD_DISPATCH_LOCK_KEY: i64 = 0x4842_4255_494C_4453; // "HBBUILDS"
 const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB cap against gzip bombs
 const MAX_TAR_ENTRIES: usize = 50_000;
+
+pub fn clamp_concurrency(n: i32) -> i32 {
+    n.clamp(MIN_CONCURRENT_BUILDS, MAX_CONCURRENT_BUILDS)
+}
 
 static JOB_ARTIFACT_LOCKS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PrimaryKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
@@ -88,6 +96,8 @@ pub struct BuildWorkerInfo {
     pub cpu_cores: i32,
     pub ram_mib: i64,
     pub docker_version: String,
+    pub max_concurrent_builds: i32,
+    pub active_builds: i64,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub is_online: bool,
@@ -136,6 +146,22 @@ pub struct WorkerHeartbeat {
     pub ram_mib: i64,
     #[serde(default)]
     pub docker_version: String,
+    /// Number of builds currently running on this worker process.
+    #[serde(default)]
+    pub active_builds: Option<i32>,
+    /// Remaining local build slots on this worker (`Some(0)` means heartbeat only).
+    #[serde(default)]
+    pub available_slots: Option<i32>,
+    /// Optional one-time concurrency override sent on worker startup when
+    /// `HOMEBODY_BUILD_CONCURRENCY` is explicitly configured in the environment.
+    #[serde(default)]
+    pub requested_concurrency: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimOutcome {
+    pub job: Option<ClaimedBuildJob>,
+    pub max_concurrent_builds: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +248,7 @@ pub fn build_install_command(server_url: &str, token: &str) -> String {
 pub async fn create_worker_pairing(
     db: &PgPool,
     raw_name: &str,
+    max_concurrent_builds: Option<i32>,
     server_url: &str,
 ) -> Result<CreatedWorkerPairing> {
     let clean_name = raw_name.trim();
@@ -230,6 +257,8 @@ pub async fn create_worker_pairing(
     } else {
         clean_name.chars().take(60).collect()
     };
+    let concurrency =
+        clamp_concurrency(max_concurrent_builds.unwrap_or(DEFAULT_MAX_CONCURRENT_BUILDS));
 
     let token = generate_worker_token();
     let token_hash = sha256_hex(&token);
@@ -237,13 +266,14 @@ pub async fn create_worker_pairing(
 
     let row = sqlx::query!(
         r#"
-        INSERT INTO homebody_build_workers (name, token_hash, token_prefix)
-        VALUES ($1, $2, $3)
+        INSERT INTO homebody_build_workers (name, token_hash, token_prefix, max_concurrent_builds)
+        VALUES ($1, $2, $3, $4)
         RETURNING id
         "#,
         name,
         token_hash,
         token_prefix,
+        concurrency,
     )
     .fetch_one(db)
     .await?;
@@ -256,18 +286,37 @@ pub async fn create_worker_pairing(
     })
 }
 
+pub async fn update_worker_concurrency(
+    db: &PgPool,
+    worker_id: PrimaryKey,
+    max_concurrent_builds: i32,
+) -> Result<()> {
+    let concurrency = clamp_concurrency(max_concurrent_builds);
+    let updated = sqlx::query!(
+        "UPDATE homebody_build_workers SET max_concurrent_builds = $2 WHERE id = $1",
+        worker_id,
+        concurrency,
+    )
+    .execute(db)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::NotFound("Build Machine not found.".into()));
+    }
+    Ok(())
+}
+
 pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
     let Ok(rows) = sqlx::query!(
         r#"
         SELECT w.id, w.name, w.token_prefix, w.hostname, w.arch, w.cpu_cores, w.ram_mib,
-               w.docker_version, w.last_seen_at, w.created_at,
-               EXISTS (
-                   SELECT 1
+               w.docker_version, w.max_concurrent_builds, w.last_seen_at, w.created_at,
+               (
+                   SELECT COUNT(*)
                      FROM homebody_build_jobs j
                     WHERE j.worker_id = w.id
                       AND j.status IN ('building', 'uploading', 'loading')
-                      AND j.updated_at > NOW() - INTERVAL '90 seconds'
-               ) AS "is_busy!"
+                      AND j.updated_at > NOW() - INTERVAL '120 seconds'
+               ) AS "active_builds!"
           FROM homebody_build_workers w
          ORDER BY w.last_seen_at DESC NULLS LAST, w.id DESC
         "#
@@ -281,7 +330,7 @@ pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
     let now = Utc::now();
     rows.into_iter()
         .map(|r| {
-            let is_busy = r.is_busy;
+            let is_busy = r.active_builds > 0;
             let is_online = is_busy
                 || r.last_seen_at
                     .is_some_and(|ts| (now - ts).num_seconds() <= WORKER_ONLINE_WINDOW_SECS);
@@ -294,6 +343,8 @@ pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
                 cpu_cores: r.cpu_cores,
                 ram_mib: r.ram_mib,
                 docker_version: r.docker_version,
+                max_concurrent_builds: clamp_concurrency(r.max_concurrent_builds),
+                active_builds: r.active_builds,
                 last_seen_at: r.last_seen_at,
                 created_at: r.created_at,
                 is_online,
@@ -333,17 +384,19 @@ pub async fn authenticate_worker(db: &PgPool, bearer_token: &str) -> Option<Prim
     .flatten()
 }
 
-/// Updates worker heartbeat/specs and atomically claims the oldest queued build job.
+/// Updates worker heartbeat/specs and atomically claims the next eligible queued
+/// build job if this worker has remaining concurrency capacity.
 pub async fn heartbeat_and_claim_job(
     db: &PgPool,
     worker_id: PrimaryKey,
     hb: &WorkerHeartbeat,
-) -> Result<Option<ClaimedBuildJob>> {
+) -> Result<ClaimOutcome> {
     let hostname: String = hb.hostname.trim().chars().take(120).collect();
     let arch: String = hb.arch.trim().chars().take(40).collect();
     let docker_version: String = hb.docker_version.trim().chars().take(40).collect();
+    let requested_concurrency = hb.requested_concurrency.map(clamp_concurrency);
 
-    sqlx::query!(
+    let worker = sqlx::query!(
         r#"
         UPDATE homebody_build_workers
            SET hostname = CASE WHEN $2 <> '' THEN $2 ELSE hostname END,
@@ -351,8 +404,10 @@ pub async fn heartbeat_and_claim_job(
                cpu_cores = CASE WHEN $4 > 0 THEN $4 ELSE cpu_cores END,
                ram_mib = CASE WHEN $5::bigint > 0 THEN $5::bigint ELSE ram_mib END,
                docker_version = CASE WHEN $6 <> '' THEN $6 ELSE docker_version END,
+               max_concurrent_builds = COALESCE($7, max_concurrent_builds),
                last_seen_at = NOW()
          WHERE id = $1
+        RETURNING max_concurrent_builds, last_dispatched_seq
         "#,
         worker_id,
         hostname,
@@ -360,10 +415,44 @@ pub async fn heartbeat_and_claim_job(
         hb.cpu_cores,
         hb.ram_mib,
         docker_version,
+        requested_concurrency,
     )
-    .execute(db)
+    .fetch_one(db)
     .await?;
 
+    let max_concurrent_builds = clamp_concurrency(worker.max_concurrent_builds);
+
+    if hb.available_slots.is_some_and(|slots| slots <= 0) {
+        return Ok(ClaimOutcome {
+            job: None,
+            max_concurrent_builds,
+        });
+    }
+
+    let active_jobs = sqlx::query_scalar!(
+        r#"
+        SELECT COUNT(*) AS "count!"
+          FROM homebody_build_jobs
+         WHERE worker_id = $1
+           AND status IN ('building', 'uploading', 'loading')
+           AND updated_at > NOW() - INTERVAL '120 seconds'
+        "#,
+        worker_id,
+    )
+    .fetch_one(db)
+    .await?;
+
+    if active_jobs >= i64::from(max_concurrent_builds) {
+        return Ok(ClaimOutcome {
+            job: None,
+            max_concurrent_builds,
+        });
+    }
+
+    // Prefer jobs explicitly assigned to this worker via round-robin dispatch.
+    // Otherwise allow claiming unassigned jobs (when no earlier-in-turn online
+    // worker has free capacity, or after the 10s grace window) and failover jobs
+    // whose preferred worker went offline or failed to claim within 10s.
     let claimed = sqlx::query!(
         r#"
         UPDATE homebody_build_jobs
@@ -371,23 +460,92 @@ pub async fn heartbeat_and_claim_job(
                worker_id = $1,
                updated_at = NOW()
          WHERE id = (
-             SELECT id
-               FROM homebody_build_jobs
-              WHERE status = 'queued'
-              ORDER BY id ASC
+             SELECT j.id
+               FROM homebody_build_jobs j
+              WHERE j.status = 'queued'
+                AND (
+                    j.preferred_worker_id = $1
+                    OR (
+                        j.preferred_worker_id IS NULL
+                        AND (
+                            j.created_at < NOW() - INTERVAL '10 seconds'
+                            OR NOT EXISTS (
+                                SELECT 1
+                                  FROM homebody_build_workers ow
+                                 WHERE ow.id <> $1
+                                   AND (
+                                       ow.last_seen_at > NOW() - INTERVAL '45 seconds'
+                                       OR EXISTS (
+                                           SELECT 1
+                                             FROM homebody_build_jobs aj
+                                            WHERE aj.worker_id = ow.id
+                                              AND aj.status IN ('building', 'uploading', 'loading')
+                                              AND aj.updated_at > NOW() - INTERVAL '120 seconds'
+                                       )
+                                   )
+                                   AND (
+                                       SELECT COUNT(*)
+                                         FROM homebody_build_jobs aj
+                                        WHERE (
+                                            aj.worker_id = ow.id
+                                            AND aj.status IN ('building', 'uploading', 'loading')
+                                            AND aj.updated_at > NOW() - INTERVAL '120 seconds'
+                                        ) OR (
+                                            aj.preferred_worker_id = ow.id
+                                            AND aj.status = 'queued'
+                                            AND aj.created_at > NOW() - INTERVAL '10 seconds'
+                                        )
+                                   ) < ow.max_concurrent_builds
+                                   AND (ow.last_dispatched_seq, ow.id) < ($2, $1)
+                            )
+                        )
+                    )
+                    OR (
+                        j.preferred_worker_id IS NOT NULL
+                        AND j.preferred_worker_id <> $1
+                        AND (
+                            j.created_at < NOW() - INTERVAL '10 seconds'
+                            OR NOT EXISTS (
+                                SELECT 1
+                                  FROM homebody_build_workers pw
+                                 WHERE pw.id = j.preferred_worker_id
+                                   AND pw.last_seen_at > NOW() - INTERVAL '45 seconds'
+                            )
+                        )
+                    )
+                )
+              ORDER BY
+                CASE WHEN j.preferred_worker_id = $1 THEN 0 ELSE 1 END,
+                j.id ASC
               LIMIT 1
                 FOR UPDATE SKIP LOCKED
          )
-        RETURNING id, git_repo, git_branch, target_platform, image_tag, github_token_encrypted
+        RETURNING id, git_repo, git_branch, target_platform, image_tag, github_token_encrypted, preferred_worker_id
         "#,
         worker_id,
+        worker.last_dispatched_seq,
     )
     .fetch_optional(db)
     .await?;
 
     let Some(row) = claimed else {
-        return Ok(None);
+        return Ok(ClaimOutcome {
+            job: None,
+            max_concurrent_builds,
+        });
     };
+
+    // If this worker claimed an unassigned or failover job (not originally
+    // dispatched to it), advance its round-robin sequence so the next job
+    // rotates fairly to other workers.
+    if row.preferred_worker_id != Some(worker_id) {
+        let _ = sqlx::query!(
+            "UPDATE homebody_build_workers SET last_dispatched_seq = nextval('homebody_build_dispatch_seq') WHERE id = $1",
+            worker_id,
+        )
+        .execute(db)
+        .await;
+    }
 
     let github_token = if row.github_token_encrypted.is_empty() {
         None
@@ -395,14 +553,17 @@ pub async fn heartbeat_and_claim_job(
         encryption::decrypt(&row.github_token_encrypted).ok()
     };
 
-    Ok(Some(ClaimedBuildJob {
-        id: row.id,
-        git_repo: row.git_repo,
-        git_branch: row.git_branch,
-        target_platform: row.target_platform,
-        image_tag: row.image_tag,
-        github_token,
-    }))
+    Ok(ClaimOutcome {
+        job: Some(ClaimedBuildJob {
+            id: row.id,
+            git_repo: row.git_repo,
+            git_branch: row.git_branch,
+            target_platform: row.target_platform,
+            image_tag: row.image_tag,
+            github_token,
+        }),
+        max_concurrent_builds,
+    })
 }
 
 pub async fn append_job_logs(
@@ -1488,6 +1649,92 @@ pub async fn complete_job(
     }
 }
 
+/// Atomically selects the next eligible Build Machine in round-robin order
+/// (skipping workers currently at their concurrency limit) and inserts the
+/// queued build job inside a single serialized dispatch transaction.
+pub async fn enqueue_build_job(
+    db: &PgPool,
+    service_id: PrimaryKey,
+    git_repo: &str,
+    git_branch: &str,
+    target_platform: &str,
+    image_tag: &str,
+    github_token_encrypted: &str,
+) -> Result<(PrimaryKey, Option<(PrimaryKey, String)>)> {
+    let mut tx = db.begin().await?;
+
+    // Serialize round-robin selection + job insert across concurrent deploys
+    // so parallel builds never pick the same worker out of order.
+    sqlx::query_scalar!("SELECT pg_advisory_xact_lock($1)", BUILD_DISPATCH_LOCK_KEY)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let chosen = sqlx::query!(
+        r#"
+        UPDATE homebody_build_workers
+           SET last_dispatched_seq = nextval('homebody_build_dispatch_seq')
+         WHERE id = (
+             SELECT w.id
+               FROM homebody_build_workers w
+              WHERE (
+                  w.last_seen_at > NOW() - INTERVAL '45 seconds'
+                  OR EXISTS (
+                      SELECT 1
+                        FROM homebody_build_jobs j
+                       WHERE j.worker_id = w.id
+                         AND j.status IN ('building', 'uploading', 'loading')
+                         AND j.updated_at > NOW() - INTERVAL '120 seconds'
+                  )
+              )
+                AND (
+                    SELECT COUNT(*)
+                      FROM homebody_build_jobs j
+                     WHERE (
+                         j.worker_id = w.id
+                         AND j.status IN ('building', 'uploading', 'loading')
+                         AND j.updated_at > NOW() - INTERVAL '120 seconds'
+                     ) OR (
+                         j.preferred_worker_id = w.id
+                         AND j.status = 'queued'
+                         AND j.created_at > NOW() - INTERVAL '10 seconds'
+                     )
+                ) < w.max_concurrent_builds
+              ORDER BY w.last_dispatched_seq ASC, w.id ASC
+              LIMIT 1
+         )
+        RETURNING id, name
+        "#
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let preferred_worker_id = chosen.as_ref().map(|w| w.id);
+    let preferred_worker = chosen.map(|w| (w.id, w.name));
+
+    let job_id = sqlx::query_scalar!(
+        r#"
+        INSERT INTO homebody_build_jobs (
+            service_id, git_repo, git_branch, target_platform, image_tag,
+            github_token_encrypted, preferred_worker_id
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        RETURNING id
+        "#,
+        service_id,
+        git_repo,
+        git_branch,
+        target_platform,
+        image_tag,
+        github_token_encrypted,
+        preferred_worker_id,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok((job_id, preferred_worker))
+}
+
 /// Enqueues a build job for an online paired Build Machine, streams its live
 /// output back into `log_tx`, and returns the loaded local `hb-remote/...` tag.
 pub async fn run_paired_worker_build(
@@ -1517,8 +1764,9 @@ pub async fn run_paired_worker_build(
     } else {
         spec.git_branch.trim()
     };
+    let tag_suffix: u16 = rand::rng().random();
     let image_tag = format!(
-        "hb-remote/{}-{}-{}:hb-{}",
+        "hb-remote/{}-{}-{}:hb-{}-{tag_suffix:04x}",
         spec.project_slug,
         spec.environment_slug,
         spec.service_slug,
@@ -1540,31 +1788,33 @@ pub async fn run_paired_worker_build(
         None => String::new(),
     };
 
-    let job_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO homebody_build_jobs (
-            service_id, git_repo, git_branch, target_platform, image_tag, github_token_encrypted
-        )
-        VALUES ($1, $2, $3, $4, $5, $6)
-        RETURNING id
-        "#,
+    let (job_id, preferred_worker) = enqueue_build_job(
+        db,
         service.id,
         spec.git_repo.trim(),
         branch,
         platform,
-        image_tag,
-        token_encrypted,
+        &image_tag,
+        &token_encrypted,
     )
-    .fetch_one(db)
     .await
     .map_err(|e| format!("Failed to enqueue paired build job: {e}"))?;
 
-    emit(
-        full_logs,
-        &format!(
-            "[homebody:builds] queued build job #{job_id} for paired Build Machine (target={platform})..."
-        ),
-    );
+    if let Some((_, ref worker_name)) = preferred_worker {
+        emit(
+            full_logs,
+            &format!(
+                "[homebody:builds] queued build job #{job_id} for Build Machine '{worker_name}' (target={platform})..."
+            ),
+        );
+    } else {
+        emit(
+            full_logs,
+            &format!(
+                "[homebody:builds] queued build job #{job_id} for next available Build Machine (target={platform})..."
+            ),
+        );
+    }
 
     let started = tokio::time::Instant::now();
     let mut queued_without_busy_since: Option<tokio::time::Instant> = None;
@@ -1638,7 +1888,7 @@ pub async fn run_paired_worker_build(
                 return Err(msg);
             }
             "queued" => {
-                // If a Build Machine is actively compiling another job, wait patiently
+                // If Build Machines are actively compiling other jobs, wait patiently
                 // in the queue instead of failing after 60s.
                 let any_busy = list_workers(db).await.iter().any(|w| w.is_busy);
                 if any_busy {
@@ -1646,7 +1896,7 @@ pub async fn run_paired_worker_build(
                     if !logged_waiting_for_busy {
                         emit(
                             full_logs,
-                            "[homebody:builds] waiting in queue while Build Machine finishes another build...",
+                            "[homebody:builds] all Build Machine slots are busy; waiting in queue for the next available slot...",
                         );
                         logged_waiting_for_busy = true;
                     }
@@ -1717,6 +1967,7 @@ set -eu
 
 SERVER_URL="${{HOMEBODY_SERVER_URL:-{safe_default}}}"
 BUILD_TOKEN="${{HOMEBODY_BUILD_TOKEN:-}}"
+BUILD_CONCURRENCY="${{HOMEBODY_BUILD_CONCURRENCY:-}}"
 IMAGE="${{HOMEBODY_WORKER_IMAGE:-{WORKER_IMAGE}}}"
 CONTAINER_NAME="homebody-build-worker"
 
@@ -1760,6 +2011,7 @@ if [ -n "$DOCKER_GID" ]; then
     -v "$DOCKER_SOCK:/var/run/docker.sock" \
     -e "HOMEBODY_SERVER_URL=$SERVER_URL" \
     -e "HOMEBODY_BUILD_TOKEN=$BUILD_TOKEN" \
+    -e "HOMEBODY_BUILD_CONCURRENCY=$BUILD_CONCURRENCY" \
     "$IMAGE" ./app builder-worker >/dev/null
 else
   docker run -d \
@@ -1769,6 +2021,7 @@ else
     -v "$DOCKER_SOCK:/var/run/docker.sock" \
     -e "HOMEBODY_SERVER_URL=$SERVER_URL" \
     -e "HOMEBODY_BUILD_TOKEN=$BUILD_TOKEN" \
+    -e "HOMEBODY_BUILD_CONCURRENCY=$BUILD_CONCURRENCY" \
     "$IMAGE" ./app builder-worker >/dev/null
 fi
 
@@ -2002,25 +2255,66 @@ pub async fn run_worker_cli() -> Result<()> {
         .build()
         .map_err(|e| AppError::Internal(format!("Upload HTTP client init failed: {e}")))?;
 
-    let heartbeat = detect_local_worker_specs().await;
+    let env_concurrency = std::env::var("HOMEBODY_BUILD_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|&n| n > 0)
+        .map(clamp_concurrency);
+    let mut max_concurrency = env_concurrency.unwrap_or(DEFAULT_MAX_CONCURRENT_BUILDS) as usize;
+    let mut synced_env_concurrency = env_concurrency.is_none();
+
+    let base_heartbeat = detect_local_worker_specs().await;
     println!(
-        "[homebody-worker] online as '{}' ({} cores, {} MiB RAM, {}, Docker {})",
-        heartbeat.hostname,
-        heartbeat.cpu_cores,
-        heartbeat.ram_mib,
-        heartbeat.arch,
-        heartbeat.docker_version
+        "[homebody-worker] online as '{}' ({} cores, {} MiB RAM, {}, Docker {}, up to {} concurrent build(s))",
+        base_heartbeat.hostname,
+        base_heartbeat.cpu_cores,
+        base_heartbeat.ram_mib,
+        base_heartbeat.arch,
+        base_heartbeat.docker_version,
+        max_concurrency,
     );
     println!(
         "[homebody-worker] polling {} for build jobs...",
         current_endpoint_url(&endpoint)
     );
 
+    let active_jobs: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PrimaryKey>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let slot_freed = std::sync::Arc::new(tokio::sync::Notify::new());
+
+    struct ActiveJobGuard {
+        job_id: PrimaryKey,
+        active_jobs: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PrimaryKey>>>,
+        slot_freed: std::sync::Arc<tokio::sync::Notify>,
+    }
+    impl Drop for ActiveJobGuard {
+        fn drop(&mut self) {
+            self.active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.job_id);
+            self.slot_freed.notify_one();
+        }
+    }
+
     let mut consecutive_errors: u32 = 0;
 
     loop {
+        let active_count = active_jobs.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let available_slots = max_concurrency.saturating_sub(active_count);
+        let mut heartbeat = base_heartbeat.clone();
+        heartbeat.active_builds = Some(active_count as i32);
+        heartbeat.available_slots = Some(available_slots as i32);
+        heartbeat.requested_concurrency = if !synced_env_concurrency {
+            env_concurrency
+        } else {
+            None
+        };
+
         let server_url = current_endpoint_url(&endpoint);
         let claim_url = format!("{server_url}/api/builds/worker/claim");
+        let mut claimed_and_has_capacity = false;
+
         match client
             .post(&claim_url)
             .bearer_auth(&token)
@@ -2030,23 +2324,66 @@ pub async fn run_worker_cli() -> Result<()> {
         {
             Ok(resp) if resp.status().is_success() => {
                 consecutive_errors = 0;
+                synced_env_concurrency = true;
                 if let Ok(val) = resp.json::<Value>().await {
                     update_endpoint_from_claim(&endpoint, &val);
+                    if let Some(server_max) = val
+                        .get("max_concurrent_builds")
+                        .and_then(Value::as_i64)
+                        .and_then(|n| i32::try_from(n).ok())
+                    {
+                        let next_max = clamp_concurrency(server_max) as usize;
+                        if next_max != max_concurrency {
+                            println!(
+                                "[homebody-worker] concurrency limit updated: {max_concurrency} -> {next_max} concurrent build(s)"
+                            );
+                            max_concurrency = next_max;
+                        }
+                    }
                     if let Some(job_val) = val.get("job")
                         && !job_val.is_null()
                         && let Ok(job) = serde_json::from_value::<ClaimedBuildJob>(job_val.clone())
                     {
-                        println!(
-                            "[homebody-worker] claimed job #{} -> {} ({})",
-                            job.id, job.image_tag, job.target_platform
-                        );
-                        execute_worker_job(&client, &upload_client, &endpoint, &token, &job).await;
+                        let (inserted, new_active) = {
+                            let mut set = active_jobs.lock().unwrap_or_else(|e| e.into_inner());
+                            let inserted = set.insert(job.id);
+                            (inserted, set.len())
+                        };
+                        if inserted {
+                            println!(
+                                "[homebody-worker] claimed job #{} -> {} ({}) [{new_active}/{max_concurrency} active]",
+                                job.id, job.image_tag, job.target_platform
+                            );
+                            let job_client = client.clone();
+                            let job_upload_client = upload_client.clone();
+                            let job_endpoint = endpoint.clone();
+                            let job_token = token.clone();
+                            let guard = ActiveJobGuard {
+                                job_id: job.id,
+                                active_jobs: active_jobs.clone(),
+                                slot_freed: slot_freed.clone(),
+                            };
+                            tokio::spawn(async move {
+                                let _guard = guard;
+                                execute_worker_job(
+                                    &job_client,
+                                    &job_upload_client,
+                                    &job_endpoint,
+                                    &job_token,
+                                    &job,
+                                )
+                                .await;
+                            });
+                            if new_active < max_concurrency {
+                                claimed_and_has_capacity = true;
+                            }
+                        }
                     }
                 }
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
                 eprintln!(
-                    "[homebody-worker] authentication rejected (401) — token may have been revoked on /node. Retrying in 15s..."
+                    "[homebody-worker] authentication rejected (401): token may have been revoked on /node. Retrying in 15s..."
                 );
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 continue;
@@ -2056,7 +2393,7 @@ pub async fn run_worker_cli() -> Result<()> {
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 if consecutive_errors == 1 || consecutive_errors.is_multiple_of(10) {
                     eprintln!(
-                        "[homebody-worker] server returned HTTP {} — retrying...",
+                        "[homebody-worker] server returned HTTP {}: retrying...",
                         status.as_u16()
                     );
                 }
@@ -2082,7 +2419,14 @@ pub async fn run_worker_cli() -> Result<()> {
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        if claimed_and_has_capacity {
+            continue;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = slot_freed.notified() => {}
+        }
     }
 }
 
@@ -2095,6 +2439,9 @@ async fn detect_local_worker_specs() -> WorkerHeartbeat {
             .unwrap_or(0),
         ram_mib: 0,
         docker_version: String::new(),
+        active_builds: None,
+        available_slots: None,
+        requested_concurrency: None,
     };
 
     if let Ok(Ok(out)) = tokio::time::timeout(
@@ -2240,7 +2587,7 @@ async fn execute_worker_job(
         current_endpoint_url(endpoint),
         job.id
     );
-    let complete_failed = match client
+    let complete_failed = match upload_client
         .post(&complete_url)
         .bearer_auth(token)
         .json(&json!({ "succeeded": succeeded, "error": error }))
@@ -2257,13 +2604,18 @@ async fn execute_worker_job(
             current_endpoint_url(endpoint),
             job.id
         );
-        let _ = client
+        let _ = upload_client
             .post(&retry_url)
             .bearer_auth(token)
             .json(&json!({ "succeeded": succeeded, "error": error }))
             .send()
             .await;
     }
+
+    println!(
+        "[homebody-worker] finished job #{} (succeeded={succeeded})",
+        job.id
+    );
 
     // Tidy up temporary image tag on the worker while keeping BuildKit layer cache warm.
     let _ = Command::new("docker")
@@ -2627,10 +2979,12 @@ mod tests {
             cpu_cores: 16,
             ram_mib: 32768,
             docker_version: "27.5.1".to_string(),
+            max_concurrent_builds: 4,
+            active_builds: 1,
             last_seen_at: Some(Utc::now()),
             created_at: Utc::now(),
             is_online: true,
-            is_busy: false,
+            is_busy: true,
         };
         assert_eq!(w.specs_summary(), "16 cores · 32.0 GB RAM · x86_64");
     }
@@ -2880,5 +3234,371 @@ mod tests {
         rogue_repos_tar.resize(rogue_repos_tar.len() + 1024, 0);
         let mut cursor = std::io::Cursor::new(rogue_repos_tar);
         assert!(audit_tar_stream(&mut cursor, hb_tag).await.is_err());
+    }
+
+    async fn insert_test_service(pool: &PgPool, slug_suffix: &str) -> PrimaryKey {
+        use crate::domain::environment::Environment;
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::service::CreateService;
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
+        use crate::domain::value_objects::slug::Slug;
+        use std::collections::BTreeMap;
+
+        let user = crate::test_support::insert_user(
+            pool,
+            &format!("builder-test-{slug_suffix}@example.com"),
+            Role::Admin,
+            "127.0.0.1",
+        )
+        .await;
+        let project = Project::create(
+            pool,
+            &CreateProject {
+                user_id: user.id,
+                name: format!("Build Test {slug_suffix}"),
+                slug: Slug::parse(&format!("build-test-{slug_suffix}")).unwrap(),
+                description: String::new(),
+                logo: "bolt".into(),
+                team_id: None,
+                auto_deploy: true,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let env = Environment::create(
+            pool,
+            project.id,
+            "Production",
+            &Slug::parse("production").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let svc = Service::create(
+            pool,
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                plugin_id: None,
+                plugin_version: String::new(),
+                auto_upgrade: AutoUpgradePolicy::Manual,
+                name: "Web".into(),
+                slug: Slug::parse("web").unwrap(),
+                source_kind: ServiceSourceKind::Git,
+                image: String::new(),
+                git_repo: "https://github.com/bytebury/homebody".into(),
+                git_branch: "main".into(),
+                start_command: String::new(),
+                internal_port: 8080,
+                public_domain: String::new(),
+                env_vars: BTreeMap::new(),
+                plugin_config_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+        svc.id
+    }
+
+    fn test_heartbeat(
+        available_slots: Option<i32>,
+        requested_concurrency: Option<i32>,
+    ) -> WorkerHeartbeat {
+        WorkerHeartbeat {
+            hostname: "builder-box".into(),
+            arch: "x86_64".into(),
+            cpu_cores: 8,
+            ram_mib: 16384,
+            docker_version: "27.5.1".into(),
+            active_builds: None,
+            available_slots,
+            requested_concurrency,
+        }
+    }
+
+    #[sqlx::test]
+    async fn single_worker_handles_multiple_concurrent_builds_up_to_limit(pool: PgPool) {
+        let service_id = insert_test_service(&pool, "concurrent").await;
+        let worker = create_worker_pairing(&pool, "Mac Studio", Some(3), "https://hb.test")
+            .await
+            .unwrap();
+
+        // Initial heartbeat brings worker online.
+        let init = heartbeat_and_claim_job(&pool, worker.worker_id, &test_heartbeat(Some(3), None))
+            .await
+            .unwrap();
+        assert!(init.job.is_none());
+        assert_eq!(init.max_concurrent_builds, 3);
+
+        // Enqueue 4 jobs: first 3 get preferred_worker_id = worker, 4th queues as overflow.
+        let mut job_ids = Vec::new();
+        for i in 0..4 {
+            let (jid, pref) = enqueue_build_job(
+                &pool,
+                service_id,
+                "https://github.com/bytebury/homebody",
+                "main",
+                "linux/amd64",
+                &format!("hb-remote/p-e-s:hb-{i}"),
+                "",
+            )
+            .await
+            .unwrap();
+            if i < 3 {
+                assert_eq!(pref.map(|(id, _)| id), Some(worker.worker_id));
+            } else {
+                assert!(pref.is_none());
+            }
+            job_ids.push(jid);
+        }
+
+        // Worker claims 3 jobs concurrently.
+        let c1 = heartbeat_and_claim_job(&pool, worker.worker_id, &test_heartbeat(Some(3), None))
+            .await
+            .unwrap();
+        let c2 = heartbeat_and_claim_job(&pool, worker.worker_id, &test_heartbeat(Some(2), None))
+            .await
+            .unwrap();
+        let c3 = heartbeat_and_claim_job(&pool, worker.worker_id, &test_heartbeat(Some(1), None))
+            .await
+            .unwrap();
+        assert_eq!(c1.job.as_ref().map(|j| j.id), Some(job_ids[0]));
+        assert_eq!(c2.job.as_ref().map(|j| j.id), Some(job_ids[1]));
+        assert_eq!(c3.job.as_ref().map(|j| j.id), Some(job_ids[2]));
+
+        // 4th claim is blocked because worker is at 3/3 active builds.
+        let c4_full =
+            heartbeat_and_claim_job(&pool, worker.worker_id, &test_heartbeat(Some(1), None))
+                .await
+                .unwrap();
+        assert!(c4_full.job.is_none());
+
+        let workers = list_workers(&pool).await;
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].active_builds, 3);
+        assert_eq!(workers[0].max_concurrent_builds, 3);
+        assert!(workers[0].is_busy);
+
+        // Complete (fail) job #1 to free a slot; available_slots=0 must still skip claiming.
+        complete_job(&pool, worker.worker_id, job_ids[0], false, "cancelled")
+            .await
+            .unwrap();
+        let c_local_full =
+            heartbeat_and_claim_job(&pool, worker.worker_id, &test_heartbeat(Some(0), None))
+                .await
+                .unwrap();
+        assert!(c_local_full.job.is_none());
+
+        // Now claiming with available_slots=1 picks up the 4th queued job.
+        let c4 = heartbeat_and_claim_job(&pool, worker.worker_id, &test_heartbeat(Some(1), None))
+            .await
+            .unwrap();
+        assert_eq!(c4.job.as_ref().map(|j| j.id), Some(job_ids[3]));
+
+        // Dynamic concurrency update via UI and initial env override.
+        update_worker_concurrency(&pool, worker.worker_id, 6)
+            .await
+            .unwrap();
+        let after_ui =
+            heartbeat_and_claim_job(&pool, worker.worker_id, &test_heartbeat(Some(0), None))
+                .await
+                .unwrap();
+        assert_eq!(after_ui.max_concurrent_builds, 6);
+
+        let after_env =
+            heartbeat_and_claim_job(&pool, worker.worker_id, &test_heartbeat(Some(0), Some(4)))
+                .await
+                .unwrap();
+        assert_eq!(after_env.max_concurrent_builds, 4);
+    }
+
+    #[sqlx::test]
+    async fn multiple_workers_distribute_builds_round_robin_and_failover(pool: PgPool) {
+        let service_id = insert_test_service(&pool, "rr").await;
+        let w_a = create_worker_pairing(&pool, "Worker A", Some(2), "https://hb.test")
+            .await
+            .unwrap();
+        let w_b = create_worker_pairing(&pool, "Worker B", Some(2), "https://hb.test")
+            .await
+            .unwrap();
+        let w_c = create_worker_pairing(&pool, "Worker C", Some(2), "https://hb.test")
+            .await
+            .unwrap();
+
+        // Bring all three workers online.
+        for wid in [w_a.worker_id, w_b.worker_id, w_c.worker_id] {
+            let res = heartbeat_and_claim_job(&pool, wid, &test_heartbeat(Some(2), None))
+                .await
+                .unwrap();
+            assert!(res.job.is_none());
+        }
+
+        // Enqueue 6 jobs and verify strict round-robin assignment: A, B, C, A, B, C.
+        let mut assigned = Vec::new();
+        let mut job_ids = Vec::new();
+        for i in 0..6 {
+            let (jid, pref) = enqueue_build_job(
+                &pool,
+                service_id,
+                "https://github.com/bytebury/homebody",
+                "main",
+                "linux/amd64",
+                &format!("hb-remote/p-e-s:rr-{i}"),
+                "",
+            )
+            .await
+            .unwrap();
+            assigned.push(pref.map(|(id, _)| id));
+            job_ids.push(jid);
+        }
+        assert_eq!(
+            assigned,
+            vec![
+                Some(w_a.worker_id),
+                Some(w_b.worker_id),
+                Some(w_c.worker_id),
+                Some(w_a.worker_id),
+                Some(w_b.worker_id),
+                Some(w_c.worker_id),
+            ]
+        );
+
+        // Even if Worker A polls 3 times before B or C poll, A only receives its 2 assigned jobs.
+        let a1 = heartbeat_and_claim_job(&pool, w_a.worker_id, &test_heartbeat(Some(2), None))
+            .await
+            .unwrap()
+            .job
+            .map(|j| j.id);
+        let a2 = heartbeat_and_claim_job(&pool, w_a.worker_id, &test_heartbeat(Some(1), None))
+            .await
+            .unwrap()
+            .job
+            .map(|j| j.id);
+        let a3 = heartbeat_and_claim_job(&pool, w_a.worker_id, &test_heartbeat(Some(1), None))
+            .await
+            .unwrap()
+            .job
+            .map(|j| j.id);
+        assert_eq!(a1, Some(job_ids[0]));
+        assert_eq!(a2, Some(job_ids[3]));
+        assert_eq!(a3, None);
+
+        // B and C claim their respective round-robin jobs.
+        let b1 = heartbeat_and_claim_job(&pool, w_b.worker_id, &test_heartbeat(Some(2), None))
+            .await
+            .unwrap()
+            .job
+            .map(|j| j.id);
+        let b2 = heartbeat_and_claim_job(&pool, w_b.worker_id, &test_heartbeat(Some(1), None))
+            .await
+            .unwrap()
+            .job
+            .map(|j| j.id);
+        assert_eq!(b1, Some(job_ids[1]));
+        assert_eq!(b2, Some(job_ids[4]));
+
+        let c1 = heartbeat_and_claim_job(&pool, w_c.worker_id, &test_heartbeat(Some(2), None))
+            .await
+            .unwrap()
+            .job
+            .map(|j| j.id);
+        let c2 = heartbeat_and_claim_job(&pool, w_c.worker_id, &test_heartbeat(Some(1), None))
+            .await
+            .unwrap()
+            .job
+            .map(|j| j.id);
+        assert_eq!(c1, Some(job_ids[2]));
+        assert_eq!(c2, Some(job_ids[5]));
+
+        // Free one slot on A and one slot on B, enqueue a job assigned to A, then
+        // simulate A failing to pick it up within the 10s grace window -> B fails over and claims it.
+        complete_job(&pool, w_a.worker_id, job_ids[0], false, "done")
+            .await
+            .unwrap();
+        complete_job(&pool, w_b.worker_id, job_ids[1], false, "done")
+            .await
+            .unwrap();
+
+        let (failover_job_id, pref) = enqueue_build_job(
+            &pool,
+            service_id,
+            "https://github.com/bytebury/homebody",
+            "main",
+            "linux/amd64",
+            "hb-remote/p-e-s:rr-failover",
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(pref.map(|(id, _)| id), Some(w_a.worker_id));
+
+        // Before 10s grace window expires, B must NOT steal A's job.
+        let b_early = heartbeat_and_claim_job(&pool, w_b.worker_id, &test_heartbeat(Some(1), None))
+            .await
+            .unwrap();
+        assert!(b_early.job.is_none());
+
+        // Age the queued job past the 10s reservation window; now B claims it.
+        sqlx::query!(
+            "UPDATE homebody_build_jobs SET created_at = NOW() - INTERVAL '15 seconds' WHERE id = $1",
+            failover_job_id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let b_failover =
+            heartbeat_and_claim_job(&pool, w_b.worker_id, &test_heartbeat(Some(1), None))
+                .await
+                .unwrap();
+        assert_eq!(b_failover.job.map(|j| j.id), Some(failover_job_id));
+    }
+
+    #[sqlx::test]
+    async fn round_robin_skips_full_workers_with_heterogeneous_concurrency(pool: PgPool) {
+        let service_id = insert_test_service(&pool, "hetero").await;
+        let small = create_worker_pairing(&pool, "Small Mac", Some(1), "https://hb.test")
+            .await
+            .unwrap();
+        let big = create_worker_pairing(&pool, "Big Linux", Some(3), "https://hb.test")
+            .await
+            .unwrap();
+
+        for wid in [small.worker_id, big.worker_id] {
+            heartbeat_and_claim_job(&pool, wid, &test_heartbeat(Some(1), None))
+                .await
+                .unwrap();
+        }
+
+        // Job 1 -> Small (1/1 full), Jobs 2..4 -> Big (1/3, 2/3, 3/3 full), Job 5 -> None (overflow).
+        let mut prefs = Vec::new();
+        for i in 0..5 {
+            let (_, pref) = enqueue_build_job(
+                &pool,
+                service_id,
+                "https://github.com/bytebury/homebody",
+                "main",
+                "linux/amd64",
+                &format!("hb-remote/p-e-s:het-{i}"),
+                "",
+            )
+            .await
+            .unwrap();
+            prefs.push(pref.map(|(id, _)| id));
+        }
+
+        assert_eq!(
+            prefs,
+            vec![
+                Some(small.worker_id),
+                Some(big.worker_id),
+                Some(big.worker_id),
+                Some(big.worker_id),
+                None,
+            ]
+        );
     }
 }

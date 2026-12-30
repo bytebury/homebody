@@ -286,6 +286,10 @@ pub fn routes() -> Router<SharedState> {
             post(add_cron_job_handler),
         )
         .route(
+            "/projects/{id}/services/{service_id}/cron/runs",
+            get(cron_runs_partial_handler),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/cron/jobs/{job_id}/toggle",
             post(toggle_cron_job_handler),
         )
@@ -2137,7 +2141,16 @@ async fn load_deployments_for_inspector(
             )
         })
         .count();
-    let has_active = active_count > 0 || service.status.is_in_progress();
+    let has_running_cron = if service.build_only {
+        crate::domain::cron_job::CronRun::find_latest_running_for_target_service(db, service.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    } else {
+        false
+    };
+    let has_active = active_count > 0 || service.status.is_in_progress() || has_running_cron;
     Ok((format_deployments(raw, &names), has_active, active_count))
 }
 
@@ -2259,6 +2272,7 @@ struct InspectServiceModal {
     lb_error: Option<String>,
     cron_jobs: Vec<CronJobView>,
     cron_runs: Vec<CronRunView>,
+    has_running_cron_runs: bool,
     cron_eligible_services: Vec<Service>,
     cron_notice: Option<String>,
     cron_error: Option<String>,
@@ -2298,6 +2312,15 @@ struct InspectServiceModal {
     default_subdomain: String,
     service_domains: Vec<crate::domain::service::ServiceDomain>,
     domain_error: Option<String>,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_cron_runs.html")]
+struct CronRunsPartial {
+    project: Project,
+    service: Service,
+    cron_runs: Vec<CronRunView>,
+    has_running_cron_runs: bool,
 }
 
 #[derive(Template, WebTemplate)]
@@ -2821,7 +2844,9 @@ async fn load_inspect_modal_ext(
     } else {
         (None, Vec::new(), Vec::new())
     };
-    let (cron_jobs, cron_runs, cron_eligible_services) = if service.is_cron_plugin() {
+    let (cron_jobs, cron_runs, has_running_cron_runs, cron_eligible_services) = if service
+        .is_cron_plugin()
+    {
         let eligible: Vec<Service> = siblings
             .iter()
             .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
@@ -2891,9 +2916,10 @@ async fn load_inspect_modal_ext(
             })
             .collect();
 
-        (job_views, run_views, eligible)
+        let has_running_cron_runs = run_views.iter().any(|r| r.run.status == "running");
+        (job_views, run_views, has_running_cron_runs, eligible)
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), false, Vec::new())
     };
 
     let (
@@ -3059,6 +3085,7 @@ async fn load_inspect_modal_ext(
         lb_error: None,
         cron_jobs,
         cron_runs,
+        has_running_cron_runs,
         cron_eligible_services,
         cron_notice: None,
         cron_error: None,
@@ -4582,6 +4609,47 @@ async fn toggle_cron_job_handler(
         [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
     ))
+}
+
+async fn cron_runs_partial_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, project_id).await?;
+    Project::ensure_user_can_read(db, &user, &project).await?;
+    let service = Service::find_by_id(db, service_id).await?;
+    if service.project_id != project.id || !service.is_cron_plugin() {
+        return Err(AppError::NotFound(
+            "Cron Scheduler service not found.".into(),
+        ));
+    }
+    let (jobs_res, runs_res) = tokio::join!(
+        crate::domain::cron_job::CronJob::list_for_cron_service(db, service.id),
+        crate::domain::cron_job::CronRun::list_recent_for_cron_service(db, service.id, 15),
+    );
+    let jobs = jobs_res.unwrap_or_default();
+    let runs = runs_res.unwrap_or_default();
+    let job_name_map: std::collections::HashMap<PrimaryKey, String> =
+        jobs.into_iter().map(|j| (j.id, j.name)).collect();
+    let cron_runs: Vec<CronRunView> = runs
+        .into_iter()
+        .map(|run| {
+            let job_name = job_name_map
+                .get(&run.job_id)
+                .cloned()
+                .unwrap_or_else(|| format!("Job #{}", run.job_id));
+            CronRunView { run, job_name }
+        })
+        .collect();
+    let has_running_cron_runs = cron_runs.iter().any(|r| r.run.status == "running");
+    Ok(CronRunsPartial {
+        project,
+        service,
+        cron_runs,
+        has_running_cron_runs,
+    })
 }
 
 async fn run_cron_job_now_handler(

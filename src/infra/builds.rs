@@ -116,6 +116,8 @@ pub struct BuildsStatusView {
     pub github: GitHubAuthScopes,
     pub workers: Vec<BuildWorkerInfo>,
     pub online_workers: usize,
+    pub total_build_slots: i64,
+    pub active_builds: i64,
     pub ready: bool,
     pub status_label: String,
     pub status_badge_class: &'static str,
@@ -292,6 +294,12 @@ pub async fn inspect_status(db: &PgPool, error: Option<String>) -> BuildsStatusV
     let small = ram_bytes > 0 && ram_bytes < SMALL_HOST_RAM_BYTES;
     let has_registry_token = !config.registry_token.is_empty();
     let online_workers = workers.iter().filter(|w| w.is_online).count();
+    let total_build_slots: i64 = workers
+        .iter()
+        .filter(|w| w.is_online)
+        .map(|w| i64::from(w.max_concurrent_builds))
+        .sum();
+    let active_builds: i64 = workers.iter().map(|w| w.active_builds).sum();
 
     let (ready, status_label, status_badge_class) = if online_workers > 0 {
         (true, "active".to_string(), "badge-success")
@@ -324,6 +332,8 @@ pub async fn inspect_status(db: &PgPool, error: Option<String>) -> BuildsStatusV
         github,
         workers,
         online_workers,
+        total_build_slots,
+        active_builds,
         ready,
         status_label,
         status_badge_class,

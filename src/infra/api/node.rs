@@ -42,6 +42,10 @@ pub fn routes() -> Router<SharedState> {
         .route("/node/builds/workers", post(pair_build_worker))
         .route("/node/builds/workers/{id}/poll", get(poll_build_worker))
         .route(
+            "/node/builds/workers/{id}/concurrency",
+            post(update_build_worker_concurrency),
+        )
+        .route(
             "/node/builds/workers/{id}/delete",
             post(delete_build_worker),
         )
@@ -504,9 +508,22 @@ async fn poll_builds_github_login(
 struct PairBuildWorkerForm {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    max_concurrent_builds: Option<i32>,
 }
 
 impl Validate for PairBuildWorkerForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateBuildWorkerConcurrencyForm {
+    max_concurrent_builds: i32,
+}
+
+impl Validate for UpdateBuildWorkerConcurrencyForm {
     fn validate(&self) -> Result<()> {
         Ok(())
     }
@@ -532,10 +549,36 @@ async fn pair_build_worker(
     let pairing = crate::infra::build_worker::create_worker_pairing(
         state.db.as_ref(),
         &form.name,
+        form.max_concurrent_builds,
         &server_url,
     )
     .await?;
     Ok(BuildsPairWorkerTemplate { pairing })
+}
+
+async fn update_build_worker_concurrency(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(worker_id): Path<PrimaryKey>,
+    ValidatedForm(form): ValidatedForm<UpdateBuildWorkerConcurrencyForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to configure Build Machines.".into(),
+        ));
+    }
+    let err = match crate::infra::build_worker::update_worker_concurrency(
+        state.db.as_ref(),
+        worker_id,
+        form.max_concurrent_builds,
+    )
+    .await
+    {
+        Ok(()) => None,
+        Err(e) => Some(e.to_string()),
+    };
+    let b = builds::inspect_status(state.db.as_ref(), err).await;
+    Ok(BuildsCardTemplate { b, is_admin: true })
 }
 
 async fn poll_build_worker(

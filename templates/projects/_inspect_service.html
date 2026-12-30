@@ -1339,35 +1339,7 @@
       </details>
 
       {# Recent Run History #}
-      {% if !cron_runs.is_empty() %}
-        <details class="border border-zinc-800 bg-[#111116]" open>
-          <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-xs text-zinc-300 [&::-webkit-details-marker]:hidden">
-            <span>Recent Run History ({{ cron_runs.len() }})</span>
-            <span class="text-[10px] text-zinc-500">click any run for logs</span>
-          </summary>
-          <div class="divide-y divide-zinc-800/80 border-t border-zinc-800">
-            {% for item in &cron_runs %}
-              <details class="px-3 py-2">
-                <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 font-mono text-[11px] [&::-webkit-details-marker]:hidden">
-                  <span class="flex min-w-0 flex-wrap items-center gap-1.5">
-                    <span class="{{ item.run.badge_class() }} text-[10px]">{{ item.run.status }}</span>
-                    <span class="font-semibold text-zinc-100">{{ item.job_name }}</span>
-                    <span class="badge-neutral text-[10px]">{{ item.run.trigger }}</span>
-                    {% if let Some(code) = item.run.exit_code %}
-                      <span class="text-zinc-400">code {{ code }}</span>
-                    {% endif %}
-                  </span>
-                  <span class="flex items-center gap-2 text-[10px] text-zinc-500">
-                    <span>{{ item.run.duration_label() }}</span>
-                    <time data-utc="{{ item.run.started_at }}"></time>
-                  </span>
-                </summary>
-                <pre class="terminal-box mt-2 max-h-48 overflow-auto p-2.5 font-mono text-[11px] whitespace-pre-wrap">{{ item.run.output }}</pre>
-              </details>
-            {% endfor %}
-          </div>
-        </details>
-      {% endif %}
+      {% include "projects/_cron_runs.html" %}
     </div>
   {% endif %}
 
