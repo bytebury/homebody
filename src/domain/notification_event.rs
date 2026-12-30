@@ -528,6 +528,7 @@ pub async fn save_preferences(
     user_id: PrimaryKey,
     updates: &[(AlertEvent, bool, Option<i32>)],
 ) -> Result<()> {
+    let mut tx = db.begin().await?;
     for &(event, enabled, raw_threshold) in updates {
         let clamped = event.clamp_threshold(raw_threshold);
         sqlx::query!(
@@ -544,9 +545,10 @@ pub async fn save_preferences(
             enabled,
             clamped,
         )
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 

@@ -16,9 +16,15 @@ use crate::infra::plugins;
 use crate::infra::seo::{self, SeoConfig, WebAppConfig};
 use crate::infra::site::SiteSnapshotCache;
 use crate::prelude::*;
+use crate::use_cases::cloud::CloudUseCases;
+use crate::use_cases::node::NodeUseCases;
+use crate::use_cases::notifications::NotificationUseCases;
 use crate::use_cases::orchestrator::OrchestratorUseCases;
 use crate::use_cases::payments::PaymentsUseCases;
+use crate::use_cases::plugin::PluginUseCases;
 use crate::use_cases::release_note::ReleaseNoteUseCases;
+use crate::use_cases::team::TeamUseCases;
+use crate::use_cases::template::TemplateUseCases;
 use crate::use_cases::user::UserUseCases;
 use std::sync::Arc;
 
@@ -42,6 +48,12 @@ pub struct AppState {
     pub user_use_cases: UserUseCases,
     pub release_note_use_cases: ReleaseNoteUseCases,
     pub orchestrator: OrchestratorUseCases,
+    pub team_use_cases: TeamUseCases,
+    pub template_use_cases: TemplateUseCases,
+    pub plugin_use_cases: PluginUseCases,
+    pub cloud_use_cases: CloudUseCases,
+    pub node_use_cases: NodeUseCases,
+    pub notification_use_cases: NotificationUseCases,
     pub images: Images,
     /// `None` when `STRIPE_SECRET_KEY` isn't set: billing is then switched off
     /// and its routes answer 404.
@@ -89,6 +101,12 @@ impl AppState {
         Self {
             release_note_use_cases: ReleaseNoteUseCases::new(db.clone(), images.clone()),
             orchestrator: OrchestratorUseCases::new(db.clone()),
+            team_use_cases: TeamUseCases::new(db.clone()),
+            template_use_cases: TemplateUseCases::new(db.clone()),
+            plugin_use_cases: PluginUseCases::new(db.clone()),
+            cloud_use_cases: CloudUseCases::new(db.clone()),
+            node_use_cases: NodeUseCases::new(db.clone()),
+            notification_use_cases: NotificationUseCases::new(db.clone()),
             user_use_cases: UserUseCases::new(
                 db.clone(),
                 Arc::new(AdminEmails::from_env()),
@@ -118,6 +136,12 @@ impl AppState {
         Self {
             release_note_use_cases: ReleaseNoteUseCases::new(db.clone(), images.clone()),
             orchestrator: OrchestratorUseCases::new(db.clone()),
+            team_use_cases: TeamUseCases::new(db.clone()),
+            template_use_cases: TemplateUseCases::new(db.clone()),
+            plugin_use_cases: PluginUseCases::new(db.clone()),
+            cloud_use_cases: CloudUseCases::new(db.clone()),
+            node_use_cases: NodeUseCases::new(db.clone()),
+            notification_use_cases: NotificationUseCases::new(db.clone()),
             user_use_cases: UserUseCases::new(
                 db.clone(),
                 Arc::new(AdminEmails::from_env()),

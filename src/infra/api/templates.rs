@@ -3,7 +3,7 @@ use crate::domain::plugin::Plugin;
 use crate::domain::project::Project;
 use crate::domain::project_template::{
     MAX_TEMPLATE_ENV_VALUE_LEN, ProjectTemplate, RegistryTemplateEntry, TEMPLATE_CATEGORIES,
-    TemplateManifest, normalize_template_category,
+    TemplateManifest,
 };
 use crate::domain::team::Team;
 use crate::domain::user::User;
@@ -174,9 +174,6 @@ async fn list_templates(
     State(state): State<SharedState>,
     Query(query): Query<TemplateFilterQuery>,
 ) -> Result<impl IntoResponse> {
-    let is_hub_admin = user
-        .as_ref()
-        .is_some_and(|u| crate::infra::api::ensure_cloud_hub_admin(u).is_ok());
     let can_submit = user.as_ref().is_some_and(|u| {
         if connect::is_relay_enabled() {
             true
@@ -185,78 +182,27 @@ async fn list_templates(
         }
     });
 
-    let (approved_res, pending_res, shared_base) = tokio::join!(
-        ProjectTemplate::list_approved(state.db.as_ref()),
-        async {
-            if is_hub_admin {
-                ProjectTemplate::list_pending(state.db.as_ref()).await
-            } else {
-                Ok(Vec::new())
-            }
-        },
+    let (listed_res, shared_base) = tokio::join!(
+        state.template_use_cases.list.execute(
+            user.as_ref(),
+            query.category.as_deref(),
+            query.q.as_deref(),
+            true,
+        ),
         SharedContext::new(&state),
     );
-    let mut templates = approved_res?;
-    templates.retain(|t| is_visible_to_user(t, user.as_ref()));
-    let pending_raw = pending_res?;
-
-    let pending_templates: Vec<PendingTemplateView> = if !pending_raw.is_empty() {
-        let known_plugins: HashSet<String> = Plugin::list_enabled(state.db.as_ref())
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.is_approved())
-            .map(|p| p.slug.to_string())
-            .collect();
-        pending_raw
-            .into_iter()
-            .map(|template| {
-                let warnings = template
-                    .parsed_manifest()
-                    .map(|m| m.audit_warnings(&known_plugins))
-                    .unwrap_or_else(|e| vec![e.to_string()]);
-                PendingTemplateView { template, warnings }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let active_category = query
-        .category
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if !active_category.is_empty()
-        && TEMPLATE_CATEGORIES
-            .iter()
-            .any(|(slug, _)| *slug == active_category)
-    {
-        let normalized = normalize_template_category(&active_category);
-        templates.retain(|t| t.category == normalized);
-    }
-
-    let search_query = query.q.unwrap_or_default().trim().to_string();
-    if !search_query.is_empty() {
-        let terms: Vec<String> = search_query
-            .to_ascii_lowercase()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect();
-        templates.retain(|t| {
-            let haystack = format!(
-                "{} {} {} {} {} {}",
-                t.name,
-                t.slug,
-                t.category,
-                t.author,
-                t.description,
-                t.service_badges().join(" ")
-            )
-            .to_ascii_lowercase();
-            terms.iter().all(|term| haystack.contains(term))
-        });
-    }
+    let listed = listed_res?;
+    let templates = listed.templates;
+    let pending_templates: Vec<PendingTemplateView> = listed
+        .pending_templates
+        .into_iter()
+        .map(|p| PendingTemplateView {
+            template: p.template,
+            warnings: p.warnings,
+        })
+        .collect();
+    let active_category = listed.active_category;
+    let search_query = listed.search_query;
 
     let notice = if query.synced == Some(1) {
         let count = query.count.unwrap_or(0);
@@ -370,18 +316,11 @@ async fn submit_template(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<SubmitTemplateForm>,
 ) -> Result<impl IntoResponse> {
-    if !connect::is_relay_enabled() {
-        crate::infra::api::ensure_local_host_admin(&user)?;
-    }
-    let auto_approve = !connect::is_relay_enabled() || user.is_admin();
-    let template = ProjectTemplate::submit(
-        state.db.as_ref(),
-        &form.manifest_toml,
-        user.id,
-        auto_approve,
-    )
-    .await?;
-    invalidate_registry_cache();
+    let template = state
+        .template_use_cases
+        .submit
+        .execute(&user, &form.manifest_toml)
+        .await?;
     let url = if template.is_approved() {
         format!("/templates/{}", template.slug)
     } else {
@@ -413,20 +352,11 @@ async fn update_template(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<SubmitTemplateForm>,
 ) -> Result<impl IntoResponse> {
-    let existing = ProjectTemplate::find_by_slug(state.db.as_ref(), &slug).await?;
-    ensure_can_edit_template(&user, &existing)?;
-    // On homebody.cloud, non-admin edits must re-enter the approval queue so
-    // an author cannot bypass moderation after initial approval.
-    let reset_approval =
-        connect::is_relay_enabled() && crate::infra::api::ensure_cloud_hub_admin(&user).is_err();
-    let updated = ProjectTemplate::update(
-        state.db.as_ref(),
-        &slug,
-        &form.manifest_toml,
-        reset_approval,
-    )
-    .await?;
-    invalidate_registry_cache();
+    let updated = state
+        .template_use_cases
+        .update
+        .execute(&user, &slug, &form.manifest_toml)
+        .await?;
     let url = if updated.is_approved() {
         format!("/templates/{}", updated.slug)
     } else {
@@ -690,10 +620,13 @@ async fn use_template(
         let u = user.clone();
         let pid = project.id;
         tokio::spawn(async move {
-            let _ = state_clone
+            if let Err(err) = state_clone
                 .orchestrator
                 .deploy_environment(&u, pid, prod.id)
-                .await;
+                .await
+            {
+                warn!(project_id = pid, env_id = prod.id, %err, "auto-deploy after template project creation failed");
+            }
         });
     }
 
@@ -736,10 +669,13 @@ async fn apply_template(
         let state_clone = state.clone();
         let u = user.clone();
         tokio::spawn(async move {
-            let _ = state_clone
+            if let Err(err) = state_clone
                 .orchestrator
                 .deploy_environment(&u, project_id, env_id)
-                .await;
+                .await
+            {
+                warn!(project_id, env_id, %err, "auto-deploy after applying template failed");
+            }
         });
     }
 
@@ -765,9 +701,11 @@ async fn approve_template(
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    crate::infra::api::ensure_cloud_hub_admin(&user)?;
-    let updated = ProjectTemplate::approve(state.db.as_ref(), &slug, user.id).await?;
-    invalidate_registry_cache();
+    let updated = state
+        .template_use_cases
+        .review
+        .approve(&user, &slug)
+        .await?;
     let url = format!("/templates?approved={}", updated.slug);
     Ok(redirect!(&url, &headers))
 }
@@ -779,9 +717,11 @@ async fn reject_template(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<ReviewTemplateForm>,
 ) -> Result<impl IntoResponse> {
-    crate::infra::api::ensure_cloud_hub_admin(&user)?;
-    let updated = ProjectTemplate::reject(state.db.as_ref(), &slug, &form.reason).await?;
-    invalidate_registry_cache();
+    let updated = state
+        .template_use_cases
+        .review
+        .reject(&user, &slug, &form.reason)
+        .await?;
     let url = format!("/templates?rejected={}", updated.slug);
     Ok(redirect!(&url, &headers))
 }
@@ -792,14 +732,10 @@ async fn delete_template(
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let allowed = crate::infra::api::ensure_cloud_hub_admin(&user).is_ok()
-        || crate::infra::api::ensure_local_host_admin(&user).is_ok();
-    if !allowed {
-        return Err(AppError::Forbidden(
-            "Only administrators can delete templates.".into(),
-        ));
-    }
-    ProjectTemplate::delete(state.db.as_ref(), &slug).await?;
-    invalidate_registry_cache();
+    state
+        .template_use_cases
+        .delete
+        .execute(&user, &slug)
+        .await?;
     Ok(redirect!("/templates", &headers))
 }

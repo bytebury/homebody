@@ -55,15 +55,67 @@ async fn worker_install_script(
     )
 }
 
-async fn require_worker(db: &sqlx::PgPool, headers: &HeaderMap) -> Option<PrimaryKey> {
+async fn authenticate_worker_request(
+    db: &sqlx::PgPool,
+    client_ip: &str,
+    headers: &HeaderMap,
+) -> std::result::Result<PrimaryKey, (StatusCode, Json<serde_json::Value>)> {
+    if !crate::infra::capabilities::current().projects_enabled() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Build worker endpoints are disabled on this host." })),
+        ));
+    }
+    if !WORKER_AUTH_LIMITER.allow(client_ip, Instant::now()) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Too many build worker requests." })),
+        ));
+    }
     let auth = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let token = auth
+    let Some(token) = auth
         .strip_prefix("Bearer ")
-        .or_else(|| auth.strip_prefix("bearer "))?;
-    build_worker::authenticate_worker(db, token).await
+        .or_else(|| auth.strip_prefix("bearer "))
+    else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid or revoked build worker token." })),
+        ));
+    };
+    build_worker::authenticate_worker(db, token)
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Invalid or revoked build worker token." })),
+            )
+        })
+}
+
+fn map_worker_error(err: AppError) -> (StatusCode, Json<serde_json::Value>) {
+    match err {
+        AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
+        AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))),
+        AppError::NotFound(msg) => (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))),
+        AppError::Conflict(msg) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))),
+        AppError::TooManyRequests(msg) => {
+            (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": msg })))
+        }
+        AppError::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        ),
+        other => {
+            warn!(error = %other, "build worker endpoint internal failure");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Internal build worker error." })),
+            )
+        }
+    }
 }
 
 async fn claim_job(
@@ -72,17 +124,10 @@ async fn claim_job(
     headers: HeaderMap,
     Json(hb): Json<WorkerHeartbeat>,
 ) -> impl IntoResponse {
-    if !WORKER_AUTH_LIMITER.allow(&client_ip, Instant::now()) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": "Too many build worker requests." })),
-        );
-    }
-    let Some(worker_id) = require_worker(state.db.as_ref(), &headers).await else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Invalid or revoked build worker token." })),
-        );
+    let worker_id = match authenticate_worker_request(state.db.as_ref(), &client_ip, &headers).await
+    {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
 
     let connect_meta = connect::load_client(state.db.as_ref()).await.ok().flatten();
@@ -110,10 +155,7 @@ async fn claim_job(
                 "connect_lookup_key": connect_lookup_key,
             })),
         ),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        ),
+        Err(err) => map_worker_error(err),
     }
 }
 
@@ -124,48 +166,42 @@ struct AppendLogsPayload {
 
 async fn append_logs(
     State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
     Path(job_id): Path<PrimaryKey>,
     headers: HeaderMap,
     Json(payload): Json<AppendLogsPayload>,
 ) -> impl IntoResponse {
-    let Some(worker_id) = require_worker(state.db.as_ref(), &headers).await else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Unauthorized" })),
-        );
+    let worker_id = match authenticate_worker_request(state.db.as_ref(), &client_ip, &headers).await
+    {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
 
     match build_worker::append_job_logs(state.db.as_ref(), worker_id, job_id, &payload.chunk).await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        ),
+        Err(err) => map_worker_error(err),
     }
 }
 
 async fn upload_artifact_chunk(
     State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
     Path((job_id, part)): Path<(PrimaryKey, u32)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let Some(worker_id) = require_worker(state.db.as_ref(), &headers).await else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Unauthorized" })),
-        );
+    let worker_id = match authenticate_worker_request(state.db.as_ref(), &client_ip, &headers).await
+    {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
 
     match build_worker::write_job_artifact_chunk(state.db.as_ref(), worker_id, job_id, part, &body)
         .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "part": part }))),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        ),
+        Err(err) => map_worker_error(err),
     }
 }
 
@@ -178,15 +214,15 @@ struct CompleteJobPayload {
 
 async fn complete_job(
     State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
     Path(job_id): Path<PrimaryKey>,
     headers: HeaderMap,
     Json(payload): Json<CompleteJobPayload>,
 ) -> impl IntoResponse {
-    let Some(worker_id) = require_worker(state.db.as_ref(), &headers).await else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Unauthorized" })),
-        );
+    let worker_id = match authenticate_worker_request(state.db.as_ref(), &client_ip, &headers).await
+    {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
 
     match build_worker::complete_job(
@@ -199,9 +235,6 @@ async fn complete_job(
     .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        ),
+        Err(err) => map_worker_error(err),
     }
 }

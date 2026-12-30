@@ -618,24 +618,17 @@ async fn pair_build_worker(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<PairBuildWorkerForm>,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to pair a Build Machine.".into(),
-        ));
-    }
-    let server_url = if let Some(hc) = connect::load_client(state.db.as_ref()).await.ok().flatten()
-    {
-        hc.dashboard_url
-    } else {
-        crate::infra::origin::resolve(Some(&headers))
-    };
-    let pairing = crate::infra::build_worker::create_worker_pairing(
-        state.db.as_ref(),
-        &form.name,
-        form.max_concurrent_builds,
-        &server_url,
-    )
-    .await?;
+    let fallback_origin = crate::infra::origin::resolve(Some(&headers));
+    let pairing = state
+        .node_use_cases
+        .pair_build_worker
+        .pair_platform_worker(
+            &user,
+            &form.name,
+            form.max_concurrent_builds,
+            &fallback_origin,
+        )
+        .await?;
     Ok(BuildsPairWorkerTemplate { pairing })
 }
 
@@ -917,9 +910,9 @@ async fn start_node_connect(
     State(state): State<SharedState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
+    if connect::is_relay_enabled() || !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Admin privileges are required to connect this home server.".into(),
+            "Connecting a local node is only available to self-hosted administrators.".into(),
         ));
     }
     match connect::instant_client_connect(state.db.as_ref(), None, None, None).await {
@@ -943,9 +936,9 @@ async fn rename_node_connect(
     State(state): State<SharedState>,
     axum::Form(form): axum::Form<RenameConnectForm>,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
+    if connect::is_relay_enabled() || !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Admin privileges are required to rename the Homebody Connect URL.".into(),
+            "Renaming a local Connect URL is only available to self-hosted administrators.".into(),
         ));
     }
     let err = match connect::rename_client_subdomain(state.db.as_ref(), &form.subdomain).await {
@@ -960,9 +953,9 @@ async fn link_node_to_cloud(
     State(state): State<SharedState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
+    if connect::is_relay_enabled() || !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Admin privileges are required to link this home server.".into(),
+            "Linking a local server is only available to self-hosted administrators.".into(),
         ));
     }
     match connect::start_client_link(state.db.as_ref()).await {
@@ -1149,30 +1142,11 @@ async fn publish_dashboard_domain(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<DashboardDomainForm>,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to publish the Homebody dashboard domain.".into(),
-        ));
-    }
-    let cf = cloudflare::load_config(state.db.as_ref())
-        .await?
-        .ok_or_else(|| AppError::BadRequest("Connect Cloudflare first.".into()))?;
-    let zone_name = cf
-        .zone_for_id(form.zone_id.trim())
-        .map(|z| z.name.clone())
-        .unwrap_or_default();
-    let hostname = cloudflare::build_hostname(&form.subdomain, &zone_name)?;
-    if let Some(owner_svc_id) =
-        crate::domain::service::Service::find_domain_owner(state.db.as_ref(), &hostname).await?
-    {
-        return Err(AppError::BadRequest(format!(
-            "`{hostname}` is already published by service #{owner_svc_id}. Remove it from that service or pick another subdomain."
-        )));
-    }
-    let local_target = format!("http://127.0.0.1:{}", node::configured_port());
-    let https_url =
-        cloudflare::publish_hostname(&cf, form.zone_id.trim(), &hostname, &local_target).await?;
-    cloudflare::save_dashboard_url(state.db.as_ref(), &https_url).await?;
+    state
+        .node_use_cases
+        .dashboard_domain
+        .publish(&user, &form.zone_id, &form.subdomain)
+        .await?;
     Ok(refresh!(&headers))
 }
 
@@ -1181,31 +1155,19 @@ async fn remove_dashboard_domain(
     State(state): State<SharedState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to remove the Homebody dashboard domain.".into(),
-        ));
-    }
-    if let Some(cf) = cloudflare::load_config(state.db.as_ref()).await?
-        && let Some(hostname) = cloudflare::hostname_from_url(&cf.dashboard_url)
-    {
-        let _ = cloudflare::remove_hostname(&cf, &hostname).await;
-    }
-    cloudflare::save_dashboard_url(state.db.as_ref(), "").await?;
+    state.node_use_cases.dashboard_domain.remove(&user).await?;
     Ok(refresh!(&headers))
 }
 
 async fn action_modal(
     CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
     Path(action_slug): Path<String>,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to run host actions.".to_string(),
-        ));
-    }
-    let action = NodeAction::parse(&action_slug)
-        .ok_or_else(|| AppError::NotFound("Unknown host action.".to_string()))?;
+    let action = state
+        .node_use_cases
+        .execute_action
+        .parse_authorized_action(&user, &action_slug)?;
     let port = node::configured_port();
 
     match action {
@@ -1231,17 +1193,15 @@ async fn action_modal(
 
 async fn run_node_action(
     CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
     Path(action_slug): Path<String>,
     headers: HeaderMap,
     body: String,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to run host actions.".to_string(),
-        ));
-    }
-    let action = NodeAction::parse(&action_slug)
-        .ok_or_else(|| AppError::NotFound("Unknown host action.".to_string()))?;
+    let action = state
+        .node_use_cases
+        .execute_action
+        .parse_authorized_action(&user, &action_slug)?;
 
     let mut pw = None;
     let mut tunnel_token = None;
@@ -1272,15 +1232,19 @@ async fn run_node_action(
             .into_response());
     }
 
-    let outcome = node::execute_action(
-        action,
-        ActionInput {
-            sudo_password: pw.as_deref(),
-            tunnel_token: tunnel_token.as_deref(),
-            wg_host: wg_host.as_deref(),
-        },
-    )
-    .await;
+    let (_, outcome) = state
+        .node_use_cases
+        .execute_action
+        .execute(
+            &user,
+            &action_slug,
+            ActionInput {
+                sudo_password: pw.as_deref(),
+                tunnel_token: tunnel_token.as_deref(),
+                wg_host: wg_host.as_deref(),
+            },
+        )
+        .await?;
 
     match outcome {
         ActionOutcome::Succeeded(_) => Ok(refresh!(&headers)),
@@ -1336,9 +1300,9 @@ async fn run_node_action(
 }
 
 async fn download_systemd_unit(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
+    if connect::is_relay_enabled() || !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Admin privileges are required to export host configs.".into(),
+            "Host configs are only available to self-hosted administrators.".into(),
         ));
     }
     let body = node::render_systemd_unit(&node::configured_port(), &node::configured_bind_host());

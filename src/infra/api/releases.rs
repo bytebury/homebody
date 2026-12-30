@@ -372,23 +372,23 @@ struct DraftGithubRequest {
 
 async fn draft_from_github(
     State(state): State<SharedState>,
-    Admin(_): Admin,
+    Admin(admin): Admin,
     Json(req): Json<DraftGithubRequest>,
 ) -> Result<impl IntoResponse> {
-    let prev = ReleaseNote::latest_release(state.db.as_ref())
-        .await
-        .ok()
-        .flatten()
-        .map(|b| github_releases::PreviousReleaseRef::from_release_note(&b));
-    let drafted = github_releases::draft_release_from_github(
-        (!req.repo.trim().is_empty()).then_some(req.repo.trim()),
-        (!req.from_ref.trim().is_empty()).then_some(req.from_ref.trim()),
-        (!req.to_ref.trim().is_empty()).then_some(req.to_ref.trim()),
-        (!req.version.trim().is_empty()).then_some(req.version.trim()),
-        prev.as_ref(),
-        req.limit.unwrap_or(30),
-    )
-    .await?;
+    let drafted = state
+        .release_note_use_cases
+        .draft_from_github
+        .execute(
+            &admin,
+            crate::use_cases::release_note::draft_release_from_github_use_case::DraftReleaseInput {
+                repo: &req.repo,
+                from_ref: &req.from_ref,
+                to_ref: &req.to_ref,
+                version: &req.version,
+                limit: req.limit,
+            },
+        )
+        .await?;
     Ok(Json(drafted))
 }
 

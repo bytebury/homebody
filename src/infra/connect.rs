@@ -2032,6 +2032,14 @@ pub async fn relay_create_sso_handoff(
             .await;
 
     let raw_token = random_token("hbsso_");
+    if let Some(target) = &local_return
+        && i32::from(target.port) != node.local_port
+    {
+        return Err(AppError::BadRequest(
+            "Local return port does not match this home server's registered port.".into(),
+        ));
+    }
+
     let token_hash = sha256_hex(&raw_token);
     let expires_at = Utc::now() + chrono::Duration::seconds(60);
 
@@ -2049,11 +2057,6 @@ pub async fn relay_create_sso_handoff(
     .await?;
 
     if let Some(target) = local_return {
-        if i32::from(target.port) != node.local_port {
-            return Err(AppError::BadRequest(
-                "Local return port does not match this home server's registered port.".into(),
-            ));
-        }
         return Ok(format!(
             "http://{}:{}/auth/cloud-sso?token={}",
             target.host, target.port, raw_token

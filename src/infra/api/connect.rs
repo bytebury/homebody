@@ -30,10 +30,15 @@ pub fn routes() -> Router<SharedState> {
     let mut rate_limited = Router::new()
         .route("/api/connect/register", post(api_register_instant))
         .route("/api/connect/device/start", post(api_device_start))
+        .route("/api/connect/device/poll", post(api_device_poll))
         .route("/api/connect/node/resolve", post(api_resolve_node))
         .route("/api/connect/sso/verify", post(api_verify_sso))
         .route("/connect/approve", get(approve_page).post(approve_submit))
         .route("/connect/claim", get(claim_page).post(claim_submit))
+        .route(
+            "/connect/nodes/{id}/open",
+            get(open_node_sso_page).post(open_node_sso_submit),
+        )
         .route("/link", get(claim_page));
     if !auth_test::is_enabled() {
         rate_limited = rate_limited.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
@@ -41,7 +46,6 @@ pub fn routes() -> Router<SharedState> {
 
     Router::new()
         .merge(rate_limited)
-        .route("/api/connect/device/poll", post(api_device_poll))
         .route("/api/connect/node/routes", put(api_upsert_route))
         .route("/api/connect/node/routes/sync", post(api_sync_route))
         .route("/api/connect/node/routes", delete(api_remove_route))
@@ -52,10 +56,6 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/unlink", post(api_unlink_node))
         .route("/api/connect/node", delete(api_disconnect_node))
         .route("/connect", get(connect_dashboard))
-        .route(
-            "/connect/nodes/{id}/open",
-            get(open_node_sso_page).post(open_node_sso_submit),
-        )
         .route("/connect/nodes/{id}/rename", post(rename_node_from_web))
         .route("/connect/nodes/{id}/team", post(update_node_team))
         .route("/connect/nodes/{id}/unlink", post(unlink_node_from_web))

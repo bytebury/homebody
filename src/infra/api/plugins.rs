@@ -9,8 +9,8 @@ use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::plugins::audit::PluginAuditReport;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
-use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::header::CACHE_CONTROL;
@@ -38,18 +38,61 @@ struct RegistryFeedBody {
     plugins: Vec<RegistryPluginEntry>,
 }
 
+static PLUGIN_REGISTRY_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<Option<(std::time::Instant, Bytes)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+pub fn invalidate_registry_cache() {
+    let mut guard = PLUGIN_REGISTRY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 /// Public read-only registry feed served by `homebody.cloud` so self-hosted
 /// Homebody instances can pull official plugin updates & CVE patches without
 /// requiring an account or API key.
 async fn registry_feed(State(state): State<SharedState>) -> Result<impl IntoResponse> {
+    if !crate::infra::connect::is_relay_enabled() {
+        return Err(AppError::NotFound("Not found.".into()));
+    }
+    let now = std::time::Instant::now();
+    {
+        let guard = PLUGIN_REGISTRY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_at, body)) = guard.as_ref()
+            && now.duration_since(*cached_at) < std::time::Duration::from_secs(60)
+        {
+            return Ok((
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (CACHE_CONTROL, "public, max-age=60"),
+                ],
+                body.clone(),
+            ));
+        }
+    }
     let plugins: Vec<RegistryPluginEntry> = Plugin::list_official_enabled(state.db.as_ref())
         .await?
         .into_iter()
         .map(|p| p.to_registry_entry())
         .collect();
+    let encoded = serde_json::to_vec(&RegistryFeedBody { plugins })
+        .map(Bytes::from)
+        .map_err(|e| AppError::Internal(format!("Failed encoding plugin registry feed: {e}")))?;
+    {
+        let mut guard = PLUGIN_REGISTRY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((now, encoded.clone()));
+    }
     Ok((
-        [(CACHE_CONTROL, "public, max-age=60")],
-        Json(RegistryFeedBody { plugins }),
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+            (CACHE_CONTROL, "public, max-age=60"),
+        ],
+        encoded,
     ))
 }
 
@@ -87,61 +130,28 @@ async fn list_plugins(
     State(state): State<SharedState>,
     Query(query): Query<PluginFilterQuery>,
 ) -> Result<impl IntoResponse> {
-    let is_hub_admin = user
-        .as_ref()
-        .is_some_and(|u| crate::infra::api::ensure_cloud_hub_admin(u).is_ok());
-
-    let (all_plugins_res, shared) = tokio::join!(
-        Plugin::list_all(state.db.as_ref()),
+    let (listed_res, shared) = tokio::join!(
+        state.plugin_use_cases.list.execute(
+            user.as_ref(),
+            query.category.as_deref(),
+            query.q.as_deref(),
+            true,
+            true,
+        ),
         SharedContext::new(&state),
     );
-    let mut plugins = Vec::new();
-    let mut pending_raw = Vec::new();
-    for plugin in all_plugins_res? {
-        if plugin.is_approved() {
-            plugins.push(plugin);
-        } else if is_hub_admin && plugin.is_pending() {
-            pending_raw.push(plugin);
-        }
-    }
-    pending_raw.sort_by_key(|p| (p.created_at, p.id));
-    let pending_plugins: Vec<PendingPluginView> = pending_raw
+    let listed = listed_res?;
+    let plugins = listed.plugins;
+    let pending_plugins: Vec<PendingPluginView> = listed
+        .pending_plugins
         .into_iter()
-        .map(|plugin| {
-            let audit = plugin.audit_report();
-            PendingPluginView { plugin, audit }
+        .map(|p| PendingPluginView {
+            plugin: p.plugin,
+            audit: p.audit,
         })
         .collect();
-
-    let active_category = query
-        .category
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if let Ok(cat) = PluginCategory::parse(&active_category) {
-        plugins.retain(|p| p.category == cat);
-    }
-
-    let search_query = query.q.unwrap_or_default().trim().to_string();
-    if !search_query.is_empty() {
-        let terms: Vec<String> = search_query
-            .to_ascii_lowercase()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect();
-        plugins.retain(|p| {
-            let haystack = format!(
-                "{} {} {} {} {}",
-                p.name,
-                p.slug,
-                p.category.as_str(),
-                p.runtime_image(),
-                p.description
-            )
-            .to_ascii_lowercase();
-            terms.iter().all(|t| haystack.contains(t))
-        });
-    }
+    let active_category = listed.active_category;
+    let search_query = listed.search_query;
 
     let sync_notice = if query.synced == Some(1) {
         let updated = query.updated.unwrap_or(0);
@@ -307,7 +317,9 @@ struct NewPluginModal {
 }
 
 async fn new_plugin_modal(CurrentUser(user): CurrentUser) -> Result<impl IntoResponse> {
-    crate::infra::api::ensure_cloud_hub_admin(&user)?;
+    if !crate::infra::connect::is_relay_enabled() {
+        crate::infra::api::ensure_local_host_admin(&user)?;
+    }
     Ok(NewPluginModal {
         sample_manifest: SAMPLE_MANIFEST,
     })
@@ -335,20 +347,25 @@ async fn register_plugin(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<RegisterPluginForm>,
 ) -> Result<impl IntoResponse> {
-    crate::infra::api::ensure_cloud_hub_admin(&user)?;
     let logo_url = form.logo_url.trim();
     let (plugin, _logo) = state
-        .orchestrator
-        .submit_plugin_for_review(
+        .plugin_use_cases
+        .submit
+        .execute(
             &user,
-            &form.manifest_toml,
-            &form.source_url,
-            None,
-            (!logo_url.is_empty()).then_some(logo_url),
-            !user.is_admin(),
+            crate::use_cases::plugin::submit_plugin_use_case::SubmitPluginInput {
+                manifest_toml: &form.manifest_toml,
+                source_url: &form.source_url,
+                logo_svg: None,
+                logo_url: (!logo_url.is_empty()).then_some(logo_url),
+            },
         )
         .await?;
-    let url = format!("/plugins/{}", plugin.slug);
+    let url = if plugin.is_approved() {
+        format!("/plugins/{}", plugin.slug)
+    } else {
+        format!("/plugins?submitted={}", plugin.slug)
+    };
     Ok(redirect!(&url, &headers))
 }
 

@@ -178,7 +178,10 @@ pub fn routes() -> Router<SharedState> {
     let mut limited = Router::new()
         .route("/sign-in/code", post(send_sign_in_code))
         .route("/sign-in/code/verify", post(verify_sign_in_code))
-        .route("/sign-up", post(sign_up_with_email));
+        .route("/sign-up", post(sign_up_with_email))
+        .route("/auth/cloud-sso/start", post(start_cloud_sso))
+        .route("/auth/cloud-sso", get(complete_cloud_sso))
+        .route("/auth/pair", get(complete_device_pair));
     if !auth_test::is_enabled() {
         limited = limited.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
     }
@@ -191,9 +194,6 @@ pub fn routes() -> Router<SharedState> {
         .route("/auth/github", get(sign_in_with_github))
         .route("/auth/github/callback", get(sign_in_with_github_callback))
         .route("/settings/github/connect", get(connect_github_account))
-        .route("/auth/cloud-sso/start", post(start_cloud_sso))
-        .route("/auth/cloud-sso", get(complete_cloud_sso))
-        .route("/auth/pair", get(complete_device_pair))
         .route("/auth", delete(sign_out));
 
     #[cfg(debug_assertions)]
@@ -489,79 +489,11 @@ async fn complete_cloud_sso(
     cookies: CookieJar,
     Query(query): Query<TokenQuery>,
 ) -> Result<impl IntoResponse> {
-    use crate::domain::avatar;
-    use crate::domain::sign_in::SignIn;
-    use crate::domain::user::{AuthProvider, Role};
-
-    if connect::is_relay_enabled() {
-        return Err(AppError::NotFound("Not found.".into()));
-    }
-
-    let payload = connect::verify_client_sso_token(state.db.as_ref(), &query.token).await?;
-    let db = state.db.as_ref();
-    let email = Email::parse(&payload.email)?;
-    let auth_provider = if payload.auth_provider.eq_ignore_ascii_case("google") {
-        AuthProvider::Google
-    } else if payload.auth_provider.eq_ignore_ascii_case("github") {
-        AuthProvider::Github
-    } else {
-        AuthProvider::Email
-    };
-    let is_oauth = auth_provider.is_oauth();
-    let synced_image_url = if payload.image_url.trim().is_empty() {
-        avatar::random()
-    } else {
-        payload.image_url.clone()
-    };
-
-    let profile_snapshot = CreateUser {
-        country_id: None,
-        region_id: None,
-        city_id: None,
-        email: email.to_string(),
-        first_name: payload.first_name.clone(),
-        last_name: payload.last_name.clone(),
-        full_name: payload.full_name.clone(),
-        image_url: synced_image_url,
-        role: Role::Admin,
-        verified: true,
-        auth_provider,
-        locked: false,
-        last_known_ip: ip.clone(),
-    };
-
-    let user = match User::find_by_email(db, email.as_str()).await {
-        Ok(u) => {
-            if is_oauth {
-                User::convert_to_oauth(db, u.id, &profile_snapshot).await?;
-                User::find_by_id(db, u.id).await?
-            } else {
-                if !u.verified {
-                    User::mark_verified(db, u.id).await?;
-                }
-                u
-            }
-        }
-        Err(AppError::NotFound(_)) => User::create(db, &profile_snapshot).await?,
-        Err(err) => return Err(err),
-    };
-
-    // The verified linked owner or shared team member gets local admin access.
-    if !user.is_admin() {
-        User::set_role(db, user.id, &Role::Admin).await?;
-    }
-    // Mirror the user's homebody.cloud teams & members onto this self-hosted node
-    // so local projects and teammates share the exact same teams.
-    if !payload.teams.is_empty()
-        && let Err(err) =
-            crate::domain::team::Team::sync_from_cloud(db, &user, &payload.teams).await
-    {
-        warn!(user_id = user.id, %err, "failed to sync homebody.cloud teams during SSO");
-    }
-    let sign_in = CreateUser::from_existing(&user, ip);
-    let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
-    SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
-    info!(user_id = user.id, "signed in via homebody.cloud SSO");
+    let user = state
+        .user_use_cases
+        .cloud_sso
+        .complete(&query.token, ip)
+        .await?;
     crate::infra::alerts::emit_sign_in_for_user(
         state.db.clone(),
         user.id,

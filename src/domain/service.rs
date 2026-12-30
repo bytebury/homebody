@@ -1827,6 +1827,7 @@ impl Service {
     pub async fn update_source<'e, E>(
         exec: E,
         id: PrimaryKey,
+        source_kind: ServiceSourceKind,
         image: &str,
         git_repo: &str,
         git_branch: &str,
@@ -1838,12 +1839,14 @@ impl Service {
         sqlx::query!(
             r#"
             UPDATE services
-               SET image = $1,
-                   git_repo = $2,
-                   git_branch = $3,
-                   internal_port = $4
-             WHERE id = $5
+               SET source_kind = $1,
+                   image = $2,
+                   git_repo = $3,
+                   git_branch = $4,
+                   internal_port = $5
+             WHERE id = $6
             "#,
+            source_kind.as_str(),
             image,
             git_repo,
             git_branch,

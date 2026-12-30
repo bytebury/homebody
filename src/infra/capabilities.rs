@@ -606,6 +606,31 @@ pub async fn clear_db_config(db: &PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Explicitly wipes stored AWS credentials, region, ASG name, and auto-scaling
+/// flags while keeping `cloud_compute_enabled = true` on `bare-metal` so hosted
+/// workloads keep running on paired bare-metal/Fleet servers.
+pub async fn clear_aws_credentials(db: &PgPool) -> Result<()> {
+    sqlx::query!(
+        r#"
+        UPDATE cloud_provider_config
+           SET cloud_provider = 'bare-metal',
+               aws_region = '',
+               aws_access_key_id = '',
+               aws_secret_access_key_encrypted = '',
+               aws_asg_name = '',
+               aws_min_nodes = 0,
+               aws_auto_scale_enabled = FALSE,
+               updated_at = NOW()
+         WHERE id = 1
+        "#
+    )
+    .execute(db)
+    .await?;
+    let reloaded = load_db_config(db).await?;
+    set_cached_override(reloaded);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,3 @@
-use crate::domain::release_note::ReleaseNote;
 use crate::domain::sign_in::{SIGN_IN_RETENTION_DAYS, SharedIpAccount, SignIn, SignInLocation};
 use crate::domain::user::{Role, User, UserForm, UserUpdate};
 use crate::domain::user_activity::{ACTIVITY_WINDOW_DAYS, ActiveDay};
@@ -244,28 +243,11 @@ async fn suspend_user_cloud(
     headers: HeaderMap,
     Form(form): Form<SuspendCloudForm>,
 ) -> Result<impl IntoResponse> {
-    let target = User::find_by_id(state.db.as_ref(), id).await?;
-    admin.ensure_can_write(&target)?;
-    if target.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin accounts cannot be suspended via the Cloud Compute kill switch.".into(),
-        ));
-    }
-    crate::domain::billing::UserBillingAccount::set_suspended(
-        state.db.as_ref(),
-        target.id,
-        true,
-        &form.reason,
-    )
-    .await?;
-    let stopped =
-        crate::domain::billing::stop_all_user_cloud_services(state.db.as_ref(), target.id).await?;
-    info!(
-        admin_id = admin.id,
-        target_user_id = target.id,
-        stopped_services = stopped,
-        "admin suspended tenant Cloud Compute workloads"
-    );
+    state
+        .user_use_cases
+        .manage_billing
+        .suspend_cloud(&admin, id, &form.reason)
+        .await?;
     Ok(refresh!(headers))
 }
 
@@ -275,20 +257,11 @@ async fn resume_user_cloud(
     Admin(admin): Admin,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let target = User::find_by_id(state.db.as_ref(), id).await?;
-    admin.ensure_can_write(&target)?;
-    crate::domain::billing::UserBillingAccount::set_suspended(
-        state.db.as_ref(),
-        target.id,
-        false,
-        "",
-    )
-    .await?;
-    info!(
-        admin_id = admin.id,
-        target_user_id = target.id,
-        "admin resumed tenant Cloud Compute access"
-    );
+    state
+        .user_use_cases
+        .manage_billing
+        .resume_cloud(&admin, id)
+        .await?;
     Ok(refresh!(headers))
 }
 
@@ -306,22 +279,11 @@ async fn adjust_user_credits(
     headers: HeaderMap,
     Form(form): Form<AdjustCreditsForm>,
 ) -> Result<impl IntoResponse> {
-    let target = User::find_by_id(state.db.as_ref(), id).await?;
-    admin.ensure_can_write(&target)?;
-    let delta_cents = form.delta_dollars.clamp(-10_000, 10_000) * 100;
-    crate::domain::billing::UserBillingAccount::adjust_credits(
-        state.db.as_ref(),
-        target.id,
-        delta_cents,
-        &form.reason,
-    )
-    .await?;
-    info!(
-        admin_id = admin.id,
-        target_user_id = target.id,
-        delta_cents,
-        "admin adjusted user cloud credits"
-    );
+    state
+        .user_use_cases
+        .manage_billing
+        .adjust_credits(&admin, id, form.delta_dollars, &form.reason)
+        .await?;
     Ok(refresh!(headers))
 }
 
@@ -447,40 +409,20 @@ async fn edit_user(
     Form(form): Form<UserForm>,
 ) -> Result<impl IntoResponse> {
     let update = UserUpdate::try_from(form)?;
-    if admin.id == id && update.locked {
-        return Err(AppError::BadRequest(
-            "You cannot lock your own account.".into(),
-        ));
-    }
-
-    let mut tx = state.db.begin().await?;
-    let existing = User::find_by_id(&mut *tx, id).await?;
-    admin.ensure_can_write(&existing)?;
-
-    // Never allow demoting or locking the last active admin — recovery would
-    // otherwise require direct SQL access.
-    if existing.is_admin() && (!matches!(update.role, Role::Admin) || update.locked) {
-        let active_admins: Vec<PrimaryKey> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE role = 'admin' AND locked = false FOR UPDATE",
-        )
-        .fetch_all(&mut *tx)
+    let outcome = state
+        .user_use_cases
+        .update_user
+        .execute(&admin, id, &update)
         .await?;
-        if active_admins.len() <= 1 && active_admins.contains(&existing.id) {
-            return Err(AppError::BadRequest(
-                "Cannot demote or lock the last active admin.".into(),
-            ));
-        }
-    }
-
-    User::update_row(&mut *tx, existing.id, &update).await?;
-    let updated = User::find_by_id(&mut *tx, existing.id).await?;
-    tx.commit().await?;
 
     // An admin editing their own row would otherwise be holding a cookie keyed
     // to the address they just replaced, and the redirect below would bounce
     // them out. Hand them a token for the new address instead.
-    let cookies = if admin.id == updated.id && updated.email != existing.email && !updated.locked {
-        cookies.add(auth_cookie(&updated)?)
+    let cookies = if admin.id == outcome.updated.id
+        && outcome.updated.email != outcome.existing.email
+        && !outcome.updated.locked
+    {
+        cookies.add(auth_cookie(&outcome.updated)?)
     } else {
         cookies
     };
@@ -494,52 +436,11 @@ async fn destroy_user(
     Admin(admin): Admin,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    // Lock the user row inside a transaction so a concurrent admin promotion,
-    // avatar upload, or duplicate delete cannot race with deletion.
-    let mut tx = state.db.begin().await?;
-    let locked_row: Option<(String, String)> =
-        sqlx::query_as("SELECT role, image_url FROM users WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((role, encrypted_image_url)) = locked_row else {
-        return Ok(redirect!("/users", &headers));
-    };
-    if role == "admin" {
-        return Err(AppError::Forbidden("Admins cannot be deleted.".into()));
-    }
-
-    let user = User::find_by_id(&mut *tx, id).await?;
-    admin.ensure_can_write(&user)?;
-
-    // The account goes first. Deleting the customer then cancels its
-    // subscription, and the webhook that follows finds no account and is
-    // acknowledged. A Stripe failure leaves an orphaned customer to clean up
-    // in the dashboard rather than an account pointing at a dead one.
-    // Their posts go with them (ON DELETE CASCADE), so their images do too,
-    // and so does a profile photo they uploaded.
-    let mut image_ids = ReleaseNote::image_ids_by_user(&mut *tx, user.id).await?;
-    let decrypted_image_url = crate::infra::encryption::decrypt(&encrypted_image_url)?;
-    image_ids.extend(crate::domain::avatar::uploaded_id(&decrypted_image_url).map(str::to_string));
-    let deleted = sqlx::query("DELETE FROM users WHERE id = $1 AND role <> 'admin'")
-        .bind(user.id)
-        .execute(&mut *tx)
+    state
+        .user_use_cases
+        .delete_user
+        .execute(&admin, id, state.payments_use_cases.as_ref())
         .await?;
-    if deleted.rows_affected() == 0 {
-        return Err(AppError::Forbidden("Admins cannot be deleted.".into()));
-    }
-    tx.commit().await?;
-
-    crate::infra::webhooks::user_deleted(&user);
-    for id in &image_ids {
-        state.images.delete_or_log(id).await;
-    }
-    if let (Some(customer_id), Some(payments)) =
-        (&user.stripe_customer_id, &state.payments_use_cases)
-        && let Err(error) = payments.delete_customer.execute(customer_id).await
-    {
-        error!(%error, user_id = user.id, customer = customer_id.as_str(), "could not delete a deleted user's Stripe customer");
-    }
     Ok(redirect!("/users", &headers))
 }
 

@@ -143,7 +143,7 @@ async fn show_status_logo(
         return Err(AppError::NotFound("Status page logo not found.".into()));
     };
     let cache_control = if page.is_public {
-        "public, max-age=3600, immutable"
+        "public, max-age=3600"
     } else {
         "private, no-store"
     };

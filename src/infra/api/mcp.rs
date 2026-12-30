@@ -76,7 +76,7 @@ async fn cli_dump_database(
     }
     let raw_token = extract_bearer(&headers).ok_or(AppError::Unauthorized)?;
     let (_token, user) = ApiToken::authenticate(state.db.as_ref(), raw_token).await?;
-    crate::infra::api::ensure_local_host_admin(&user)?;
+    crate::infra::api::ensure_projects_access(&user)?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     let project = Project::find_by_id(state.db.as_ref(), service.project_id).await?;
     Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
@@ -1074,14 +1074,6 @@ fn require_write_scope(token: &ApiToken) -> std::result::Result<(), String> {
     }
 }
 
-fn require_admin(user: &User) -> std::result::Result<(), String> {
-    if user.is_admin() {
-        Ok(())
-    } else {
-        Err("Admin privileges are required for this action.".to_string())
-    }
-}
-
 async fn dispatch_tool(
     state: &SharedState,
     token: &ApiToken,
@@ -1089,10 +1081,7 @@ async fn dispatch_tool(
     name: &str,
     args: &Value,
 ) -> Value {
-    let requires_host_admin = matches!(
-        name,
-        "get_node_status" | "list_fleet_nodes" | "list_worm_events" | "verify_worm_chain"
-    );
+    let requires_host_admin = matches!(name, "get_node_status" | "list_fleet_nodes");
     if requires_host_admin && let Err(e) = crate::infra::api::ensure_local_host_admin(user) {
         return tool_err(e.to_string());
     }
@@ -1118,6 +1107,8 @@ async fn dispatch_tool(
             | "query_database"
             | "list_service_backups"
             | "create_service_backup"
+            | "list_worm_events"
+            | "verify_worm_chain"
             | "restore_service_backup"
             | "get_status_page"
             | "manage_status_incident"
@@ -1563,32 +1554,18 @@ async fn tool_list_templates(state: &SharedState, user: &User, args: &Value) -> 
         .unwrap_or(30)
         .clamp(1, 100) as usize;
 
-    let mut templates = match ProjectTemplate::list_approved(state.db.as_ref()).await {
-        Ok(list) => list,
+    let listed = match state
+        .template_use_cases
+        .list
+        .execute(Some(user), Some(&category), Some(&query), false)
+        .await
+    {
+        Ok(res) => res,
         Err(e) => return tool_err(e.to_string()),
     };
-    templates.retain(|t| crate::infra::api::templates::is_visible_to_user(t, Some(user)));
 
-    if !category.is_empty() {
-        templates.retain(|t| t.category == category);
-    }
-    if !query.is_empty() {
-        templates.retain(|t| {
-            format!(
-                "{} {} {} {} {} {}",
-                t.name,
-                t.slug,
-                t.category,
-                t.author,
-                t.description,
-                t.service_badges().join(" ")
-            )
-            .to_ascii_lowercase()
-            .contains(&query)
-        });
-    }
-
-    let items: Vec<Value> = templates
+    let items: Vec<Value> = listed
+        .templates
         .into_iter()
         .take(limit)
         .map(|t| {
@@ -1709,19 +1686,22 @@ async fn tool_review_template(
     };
     let reason = args.get("reason").and_then(Value::as_str).unwrap_or("");
     let res = match action {
-        "approve" => ProjectTemplate::approve(state.db.as_ref(), slug, user.id).await,
-        "reject" => ProjectTemplate::reject(state.db.as_ref(), slug, reason).await,
+        "approve" => state.template_use_cases.review.approve(user, slug).await,
+        "reject" => {
+            state
+                .template_use_cases
+                .review
+                .reject(user, slug, reason)
+                .await
+        }
         other => return tool_err(format!("Invalid action '{other}'. Use approve or reject.")),
     };
     match res {
-        Ok(tpl) => {
-            crate::infra::api::templates::invalidate_registry_cache();
-            tool_ok(json!({
-                "slug": tpl.slug.as_str(),
-                "name": tpl.name,
-                "approval_status": tpl.approval_status,
-            }))
-        }
+        Ok(tpl) => tool_ok(json!({
+            "slug": tpl.slug.as_str(),
+            "name": tpl.name,
+            "approval_status": tpl.approval_status,
+        })),
         Err(e) => tool_err(e.to_string()),
     }
 }
@@ -1784,27 +1764,23 @@ async fn tool_submit_template(
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
     }
-    if !connect::is_relay_enabled()
-        && let Err(e) = crate::infra::api::ensure_local_host_admin(user)
-    {
-        return tool_err(e.to_string());
-    }
     let manifest_toml = match arg_str(args, "manifest_toml") {
         Ok(s) => s,
         Err(e) => return tool_err(e),
     };
-    let auto_approve = !connect::is_relay_enabled() || user.is_admin();
-    match ProjectTemplate::submit(state.db.as_ref(), manifest_toml, user.id, auto_approve).await {
-        Ok(tpl) => {
-            crate::infra::api::templates::invalidate_registry_cache();
-            tool_ok(json!({
-                "slug": tpl.slug.as_str(),
-                "name": tpl.name,
-                "approval_status": tpl.approval_status,
-                "service_count": tpl.service_count(),
-                "url": format!("/templates/{}", tpl.slug),
-            }))
-        }
+    match state
+        .template_use_cases
+        .submit
+        .execute(user, manifest_toml)
+        .await
+    {
+        Ok(tpl) => tool_ok(json!({
+            "slug": tpl.slug.as_str(),
+            "name": tpl.name,
+            "approval_status": tpl.approval_status,
+            "service_count": tpl.service_count(),
+            "url": format!("/templates/{}", tpl.slug),
+        })),
         Err(e) => tool_err(e.to_string()),
     }
 }
@@ -1967,9 +1943,17 @@ async fn tool_create_service(
     let mut env_lines = Vec::new();
     if let Some(obj) = args.get("env").and_then(Value::as_object) {
         for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                env_lines.push(format!("{k}={s}"));
+            let key = k.trim();
+            if !crate::domain::service::is_valid_env_key(key) {
+                return tool_err(format!("Invalid env key: `{k}`"));
             }
+            let Some(s) = v.as_str() else {
+                return tool_err(format!("Value for `{key}` must be a string."));
+            };
+            if s.contains('\n') || s.contains('\r') {
+                return tool_err(format!("Multiline values are not supported for `{key}`."));
+            }
+            env_lines.push(format!("{key}={s}"));
         }
     }
     let raw_env = env_lines.join("\n");
@@ -2263,7 +2247,7 @@ async fn tool_update_service_env(
     if let Some(obj) = args.get("set").and_then(Value::as_object) {
         for (k, v) in obj {
             let key = k.trim();
-            if key.is_empty() || key.contains('=') || key.contains('\n') {
+            if !crate::domain::service::is_valid_env_key(key) {
                 return tool_err(format!("Invalid env key: `{k}`"));
             }
             let Some(val) = v.as_str() else {
@@ -2283,20 +2267,15 @@ async fn tool_update_service_env(
         }
     }
 
-    let raw_env = merged
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
+    let keys: Vec<String> = merged.keys().cloned().collect();
     match state
         .orchestrator
-        .update_service_env(user, service.id, &raw_env)
+        .update_service_env_map(user, service.id, merged)
         .await
     {
         Ok(redeployed) => tool_ok(json!({
             "service_id": service.id,
-            "env_var_keys": merged.keys().collect::<Vec<_>>(),
+            "env_var_keys": keys,
             "redeployed": redeployed,
         })),
         Err(e) => tool_err(e.to_string()),
@@ -2380,9 +2359,35 @@ async fn tool_create_service_backup(
         Ok(s) => s,
         Err(e) => return tool_err(e.to_string()),
     };
+    let target_service_id = if service.is_backups_plugin() {
+        if let Some(explicit) = args
+            .get("target_service_id")
+            .and_then(Value::as_i64)
+            .and_then(|v| PrimaryKey::try_from(v).ok())
+        {
+            explicit
+        } else {
+            let attached = service.backups_attached_ids();
+            match attached.as_slice() {
+                [single] => *single,
+                [] => {
+                    return tool_err(
+                        "No target database services are attached to this Backups plugin.",
+                    );
+                }
+                _ => {
+                    return tool_err(
+                        "Multiple services are attached to this Backups plugin; pass the database's `service_id` directly.",
+                    );
+                }
+            }
+        }
+    } else {
+        service.id
+    };
     match state
         .orchestrator
-        .trigger_service_backup(user, service.project_id, service.id, service.id)
+        .trigger_service_backup(user, service.project_id, service.id, target_service_id)
         .await
     {
         Ok(b) => tool_ok(json!({
@@ -2513,30 +2518,25 @@ async fn tool_query_database(
 }
 
 async fn tool_list_plugins(state: &SharedState, args: &Value) -> Value {
-    let filter = args
-        .get("query")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let query = args.get("query").and_then(Value::as_str);
+    let category = args.get("category").and_then(Value::as_str);
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(30)
         .clamp(1, 100) as usize;
-    let plugins = match Plugin::list_enabled(state.db.as_ref()).await {
-        Ok(p) => p,
+    let listed = match state
+        .plugin_use_cases
+        .list
+        .execute(None, category, query, false, false)
+        .await
+    {
+        Ok(r) => r,
         Err(e) => return tool_err(e.to_string()),
     };
-    let items: Vec<Value> = plugins
+    let items: Vec<Value> = listed
+        .plugins
         .into_iter()
-        .filter(|p| {
-            filter.is_empty()
-                || p.name.to_ascii_lowercase().contains(&filter)
-                || p.slug.as_str().contains(&filter)
-                || p.description.to_ascii_lowercase().contains(&filter)
-                || p.category.as_str().contains(&filter)
-        })
         .take(limit)
         .map(|p| {
             json!({
@@ -2563,11 +2563,6 @@ async fn tool_submit_plugin(
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
     }
-    if !connect::is_relay_enabled()
-        && let Err(e) = crate::infra::api::ensure_local_host_admin(user)
-    {
-        return tool_err(e.to_string());
-    }
     let manifest_toml = match arg_str(args, "manifest_toml") {
         Ok(m) => m,
         Err(e) => return tool_err(e),
@@ -2576,19 +2571,17 @@ async fn tool_submit_plugin(
     let logo_svg = args.get("logo_svg").and_then(Value::as_str);
     let logo_url = args.get("logo_url").and_then(Value::as_str);
 
-    // On homebody.cloud, community MCP submissions enter the admin approval
-    // bucket; on a self-hosted server, the local admin's own submission is
-    // immediately usable.
-    let require_approval = connect::is_relay_enabled();
     match state
-        .orchestrator
-        .submit_plugin_for_review(
+        .plugin_use_cases
+        .submit
+        .execute(
             user,
-            manifest_toml,
-            source_url,
-            logo_svg,
-            logo_url,
-            require_approval,
+            crate::use_cases::plugin::submit_plugin_use_case::SubmitPluginInput {
+                manifest_toml,
+                source_url,
+                logo_svg,
+                logo_url,
+            },
         )
         .await
     {
@@ -2744,32 +2737,28 @@ fn parse_contributors_arg(args: &Value) -> Option<String> {
 }
 
 async fn tool_draft_release_from_github(state: &SharedState, user: &User, args: &Value) -> Value {
-    if let Err(e) = require_admin(user) {
-        return tool_err(e);
-    }
-    let repo = args.get("repo").and_then(Value::as_str);
-    let from_ref = args.get("from_ref").and_then(Value::as_str);
-    let to_ref = args.get("to_ref").and_then(Value::as_str);
-    let version = args.get("version").and_then(Value::as_str);
+    let repo = args.get("repo").and_then(Value::as_str).unwrap_or("");
+    let from_ref = args.get("from_ref").and_then(Value::as_str).unwrap_or("");
+    let to_ref = args.get("to_ref").and_then(Value::as_str).unwrap_or("");
+    let version = args.get("version").and_then(Value::as_str).unwrap_or("");
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
-        .unwrap_or(30)
-        .clamp(1, 100) as usize;
-    let prev = ReleaseNote::latest_release(state.db.as_ref())
+        .map(|v| v as usize);
+    match state
+        .release_note_use_cases
+        .draft_from_github
+        .execute(
+            user,
+            crate::use_cases::release_note::draft_release_from_github_use_case::DraftReleaseInput {
+                repo,
+                from_ref,
+                to_ref,
+                version,
+                limit,
+            },
+        )
         .await
-        .ok()
-        .flatten()
-        .map(|b| crate::infra::github_releases::PreviousReleaseRef::from_release_note(&b));
-    match crate::infra::github_releases::draft_release_from_github(
-        repo,
-        from_ref,
-        to_ref,
-        version,
-        prev.as_ref(),
-        limit,
-    )
-    .await
     {
         Ok(draft) => tool_ok(json!({
             "repo": draft.repo,
@@ -2898,8 +2887,8 @@ async fn tool_create_release(
     user: &User,
     args: &Value,
 ) -> Value {
-    if let Err(e) = require_admin(user) {
-        return tool_err(e);
+    if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
+        return tool_err(e.to_string());
     }
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
@@ -2961,8 +2950,8 @@ async fn tool_update_release(
     user: &User,
     args: &Value,
 ) -> Value {
-    if let Err(e) = require_admin(user) {
-        return tool_err(e);
+    if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
+        return tool_err(e.to_string());
     }
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
@@ -2975,6 +2964,9 @@ async fn tool_update_release(
         Ok(b) => b,
         Err(e) => return tool_err(e.to_string()),
     };
+    if let Err(e) = user.ensure_can_write(&existing) {
+        return tool_err(e.to_string());
+    }
     let title = match arg_str(args, "title") {
         Ok(t) => t.to_string(),
         Err(e) => return tool_err(e),
@@ -3812,9 +3804,9 @@ async fn tool_set_service_fleet_targets(
         )
         .await
     {
-        Ok(queued) => tool_ok(json!({
+        Ok((assigned_node_ids, queued)) => tool_ok(json!({
             "service_id": service.id,
-            "assigned_node_ids": node_ids,
+            "assigned_node_ids": assigned_node_ids,
             "rollouts_queued": queued,
         })),
         Err(e) => tool_err(e.to_string()),
