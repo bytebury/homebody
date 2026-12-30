@@ -150,6 +150,7 @@ pub struct Service {
     pub cpu_limit_millicores: Option<i32>,
     pub memory_limit_mb: Option<i32>,
     pub pids_limit: Option<i32>,
+    pub build_compute_type: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -208,6 +209,7 @@ struct ServiceRow {
     cpu_limit_millicores: Option<i32>,
     memory_limit_mb: Option<i32>,
     pids_limit: Option<i32>,
+    build_compute_type: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -252,6 +254,7 @@ impl ServiceRow {
             cpu_limit_millicores: self.cpu_limit_millicores,
             memory_limit_mb: self.memory_limit_mb,
             pids_limit: self.pids_limit,
+            build_compute_type: self.build_compute_type,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -854,7 +857,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
-                   cpu_limit_millicores, memory_limit_mb, pids_limit,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit, build_compute_type,
                    created_at, updated_at
               FROM services
              WHERE id = $1
@@ -887,7 +890,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
-                   cpu_limit_millicores, memory_limit_mb, pids_limit,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit, build_compute_type,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -992,7 +995,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
-                   cpu_limit_millicores, memory_limit_mb, pids_limit,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit, build_compute_type,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -1028,7 +1031,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
-                   cpu_limit_millicores, memory_limit_mb, pids_limit,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit, build_compute_type,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -1062,7 +1065,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
-                   cpu_limit_millicores, memory_limit_mb, pids_limit,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit, build_compute_type,
                    created_at, updated_at
               FROM services
              WHERE scheduled_delete_at IS NOT NULL
@@ -1172,6 +1175,29 @@ impl Service {
         Ok(())
     }
 
+    pub async fn update_build_compute_type<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        compute_type: &str,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            r#"
+            UPDATE services
+               SET build_compute_type = $2,
+                   updated_at = NOW()
+             WHERE id = $1
+            "#,
+            id,
+            compute_type,
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
     /// Lists all running Docker container services with project ownership for
     /// the periodic usage meter in a single query without decrypting env vars.
     pub async fn list_running_for_metering<'e, E>(exec: E) -> Result<Vec<ServiceMeteringTarget>>
@@ -1256,7 +1282,7 @@ impl Service {
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                    serverless, idle_timeout_minutes, build_only,
-                   cpu_limit_millicores, memory_limit_mb, pids_limit,
+                   cpu_limit_millicores, memory_limit_mb, pids_limit, build_compute_type,
                    created_at, updated_at
               FROM services
              WHERE plugin_id IS NOT NULL
@@ -1292,7 +1318,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
-                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit, s.build_compute_type,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1332,7 +1358,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
-                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit, s.build_compute_type,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1388,7 +1414,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
-                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit, s.build_compute_type,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1428,7 +1454,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
-                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit, s.build_compute_type,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1484,7 +1510,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
-                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit, s.build_compute_type,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1524,7 +1550,7 @@ impl Service {
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
                    s.serverless, s.idle_timeout_minutes, s.build_only,
-                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit,
+                   s.cpu_limit_millicores, s.memory_limit_mb, s.pids_limit, s.build_compute_type,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1687,7 +1713,7 @@ impl Service {
                       runtime_id, env_vars_encrypted, plugin_config_json,
                       canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
                       serverless, idle_timeout_minutes, build_only,
-                      cpu_limit_millicores, memory_limit_mb, pids_limit,
+                      cpu_limit_millicores, memory_limit_mb, pids_limit, build_compute_type,
                       created_at, updated_at
             "#,
             req.project_id,
@@ -2504,6 +2530,7 @@ mod tests {
             cpu_limit_millicores: None,
             memory_limit_mb: None,
             pids_limit: None,
+            build_compute_type: String::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

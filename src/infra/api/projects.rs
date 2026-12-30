@@ -152,6 +152,10 @@ pub fn routes() -> Router<SharedState> {
             post(toggle_service_builds),
         )
         .route(
+            "/projects/{id}/services/{service_id}/build-runner",
+            post(update_service_build_runner),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/backups",
             post(toggle_service_backups),
         )
@@ -2276,6 +2280,7 @@ struct BuildsTargetOption {
     git_repo: String,
     webhook_url: String,
     is_attached: bool,
+    build_compute_type: String,
 }
 
 struct BackupsTargetOption {
@@ -2350,6 +2355,9 @@ struct InspectServiceModal {
     builds_attached: bool,
     builds_target_platform: String,
     builds_backend_label: String,
+    builds_is_aws_codebuild: bool,
+    builds_default_compute_label: String,
+    builds_allow_high_tier_runner: bool,
     builds_webhook_url: String,
     backups_targets: Vec<BackupsTargetOption>,
     backups_attached: bool,
@@ -2550,6 +2558,11 @@ async fn load_inspect_modal_ext(
     };
     let builds_cfg = builds_cfg_res.unwrap_or_default();
     let builds_backend_label = builds_cfg.backend.label().to_string();
+    let builds_is_aws_codebuild =
+        builds_cfg.backend == crate::infra::builds::BuildsBackend::AwsCodeBuild;
+    let builds_default_compute_label = builds_cfg.aws_compute_short_label().to_string();
+    let builds_allow_high_tier_runner =
+        user.is_admin() || !crate::infra::capabilities::current().cloud_compute_enabled;
     let builds_base_url = connect_client
         .as_ref()
         .map(|hc| hc.dashboard_url.trim_end_matches('/').to_string())
@@ -2572,6 +2585,7 @@ async fn load_inspect_modal_ext(
                 git_repo: s.git_repo.clone(),
                 webhook_url: format!("{builds_base_url}/api/webhooks/builds/{}", s.id),
                 is_attached: attached_set.contains(&s.id),
+                build_compute_type: s.build_compute_type.clone(),
             })
             .collect()
     } else {
@@ -3168,6 +3182,9 @@ async fn load_inspect_modal_ext(
         builds_attached,
         builds_target_platform,
         builds_backend_label,
+        builds_is_aws_codebuild,
+        builds_default_compute_label,
+        builds_allow_high_tier_runner,
         builds_webhook_url,
         backups_targets,
         backups_attached,
@@ -3538,6 +3555,67 @@ async fn toggle_service_builds(
     ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
 ) -> Result<impl IntoResponse> {
     toggle_native_plugin_attachment(user, state, project_id, service_id, form, "builds").await
+}
+
+#[derive(Deserialize)]
+struct UpdateServiceBuildRunnerForm {
+    #[serde(default)]
+    target_service_id: PrimaryKey,
+    #[serde(default)]
+    build_compute_type: String,
+    #[serde(default)]
+    return_tab: String,
+}
+
+impl Validate for UpdateServiceBuildRunnerForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn update_service_build_runner(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<UpdateServiceBuildRunnerForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let inspected_service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if inspected_service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    let target_id = if form.target_service_id > 0 {
+        form.target_service_id
+    } else {
+        service_id
+    };
+    let target_service = Service::find_by_id(state.db.as_ref(), target_id).await?;
+    if target_service.project_id != project.id
+        || target_service.environment_id != inspected_service.environment_id
+    {
+        return Err(AppError::NotFound("Target service not found.".into()));
+    }
+
+    let parsed = crate::infra::builds::AwsBuildComputeType::parse(&form.build_compute_type)?;
+    if parsed.is_high_tier()
+        && crate::infra::capabilities::current().cloud_compute_enabled
+        && !user.is_admin()
+    {
+        return Err(AppError::Forbidden(
+            "XL and 2XL build runners require administrator approval on Cloud Compute.".into(),
+        ));
+    }
+
+    Service::update_build_compute_type(state.db.as_ref(), target_service.id, parsed.as_str())
+        .await?;
+    let tab = if form.return_tab.trim() == "settings" {
+        "settings"
+    } else {
+        "overview"
+    };
+    load_inspect_modal(&state, &user, project, service_id, tab, None).await
 }
 
 async fn toggle_service_backups(

@@ -61,6 +61,190 @@ pub struct SetFleetTunnelInput<'a> {
     pub tunnel_api_token_encrypted: &'a str,
 }
 
+pub struct EnrollFleetNodeInput<'a> {
+    pub name: &'a str,
+    pub region: &'a str,
+    pub provider: &'a str,
+    pub availability_zone: &'a str,
+    pub hostname: &'a str,
+    pub external_instance_id: &'a str,
+    pub strict_isolation: bool,
+    pub max_nodes: usize,
+    pub token_hash: &'a str,
+    pub token_prefix: &'a str,
+}
+
+/// Maps an explicit region or cloud availability zone (e.g. `us-east-2a`,
+/// `fsn1-dc14`, `eu-central-1b`) to a normalized Homebody Fleet region tag.
+pub fn infer_homebody_region(
+    explicit_region: &str,
+    availability_zone: &str,
+    fallback_region: &str,
+) -> String {
+    let raw = if !explicit_region.trim().is_empty() {
+        explicit_region.trim().to_ascii_lowercase()
+    } else {
+        availability_zone.trim().to_ascii_lowercase()
+    };
+    if raw.is_empty() {
+        return normalize_region(fallback_region);
+    }
+    let mapped = if raw.starts_with("us-east") || raw.starts_with("ash") || raw.starts_with("nyc") {
+        "us-east"
+    } else if raw.starts_with("us-west") || raw.starts_with("hil") || raw.starts_with("sfo") {
+        "us-west"
+    } else if raw.starts_with("ca-") || raw.starts_with("tor") {
+        "ca-central"
+    } else if raw.starts_with("eu-west") || raw.starts_with("lon") || raw.starts_with("ams") {
+        "eu-west"
+    } else if raw.starts_with("eu-central")
+        || raw.starts_with("eu-north")
+        || raw.starts_with("fsn")
+        || raw.starts_with("nbg")
+        || raw.starts_with("hel")
+        || raw.starts_with("fra")
+    {
+        "eu-central"
+    } else if raw.starts_with("ap-northeast") || raw.starts_with("tok") {
+        "ap-northeast"
+    } else if raw.starts_with("ap-southeast")
+        || raw.starts_with("ap-south")
+        || raw.starts_with("sin")
+    {
+        "ap-southeast"
+    } else if raw.starts_with("sa-") {
+        "sa-east"
+    } else {
+        return normalize_region(&raw);
+    };
+    mapped.to_string()
+}
+
+/// Persisted cluster-wide Fleet Auto-Enrollment configuration (`id = 1`).
+/// Allows EC2 Auto Scaling Groups or cloud VMs to join Fleet automatically
+/// using a single revocable cluster token (`hb_enroll_...`).
+#[derive(Debug, Clone)]
+pub struct FleetEnrollmentConfig {
+    pub enabled: bool,
+    pub token_hash: String,
+    pub token_prefix: String,
+    pub token_encrypted: String,
+    pub default_region: String,
+    pub max_nodes: i32,
+    pub strict_isolation: bool,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl Default for FleetEnrollmentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            token_hash: String::new(),
+            token_prefix: String::new(),
+            token_encrypted: String::new(),
+            default_region: "us-east".to_string(),
+            max_nodes: 20,
+            strict_isolation: true,
+            updated_at: None,
+        }
+    }
+}
+
+impl FleetEnrollmentConfig {
+    pub async fn load(db: &PgPool) -> Result<Self> {
+        let row = sqlx::query!(
+            r#"
+            SELECT enabled, token_hash, token_prefix, token_encrypted,
+                   default_region, max_nodes, strict_isolation, updated_at
+              FROM fleet_enrollment_config
+             WHERE id = 1
+            "#
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(match row {
+            Some(r) => Self {
+                enabled: r.enabled,
+                token_hash: r.token_hash,
+                token_prefix: r.token_prefix,
+                token_encrypted: r.token_encrypted,
+                default_region: r.default_region,
+                max_nodes: r.max_nodes,
+                strict_isolation: r.strict_isolation,
+                updated_at: Some(r.updated_at),
+            },
+            None => Self::default(),
+        })
+    }
+
+    pub async fn find_active_by_token_hash(db: &PgPool, token_hash: &str) -> Result<Option<Self>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT enabled, token_hash, token_prefix, token_encrypted,
+                   default_region, max_nodes, strict_isolation, updated_at
+              FROM fleet_enrollment_config
+             WHERE id = 1 AND enabled = TRUE AND token_hash = $1 AND token_hash <> ''
+            "#,
+            token_hash,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row.map(|r| Self {
+            enabled: r.enabled,
+            token_hash: r.token_hash,
+            token_prefix: r.token_prefix,
+            token_encrypted: r.token_encrypted,
+            default_region: r.default_region,
+            max_nodes: r.max_nodes,
+            strict_isolation: r.strict_isolation,
+            updated_at: Some(r.updated_at),
+        }))
+    }
+
+    pub async fn save(db: &PgPool, cfg: &Self) -> Result<Self> {
+        let default_region = normalize_region(&cfg.default_region);
+        let max_nodes = cfg.max_nodes.clamp(1, MAX_FLEET_NODES as i32);
+        let updated_at: DateTime<Utc> = sqlx::query_scalar!(
+            r#"
+            INSERT INTO fleet_enrollment_config (
+                id, enabled, token_hash, token_prefix, token_encrypted,
+                default_region, max_nodes, strict_isolation, updated_at
+            )
+            VALUES (1, $1, $2, $3, $4, $5, $6, $7, NOW())
+            ON CONFLICT (id) DO UPDATE SET
+                enabled = EXCLUDED.enabled,
+                token_hash = EXCLUDED.token_hash,
+                token_prefix = EXCLUDED.token_prefix,
+                token_encrypted = EXCLUDED.token_encrypted,
+                default_region = EXCLUDED.default_region,
+                max_nodes = EXCLUDED.max_nodes,
+                strict_isolation = EXCLUDED.strict_isolation,
+                updated_at = NOW()
+            RETURNING updated_at
+            "#,
+            cfg.enabled,
+            cfg.token_hash,
+            cfg.token_prefix,
+            cfg.token_encrypted,
+            default_region,
+            max_nodes,
+            cfg.strict_isolation,
+        )
+        .fetch_one(db)
+        .await?;
+        Ok(Self {
+            enabled: cfg.enabled,
+            token_hash: cfg.token_hash.clone(),
+            token_prefix: cfg.token_prefix.clone(),
+            token_encrypted: cfg.token_encrypted.clone(),
+            default_region,
+            max_nodes,
+            strict_isolation: cfg.strict_isolation,
+            updated_at: Some(updated_at),
+        })
+    }
+}
+
 pub struct FleetHeartbeatInput<'a> {
     pub hostname: &'a str,
     pub arch: &'a str,
@@ -450,6 +634,124 @@ impl FleetNode {
     ) -> Result<Option<Self>> {
         let all = Self::list_all(db).await?;
         Ok(pick_best_node(&all, preferred_region, required_ram_mib, require_strict).cloned())
+    }
+
+    /// Enrolls a newly booted cloud VM (e.g. from an AWS Auto Scaling Group)
+    /// into Fleet, or reissues a fresh per-node token idempotently if the same
+    /// `external_instance_id` (such as `i-0abc123...`) already exists.
+    pub async fn enroll_or_reissue(db: &PgPool, input: EnrollFleetNodeInput<'_>) -> Result<Self> {
+        let clean_instance: String = input
+            .external_instance_id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(80)
+            .collect();
+        let clean_provider = crate::infra::capabilities::normalize_provider_tag(input.provider);
+        let clean_az = crate::infra::capabilities::normalize_az_tag(input.availability_zone);
+        let clean_host: String = input.hostname.trim().chars().take(128).collect();
+        let region = normalize_region(input.region);
+        let fallback_name = if !clean_instance.is_empty() {
+            if !clean_provider.is_empty() {
+                format!("{clean_provider}-{clean_instance}")
+            } else {
+                clean_instance.clone()
+            }
+        } else if !clean_host.is_empty() {
+            clean_host.clone()
+        } else {
+            format!("auto-{region}")
+        };
+        let clean_name: String = if input.name.trim().is_empty() {
+            fallback_name
+        } else {
+            input.name.trim().to_string()
+        }
+        .chars()
+        .take(64)
+        .collect();
+
+        if !clean_instance.is_empty()
+            && let Some(existing) = sqlx::query_as!(
+                FleetNode,
+                r#"
+                UPDATE fleet_nodes
+                   SET token_hash = $2,
+                       token_prefix = $3,
+                       region = $4,
+                       provider = CASE WHEN $5 <> '' THEN $5 ELSE provider END,
+                       availability_zone = CASE WHEN $6 <> '' THEN $6 ELSE availability_zone END,
+                       hostname = CASE WHEN $7 <> '' THEN $7 ELSE hostname END,
+                       strict_isolation = $8,
+                       accepts_workloads = TRUE,
+                       last_seen_at = NOW()
+                 WHERE external_instance_id = $1
+                RETURNING id, name, region, token_prefix, public_url,
+                          tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
+                          tunnel_token_encrypted, tunnel_api_token_encrypted,
+                          hostname, arch, cpu_cores, ram_mib, docker_version,
+                          provider, availability_zone, free_ram_mib, free_disk_mib,
+                          active_containers, max_containers, container_runtime,
+                          strict_isolation, accepts_workloads,
+                          last_seen_at, created_at
+                "#,
+                clean_instance,
+                input.token_hash,
+                input.token_prefix,
+                region,
+                clean_provider,
+                clean_az,
+                clean_host,
+                input.strict_isolation,
+            )
+            .fetch_optional(db)
+            .await?
+        {
+            return Ok(existing);
+        }
+
+        let cap = input.max_nodes.clamp(1, MAX_FLEET_NODES);
+        let count: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM fleet_nodes")
+            .fetch_one(db)
+            .await?
+            .unwrap_or(0);
+        if count as usize >= cap {
+            return Err(AppError::BadRequest(format!(
+                "Fleet node auto-enrollment cap reached ({cap} nodes)."
+            )));
+        }
+
+        let row = sqlx::query_as!(
+            FleetNode,
+            r#"
+            INSERT INTO fleet_nodes (
+                name, region, token_hash, token_prefix, public_url,
+                hostname, provider, availability_zone, strict_isolation,
+                external_instance_id, last_seen_at
+            )
+            VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, $9, NOW())
+            RETURNING id, name, region, token_prefix, public_url,
+                      tunnel_provider, tunnel_id, tunnel_domain, tunnel_zone_id,
+                      tunnel_token_encrypted, tunnel_api_token_encrypted,
+                      hostname, arch, cpu_cores, ram_mib, docker_version,
+                      provider, availability_zone, free_ram_mib, free_disk_mib,
+                      active_containers, max_containers, container_runtime,
+                      strict_isolation, accepts_workloads,
+                      last_seen_at, created_at
+            "#,
+            clean_name,
+            region,
+            input.token_hash,
+            input.token_prefix,
+            clean_host,
+            clean_provider,
+            clean_az,
+            input.strict_isolation,
+            clean_instance,
+        )
+        .fetch_one(db)
+        .await?;
+        Ok(row)
     }
 
     pub async fn delete_returning(db: &PgPool, id: PrimaryKey) -> Result<Option<Self>> {
@@ -991,5 +1293,23 @@ mod tests {
 
         // Impossible RAM requirement returns None cleanly.
         assert!(pick_best_node(&nodes, None, 16_384, true).is_none());
+
+        assert_eq!(
+            infer_homebody_region("", "us-east-2a", "us-west"),
+            "us-east"
+        );
+        assert_eq!(
+            infer_homebody_region("", "eu-central-1b", "us-east"),
+            "eu-central"
+        );
+        assert_eq!(
+            infer_homebody_region("", "fsn1-dc14", "us-east"),
+            "eu-central"
+        );
+        assert_eq!(
+            infer_homebody_region("ap-northeast-1", "us-east-1a", "us-east"),
+            "ap-northeast"
+        );
+        assert_eq!(infer_homebody_region("", "", "us-west"), "us-west");
     }
 }

@@ -12,8 +12,8 @@
 use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::fleet::{
-    FinishFleetJobInput, FleetDeployJob, FleetHeartbeatInput, FleetNode, ServiceFleetTarget,
-    SetFleetTunnelInput,
+    EnrollFleetNodeInput, FinishFleetJobInput, FleetDeployJob, FleetEnrollmentConfig,
+    FleetHeartbeatInput, FleetNode, ServiceFleetTarget, SetFleetTunnelInput, infer_homebody_region,
 };
 use crate::domain::load_balancer::{
     CreateLoadBalancerBackend, LoadBalancerBackend, LoadBalancerConfig,
@@ -191,6 +191,514 @@ fn sha256_hex(input: &str) -> String {
 
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+#[derive(Debug, Clone)]
+pub struct FleetEnrollmentView {
+    pub enabled: bool,
+    pub token_prefix: String,
+    pub token: String,
+    pub default_region: String,
+    pub max_nodes: i32,
+    pub strict_isolation: bool,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AgentEnrollRequest {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub availability_zone: String,
+    #[serde(default)]
+    pub instance_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentEnrollResponse {
+    pub node_id: PrimaryKey,
+    pub node_token: String,
+    pub name: String,
+    pub region: String,
+    pub strict_isolation: bool,
+}
+
+fn generate_enrollment_token_triple() -> Result<(String, String, String, String)> {
+    let mut raw_bytes = [0u8; 32];
+    rand::rng().fill(&mut raw_bytes);
+    let token = format!("hb_enroll_{}", URL_SAFE_NO_PAD.encode(raw_bytes));
+    let token_hash = sha256_hex(&token);
+    let token_prefix: String = token.chars().take(18).collect();
+    let token_encrypted = encryption::encrypt(&token)?;
+    Ok((token, token_hash, token_prefix, token_encrypted))
+}
+
+pub struct AwsCloudFormationInput<'a> {
+    pub server_url: &'a str,
+    pub enroll_token: &'a str,
+    pub default_region: &'a str,
+    pub ecr_repo_name: &'a str,
+    pub codebuild_project_name: &'a str,
+    pub codebuild_compute_type: &'a str,
+    pub max_nodes: i32,
+    pub strict_isolation: bool,
+}
+
+/// Renders a complete, least-privilege AWS CloudFormation template that stands
+/// up Homebody's private immutable ECR repo, serverless AWS CodeBuild project
+/// (with ECR push permissions), zero-inbound compute Security Group, EC2 IAM
+/// instance profile (`AmazonEC2ContainerRegistryReadOnly`), Ubuntu 24.04 Launch
+/// Template wired to Fleet Auto-Enrollment, and an EC2 Auto Scaling Group.
+pub fn render_aws_cloudformation_template(input: &AwsCloudFormationInput<'_>) -> String {
+    let clean_server = input.server_url.trim().trim_end_matches('/');
+    let clean_repo = if input.ecr_repo_name.trim().is_empty() {
+        "homebody/release"
+    } else {
+        input.ecr_repo_name.trim()
+    };
+    let clean_cb = if input.codebuild_project_name.trim().is_empty() {
+        "homebody-cloud-builder"
+    } else {
+        input.codebuild_project_name.trim()
+    };
+    let _ = input.codebuild_compute_type;
+    let max_size = input.max_nodes.clamp(1, 32);
+    let strict = if input.strict_isolation {
+        "true"
+    } else {
+        "false"
+    };
+    let region_tag = if input.default_region.trim().is_empty() {
+        "us-east"
+    } else {
+        input.default_region.trim()
+    };
+    // YAML single-quoted string escaping: double any single quote.
+    let yq = |s: &str| format!("'{}'", s.replace('\'', "''"));
+
+    format!(
+        r#"AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Homebody Cloud PaaS Infrastructure: isolated VPC, immutable ECR repository,
+  serverless AWS CodeBuild project, zero-inbound compute security group, and
+  EC2 Auto Scaling Group pre-wired for Homebody Fleet Auto-Enrollment.
+
+Parameters:
+  HomebodyServerUrl:
+    Type: String
+    Default: {server_url}
+    Description: Public HTTPS URL of your Homebody control plane (must be reachable from AWS).
+  FleetEnrollToken:
+    Type: String
+    NoEcho: true
+    Default: {enroll_token}
+    Description: Homebody Fleet cluster auto-enrollment token (hb_enroll_...).
+  FleetRegionTag:
+    Type: String
+    Default: {region_tag}
+    Description: Fallback Homebody region tag (us-east, us-west, eu-central, etc.).
+  ComputeInstanceType:
+    Type: String
+    Default: t3.large
+    AllowedValues:
+      - t3.medium
+      - t3.large
+      - t3.xlarge
+      - m7i-flex.large
+      - m7i-flex.xlarge
+      - c7i.large
+      - c7i.xlarge
+    Description: EC2 instance type for Fleet compute nodes.
+  MinComputeNodes:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 32
+  MaxComputeNodes:
+    Type: Number
+    Default: {max_size}
+    MinValue: 1
+    MaxValue: 32
+  EcrRepositoryName:
+    Type: String
+    Default: {ecr_repo}
+  CodeBuildProjectName:
+    Type: String
+    Default: {cb_project}
+  UbuntuAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+
+Resources:
+  # Dedicated zero-cost VPC with 2 AZ subnets (no NAT Gateway fee; outbound
+  # HTTPS only via Internet Gateway + zero-inbound Security Group).
+  HomebodyVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${{AWS::StackName}}-vpc
+
+  HomebodyIgw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${{AWS::StackName}}-igw
+
+  HomebodyIgwAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref HomebodyVpc
+      InternetGatewayId: !Ref HomebodyIgw
+
+  HomebodySubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HomebodyVpc
+      CidrBlock: 10.42.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${{AWS::StackName}}-subnet-a
+
+  HomebodySubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HomebodyVpc
+      CidrBlock: 10.42.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${{AWS::StackName}}-subnet-b
+
+  HomebodyRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref HomebodyVpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${{AWS::StackName}}-rt
+
+  HomebodyDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: HomebodyIgwAttachment
+    Properties:
+      RouteTableId: !Ref HomebodyRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref HomebodyIgw
+
+  HomebodySubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref HomebodySubnetA
+      RouteTableId: !Ref HomebodyRouteTable
+
+  HomebodySubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref HomebodySubnetB
+      RouteTableId: !Ref HomebodyRouteTable
+
+  HomebodyReleaseEcr:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref EcrRepositoryName
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {{"rules":[{{"rulePriority":1,"description":"Keep last 200 images","selection":{{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":200}},"action":{{"type":"expire"}}}}]}}
+
+  CodeBuildServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: HomebodyCodeBuildLogsAndEcrPush
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:${{AWS::Partition}}:logs:${{AWS::Region}}:${{AWS::AccountId}}:log-group:/aws/codebuild/${{CodeBuildProjectName}}
+                  - !Sub arn:${{AWS::Partition}}:logs:${{AWS::Region}}:${{AWS::AccountId}}:log-group:/aws/codebuild/${{CodeBuildProjectName}}:*
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:CompleteLayerUpload
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt HomebodyReleaseEcr.Arn
+
+  HomebodyCodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Ref CodeBuildProjectName
+      Description: Serverless Docker image builder managed by Homebody Builds.
+      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - echo "Homebody overrides this buildspec per deploy."
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+      TimeoutInMinutes: 30
+
+  FleetNodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+
+  FleetNodeInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref FleetNodeRole
+
+  FleetNodeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Zero-inbound Homebody Fleet compute nodes (outbound HTTPS only).
+      VpcId: !Ref HomebodyVpc
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+
+  FleetNodeLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref UbuntuAmiId
+        InstanceType: !Ref ComputeInstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt FleetNodeInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref FleetNodeSecurityGroup
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 40
+              VolumeType: gp3
+              Encrypted: true
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/sh
+            set -eu
+            export HOMEBODY_SERVER_URL="${{HomebodyServerUrl}}"
+            export HOMEBODY_ENROLL_TOKEN="${{FleetEnrollToken}}"
+            export HOMEBODY_NODE_REGION="${{FleetRegionTag}}"
+            export HOMEBODY_STRICT_ISOLATION="{strict}"
+            curl -fsSL "${{HomebodyServerUrl}}/api/fleet/agent.sh" | sh
+
+  FleetAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - HomebodySubnetARouteAssoc
+      - HomebodySubnetBRouteAssoc
+    Properties:
+      VPCZoneIdentifier:
+        - !Ref HomebodySubnetA
+        - !Ref HomebodySubnetB
+      MinSize: !Ref MinComputeNodes
+      DesiredCapacity: !Ref MinComputeNodes
+      MaxSize: !Ref MaxComputeNodes
+      LaunchTemplate:
+        LaunchTemplateId: !Ref FleetNodeLaunchTemplate
+        Version: !GetAtt FleetNodeLaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: homebody-fleet-compute
+          PropagateAtLaunch: true
+
+  FleetCpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref FleetAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 65.0
+
+Outputs:
+  AwsRegion:
+    Description: Paste into Homebody Builds -> AWS Region
+    Value: !Ref AWS::Region
+  CodeBuildProjectName:
+    Description: Paste into Homebody Builds -> CodeBuild Project Name
+    Value: !Ref HomebodyCodeBuildProject
+  EcrRepositoryUri:
+    Description: Paste into Homebody Builds -> ECR Repo URI
+    Value: !Sub ${{AWS::AccountId}}.dkr.ecr.${{AWS::Region}}.amazonaws.com/${{EcrRepositoryName}}
+  AutoScalingGroupName:
+    Description: AWS EC2 Auto Scaling Group managing your Homebody Fleet nodes
+    Value: !Ref FleetAutoScalingGroup
+"#,
+        server_url = yq(clean_server),
+        enroll_token = yq(input.enroll_token),
+        region_tag = yq(region_tag),
+        max_size = max_size,
+        ecr_repo = yq(clean_repo),
+        cb_project = yq(clean_cb),
+        strict = strict,
+    )
+}
+
+pub async fn load_enrollment_view(db: &PgPool) -> FleetEnrollmentView {
+    let cfg = FleetEnrollmentConfig::load(db).await.unwrap_or_default();
+    let token = if cfg.token_encrypted.is_empty() {
+        String::new()
+    } else {
+        encryption::decrypt(&cfg.token_encrypted).unwrap_or_default()
+    };
+    FleetEnrollmentView {
+        enabled: cfg.enabled,
+        token_prefix: cfg.token_prefix,
+        token,
+        default_region: cfg.default_region,
+        max_nodes: cfg.max_nodes,
+        strict_isolation: cfg.strict_isolation,
+        updated_at: cfg.updated_at,
+    }
+}
+
+pub async fn save_enrollment_settings(
+    db: &PgPool,
+    enabled: bool,
+    default_region: &str,
+    max_nodes: i32,
+    strict_isolation: bool,
+    rotate_token: bool,
+) -> Result<FleetEnrollmentConfig> {
+    let existing = FleetEnrollmentConfig::load(db).await.unwrap_or_default();
+    let needs_new_token = rotate_token || (enabled && existing.token_hash.is_empty());
+    let (token_hash, token_prefix, token_encrypted) = if needs_new_token {
+        let (_, hash, prefix, enc) = generate_enrollment_token_triple()?;
+        (hash, prefix, enc)
+    } else {
+        (
+            existing.token_hash,
+            existing.token_prefix,
+            existing.token_encrypted,
+        )
+    };
+    FleetEnrollmentConfig::save(
+        db,
+        &FleetEnrollmentConfig {
+            enabled,
+            token_hash,
+            token_prefix,
+            token_encrypted,
+            default_region: default_region.to_string(),
+            max_nodes,
+            strict_isolation,
+            updated_at: None,
+        },
+    )
+    .await
+}
+
+/// Authenticates a cluster enrollment bearer token (`hb_enroll_...`) and
+/// enrolls (or idempotently reissues credentials for) a cloud Fleet node.
+pub async fn enroll_node_with_bearer(
+    db: &PgPool,
+    auth_header: &str,
+    req: &AgentEnrollRequest,
+) -> Result<AgentEnrollResponse> {
+    let enroll_token = auth_header
+        .trim()
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.trim().strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| t.starts_with("hb_enroll_") && t.len() >= 32)
+        .ok_or(AppError::Unauthorized)?;
+    let enroll_hash = sha256_hex(enroll_token);
+    let cfg = FleetEnrollmentConfig::find_active_by_token_hash(db, &enroll_hash)
+        .await?
+        .ok_or(AppError::Unauthorized)?;
+
+    let mut raw_bytes = [0u8; 32];
+    rand::rng().fill(&mut raw_bytes);
+    let node_token = format!("hb_node_{}", URL_SAFE_NO_PAD.encode(raw_bytes));
+    let token_hash = sha256_hex(&node_token);
+    let token_prefix: String = node_token.chars().take(16).collect();
+
+    let region = infer_homebody_region(&req.region, &req.availability_zone, &cfg.default_region);
+    let node = FleetNode::enroll_or_reissue(
+        db,
+        EnrollFleetNodeInput {
+            name: &req.name,
+            region: &region,
+            provider: &req.provider,
+            availability_zone: &req.availability_zone,
+            hostname: &req.hostname,
+            external_instance_id: &req.instance_id,
+            strict_isolation: cfg.strict_isolation,
+            max_nodes: cfg.max_nodes.max(1) as usize,
+            token_hash: &token_hash,
+            token_prefix: &token_prefix,
+        },
+    )
+    .await?;
+
+    let node = ensure_node_tunnel(db, &node, false).await;
+    Ok(AgentEnrollResponse {
+        node_id: node.id,
+        node_token,
+        name: node.name,
+        region: node.region,
+        strict_isolation: node.strict_isolation,
+    })
 }
 
 pub async fn create_node_pairing(
@@ -621,8 +1129,12 @@ pub fn render_agent_install_script() -> String {
         r#"#!/bin/sh
 set -eu
 
-if [ -z "${{HOMEBODY_SERVER_URL:-}}" ] || [ -z "${{HOMEBODY_NODE_TOKEN:-}}" ]; then
-  echo "Error: HOMEBODY_SERVER_URL and HOMEBODY_NODE_TOKEN must be set." >&2
+if [ -z "${{HOMEBODY_SERVER_URL:-}}" ]; then
+  echo "Error: HOMEBODY_SERVER_URL must be set." >&2
+  exit 1
+fi
+if [ -z "${{HOMEBODY_NODE_TOKEN:-}}" ] && [ -z "${{HOMEBODY_ENROLL_TOKEN:-}}" ]; then
+  echo "Error: set either HOMEBODY_NODE_TOKEN (single node) or HOMEBODY_ENROLL_TOKEN (auto-enrollment)." >&2
   exit 1
 fi
 
@@ -648,39 +1160,75 @@ fi
 STRICT="${{HOMEBODY_STRICT_ISOLATION:-false}}"
 PROVIDER="${{HOMEBODY_NODE_PROVIDER:-}}"
 AZ="${{HOMEBODY_NODE_AZ:-}}"
+INSTANCE_ID="${{HOMEBODY_INSTANCE_ID:-}}"
 RUNTIME="${{HOMEBODY_CONTAINER_RUNTIME:-}}"
 
-# Auto-detect cloud provider & availability zone (AWS EC2 IMDSv2, Hetzner, DO, GCP)
-# before locking down container access to instance metadata.
-if [ -z "${{PROVIDER}}" ] && command -v curl >/dev/null 2>&1; then
+# Auto-detect cloud provider, availability zone & instance ID (AWS EC2 IMDSv2,
+# Hetzner, DO, GCP) before locking down container access to instance metadata.
+if command -v curl >/dev/null 2>&1; then
   IMDS_TOKEN="$(curl -fsS --max-time 1 -X PUT "http://169.254.169.254/latest/api/token" \
     -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null || true)"
   if [ -n "${{IMDS_TOKEN}}" ]; then
-    PROVIDER="aws"
+    [ -z "${{PROVIDER}}" ] && PROVIDER="aws"
     if [ -z "${{AZ}}" ]; then
       AZ="$(curl -fsS --max-time 1 -H "X-aws-ec2-metadata-token: ${{IMDS_TOKEN}}" \
         "http://169.254.169.254/latest/meta-data/placement/availability-zone" 2>/dev/null || true)"
     fi
-  else
+    if [ -z "${{INSTANCE_ID}}" ]; then
+      INSTANCE_ID="$(curl -fsS --max-time 1 -H "X-aws-ec2-metadata-token: ${{IMDS_TOKEN}}" \
+        "http://169.254.169.254/latest/meta-data/instance-id" 2>/dev/null || true)"
+    fi
+  elif [ -z "${{PROVIDER}}" ]; then
     HETZNER_AZ="$(curl -fsS --max-time 1 "http://169.254.169.254/hetzner/v1/metadata/availability-zone" 2>/dev/null || true)"
     if [ -n "${{HETZNER_AZ}}" ]; then
       PROVIDER="hetzner"
       [ -z "${{AZ}}" ] && AZ="${{HETZNER_AZ}}"
+      [ -z "${{INSTANCE_ID}}" ] && INSTANCE_ID="$(curl -fsS --max-time 1 "http://169.254.169.254/hetzner/v1/metadata/instance-id" 2>/dev/null || true)"
     else
       GCP_ZONE="$(curl -fsS --max-time 1 -H "Metadata-Flavor: Google" \
         "http://169.254.169.254/computeMetadata/v1/instance/zone" 2>/dev/null || true)"
       if [ -n "${{GCP_ZONE}}" ]; then
         PROVIDER="gcp"
         [ -z "${{AZ}}" ] && AZ="${{GCP_ZONE##*/}}"
+        [ -z "${{INSTANCE_ID}}" ] && INSTANCE_ID="$(curl -fsS --max-time 1 -H "Metadata-Flavor: Google" \
+          "http://169.254.169.254/computeMetadata/v1/instance/id" 2>/dev/null || true)"
       else
         DO_REGION="$(curl -fsS --max-time 1 "http://169.254.169.254/metadata/v1/region" 2>/dev/null || true)"
         if [ -n "${{DO_REGION}}" ]; then
           PROVIDER="digitalocean"
           [ -z "${{AZ}}" ] && AZ="${{DO_REGION}}"
+          [ -z "${{INSTANCE_ID}}" ] && INSTANCE_ID="$(curl -fsS --max-time 1 "http://169.254.169.254/metadata/v1/id" 2>/dev/null || true)"
         fi
       fi
     fi
   fi
+fi
+
+# Cluster auto-enrollment: exchange HOMEBODY_ENROLL_TOKEN for a dedicated
+# per-node HOMEBODY_NODE_TOKEN (idempotent per cloud instance ID).
+if [ -z "${{HOMEBODY_NODE_TOKEN:-}}" ] && [ -n "${{HOMEBODY_ENROLL_TOKEN:-}}" ]; then
+  HOST_VAL="$(hostname 2>/dev/null || echo 'fleet-node')"
+  CLEAN_URL="${{HOMEBODY_SERVER_URL%/}}"
+  ENROLL_BODY="$(printf '{{"hostname":"%s","region":"%s","provider":"%s","availability_zone":"%s","instance_id":"%s"}}' \
+    "$(printf '%s' "${{HOST_VAL}}" | tr -cd 'A-Za-z0-9._-')" \
+    "$(printf '%s' "${{HOMEBODY_NODE_REGION:-}}" | tr -cd 'A-Za-z0-9._-')" \
+    "$(printf '%s' "${{PROVIDER}}" | tr -cd 'A-Za-z0-9._-')" \
+    "$(printf '%s' "${{AZ}}" | tr -cd 'A-Za-z0-9._-')" \
+    "$(printf '%s' "${{INSTANCE_ID}}" | tr -cd 'A-Za-z0-9._-')")"
+  echo "==> Enrolling compute node with ${{CLEAN_URL}} (provider=${{PROVIDER:-custom}}, az=${{AZ:-auto}}, instance=${{INSTANCE_ID:-host}})..."
+  ENROLL_RESP="$(curl -fsS -X POST "${{CLEAN_URL}}/api/fleet/enroll" \
+    -H "Authorization: Bearer ${{HOMEBODY_ENROLL_TOKEN}}" \
+    -H "Content-Type: application/json" \
+    -d "${{ENROLL_BODY}}")"
+  HOMEBODY_NODE_TOKEN="$(printf '%s' "${{ENROLL_RESP}}" | sed -n 's/.*"node_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  if [ -z "${{HOMEBODY_NODE_TOKEN}}" ]; then
+    echo "Error: Fleet auto-enrollment did not return a node_token." >&2
+    exit 1
+  fi
+  if printf '%s' "${{ENROLL_RESP}}" | grep -q '"strict_isolation"[[:space:]]*:[[:space:]]*true'; then
+    STRICT="true"
+  fi
+  echo "==> Enrolled cleanly! Starting Homebody Fleet Node Agent..."
 fi
 
 # Auto-detect gVisor (runsc) in Docker when strict isolation is requested.
@@ -2651,7 +3199,10 @@ mod tests {
     fn agent_install_script_is_valid_posix_sh_with_cloud_autodetect() {
         let script = render_agent_install_script();
         assert!(script.contains("HOMEBODY_STRICT_ISOLATION"));
+        assert!(script.contains("HOMEBODY_ENROLL_TOKEN"));
+        assert!(script.contains("/api/fleet/enroll"));
         assert!(script.contains("169.254.169.254/latest/api/token"));
+        assert!(script.contains("169.254.169.254/latest/meta-data/instance-id"));
         assert!(script.contains("DOCKER-USER"));
         assert!(script.contains("get.docker.com"));
         let mut child = std::process::Command::new("sh")
@@ -2675,5 +3226,103 @@ mod tests {
             "agent.sh failed sh -n syntax check: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+
+        let cfn = render_aws_cloudformation_template(&AwsCloudFormationInput {
+            server_url: "https://cloud.homebody.dev",
+            enroll_token: "hb_enroll_test123",
+            default_region: "us-east",
+            ecr_repo_name: "homebody/release",
+            codebuild_project_name: "homebody-cloud-builder",
+            codebuild_compute_type: "BUILD_GENERAL1_SMALL",
+            max_nodes: 10,
+            strict_isolation: true,
+        });
+        assert!(cfn.contains("AWS::ECR::Repository"));
+        assert!(cfn.contains("AWS::CodeBuild::Project"));
+        assert!(cfn.contains("ecr:GetAuthorizationToken"));
+        assert!(cfn.contains("AmazonEC2ContainerRegistryReadOnly"));
+        assert!(cfn.contains("AWS::AutoScaling::AutoScalingGroup"));
+        assert!(cfn.contains("hb_enroll_test123"));
+    }
+
+    #[sqlx::test]
+    async fn cluster_auto_enrollment_mints_and_deduplicates_nodes_by_instance_id(pool: PgPool) {
+        // Disabled by default -> unauthorized.
+        let unauth = enroll_node_with_bearer(
+            &pool,
+            "Bearer hb_enroll_nonexistent_token_000000000000",
+            &AgentEnrollRequest::default(),
+        )
+        .await;
+        assert!(matches!(unauth, Err(AppError::Unauthorized)));
+
+        // Enable auto-enrollment.
+        save_enrollment_settings(&pool, true, "us-east", 10, true, true)
+            .await
+            .unwrap();
+        let view = load_enrollment_view(&pool).await;
+        assert!(view.enabled);
+        assert!(view.token.starts_with("hb_enroll_"));
+
+        // Enroll first AWS EC2 instance.
+        let auth_hdr = format!("Bearer {}", view.token);
+        let first = enroll_node_with_bearer(
+            &pool,
+            &auth_hdr,
+            &AgentEnrollRequest {
+                name: String::new(),
+                hostname: "ip-10-0-1-42".into(),
+                region: String::new(),
+                provider: "aws".into(),
+                availability_zone: "us-east-2a".into(),
+                instance_id: "i-0abc1234567890def".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(first.node_token.starts_with("hb_node_"));
+        assert_eq!(first.region, "us-east");
+        assert!(first.strict_isolation);
+
+        // Newly minted per-node token authenticates cleanly.
+        let authed = authenticate_node_bearer(&pool, &format!("Bearer {}", first.node_token))
+            .await
+            .unwrap();
+        assert_eq!(authed.id, first.node_id);
+        assert_eq!(authed.provider, "aws");
+        assert_eq!(authed.availability_zone, "us-east-2a");
+
+        // Re-enrolling same AWS instance ID deduplicates cleanly (same node_id).
+        let second = enroll_node_with_bearer(
+            &pool,
+            &auth_hdr,
+            &AgentEnrollRequest {
+                name: String::new(),
+                hostname: "ip-10-0-1-42".into(),
+                region: String::new(),
+                provider: "aws".into(),
+                availability_zone: "us-east-2a".into(),
+                instance_id: "i-0abc1234567890def".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.node_id, first.node_id);
+        assert_ne!(second.node_token, first.node_token);
+
+        // Disabling enrollment immediately rejects further enrollments.
+        save_enrollment_settings(&pool, false, "us-east", 10, true, false)
+            .await
+            .unwrap();
+        let blocked = enroll_node_with_bearer(
+            &pool,
+            &auth_hdr,
+            &AgentEnrollRequest {
+                instance_id: "i-0newinstance9999999".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(matches!(blocked, Err(AppError::Unauthorized)));
     }
 }

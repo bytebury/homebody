@@ -1,10 +1,8 @@
 use crate::AppError;
 use crate::SharedState;
-use crate::domain::feature_toggle::Feature;
 use crate::domain::user::User;
 use crate::infra::csrf;
 use crate::infra::origin;
-use crate::infra::security;
 use crate::infra::seo::{PageMeta, SeoConfig, WebAppConfig};
 use crate::infra::site::SiteSnapshot;
 use crate::infra::theme::{self, Theme};
@@ -97,6 +95,7 @@ pub mod auth;
 pub mod auth_test;
 pub mod avatars;
 pub mod builds_worker;
+pub mod cloud;
 pub mod connect;
 pub mod core;
 pub mod countries;
@@ -131,6 +130,7 @@ pub fn routes(state: SharedState) -> Router<SharedState> {
         .merge(docs::routes())
         .merge(mcp::routes())
         .merge(admin::routes())
+        .merge(cloud::routes())
         .merge(feature_toggles::routes())
         .merge(auth::routes())
         .merge(users::routes())
@@ -270,9 +270,6 @@ pub struct SharedContext {
 impl SharedContext {
     pub async fn new(state: &SharedState) -> Self {
         let site = state.site_cache.get_or_load(state.db.as_ref()).await;
-        if site.toggles.value(Feature::GoogleAnalytics).is_some() {
-            security::allow_google_analytics();
-        }
         let site_url = origin::resolve(None);
         let seo = state.seo.with_site_url(site_url);
         let web_app = state.web_app.clone();
@@ -331,10 +328,16 @@ impl SharedContext {
         crate::infra::connect::is_relay_enabled()
     }
 
+    /// Whether the current visitor is an administrator on this server
+    /// (works on both self-hosted servers and the Cloud Hub).
+    pub fn is_admin(&self) -> bool {
+        self.user.as_ref().is_some_and(|u| u.is_admin())
+    }
+
     /// Whether the current visitor is a site admin on the hosted
     /// `homebody.cloud` hub (Control Panel + official plugin registry).
     pub fn is_cloud_admin(&self) -> bool {
-        self.is_cloud_hub() && self.user.as_ref().is_some_and(|u| u.is_admin())
+        self.is_cloud_hub() && self.is_admin()
     }
 
     /// Whether the current visitor is a Homebody admin on the hosted
@@ -388,16 +391,10 @@ impl SharedContext {
         self.state.payments_use_cases.is_some()
     }
 
-    /// The Google tag to load on every page, when that toggle is on.
-    pub fn google_analytics_tag(&self) -> Option<&str> {
-        self.site.toggles.value(Feature::GoogleAnalytics)
-    }
-
-    /// Whether `user` may upload their own profile photo: the "Profile photo
-    /// uploads" toggle is on and they sign in with an emailed code (a Google
-    /// account always shows its Google photo).
+    /// Whether `user` may upload their own profile photo (any email account;
+    /// Google and GitHub accounts show their OAuth avatar).
     pub fn can_upload_photo(&self, user: &User) -> bool {
-        user.signs_in_with_email() && self.site.toggles.is_on(Feature::ProfilePhotoUploads)
+        user.signs_in_with_email()
     }
 
     /// Whether Google sign-in is configured.

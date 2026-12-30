@@ -7,7 +7,7 @@
 //! size limits.
 
 use crate::infra::api::extract::real_ip::RealIp;
-use crate::infra::fleet::{self, AgentCompleteRequest, AgentPollRequest};
+use crate::infra::fleet::{self, AgentCompleteRequest, AgentEnrollRequest, AgentPollRequest};
 use crate::infra::rate_limit::RateLimiter;
 use crate::prelude::*;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -28,6 +28,10 @@ static FLEET_POLL_LIMITER: LazyLock<RateLimiter> =
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/fleet/agent.sh", get(agent_install_script))
+        .route(
+            "/api/fleet/enroll",
+            post(agent_enroll).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route(
             "/api/fleet/agent/poll",
             post(agent_poll).layer(DefaultBodyLimit::max(64 * 1024)),
@@ -50,6 +54,32 @@ async fn agent_install_script() -> impl IntoResponse {
         ],
         fleet::render_agent_install_script(),
     )
+}
+
+async fn agent_enroll(
+    State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
+    headers: HeaderMap,
+    Json(payload): Json<AgentEnrollRequest>,
+) -> Result<impl IntoResponse> {
+    if !crate::infra::capabilities::current().fleet_enabled() {
+        return Err(AppError::Forbidden(
+            "Fleet auto-enrollment is only available on self-hosted or Cloud Compute servers."
+                .into(),
+        ));
+    }
+    let now = Instant::now();
+    if !FLEET_AUTH_FAIL_LIMITER.allow(&client_ip, now) {
+        return Err(AppError::TooManyRequests(
+            "Too many fleet enrollment attempts. Please try again shortly.".into(),
+        ));
+    }
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let enrolled = fleet::enroll_node_with_bearer(state.db.as_ref(), auth, &payload).await?;
+    Ok((StatusCode::OK, Json(enrolled)))
 }
 
 async fn authenticate_agent(

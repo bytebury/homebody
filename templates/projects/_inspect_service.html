@@ -176,21 +176,52 @@
                     {% endif %}
                   </div>
                 </div>
-                <form
-                  hx-post="/projects/{{ project.id }}/services/{{ service.id }}/builds"
-                  hx-target="#modal"
-                  hx-swap="innerHTML"
-                  class="shrink-0"
-                >
-                  <input type="hidden" name="target_service_id" value="{{ target.service_id }}" />
-                  {% if target.is_attached %}
-                    <input type="hidden" name="attached" value="0" />
-                    <button type="submit" class="btn-danger px-2.5 py-1 text-[11px]">Detach</button>
-                  {% else %}
-                    <input type="hidden" name="attached" value="1" />
-                    <button type="submit" class="btn-mint px-2.5 py-1 text-[11px]">Attach</button>
+                <div class="flex shrink-0 flex-wrap items-center gap-2">
+                  {% if builds_is_aws_codebuild %}
+                    <form
+                      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/build-runner"
+                      hx-trigger="change"
+                      hx-target="#modal"
+                      hx-swap="innerHTML"
+                      class="inline-flex items-center"
+                    >
+                      <input type="hidden" name="target_service_id" value="{{ target.service_id }}" />
+                      <input type="hidden" name="return_tab" value="overview" />
+                      <select
+                        name="build_compute_type"
+                        aria-label="Build runner size for {{ target.name }}"
+                        data-tooltip="AWS CodeBuild runner size override for this service"
+                        class="input w-auto py-1 font-mono text-[11px]"
+                      >
+                        <option value="" {% if target.build_compute_type.is_empty() %}selected{% endif %}>Default ({{ builds_default_compute_label }})</option>
+                        <option value="BUILD_GENERAL1_SMALL" {% if target.build_compute_type == "BUILD_GENERAL1_SMALL" %}selected{% endif %}>Small (2 vCPU, 4 GiB)</option>
+                        <option value="BUILD_GENERAL1_MEDIUM" {% if target.build_compute_type == "BUILD_GENERAL1_MEDIUM" %}selected{% endif %}>Medium (4 vCPU, 8 GiB)</option>
+                        <option value="BUILD_GENERAL1_LARGE" {% if target.build_compute_type == "BUILD_GENERAL1_LARGE" %}selected{% endif %}>Large (8 vCPU, 16 GiB)</option>
+                        {% if builds_allow_high_tier_runner || target.build_compute_type == "BUILD_GENERAL1_XLARGE" %}
+                          <option value="BUILD_GENERAL1_XLARGE" {% if target.build_compute_type == "BUILD_GENERAL1_XLARGE" %}selected{% endif %}>XL (36 vCPU, 72 GiB)</option>
+                        {% endif %}
+                        {% if builds_allow_high_tier_runner || target.build_compute_type == "BUILD_GENERAL1_2XLARGE" %}
+                          <option value="BUILD_GENERAL1_2XLARGE" {% if target.build_compute_type == "BUILD_GENERAL1_2XLARGE" %}selected{% endif %}>2XL (72 vCPU, 144 GiB)</option>
+                        {% endif %}
+                      </select>
+                    </form>
                   {% endif %}
-                </form>
+                  <form
+                    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/builds"
+                    hx-target="#modal"
+                    hx-swap="innerHTML"
+                    class="shrink-0"
+                  >
+                    <input type="hidden" name="target_service_id" value="{{ target.service_id }}" />
+                    {% if target.is_attached %}
+                      <input type="hidden" name="attached" value="0" />
+                      <button type="submit" class="btn-danger px-2.5 py-1 text-[11px]">Detach</button>
+                    {% else %}
+                      <input type="hidden" name="attached" value="1" />
+                      <button type="submit" class="btn-mint px-2.5 py-1 text-[11px]">Attach</button>
+                    {% endif %}
+                  </form>
+                </div>
               </div>
               {% if target.is_attached %}
                 <div class="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-zinc-500">
@@ -2828,22 +2859,53 @@
             {% endif %}
           </div>
         </div>
-        <form
-          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/builds"
-          hx-target="#modal"
-          hx-swap="innerHTML"
-          class="shrink-0"
-        >
-          <input type="hidden" name="target_service_id" value="{{ service.id }}" />
-          <input type="hidden" name="return_tab" value="settings" />
-          {% if builds_attached %}
-            <input type="hidden" name="attached" value="0" />
-            <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Disable</button>
-          {% else %}
-            <input type="hidden" name="attached" value="1" />
-            <button type="submit" class="btn-mint px-2.5 py-1 text-xs">Enable Serverless Builds</button>
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          {% if builds_is_aws_codebuild %}
+            <form
+              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/build-runner"
+              hx-trigger="change"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+              class="inline-flex items-center"
+            >
+              <input type="hidden" name="target_service_id" value="{{ service.id }}" />
+              <input type="hidden" name="return_tab" value="settings" />
+              <select
+                name="build_compute_type"
+                aria-label="Build runner size for {{ service.name }}"
+                data-tooltip="AWS CodeBuild runner size override for this service"
+                class="input w-auto py-1 font-mono text-xs"
+              >
+                <option value="" {% if service.build_compute_type.is_empty() %}selected{% endif %}>Runner: Default ({{ builds_default_compute_label }})</option>
+                <option value="BUILD_GENERAL1_SMALL" {% if service.build_compute_type == "BUILD_GENERAL1_SMALL" %}selected{% endif %}>Small (2 vCPU, 4 GiB)</option>
+                <option value="BUILD_GENERAL1_MEDIUM" {% if service.build_compute_type == "BUILD_GENERAL1_MEDIUM" %}selected{% endif %}>Medium (4 vCPU, 8 GiB)</option>
+                <option value="BUILD_GENERAL1_LARGE" {% if service.build_compute_type == "BUILD_GENERAL1_LARGE" %}selected{% endif %}>Large (8 vCPU, 16 GiB)</option>
+                {% if builds_allow_high_tier_runner || service.build_compute_type == "BUILD_GENERAL1_XLARGE" %}
+                  <option value="BUILD_GENERAL1_XLARGE" {% if service.build_compute_type == "BUILD_GENERAL1_XLARGE" %}selected{% endif %}>XL (36 vCPU, 72 GiB)</option>
+                {% endif %}
+                {% if builds_allow_high_tier_runner || service.build_compute_type == "BUILD_GENERAL1_2XLARGE" %}
+                  <option value="BUILD_GENERAL1_2XLARGE" {% if service.build_compute_type == "BUILD_GENERAL1_2XLARGE" %}selected{% endif %}>2XL (72 vCPU, 144 GiB)</option>
+                {% endif %}
+              </select>
+            </form>
           {% endif %}
-        </form>
+          <form
+            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/builds"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+            class="shrink-0"
+          >
+            <input type="hidden" name="target_service_id" value="{{ service.id }}" />
+            <input type="hidden" name="return_tab" value="settings" />
+            {% if builds_attached %}
+              <input type="hidden" name="attached" value="0" />
+              <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Disable</button>
+            {% else %}
+              <input type="hidden" name="attached" value="1" />
+              <button type="submit" class="btn-mint px-2.5 py-1 text-xs">Enable Serverless Builds</button>
+            {% endif %}
+          </form>
+        </div>
       </div>
     {% endif %}
 

@@ -26,7 +26,12 @@
         {% if b.ready %}
           {% if b.config.backend.as_str() == "aws_codebuild" %}
             <p class="text-xs leading-relaxed text-zinc-300">
-              Connected to <strong class="text-zinc-100">AWS CodeBuild</strong> (<span class="font-mono text-emerald-400">{{ b.config.aws_codebuild_project }}</span> in <span class="font-mono text-zinc-200">{{ b.config.aws_region }}</span>). Every deploy builds in a fresh ephemeral AWS VM and pushes straight to <span class="font-mono text-zinc-200">{{ b.config.remote_registry_prefix }}</span>.
+              Connected to <strong class="text-zinc-100">AWS CodeBuild</strong> (<span class="font-mono text-emerald-400">{{ b.config.aws_codebuild_project }}</span> in <span class="font-mono text-zinc-200">{{ b.config.aws_region }}</span>, runner: <span class="font-mono text-zinc-200">{{ b.config.aws_compute_short_label() }}</span>).
+              {% if b.online_workers > 0 %}
+                Paired Build Machines handle builds first while slots are free, then overflow to AWS CodeBuild and push to <span class="font-mono text-zinc-200">{{ b.config.remote_registry_prefix }}</span>.
+              {% else %}
+                Every deploy builds in a fresh ephemeral AWS VM and pushes straight to <span class="font-mono text-zinc-200">{{ b.config.remote_registry_prefix }}</span>.
+              {% endif %}
             </p>
           {% else %}
             <p class="text-xs leading-relaxed text-zinc-300">
@@ -65,6 +70,27 @@
 
     {% if is_admin && b.config.backend.as_str() == "aws_codebuild" && b.ready %}
       <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <form
+          hx-post="/node/builds/aws-compute"
+          hx-trigger="change"
+          hx-target="#homebody_builds_card"
+          hx-swap="outerHTML"
+          class="inline-flex items-center"
+        >
+          <select
+            name="aws_compute_type"
+            aria-label="Default AWS CodeBuild runner size"
+            data-tooltip="Default AWS CodeBuild VM size for deploys"
+            class="input w-auto py-1.5 font-mono text-xs"
+          >
+            <option value="" {% if b.config.aws_compute_type.is_empty() %}selected{% endif %}>Runner: Project default</option>
+            <option value="BUILD_GENERAL1_SMALL" {% if b.config.aws_compute_type == "BUILD_GENERAL1_SMALL" %}selected{% endif %}>Small (2 vCPU, 4 GiB)</option>
+            <option value="BUILD_GENERAL1_MEDIUM" {% if b.config.aws_compute_type == "BUILD_GENERAL1_MEDIUM" %}selected{% endif %}>Medium (4 vCPU, 8 GiB)</option>
+            <option value="BUILD_GENERAL1_LARGE" {% if b.config.aws_compute_type == "BUILD_GENERAL1_LARGE" %}selected{% endif %}>Large (8 vCPU, 16 GiB)</option>
+            <option value="BUILD_GENERAL1_XLARGE" {% if b.config.aws_compute_type == "BUILD_GENERAL1_XLARGE" %}selected{% endif %}>XL (36 vCPU, 72 GiB)</option>
+            <option value="BUILD_GENERAL1_2XLARGE" {% if b.config.aws_compute_type == "BUILD_GENERAL1_2XLARGE" %}selected{% endif %}>2XL (72 vCPU, 144 GiB)</option>
+          </select>
+        </form>
         <button
           type="button"
           hx-post="/node/builds/test-aws"
@@ -119,7 +145,7 @@
       </summary>
       <div class="mt-3 space-y-2.5">
         <p class="text-[11px] text-zinc-500">
-          AWS CodeBuild handles builds automatically on demand. You can also pair a dedicated PC, Mac, or VPS if you prefer fixed build hardware.
+          Pair a dedicated PC, Mac, or VPS to run builds first while slots are free. When all Build Machine slots are busy, deploys automatically overflow to AWS CodeBuild.
         </p>
         {% if is_admin %}
           <form
@@ -418,6 +444,17 @@
                 placeholder="{% if b.has_aws_secret %}••••••••••••{% else %}Secret access key{% endif %}"
                 class="input py-1.5 font-mono text-xs"
               />
+            </label>
+            <label class="block space-y-1 sm:col-span-2">
+              <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Default Build Runner Size</span>
+              <select name="aws_compute_type" class="input py-1.5 font-mono text-xs">
+                <option value="" {% if b.config.aws_compute_type.is_empty() %}selected{% endif %}>Project default (configured in AWS console)</option>
+                <option value="BUILD_GENERAL1_SMALL" {% if b.config.aws_compute_type == "BUILD_GENERAL1_SMALL" %}selected{% endif %}>Small (2 vCPU, 4 GiB RAM)</option>
+                <option value="BUILD_GENERAL1_MEDIUM" {% if b.config.aws_compute_type == "BUILD_GENERAL1_MEDIUM" %}selected{% endif %}>Medium (4 vCPU, 8 GiB RAM)</option>
+                <option value="BUILD_GENERAL1_LARGE" {% if b.config.aws_compute_type == "BUILD_GENERAL1_LARGE" %}selected{% endif %}>Large (8 vCPU, 16 GiB RAM)</option>
+                <option value="BUILD_GENERAL1_XLARGE" {% if b.config.aws_compute_type == "BUILD_GENERAL1_XLARGE" %}selected{% endif %}>XL (36 vCPU, 72 GiB RAM)</option>
+                <option value="BUILD_GENERAL1_2XLARGE" {% if b.config.aws_compute_type == "BUILD_GENERAL1_2XLARGE" %}selected{% endif %}>2XL (72 vCPU, 144 GiB RAM)</option>
+              </select>
             </label>
           </div>
           <p class="font-mono text-[10px] text-zinc-500">

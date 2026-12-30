@@ -315,6 +315,7 @@ async fn run_server() {
     let address = format!("{bind_host}:{port}");
 
     let db = Arc::new(Database::init().await);
+    homebody_server::infra::capabilities::hydrate_from_db(db.as_ref()).await;
     let state = Arc::new(AppState::new(db).await);
     homebody_server::infra::build_worker::cleanup_stale_artifact_dirs();
     homebody_server::infra::backups::recover_interrupted_backups(state.db.as_ref()).await;

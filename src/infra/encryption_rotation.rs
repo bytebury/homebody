@@ -480,6 +480,33 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
+    // 19. fleet_enrollment_config (token_encrypted)
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, token_encrypted
+              FROM fleet_enrollment_config
+             WHERE token_encrypted <> ''
+               AND ($1 OR token_encrypted NOT LIKE 'enc:v1:%')
+            "#,
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            if let Some(enc) = rotate_non_empty(ring, &row.token_encrypted)? {
+                sqlx::query!(
+                    "UPDATE fleet_enrollment_config SET token_encrypted = $1 WHERE id = $2",
+                    enc,
+                    row.id
+                )
+                .execute(&mut *tx)
+                .await?;
+                updated += 1;
+            }
+        }
+    }
+
     // 19. fleet_nodes (tunnel_token_encrypted, tunnel_api_token_encrypted)
     {
         let rows = sqlx::query!(

@@ -296,6 +296,12 @@
                   </svg>
                   <span>Monitoring</span>
                 </a>
+                <a href="/admin/cloud" class="navbar-link flex items-center gap-2">
+                  <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                    <path fill="currentColor" d="M4 2h4v1h1v1h2v5H1V5h2V3h1V2zm0 2v1H3v2h6V5H8V4H4z" />
+                  </svg>
+                  <span>Cloud Provider</span>
+                </a>
                 <a href="/admin/feature-toggles" class="navbar-link flex items-center gap-2">
                   <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
                     <path fill="currentColor" d="M2 3h8v6H2V3zm1 1v4h6V4H3zm3 1h2v2H6V5z" />
@@ -313,6 +319,15 @@
                     <path fill="currentColor" d="M5 1h2v1h2v4h1v2H2V6h1V2h2V1zm0 8h2v2H5V9z" />
                   </svg>
                   <span>Announcements</span>
+                </a>
+                <div class="my-1 border-t border-zinc-800"></div>
+              {% else if shared.is_admin() %}
+                <div class="px-2.5 pt-2 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Admin</div>
+                <a href="/admin/cloud" class="navbar-link flex items-center gap-2">
+                  <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                    <path fill="currentColor" d="M4 2h4v1h1v1h2v5H1V5h2V3h1V2zm0 2v1H3v2h6V5H8V4H4z" />
+                  </svg>
+                  <span>Cloud Provider</span>
                 </a>
                 <div class="my-1 border-t border-zinc-800"></div>
               {% endif %}

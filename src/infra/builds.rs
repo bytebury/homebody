@@ -74,6 +74,85 @@ impl BuildsBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AwsBuildComputeType {
+    #[default]
+    ProjectDefault,
+    Small,
+    Medium,
+    Large,
+    XLarge,
+    TwoXLarge,
+}
+
+impl AwsBuildComputeType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProjectDefault => "",
+            Self::Small => "BUILD_GENERAL1_SMALL",
+            Self::Medium => "BUILD_GENERAL1_MEDIUM",
+            Self::Large => "BUILD_GENERAL1_LARGE",
+            Self::XLarge => "BUILD_GENERAL1_XLARGE",
+            Self::TwoXLarge => "BUILD_GENERAL1_2XLARGE",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ProjectDefault => "Project default (AWS console)",
+            Self::Small => "Small (2 vCPU, 4 GiB RAM)",
+            Self::Medium => "Medium (4 vCPU, 8 GiB RAM)",
+            Self::Large => "Large (8 vCPU, 16 GiB RAM)",
+            Self::XLarge => "XL (36 vCPU, 72 GiB RAM)",
+            Self::TwoXLarge => "2XL (72 vCPU, 144 GiB RAM)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::ProjectDefault => "project default",
+            Self::Small => "2 vCPU / 4 GiB",
+            Self::Medium => "4 vCPU / 8 GiB",
+            Self::Large => "8 vCPU / 16 GiB",
+            Self::XLarge => "36 vCPU / 72 GiB",
+            Self::TwoXLarge => "72 vCPU / 144 GiB",
+        }
+    }
+
+    pub fn is_high_tier(self) -> bool {
+        matches!(self, Self::XLarge | Self::TwoXLarge)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "" | "DEFAULT" => Ok(Self::ProjectDefault),
+            "BUILD_GENERAL1_SMALL" => Ok(Self::Small),
+            "BUILD_GENERAL1_MEDIUM" => Ok(Self::Medium),
+            "BUILD_GENERAL1_LARGE" => Ok(Self::Large),
+            "BUILD_GENERAL1_XLARGE" => Ok(Self::XLarge),
+            "BUILD_GENERAL1_2XLARGE" => Ok(Self::TwoXLarge),
+            other => Err(AppError::BadRequest(format!(
+                "Unsupported AWS CodeBuild runner size '{other}'."
+            ))),
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Self {
+        Self::parse(raw).unwrap_or_default()
+    }
+
+    /// Resolves the effective runner size: per-service override wins over node
+    /// default; both empty means AWS CodeBuild uses the project console default.
+    pub fn resolve_effective(service_override: &str, config_default: &str) -> Self {
+        let svc = Self::parse_lossy(service_override);
+        if svc != Self::ProjectDefault {
+            svc
+        } else {
+            Self::parse_lossy(config_default)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HomebodyBuildsConfig {
     pub backend: BuildsBackend,
@@ -86,6 +165,7 @@ pub struct HomebodyBuildsConfig {
     pub aws_codebuild_project: String,
     pub aws_access_key_id: String,
     pub aws_secret_access_key: String,
+    pub aws_compute_type: String,
     pub updated_at: Option<DateTime<Utc>>,
 }
 
@@ -96,6 +176,10 @@ impl HomebodyBuildsConfig {
             && !self.aws_access_key_id.trim().is_empty()
             && !self.aws_secret_access_key.trim().is_empty()
             && !self.remote_registry_prefix.trim().is_empty()
+    }
+
+    pub fn aws_compute_short_label(&self) -> &'static str {
+        AwsBuildComputeType::parse_lossy(&self.aws_compute_type).short_label()
     }
 }
 
@@ -125,6 +209,10 @@ impl Default for HomebodyBuildsConfig {
             .trim()
             .trim_end_matches('/')
             .to_string();
+        let env_compute = std::env::var("HOMEBODY_AWS_CODEBUILD_COMPUTE_TYPE")
+            .ok()
+            .map(|v| AwsBuildComputeType::parse_lossy(&v).as_str().to_string())
+            .unwrap_or_default();
         let backend = if !env_project.is_empty() {
             BuildsBackend::AwsCodeBuild
         } else {
@@ -141,6 +229,7 @@ impl Default for HomebodyBuildsConfig {
             aws_codebuild_project: env_project,
             aws_access_key_id: env_key_id,
             aws_secret_access_key: env_secret,
+            aws_compute_type: env_compute,
             updated_at: None,
         }
     }
@@ -160,6 +249,7 @@ pub struct UpdateBuildsConfig {
     pub aws_access_key_id: String,
     /// When `None` or blank, keeps the previously stored encrypted AWS secret.
     pub aws_secret_access_key: Option<String>,
+    pub aws_compute_type: String,
 }
 
 /// View-model rendered by `/node` (`templates/node/_builds_card.html`).
@@ -191,7 +281,7 @@ pub async fn load_config(db: &PgPool) -> Result<HomebodyBuildsConfig> {
         SELECT backend, auto_offload_small_host, remote_builder_endpoint,
                remote_registry_prefix, registry_username, registry_token_encrypted,
                aws_region, aws_codebuild_project, aws_access_key_id,
-               aws_secret_access_key_encrypted, updated_at
+               aws_secret_access_key_encrypted, aws_compute_type, updated_at
           FROM homebody_builds_config
          WHERE id = 1
         "#
@@ -261,6 +351,13 @@ pub async fn load_config(db: &PgPool) -> Result<HomebodyBuildsConfig> {
             r.aws_access_key_id
         },
         aws_secret_access_key,
+        aws_compute_type: if r.aws_compute_type.is_empty() {
+            env_defaults.aws_compute_type
+        } else {
+            AwsBuildComputeType::parse_lossy(&r.aws_compute_type)
+                .as_str()
+                .to_string()
+        },
         updated_at: Some(r.updated_at),
     })
 }
@@ -277,6 +374,9 @@ pub async fn save_config(db: &PgPool, input: UpdateBuildsConfig) -> Result<Homeb
     let aws_region = input.aws_region.trim().to_ascii_lowercase();
     let aws_codebuild_project = input.aws_codebuild_project.trim().to_string();
     let aws_access_key_id = input.aws_access_key_id.trim().to_string();
+    let aws_compute_type = AwsBuildComputeType::parse(&input.aws_compute_type)?
+        .as_str()
+        .to_string();
 
     match input.backend {
         BuildsBackend::RemoteBuildkit => {
@@ -341,9 +441,9 @@ pub async fn save_config(db: &PgPool, input: UpdateBuildsConfig) -> Result<Homeb
             id, backend, auto_offload_small_host, remote_builder_endpoint,
             remote_registry_prefix, registry_username, registry_token_encrypted,
             aws_region, aws_codebuild_project, aws_access_key_id,
-            aws_secret_access_key_encrypted, updated_at
+            aws_secret_access_key_encrypted, aws_compute_type, updated_at
         )
-        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
         ON CONFLICT (id) DO UPDATE SET
             backend = EXCLUDED.backend,
             auto_offload_small_host = EXCLUDED.auto_offload_small_host,
@@ -355,6 +455,7 @@ pub async fn save_config(db: &PgPool, input: UpdateBuildsConfig) -> Result<Homeb
             aws_codebuild_project = EXCLUDED.aws_codebuild_project,
             aws_access_key_id = EXCLUDED.aws_access_key_id,
             aws_secret_access_key_encrypted = EXCLUDED.aws_secret_access_key_encrypted,
+            aws_compute_type = EXCLUDED.aws_compute_type,
             updated_at = NOW()
         "#,
         input.backend.as_str(),
@@ -367,11 +468,31 @@ pub async fn save_config(db: &PgPool, input: UpdateBuildsConfig) -> Result<Homeb
         aws_codebuild_project,
         aws_access_key_id,
         encrypted_aws_secret,
+        aws_compute_type,
     )
     .execute(db)
     .await?;
 
     load_config(db).await
+}
+
+/// Quick-updates only the default AWS CodeBuild runner size without requiring
+/// the full configuration form to be resubmitted.
+pub async fn update_aws_compute_type(db: &PgPool, raw: &str) -> Result<AwsBuildComputeType> {
+    let parsed = AwsBuildComputeType::parse(raw)?;
+    sqlx::query!(
+        r#"
+        INSERT INTO homebody_builds_config (id, aws_compute_type, updated_at)
+        VALUES (1, $1, NOW())
+        ON CONFLICT (id) DO UPDATE SET
+            aws_compute_type = EXCLUDED.aws_compute_type,
+            updated_at = NOW()
+        "#,
+        parsed.as_str(),
+    )
+    .execute(db)
+    .await?;
+    Ok(parsed)
 }
 
 static TARGET_PLATFORM_CACHE: std::sync::LazyLock<tokio::sync::OnceCell<String>> =
@@ -869,6 +990,65 @@ pub async fn should_offload_build(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffloadBuildRoute {
+    PairedWorker,
+    ConfiguredBackend { overflowed_from_workers: bool },
+}
+
+/// Decides whether an offloaded build should run on a paired Build Machine or
+/// on the configured cloud/remote backend.
+///
+/// Paired Build Machines are favored whenever local Docker delivery is enabled
+/// and at least one worker has a free build slot. When every paired worker slot
+/// is saturated and a cloud/remote backend is ready, deploys automatically burst
+/// to that backend instead of waiting in a queue.
+fn select_offload_route(
+    local_docker_delivery: bool,
+    is_local_path_repo: bool,
+    has_online_worker: bool,
+    has_free_worker_slot: bool,
+    fallback_backend_ready: bool,
+) -> OffloadBuildRoute {
+    if is_local_path_repo || !local_docker_delivery {
+        return OffloadBuildRoute::ConfiguredBackend {
+            overflowed_from_workers: false,
+        };
+    }
+    if has_free_worker_slot {
+        return OffloadBuildRoute::PairedWorker;
+    }
+    if has_online_worker {
+        if fallback_backend_ready {
+            return OffloadBuildRoute::ConfiguredBackend {
+                overflowed_from_workers: true,
+            };
+        }
+        return OffloadBuildRoute::PairedWorker;
+    }
+    OffloadBuildRoute::ConfiguredBackend {
+        overflowed_from_workers: false,
+    }
+}
+
+async fn is_configured_backend_ready(
+    db: &PgPool,
+    config: &HomebodyBuildsConfig,
+    git_repo: &str,
+) -> bool {
+    match config.backend {
+        BuildsBackend::GithubActions => {
+            parse_github_owner_repo(git_repo).is_some()
+                && source_picker::resolve_github_token(db).await.is_some()
+        }
+        BuildsBackend::AwsCodeBuild => config.is_aws_configured(),
+        BuildsBackend::RemoteBuildkit => {
+            !config.remote_builder_endpoint.trim().is_empty()
+                && !config.remote_registry_prefix.trim().is_empty()
+        }
+    }
+}
+
 /// Executes a serverless / remote Docker build and returns the built container
 /// image reference (`hb-remote/...:<tag>`, `ghcr.io/...:<tag>`, or
 /// `<registry>/<slug>:<tag>`) ready for `DockerDriver` to run and blue/green swap.
@@ -887,32 +1067,56 @@ pub async fn run_offloaded_build(
     };
 
     let platform = detect_target_platform().await;
+    let local_docker_delivery =
+        crate::infra::capabilities::current().local_docker_workloads_enabled();
+    let is_local_path_repo = spec.git_repo.starts_with('/');
+    let (workers, fallback_ready) = tokio::join!(
+        build_worker::list_workers(db),
+        is_configured_backend_ready(db, config, &spec.git_repo),
+    );
+    let has_online_worker = workers.iter().any(|w| w.is_online);
+    let has_free_worker_slot = workers
+        .iter()
+        .any(|w| w.is_online && w.active_builds < i64::from(w.max_concurrent_builds));
 
-    // Prefer an online paired Build Machine first (fast, unlimited, zero registry
-    // needed) unless the user explicitly selected AWS CodeBuild or Remote BuildKit.
-    if config.backend == BuildsBackend::GithubActions
-        && !spec.git_repo.starts_with('/')
-        && build_worker::has_online_worker(db).await
-    {
-        emit(&format!(
-            "[homebody:builds] using online paired Build Machine (target_platform={platform})"
-        ));
-        let image = build_worker::run_paired_worker_build(
-            db,
-            service,
-            spec,
-            &platform,
-            &mut full_logs,
-            log_tx,
-        )
-        .await?;
-        return Ok((image, full_logs));
+    match select_offload_route(
+        local_docker_delivery,
+        is_local_path_repo,
+        has_online_worker,
+        has_free_worker_slot,
+        fallback_ready,
+    ) {
+        OffloadBuildRoute::PairedWorker => {
+            emit(&format!(
+                "[homebody:builds] using paired Build Machine (target_platform={platform})"
+            ));
+            let image = build_worker::run_paired_worker_build(
+                db,
+                service,
+                spec,
+                &platform,
+                &mut full_logs,
+                log_tx,
+            )
+            .await?;
+            return Ok((image, full_logs));
+        }
+        OffloadBuildRoute::ConfiguredBackend {
+            overflowed_from_workers,
+        } => {
+            if overflowed_from_workers {
+                emit(&format!(
+                    "[homebody:builds] all paired Build Machine slots are busy; bursting build to {} (target_platform={platform})",
+                    config.backend.label()
+                ));
+            } else {
+                emit(&format!(
+                    "[homebody:builds] serverless build enabled (backend={}, target_platform={platform})",
+                    config.backend.as_str()
+                ));
+            }
+        }
     }
-
-    emit(&format!(
-        "[homebody:builds] serverless build enabled (backend={}, target_platform={platform})",
-        config.backend.as_str()
-    ));
 
     let image = match config.backend {
         BuildsBackend::GithubActions => {
@@ -1228,22 +1432,27 @@ async fn run_aws_codebuild_build(
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
+    let effective_compute = AwsBuildComputeType::resolve_effective(
+        &service.build_compute_type,
+        &config.aws_compute_type,
+    );
     emit(&format!(
-        "[homebody:builds] starting ephemeral AWS CodeBuild VM (project={}, region={}, target={full_image})...",
-        config.aws_codebuild_project, config.aws_region
+        "[homebody:builds] starting ephemeral AWS CodeBuild VM (project={}, region={}, runner={}, target={full_image})...",
+        config.aws_codebuild_project,
+        config.aws_region,
+        effective_compute.short_label()
     ));
 
-    let started = aws_codebuild_rpc(
-        &client,
-        config,
-        "StartBuild",
-        &json!({
-            "projectName": config.aws_codebuild_project,
-            "buildspecOverride": render_codebuild_buildspec(),
-            "environmentVariablesOverride": env_overrides,
-        }),
-    )
-    .await?;
+    let mut start_payload = json!({
+        "projectName": config.aws_codebuild_project,
+        "buildspecOverride": render_codebuild_buildspec(),
+        "environmentVariablesOverride": env_overrides,
+    });
+    if !effective_compute.as_str().is_empty() {
+        start_payload["computeTypeOverride"] = json!(effective_compute.as_str());
+    }
+
+    let started = aws_codebuild_rpc(&client, config, "StartBuild", &start_payload).await?;
 
     let build_id = started
         .pointer("/build/id")
@@ -1977,6 +2186,44 @@ mod tests {
         assert_eq!(
             build_target_image_ref("ghcr.io/bytebury", "api", "hb-20261230"),
             "ghcr.io/bytebury/api:hb-20261230"
+        );
+
+        assert_eq!(
+            AwsBuildComputeType::parse("BUILD_GENERAL1_MEDIUM").unwrap(),
+            AwsBuildComputeType::Medium
+        );
+        assert!(AwsBuildComputeType::parse("BUILD_EVIL").is_err());
+        assert_eq!(
+            AwsBuildComputeType::resolve_effective("", "BUILD_GENERAL1_LARGE"),
+            AwsBuildComputeType::Large
+        );
+        assert_eq!(
+            AwsBuildComputeType::resolve_effective("BUILD_GENERAL1_SMALL", "BUILD_GENERAL1_LARGE"),
+            AwsBuildComputeType::Small
+        );
+
+        // Paired Build Machines are favored when free slots exist; overflow to
+        // cloud backend when all slots are saturated and fallback is ready.
+        assert_eq!(
+            select_offload_route(true, false, true, true, true),
+            OffloadBuildRoute::PairedWorker
+        );
+        assert_eq!(
+            select_offload_route(true, false, true, false, true),
+            OffloadBuildRoute::ConfiguredBackend {
+                overflowed_from_workers: true
+            }
+        );
+        assert_eq!(
+            select_offload_route(true, false, true, false, false),
+            OffloadBuildRoute::PairedWorker
+        );
+        // Cloud Compute control plane (remote Fleet nodes) must push to a registry.
+        assert_eq!(
+            select_offload_route(false, false, true, true, true),
+            OffloadBuildRoute::ConfiguredBackend {
+                overflowed_from_workers: false
+            }
         );
     }
 }

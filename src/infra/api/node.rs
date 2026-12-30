@@ -27,6 +27,10 @@ pub fn routes() -> Router<SharedState> {
         .route("/node", get(node_page))
         .route("/node/telemetry", get(node_telemetry_partial))
         .route("/node/builds/config", post(update_node_builds_config))
+        .route(
+            "/node/builds/aws-compute",
+            post(update_node_builds_aws_compute),
+        )
         .route("/node/builds/test-aws", post(test_node_builds_aws))
         .route("/node/backups/config", post(update_node_backups_config))
         .route("/node/backups/test", post(test_node_backups_s3))
@@ -310,6 +314,8 @@ struct UpdateBuildsConfigForm {
     aws_access_key_id: String,
     #[serde(default)]
     aws_secret_access_key: String,
+    #[serde(default)]
+    aws_compute_type: String,
 }
 
 impl Validate for UpdateBuildsConfigForm {
@@ -342,6 +348,7 @@ async fn update_node_builds_config(
             aws_access_key_id: form.aws_access_key_id,
             aws_secret_access_key: (!form.aws_secret_access_key.trim().is_empty())
                 .then_some(form.aws_secret_access_key),
+            aws_compute_type: form.aws_compute_type,
         },
     )
     .await
@@ -349,6 +356,44 @@ async fn update_node_builds_config(
         Ok(_) => (Some("Build settings saved.".to_string()), None),
         Err(e) => (None, Some(e.to_string())),
     };
+    let mut b = builds::inspect_status(state.db.as_ref(), err).await;
+    b.notice = notice;
+    Ok(BuildsCardTemplate { b, is_admin: true })
+}
+
+#[derive(Deserialize)]
+struct UpdateAwsComputeForm {
+    #[serde(default)]
+    aws_compute_type: String,
+}
+
+impl Validate for UpdateAwsComputeForm {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn update_node_builds_aws_compute(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    ValidatedForm(form): ValidatedForm<UpdateAwsComputeForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to configure Homebody Builds.".into(),
+        ));
+    }
+    let (notice, err) =
+        match builds::update_aws_compute_type(state.db.as_ref(), &form.aws_compute_type).await {
+            Ok(size) => (
+                Some(format!(
+                    "Default CodeBuild runner updated: {}.",
+                    size.label()
+                )),
+                None,
+            ),
+            Err(e) => (None, Some(e.to_string())),
+        };
     let mut b = builds::inspect_status(state.db.as_ref(), err).await;
     b.notice = notice;
     Ok(BuildsCardTemplate { b, is_admin: true })
