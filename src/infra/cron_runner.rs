@@ -566,8 +566,15 @@ mod tests {
     use axum::routing::post;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    // Serialize DB tests that share process-global RUNNING_CRON_JOBS so
+    // parallel `#[sqlx::test]` runs with overlapping `cron_jobs.id = 1` rows
+    // never collide.
+    static CRON_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+        LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     #[sqlx::test]
     async fn cron_scheduler_end_to_end_http_service_command_rbac_and_ssrf(pool: PgPool) {
+        let _cron_lock = CRON_TEST_LOCK.lock().await;
         let owner = insert_user(&pool, "cron-owner@example.com", Role::Admin, "127.0.0.1").await;
         let outsider =
             insert_user(&pool, "cron-outsider@example.com", Role::Free, "127.0.0.2").await;
@@ -853,6 +860,7 @@ mod tests {
 
     #[sqlx::test]
     async fn background_trigger_prevents_overlap_and_reaper_cleans_orphaned_runs(pool: PgPool) {
+        let _cron_lock = CRON_TEST_LOCK.lock().await;
         use axum::routing::get;
 
         let app = Router::new().route(
