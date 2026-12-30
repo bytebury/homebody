@@ -729,6 +729,53 @@ impl CronRun {
         Ok(row)
     }
 
+    /// Streams live output into an in-progress cron run without exceeding
+    /// `MAX_CRON_OUTPUT_BYTES`.
+    pub async fn append_output(db: &PgPool, run_id: PrimaryKey, chunk: &str) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        sqlx::query!(
+            r#"
+            UPDATE cron_runs
+               SET output = RIGHT(output || $2, $3)
+             WHERE id = $1 AND status = 'running'
+            "#,
+            run_id,
+            chunk,
+            MAX_CRON_OUTPUT_BYTES as i32,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Finds the most recent currently running one-shot container cron run
+    /// targeting `target_service_id`, if any.
+    pub async fn find_latest_running_for_target_service(
+        db: &PgPool,
+        target_service_id: PrimaryKey,
+    ) -> Result<Option<Self>> {
+        let row = sqlx::query_as!(
+            CronRun,
+            r#"
+            SELECT r.id, r.job_id, r.trigger, r.status, r.exit_code,
+                   r.duration_ms, r.output, r.started_at, r.finished_at
+              FROM cron_runs r
+              JOIN cron_jobs j ON j.id = r.job_id
+             WHERE j.target_service_id = $1
+               AND j.job_kind <> 'http_request'
+               AND r.status = 'running'
+             ORDER BY r.started_at DESC, r.id DESC
+             LIMIT 1
+            "#,
+            target_service_id,
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
+    }
+
     pub async fn finish(
         db: &PgPool,
         run_id: PrimaryKey,

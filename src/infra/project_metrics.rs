@@ -754,8 +754,8 @@ pub async fn collect_project_usage(
         .iter()
         .filter(|s| {
             let rid = s.runtime_id.trim();
-            !rid.is_empty()
-                && !rid.starts_with("builtin:")
+            !s.build_only
+                && !crate::infra::docker::is_sentinel_runtime_id(rid)
                 && crate::infra::docker::validate_runtime_id(rid).is_ok()
         })
         .map(|s| s.runtime_id.trim().to_string())
@@ -996,8 +996,8 @@ pub async fn collect_service_usage(
     is_attached: bool,
 ) -> (ServiceUsageRow, Option<HostDiskStats>) {
     let rid = service.runtime_id.trim();
-    let container_refs: Vec<String> = if !rid.is_empty()
-        && !rid.starts_with("builtin:")
+    let container_refs: Vec<String> = if !service.build_only
+        && !crate::infra::docker::is_sentinel_runtime_id(rid)
         && crate::infra::docker::validate_runtime_id(rid).is_ok()
     {
         vec![rid.to_string()]

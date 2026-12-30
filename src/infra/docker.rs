@@ -177,9 +177,13 @@ pub struct OneshotJobOutcome {
 
 impl DockerDriver {
     /// Runs a one-shot ephemeral container (`docker run --rm`) on the service's
-    /// environment bridge network, capturing stdout/stderr and enforcing a strict
-    /// timeout with forced container removal on expiry.
-    pub async fn run_oneshot_job(&self, spec: &OneshotJobSpec) -> OneshotJobOutcome {
+    /// environment bridge network, streaming stdout/stderr live to `log_tx` when
+    /// provided and enforcing a strict timeout with forced container removal on expiry.
+    pub async fn run_oneshot_job(
+        &self,
+        spec: &OneshotJobSpec,
+        log_tx: Option<LogSender>,
+    ) -> OneshotJobOutcome {
         let network = format!("homebody-{}-{}", spec.project_slug, spec.environment_slug);
         let _ = Self::command()
             .args(["network", "create", "--driver", "bridge", &network])
@@ -350,51 +354,103 @@ impl DockerDriver {
             }
         }
 
-        let timeout = Duration::from_secs(spec.timeout_secs.clamp(5, 1800));
-        match tokio::time::timeout(timeout, run.kill_on_drop(true).output()).await {
-            Ok(Ok(out)) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let mut combined = String::new();
-                if !stdout.is_empty() {
-                    combined.push_str(&stdout);
-                }
-                if !stderr.is_empty() {
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&stderr);
-                }
-                OneshotJobOutcome {
-                    succeeded: out.status.success(),
+        run.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = match run.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                return OneshotJobOutcome {
+                    succeeded: false,
                     timed_out: false,
-                    exit_code: out.status.code(),
-                    output: combined,
+                    exit_code: None,
+                    output: format!("Failed to launch cron container: {err}"),
+                };
+            }
+        };
+
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        if let Some(stdout) = child.stdout.take() {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        drop(line_tx);
+
+        let timeout = Duration::from_secs(spec.timeout_secs.clamp(5, 1800));
+        let mut combined = String::new();
+        let max_buf_bytes = crate::domain::cron_job::MAX_CRON_OUTPUT_BYTES * 2;
+
+        let wait_res = tokio::time::timeout(timeout, async {
+            while let Some(line) = line_rx.recv().await {
+                if combined.len() < max_buf_bytes {
+                    combined.push_str(&line);
+                    combined.push('\n');
+                }
+                if let Some(ref tx) = log_tx {
+                    let mut chunk = line;
+                    chunk.push('\n');
+                    let _ = tx.send(chunk);
                 }
             }
+            child.wait().await
+        })
+        .await;
+
+        match wait_res {
+            Ok(Ok(status)) => OneshotJobOutcome {
+                succeeded: status.success(),
+                timed_out: false,
+                exit_code: status.code(),
+                output: combined,
+            },
             Ok(Err(err)) => OneshotJobOutcome {
                 succeeded: false,
                 timed_out: false,
                 exit_code: None,
-                output: format!("Failed to launch cron container: {err}"),
+                output: if combined.is_empty() {
+                    format!("Failed waiting for cron container: {err}")
+                } else {
+                    format!("{combined}\nFailed waiting for cron container: {err}")
+                },
             },
             Err(_) => {
+                let _ = child.kill().await;
                 let _ = tokio::time::timeout(
                     Duration::from_secs(10),
                     Self::command()
-                        .args(["rm", "-f", &spec.container_name])
+                        .args(["rm", "-f", "--", &spec.container_name])
                         .kill_on_drop(true)
                         .output(),
                 )
                 .await;
+                let timeout_note = format!(
+                    "Cron job exceeded timeout ({}s) and container '{}' was terminated.",
+                    spec.timeout_secs, spec.container_name
+                );
                 OneshotJobOutcome {
                     succeeded: false,
                     timed_out: true,
                     exit_code: None,
-                    output: format!(
-                        "Cron job exceeded timeout ({}s) and container '{}' was terminated.",
-                        spec.timeout_secs, spec.container_name
-                    ),
+                    output: if combined.is_empty() {
+                        timeout_note
+                    } else {
+                        format!("{combined}\n{timeout_note}")
+                    },
                 }
             }
         }
@@ -1734,7 +1790,7 @@ impl DockerDriver {
 
     pub async fn stop(&self, runtime_id: &str) -> Result<String> {
         let id = runtime_id.trim();
-        if id.is_empty() {
+        if is_sentinel_runtime_id(id) {
             return Ok("Service had no active container.".to_string());
         }
         validate_runtime_id(id).map_err(AppError::BadRequest)?;
@@ -1759,7 +1815,10 @@ impl DockerDriver {
     ) -> Result<()> {
         let mut targets = Self::slot_names(project_slug, environment_slug, service_slug);
         let id = runtime_id.trim();
-        if !id.is_empty() && validate_runtime_id(id).is_ok() && !targets.iter().any(|t| t == id) {
+        if !is_sentinel_runtime_id(id)
+            && validate_runtime_id(id).is_ok()
+            && !targets.iter().any(|t| t == id)
+        {
             targets.push(id.to_string());
         }
         for target in targets {
@@ -1840,7 +1899,7 @@ impl DockerDriver {
 
     pub async fn container_logs(&self, runtime_id: &str) -> Option<String> {
         let id = runtime_id.trim();
-        if id.is_empty() || validate_runtime_id(id).is_err() {
+        if is_sentinel_runtime_id(id) || validate_runtime_id(id).is_err() {
             return None;
         }
         let out = tokio::time::timeout(
@@ -1852,6 +1911,9 @@ impl DockerDriver {
         .await
         .ok()?
         .ok()?;
+        if !out.status.success() {
+            return None;
+        }
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -2582,6 +2644,13 @@ pub fn validate_container_image(image: &str) -> std::result::Result<(), String> 
     Ok(())
 }
 
+/// Returns true for non-container sentinel runtime IDs (empty, `"build-only"`,
+/// or `"builtin:*"`) that must never be passed to `docker logs`/`stats`/`rm`.
+pub fn is_sentinel_runtime_id(runtime_id: &str) -> bool {
+    let id = runtime_id.trim();
+    id.is_empty() || id == "build-only" || id.starts_with("builtin:")
+}
+
 /// Validates a Docker container ID or name before passing it to CLI commands.
 pub fn validate_runtime_id(id: &str) -> std::result::Result<(), String> {
     let trimmed = id.trim();
@@ -3293,5 +3362,16 @@ mod tests {
         let scrubbed_colon = scrub_git_output(stderr_colon);
         assert!(!scrubbed_colon.contains("secret_tok"));
         assert!(scrubbed_colon.contains("https://github.com/org/repo.git"));
+    }
+
+    #[test]
+    fn recognizes_sentinel_runtime_ids() {
+        assert!(is_sentinel_runtime_id(""));
+        assert!(is_sentinel_runtime_id("  "));
+        assert!(is_sentinel_runtime_id("build-only"));
+        assert!(is_sentinel_runtime_id("builtin:cron"));
+        assert!(is_sentinel_runtime_id("builtin:worm-audit"));
+        assert!(!is_sentinel_runtime_id("hb-proj-prod-web-a"));
+        assert!(!is_sentinel_runtime_id("a1b2c3d4e5f6"));
     }
 }
