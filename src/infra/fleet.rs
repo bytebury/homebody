@@ -210,11 +210,15 @@ pub async fn create_node_pairing(
     let node = ensure_node_tunnel(db, &node, true).await;
 
     let clean_server = server_url.trim().trim_end_matches('/');
+    let caps = crate::infra::capabilities::current();
     let mut env_args = format!(
         "HOMEBODY_SERVER_URL={} HOMEBODY_NODE_TOKEN={}",
         shell_single_quote(clean_server),
         shell_single_quote(&token),
     );
+    if caps.cloud_compute_enabled || caps.strict_isolation {
+        env_args.push_str(" HOMEBODY_STRICT_ISOLATION=true");
+    }
     if !node.public_url.is_empty() {
         env_args.push_str(&format!(
             " HOMEBODY_NODE_PUBLIC_URL={}",
@@ -623,8 +627,90 @@ if [ -z "${{HOMEBODY_SERVER_URL:-}}" ] || [ -z "${{HOMEBODY_NODE_TOKEN:-}}" ]; t
 fi
 
 if ! command -v docker >/dev/null 2>&1; then
-  echo "Error: Docker is required on this fleet server. Install Docker first." >&2
-  exit 1
+  if [ "$(id -u)" -eq 0 ] && command -v curl >/dev/null 2>&1; then
+    echo "==> Docker not found; installing Docker automatically..."
+    curl -fsSL https://get.docker.com | sh
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl enable --now docker >/dev/null 2>&1 || true
+    fi
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null && command -v curl >/dev/null 2>&1; then
+    echo "==> Docker not found; installing Docker automatically..."
+    curl -fsSL https://get.docker.com | sudo sh
+    if command -v systemctl >/dev/null 2>&1; then
+      sudo systemctl enable --now docker >/dev/null 2>&1 || true
+    fi
+  else
+    echo "Error: Docker is required on this fleet server. Install Docker first or run as root for automatic installation." >&2
+    exit 1
+  fi
+fi
+
+STRICT="${{HOMEBODY_STRICT_ISOLATION:-false}}"
+PROVIDER="${{HOMEBODY_NODE_PROVIDER:-}}"
+AZ="${{HOMEBODY_NODE_AZ:-}}"
+RUNTIME="${{HOMEBODY_CONTAINER_RUNTIME:-}}"
+
+# Auto-detect cloud provider & availability zone (AWS EC2 IMDSv2, Hetzner, DO, GCP)
+# before locking down container access to instance metadata.
+if [ -z "${{PROVIDER}}" ] && command -v curl >/dev/null 2>&1; then
+  IMDS_TOKEN="$(curl -fsS --max-time 1 -X PUT "http://169.254.169.254/latest/api/token" \
+    -H "X-aws-ec2-metadata-token-ttl-seconds: 60" 2>/dev/null || true)"
+  if [ -n "${{IMDS_TOKEN}}" ]; then
+    PROVIDER="aws"
+    if [ -z "${{AZ}}" ]; then
+      AZ="$(curl -fsS --max-time 1 -H "X-aws-ec2-metadata-token: ${{IMDS_TOKEN}}" \
+        "http://169.254.169.254/latest/meta-data/placement/availability-zone" 2>/dev/null || true)"
+    fi
+  else
+    HETZNER_AZ="$(curl -fsS --max-time 1 "http://169.254.169.254/hetzner/v1/metadata/availability-zone" 2>/dev/null || true)"
+    if [ -n "${{HETZNER_AZ}}" ]; then
+      PROVIDER="hetzner"
+      [ -z "${{AZ}}" ] && AZ="${{HETZNER_AZ}}"
+    else
+      GCP_ZONE="$(curl -fsS --max-time 1 -H "Metadata-Flavor: Google" \
+        "http://169.254.169.254/computeMetadata/v1/instance/zone" 2>/dev/null || true)"
+      if [ -n "${{GCP_ZONE}}" ]; then
+        PROVIDER="gcp"
+        [ -z "${{AZ}}" ] && AZ="${{GCP_ZONE##*/}}"
+      else
+        DO_REGION="$(curl -fsS --max-time 1 "http://169.254.169.254/metadata/v1/region" 2>/dev/null || true)"
+        if [ -n "${{DO_REGION}}" ]; then
+          PROVIDER="digitalocean"
+          [ -z "${{AZ}}" ] && AZ="${{DO_REGION}}"
+        fi
+      fi
+    fi
+  fi
+fi
+
+# Auto-detect gVisor (runsc) in Docker when strict isolation is requested.
+if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
+  if [ -z "${{RUNTIME}}" ] && docker info --format '{{{{json .Runtimes}}}}' 2>/dev/null | grep -q '"runsc"'; then
+    RUNTIME="runsc"
+    echo "==> Detected gVisor (runsc) runtime in Docker; enabling sandboxed containers."
+  fi
+
+  # Apply idempotent DOCKER-USER hardening rules (block container IMDS, SMTP 25,
+  # and cross-tenant Docker bridge routing) when running with iptables privileges.
+  IPT=""
+  if [ "$(id -u)" -eq 0 ] && command -v iptables >/dev/null 2>&1; then
+    IPT="iptables"
+  elif command -v sudo >/dev/null 2>&1 && sudo -n iptables -L DOCKER-USER >/dev/null 2>&1; then
+    IPT="sudo iptables"
+  fi
+  if [ -n "${{IPT}}" ] && ${{IPT}} -L DOCKER-USER >/dev/null 2>&1; then
+    echo "==> Applying multi-tenant DOCKER-USER firewall rules..."
+    ${{IPT}} -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    ${{IPT}} -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+    ${{IPT}} -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
+    ${{IPT}} -C DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -i br-+ -o br-+ -j DROP
+  else
+    echo "Note: run scripts/harden-compute-node.sh as root to lock down DOCKER-USER (IMDS, SMTP 25, cross-tenant bridges)."
+  fi
 fi
 
 IMAGE="${{HOMEBODY_AGENT_IMAGE:-{FLEET_AGENT_IMAGE}}}"
@@ -641,7 +727,7 @@ docker pull "${{IMAGE}}"
 
 docker rm -f "${{CONTAINER}}" >/dev/null 2>&1 || true
 
-echo "==> Starting ${{CONTAINER}} (zero open ports, outbound HTTPS polling)..."
+echo "==> Starting ${{CONTAINER}} (provider=${{PROVIDER:-default}}, az=${{AZ:-none}}, runtime=${{RUNTIME:-runc}}, strict=${{STRICT}})..."
 # shellcheck disable=SC2086
 docker run -d \
   --name "${{CONTAINER}}" \
@@ -653,6 +739,13 @@ docker run -d \
   -e HOMEBODY_SERVER_URL="${{HOMEBODY_SERVER_URL}}" \
   -e HOMEBODY_NODE_TOKEN="${{HOMEBODY_NODE_TOKEN}}" \
   -e HOMEBODY_NODE_PUBLIC_URL="${{HOMEBODY_NODE_PUBLIC_URL:-}}" \
+  -e HOMEBODY_STRICT_ISOLATION="${{STRICT}}" \
+  -e HOMEBODY_CONTAINER_RUNTIME="${{RUNTIME}}" \
+  -e HOMEBODY_NODE_PROVIDER="${{PROVIDER}}" \
+  -e HOMEBODY_NODE_AZ="${{AZ}}" \
+  -e HOMEBODY_DEFAULT_CPU_MILLICORES="${{HOMEBODY_DEFAULT_CPU_MILLICORES:-}}" \
+  -e HOMEBODY_DEFAULT_MEMORY_MB="${{HOMEBODY_DEFAULT_MEMORY_MB:-}}" \
+  -e HOMEBODY_DEFAULT_PIDS_LIMIT="${{HOMEBODY_DEFAULT_PIDS_LIMIT:-}}" \
   "${{IMAGE}}" \
   ./app node-agent
 
@@ -2552,5 +2645,35 @@ mod tests {
         }
 
         server_task.abort();
+    }
+
+    #[test]
+    fn agent_install_script_is_valid_posix_sh_with_cloud_autodetect() {
+        let script = render_agent_install_script();
+        assert!(script.contains("HOMEBODY_STRICT_ISOLATION"));
+        assert!(script.contains("169.254.169.254/latest/api/token"));
+        assert!(script.contains("DOCKER-USER"));
+        assert!(script.contains("get.docker.com"));
+        let mut child = std::process::Command::new("sh")
+            .arg("-n")
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh -n");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "agent.sh failed sh -n syntax check: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
