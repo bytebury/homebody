@@ -2420,6 +2420,7 @@ impl OrchestratorUseCases {
                     git_repo: service.git_repo.clone(),
                     git_branch: service.git_branch.clone(),
                     git_auth_token: fleet_gh_token.clone(),
+                    registry_auth: None,
                     start_command: service.start_command.clone(),
                     internal_port: service.internal_port,
                     public_domain: service.public_domain.clone(),
@@ -2570,6 +2571,7 @@ impl OrchestratorUseCases {
             git_repo: service.git_repo.clone(),
             git_branch: service.git_branch.clone(),
             git_auth_token: None,
+            registry_auth: None,
             start_command: service.start_command.clone(),
             internal_port: service.internal_port,
             public_domain: service.public_domain.clone(),
@@ -2715,6 +2717,13 @@ impl OrchestratorUseCases {
                         && !service.runtime_id.is_empty(),
                 })
             } else {
+                if spec.registry_auth.is_none() && !spec.image.trim().is_empty() {
+                    spec.registry_auth = crate::infra::aws::resolve_ecr_pull_auth_for_image(
+                        db.as_ref(),
+                        &spec.image,
+                    )
+                    .await;
+                }
                 docker.deploy_with_logs(&spec, Some(log_tx.clone())).await
             };
 

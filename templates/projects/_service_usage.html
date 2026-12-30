@@ -117,12 +117,6 @@
       <span class="text-[11px] text-zinc-500">Uptime</span>
       <span class="text-zinc-200">{{ usage.uptime }}</span>
     </div>
-    {% if service.supports_resource_limits() %}
-      <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
-        <span class="text-[11px] text-zinc-500">Resource Limits</span>
-        <span class="text-zinc-200">{{ service.resource_limits_summary() }}</span>
-      </div>
-    {% endif %}
     {% if let Some(hd) = host_disk %}
       <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
         <span class="text-[11px] text-zinc-500">Host Disk</span>

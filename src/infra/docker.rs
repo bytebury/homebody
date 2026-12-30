@@ -1,5 +1,15 @@
 use std::collections::BTreeMap;
 
+/// Short-lived container registry pull credentials (for example, a 12-hour AWS
+/// ECR `GetAuthorizationToken` password minted on the control plane via SigV4)
+/// so Fleet compute nodes pull private images without `aws` CLI or IMDS access.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryPullAuth {
+    pub host: String,
+    pub username: String,
+    pub password: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeploySpec {
     pub service_id: PrimaryKey,
@@ -13,6 +23,8 @@ pub struct DeploySpec {
     /// `ghcr.io` image pull on remote fleet agents. Never written to container
     /// runtime environment files.
     pub git_auth_token: Option<String>,
+    /// Optional short-lived private registry pull credentials (e.g. AWS ECR).
+    pub registry_auth: Option<RegistryPullAuth>,
     pub start_command: String,
     pub internal_port: i32,
     pub public_domain: String,
@@ -313,7 +325,7 @@ impl DockerDriver {
                 };
             }
             if !Self::image_exists_locally(img).await {
-                ensure_ecr_docker_login_if_needed(img).await;
+                ensure_ecr_docker_login_if_needed(img, None).await;
                 let pull = tokio::time::timeout(
                     Duration::from_secs(120),
                     Self::command()
@@ -1300,7 +1312,7 @@ impl DockerDriver {
                         let _ = docker_login_ghcr(&token).await;
                     }
                 }
-                ensure_ecr_docker_login_if_needed(img).await;
+                ensure_ecr_docker_login_if_needed(img, spec.registry_auth.as_ref()).await;
                 emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
                 let pull_child = Self::command()
                     .args(["pull", "--", img])
@@ -2613,10 +2625,26 @@ static ECR_LOGIN_CACHE: std::sync::LazyLock<
 /// Ensures Docker is logged into AWS ECR before pulling a private ECR image.
 /// Uses the host `aws` CLI (which picks up EC2 IAM Instance Roles automatically)
 /// and caches logins for 6 hours (ECR tokens are valid for 12 hours).
-async fn ensure_ecr_docker_login_if_needed(image: &str) {
+async fn ensure_ecr_docker_login_if_needed(image: &str, registry_auth: Option<&RegistryPullAuth>) {
     let Some((host, region)) = parse_aws_ecr_host_and_region(image) else {
         return;
     };
+
+    // 1. Prefer short-lived SigV4 credentials minted by the Homebody control
+    // plane (works inside Dockerized Fleet agents with zero `aws` CLI or IMDS).
+    if let Some(auth) = registry_auth
+        && auth.host.eq_ignore_ascii_case(&host)
+        && !auth.password.is_empty()
+    {
+        if docker_login_with_credentials(&host, &auth.username, &auth.password).await {
+            ECR_LOGIN_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(host, std::time::Instant::now());
+        }
+        return;
+    }
+
     {
         let cache = ECR_LOGIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(last) = cache.get(&host)
@@ -2646,29 +2674,34 @@ async fn ensure_ecr_docker_login_if_needed(image: &str) {
         return;
     }
 
+    if docker_login_with_credentials(&host, "AWS", &password).await {
+        ECR_LOGIN_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host, std::time::Instant::now());
+    }
+}
+
+async fn docker_login_with_credentials(host: &str, username: &str, password: &str) -> bool {
     let Ok(mut child) = DockerDriver::command()
-        .args(["login", "--username", "AWS", "--password-stdin", &host])
+        .args(["login", "--username", username, "--password-stdin", host])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
     else {
-        return;
+        return false;
     };
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         let _ = stdin.write_all(password.as_bytes()).await;
         let _ = stdin.shutdown().await;
     }
-    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(15), child.wait()).await
-        && status.success()
-    {
-        ECR_LOGIN_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(host, std::time::Instant::now());
-    }
+    matches!(
+        tokio::time::timeout(Duration::from_secs(15), child.wait()).await,
+        Ok(Ok(status)) if status.success()
+    )
 }
 
 async fn docker_login_ghcr(token: &str) -> bool {
