@@ -158,5 +158,5 @@ Every contribution to Homebody is evaluated on three principles, in order:
 
 ## License
 
-- **Homebody Server (`homebody-server`)**: [Elastic License 2.0 (ELv2)](LICENSE). Copyright (c) 2026 Bytebury LLC. Free to self-host, modify, and use for personal or internal business projects. Providing Homebody to third parties as a hosted or managed service, or circumventing license controls, requires a commercial license.
+- **Homebody Server (`homebody-server`)**: [PolyForm Shield License 1.0.0](LICENSE). Copyright (c) 2026 Bytebury LLC. Free to self-host, modify, and run your own personal or business projects with attribution (`Required Notice` must be preserved). Repackaging Homebody or providing any competing product or hosted service requires a commercial license from Bytebury LLC.
 - **Homebody CLI (`crates/homebody-cli`)**: [MIT License](crates/homebody-cli/LICENSE). Copyright (c) 2026 Bytebury LLC.

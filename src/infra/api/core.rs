@@ -27,6 +27,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/", get(homepage))
         .route("/privacy", get(privacy))
         .route("/terms", get(terms))
+        .route("/license", get(license))
         .route("/robots.txt", get(robots_txt))
         .route("/sitemap.xml", get(sitemap_xml))
         .route("/site.webmanifest", get(site_webmanifest))
@@ -101,6 +102,27 @@ static_page!(
     PageMeta::new().title("Terms of Service")
 );
 
+#[derive(Template, WebTemplate)]
+#[template(path = "license.html")]
+struct LicenseTemplate {
+    shared: SharedContext,
+    license_html: String,
+}
+
+async fn license(
+    MaybeCurrentUser(user): MaybeCurrentUser,
+    State(state): State<SharedState>,
+) -> impl IntoResponse {
+    LicenseTemplate {
+        shared: SharedContext::new(&state)
+            .await
+            .with_user(user)
+            .with_canonical_path("/license")
+            .with_meta(PageMeta::new().title("License")),
+        license_html: crate::infra::markdown::render(include_str!("../../../LICENSE")),
+    }
+}
+
 async fn robots_txt() -> impl IntoResponse {
     let site_url = origin::resolve(None);
     let body = format!(
@@ -127,6 +149,7 @@ async fn sitemap_xml(State(state): State<SharedState>) -> Result<impl IntoRespon
         sitemap_url(&site_url, "/sign-up", None),
         sitemap_url(&site_url, "/privacy", None),
         sitemap_url(&site_url, "/terms", None),
+        sitemap_url(&site_url, "/license", None),
     ];
 
     for page in crate::infra::docs::all_pages() {
