@@ -69,9 +69,14 @@
       <h2 class="footer-heading" id="footer_product">Platform</h2>
       {% if shared.can_manage_local_host() %}
         <a href="/projects" class="footer-link">Projects</a>
+        <a href="/usage" class="footer-link">Usage</a>
         <a href="/node" class="footer-link">Node &amp; Security</a>
       {% else %}
         <a href="/connect" class="footer-link">Self-Host &amp; Servers</a>
+        {% if shared.can_use_projects() %}
+          <a href="/projects" class="footer-link">Projects</a>
+          <a href="/usage" class="footer-link">Usage</a>
+        {% endif %}
       {% endif %}
       <a href="/docs" class="footer-link">Docs</a>
       <a href="/llms.txt" class="footer-link">llms.txt</a>

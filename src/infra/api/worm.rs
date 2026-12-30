@@ -9,7 +9,14 @@ use crate::SharedState;
 use crate::domain::worm_audit::{
     MAX_INGEST_PAYLOAD_BYTES, WormEvent, WormVault, parse_ingest_payload,
 };
+use crate::infra::api::extract::real_ip::RealIp;
+use crate::infra::rate_limit::RateLimiter;
 use crate::prelude::*;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+static WORM_INGEST_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(120, Duration::from_secs(60)));
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -65,10 +72,18 @@ fn header_str<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
 
 async fn ingest_worm_event(
     State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
     Path(vault_slug): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    if !WORM_INGEST_LIMITER.allow(&client_ip, Instant::now()) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Too many WORM ingest requests. Please slow down." })),
+        )
+            .into_response();
+    }
     if crate::infra::connect::is_relay_enabled() {
         return (
             StatusCode::FORBIDDEN,

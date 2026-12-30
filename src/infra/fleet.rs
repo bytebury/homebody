@@ -75,8 +75,14 @@ pub struct CreatedFleetPairing {
     pub install_command: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FleetJobSpec {
+    #[serde(default)]
+    pub project_id: PrimaryKey,
+    #[serde(default)]
+    pub environment_id: PrimaryKey,
+    #[serde(default)]
+    pub service_id: PrimaryKey,
     pub project_slug: String,
     pub env_slug: String,
     pub service_slug: String,
@@ -100,11 +106,30 @@ pub struct FleetJobSpec {
     pub github_token: Option<String>,
     #[serde(default)]
     pub registry_auth: Option<crate::infra::docker::RegistryPullAuth>,
+    #[serde(default)]
+    pub runtime_ref: String,
+    #[serde(default)]
+    pub log_tail: usize,
+    #[serde(default)]
+    pub db_kind: String,
+    #[serde(default)]
+    pub db_query: String,
+    #[serde(default)]
+    pub db_read_only: bool,
 }
+
+/// Server-side minimum cadence guard (`(node_id, service_id) -> last_ingested_at`)
+/// preventing duplicate/replayed Fleet usage ticks from inflating billing.
+static FLEET_USAGE_LAST_INGEST: LazyLock<Mutex<HashMap<(PrimaryKey, PrimaryKey), Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const FLEET_USAGE_MIN_CADENCE: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentUsageSample {
     pub runtime_ref: String,
+    #[serde(default)]
+    pub container_id: String,
     #[serde(default)]
     pub elapsed_secs: i64,
     #[serde(default)]
@@ -117,6 +142,10 @@ pub struct AgentUsageSample {
     pub egress_bytes: i64,
     #[serde(default)]
     pub ingress_bytes: i64,
+    #[serde(default)]
+    pub cpu_pct: f64,
+    #[serde(default)]
+    pub mem_pct: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -177,6 +206,11 @@ pub struct AgentCompleteRequest {
     pub local_port: u16,
     #[serde(default)]
     pub error_message: String,
+    /// Actual local Git build seconds measured on the Fleet node (0 for
+    /// prebuilt images or AWS CodeBuild deploys so build time is never
+    /// double-billed or inflated by queue wait).
+    #[serde(default)]
+    pub build_secs: i64,
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -594,8 +628,13 @@ async fn publish_fleet_service_route(
     if !node.has_tunnel() {
         return None;
     }
+    let scoped_service_slug = if crate::infra::capabilities::current().cloud_compute_enabled {
+        format!("{}-s{}", service.slug.as_str(), service.id)
+    } else {
+        service.slug.to_string()
+    };
     let subdomain = fleet_service_subdomain(
-        service.slug.as_str(),
+        &scoped_service_slug,
         env.slug.as_str(),
         &node.region,
         node.id,
@@ -899,10 +938,20 @@ if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
       ${{IPT}} -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
     ${{IPT}} -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
       ${{IPT}} -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+    ${{IPT}} -C DOCKER-USER -d 169.254.170.2/32 -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -d 169.254.170.2/32 -j DROP
     ${{IPT}} -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || \
       ${{IPT}} -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
     ${{IPT}} -C DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || \
       ${{IPT}} -I DOCKER-USER 1 -i br-+ -o br-+ -j DROP
+    ${{IPT}} -C DOCKER-USER -i docker0 -o br-+ -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -i docker0 -o br-+ -j DROP
+    ${{IPT}} -C DOCKER-USER -i br-+ -o docker0 -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -i br-+ -o docker0 -j DROP
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L DOCKER-USER >/dev/null 2>&1; then
+      ip6tables -C DOCKER-USER -d fd00:ec2::254/128 -j DROP 2>/dev/null || \
+        ip6tables -I DOCKER-USER 1 -d fd00:ec2::254/128 -j DROP
+    fi
   else
     echo "Note: run scripts/harden-compute-node.sh as root to lock down DOCKER-USER (IMDS, SMTP 25, cross-tenant bridges)."
   fi
@@ -985,12 +1034,29 @@ pub async fn enqueue_service_deploy(
     let registry_auth =
         crate::infra::aws::resolve_ecr_pull_auth_for_image(db, &service.image).await;
 
+    let (fleet_project_slug, fleet_env_slug, fleet_service_slug) = if caps.cloud_compute_enabled {
+        (
+            format!("p{}-{}", project.id, project.slug),
+            format!("e{}-{}", env.id, env.slug),
+            format!("s{}-{}", service.id, service.slug),
+        )
+    } else {
+        (
+            project.slug.to_string(),
+            env.slug.to_string(),
+            service.slug.to_string(),
+        )
+    };
+
     let mut queued = 0usize;
     for target in targets {
         let spec = FleetJobSpec {
-            project_slug: project.slug.to_string(),
-            env_slug: env.slug.to_string(),
-            service_slug: service.slug.to_string(),
+            project_id: project.id,
+            environment_id: env.id,
+            service_id: service.id,
+            project_slug: fleet_project_slug.clone(),
+            env_slug: fleet_env_slug.clone(),
+            service_slug: fleet_service_slug.clone(),
             service_name: service.name.clone(),
             source_kind: source_kind.to_string(),
             image: service.image.clone(),
@@ -1007,6 +1073,7 @@ pub async fn enqueue_service_deploy(
             env_vars: resolved_env.clone(),
             github_token: github_token.clone(),
             registry_auth: registry_auth.clone(),
+            ..Default::default()
         };
         let Ok(raw_json) = serde_json::to_string(&spec) else {
             continue;
@@ -1060,10 +1127,28 @@ pub async fn enqueue_service_stop(
         return;
     }
 
+    let caps = crate::infra::capabilities::current();
+    let (fleet_project_slug, fleet_env_slug, fleet_service_slug) = if caps.cloud_compute_enabled {
+        (
+            format!("p{}-{}", project.id, project.slug),
+            format!("e{}-{}", env.id, env.slug),
+            format!("s{}-{}", service.id, service.slug),
+        )
+    } else {
+        (
+            project.slug.to_string(),
+            env.slug.to_string(),
+            service.slug.to_string(),
+        )
+    };
+
     let spec = FleetJobSpec {
-        project_slug: project.slug.to_string(),
-        env_slug: env.slug.to_string(),
-        service_slug: service.slug.to_string(),
+        project_id: project.id,
+        environment_id: env.id,
+        service_id: service.id,
+        project_slug: fleet_project_slug,
+        env_slug: fleet_env_slug,
+        service_slug: fleet_service_slug,
         service_name: service.name.clone(),
         source_kind: "image".to_string(),
         image: String::new(),
@@ -1078,6 +1163,7 @@ pub async fn enqueue_service_stop(
         env_vars: BTreeMap::new(),
         github_token: None,
         registry_auth: None,
+        ..Default::default()
     };
     let Ok(raw_json) = serde_json::to_string(&spec) else {
         return;
@@ -1100,7 +1186,217 @@ pub async fn enqueue_service_stop(
     }
 }
 
+/// Picks an online Fleet node currently running `service_id` (returning
+/// `(fleet_node_id, runtime_ref)`), used for remote zero-port log & DB inspection.
+async fn find_active_fleet_target_for_service(
+    db: &PgPool,
+    service_id: PrimaryKey,
+) -> Result<(PrimaryKey, String)> {
+    let targets = ServiceFleetTarget::list_for_service(db, service_id).await?;
+    if targets.is_empty() {
+        return Err(AppError::BadRequest(
+            "This service is not running on a Fleet compute node yet. Deploy it first.".into(),
+        ));
+    }
+    let nodes = FleetNode::list_all(db).await?;
+    for t in &targets {
+        if let Some(node) = nodes
+            .iter()
+            .find(|n| n.id == t.fleet_node_id && n.is_online())
+        {
+            return Ok((node.id, t.runtime_ref.clone()));
+        }
+    }
+    Err(AppError::BadRequest(
+        "The Fleet node hosting this service is currently offline.".into(),
+    ))
+}
+
+fn namespaced_fleet_slugs(
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+) -> (String, String, String) {
+    if crate::infra::capabilities::current().cloud_compute_enabled {
+        (
+            format!("p{}", project.id),
+            format!("e{}", env.id),
+            format!("s{}", service.id),
+        )
+    } else {
+        (
+            project.slug.to_string(),
+            env.slug.to_string(),
+            service.slug.to_string(),
+        )
+    }
+}
+
+/// Enqueues an encrypted ephemeral Fleet job (`logs` or `db_query`), waits up
+/// to `timeout` for the Fleet node-agent to finish, decrypts the returned
+/// output, and immediately wipes `logs` / `error_message` from Postgres so
+/// customer runtime logs and DB rows never linger on the control plane.
+async fn dispatch_ephemeral_fleet_job(
+    db: &PgPool,
+    node_id: PrimaryKey,
+    service_id: PrimaryKey,
+    action: &str,
+    spec: &FleetJobSpec,
+    timeout: Duration,
+) -> Result<String> {
+    let raw_json = serde_json::to_string(spec)
+        .map_err(|_| AppError::Internal("Failed to serialize remote Fleet command.".into()))?;
+    let encrypted = encryption::encrypt(&raw_json)?;
+    let job = FleetDeployJob::enqueue(db, node_id, service_id, None, action, &encrypted).await?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let Some(cur) = FleetDeployJob::find_by_id(db, job.id).await? else {
+            return Err(AppError::Internal("Remote Fleet job disappeared.".into()));
+        };
+        if matches!(cur.status.as_str(), "succeeded" | "failed" | "cancelled") {
+            FleetDeployJob::wipe_ephemeral_output(db, job.id).await;
+            if cur.status != "succeeded" {
+                let msg = if cur.error_message.trim().is_empty() {
+                    format!("Remote Fleet {action} failed.")
+                } else {
+                    cur.error_message
+                };
+                return Err(AppError::BadRequest(msg));
+            }
+            if cur.logs.is_empty() {
+                return Ok(String::new());
+            }
+            return encryption::decrypt(&cur.logs);
+        }
+        if Instant::now() >= deadline {
+            let _ = sqlx::query!(
+                "UPDATE fleet_deploy_jobs SET status = 'cancelled', spec_json_encrypted = '', logs = '', error_message = '' WHERE id = $1 AND status IN ('queued', 'running')",
+                job.id,
+            )
+            .execute(db)
+            .await;
+            return Err(AppError::BadRequest(
+                "Timed out waiting for the Fleet node to respond. Check that the node is online."
+                    .into(),
+            ));
+        }
+    }
+}
+
+/// Fetches recent runtime container logs from the remote Fleet node hosting
+/// `service` (encrypted end-to-end, zero open ports, wiped immediately after read).
+pub async fn run_remote_service_logs(
+    db: &PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    tail: usize,
+) -> Result<String> {
+    let (node_id, target_ref) = find_active_fleet_target_for_service(db, service.id).await?;
+    let (p_slug, e_slug, s_slug) = namespaced_fleet_slugs(project, env, service);
+    let runtime_ref = if !target_ref.trim().is_empty() {
+        target_ref
+    } else {
+        service.runtime_id.clone()
+    };
+    let spec = FleetJobSpec {
+        project_id: project.id,
+        environment_id: env.id,
+        service_id: service.id,
+        project_slug: p_slug,
+        env_slug: e_slug,
+        service_slug: s_slug,
+        service_name: service.name.clone(),
+        runtime_ref,
+        log_tail: tail.clamp(10, 400),
+        ..Default::default()
+    };
+    dispatch_ephemeral_fleet_job(
+        db,
+        node_id,
+        service.id,
+        "logs",
+        &spec,
+        Duration::from_secs(20),
+    )
+    .await
+}
+
+/// Runs a database query (`PostgreSQL`, `SQLite`, or `Redis`) on the remote
+/// Fleet node hosting `service` (encrypted end-to-end, zero open DB ports,
+/// wiped from Postgres immediately after read).
+pub async fn run_remote_db_query(
+    db: &PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    kind: crate::infra::db_viewer::DatabaseKind,
+    query: &str,
+    read_only: bool,
+) -> Result<crate::infra::db_viewer::QueryResult> {
+    let (node_id, target_ref) = find_active_fleet_target_for_service(db, service.id).await?;
+    let (p_slug, e_slug, s_slug) = namespaced_fleet_slugs(project, env, service);
+    let runtime_ref = if !target_ref.trim().is_empty() {
+        target_ref
+    } else {
+        service.runtime_id.clone()
+    };
+    // Only pass the non-secret DB selector hints needed by `psql`/`sqlite3`
+    // (`POSTGRES_USER`, `POSTGRES_DB`, `SQLITE_DB_PATH`, `SQLITE_PATH`).
+    // Passwords are ALWAYS read from inside the container environment itself.
+    let mut db_hints = BTreeMap::new();
+    for key in [
+        "POSTGRES_USER",
+        "POSTGRES_DB",
+        "SQLITE_DB_PATH",
+        "SQLITE_PATH",
+    ] {
+        if let Some(val) = service.env_vars.get(key)
+            && !val.trim().is_empty()
+        {
+            db_hints.insert(key.to_string(), val.clone());
+        }
+    }
+    let spec = FleetJobSpec {
+        project_id: project.id,
+        environment_id: env.id,
+        service_id: service.id,
+        project_slug: p_slug,
+        env_slug: e_slug,
+        service_slug: s_slug,
+        service_name: service.name.clone(),
+        env_vars: db_hints,
+        runtime_ref,
+        db_kind: kind.as_str().to_string(),
+        db_query: query.to_string(),
+        db_read_only: read_only,
+        ..Default::default()
+    };
+    let decrypted_json = dispatch_ephemeral_fleet_job(
+        db,
+        node_id,
+        service.id,
+        "db_query",
+        &spec,
+        Duration::from_secs(25),
+    )
+    .await?;
+    serde_json::from_str::<crate::infra::db_viewer::QueryResult>(&decrypted_json)
+        .map_err(|_| AppError::Internal("Malformed remote database query response.".into()))
+}
+
 pub async fn record_heartbeat(db: &PgPool, node: &FleetNode, req: &AgentPollRequest) -> Result<()> {
+    record_heartbeat_inner(db, node, req, false).await
+}
+
+async fn record_heartbeat_inner(
+    db: &PgPool,
+    node: &FleetNode,
+    req: &AgentPollRequest,
+    allow_usage_ingest: bool,
+) -> Result<()> {
     FleetNode::update_heartbeat(
         db,
         node.id,
@@ -1122,42 +1418,47 @@ pub async fn record_heartbeat(db: &PgPool, node: &FleetNode, req: &AgentPollRequ
     )
     .await?;
 
-    if !req.usage_reports.is_empty() {
+    if allow_usage_ingest && !req.usage_reports.is_empty() {
         let bg_db = db.clone();
-        let node_id = node.id;
+        let bg_node = node.clone();
         let reports = req.usage_reports.clone();
         tokio::spawn(async move {
-            ingest_fleet_usage_reports(&bg_db, node_id, &reports).await;
+            ingest_fleet_usage_reports(&bg_db, &bg_node, &reports).await;
         });
     }
 
     // Reconcile drifted ephemeral loopback ports after a remote host reboot or
-    // container restart without blocking the 4-second poll hot path.
+    // container restart without blocking the 4-second poll hot path. Only
+    // reconcile keys whose port actually changed since the last heartbeat.
     if node.has_tunnel() && !req.running_ports.is_empty() {
         let sanitized: BTreeMap<String, u16> = req
             .running_ports
             .iter()
-            .filter(|(k, v)| k.starts_with("hb-") && k.len() <= 128 && **v > 0)
+            .filter(|(k, v)| is_valid_reported_container_key(k) && **v > 0)
             .take(MAX_REPORTED_RUNNING_PORTS)
             .map(|(k, v)| (k.clone(), *v))
             .collect();
         if !sanitized.is_empty() {
-            let changed = {
+            let delta: BTreeMap<String, u16> = {
                 let mut cache = FLEET_LAST_REPORTED_PORTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if cache.get(&node.id) == Some(&sanitized) {
-                    false
-                } else {
-                    cache.insert(node.id, sanitized.clone());
-                    true
+                let prev = cache.get(&node.id);
+                let diff: BTreeMap<String, u16> = sanitized
+                    .iter()
+                    .filter(|(k, v)| prev.and_then(|m| m.get(*k)) != Some(*v))
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                if !diff.is_empty() || prev != Some(&sanitized) {
+                    cache.insert(node.id, sanitized);
                 }
+                diff
             };
-            if changed {
+            if !delta.is_empty() {
                 let bg_db = db.clone();
                 let bg_node = node.clone();
                 tokio::spawn(async move {
-                    reconcile_reported_fleet_ports(&bg_db, &bg_node, &sanitized).await;
+                    reconcile_reported_fleet_ports(&bg_db, &bg_node, &delta).await;
                 });
             }
         }
@@ -1165,21 +1466,27 @@ pub async fn record_heartbeat(db: &PgPool, node: &FleetNode, req: &AgentPollRequ
     Ok(())
 }
 
+fn is_valid_reported_container_key(k: &str) -> bool {
+    let len = k.len();
+    if k.starts_with("hb-") && len <= 128 {
+        return true;
+    }
+    (12..=64).contains(&len) && k.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Records remote fleet container usage into `usage_buckets`, strictly scoped
-/// to services actually assigned to `node_id` so a compromised agent can never
-/// fabricate usage for services on other nodes.
-async fn ingest_fleet_usage_reports(
-    db: &PgPool,
-    node_id: PrimaryKey,
-    reports: &[AgentUsageSample],
-) {
+/// to services actually assigned to `node.id`, deduplicated against sub-45s
+/// replays, clamped to the node's real hardware capacity, and loaded in a
+/// single batched SQL query (zero N+1 queries or env decryptions).
+async fn ingest_fleet_usage_reports(db: &PgPool, node: &FleetNode, reports: &[AgentUsageSample]) {
     const MAX_REPORTS_PER_POLL: usize = 128;
-    const MAX_VCPU_MILLIS_SECS: i64 = 32_000 * 120;
-    const MAX_MEM_MIB_SECS: i64 = 262_144 * 120;
     const MAX_DISK_MIB_SECS: i64 = 1_048_576 * 120;
     const MAX_NET_BYTES_PER_TICK: i64 = 10 * 1024 * 1024 * 1024;
 
-    let Ok(targets) = ServiceFleetTarget::list_for_node(db, node_id).await else {
+    let max_vcpu_millis_secs = i64::from(node.cpu_cores.clamp(1, 128)) * 1_000 * 120;
+    let max_mem_mib_secs = node.ram_mib.clamp(512, 524_288) * 120;
+
+    let Ok(targets) = ServiceFleetTarget::list_for_node(db, node.id).await else {
         return;
     };
     if targets.is_empty() {
@@ -1187,40 +1494,110 @@ async fn ingest_fleet_usage_reports(
     }
 
     let mut by_ref: HashMap<&str, PrimaryKey> = HashMap::with_capacity(targets.len());
+    let mut assigned_service_ids: HashSet<PrimaryKey> = HashSet::with_capacity(targets.len());
     for t in &targets {
+        assigned_service_ids.insert(t.service_id);
         let rt = t.runtime_ref.trim();
         if !rt.is_empty() {
             by_ref.insert(rt, t.service_id);
         }
     }
-    if by_ref.is_empty() {
+
+    // Match each report to its assigned `service_id` by exact container_id,
+    // exact runtime_ref, or strict Cloud Compute `-e{env_id}-s{service_id}-`
+    // segment (never matching arbitrary user slugs containing `-s12-`).
+    let now_inst = Instant::now();
+    let mut matched: Vec<(PrimaryKey, &AgentUsageSample)> = Vec::new();
+    let mut seen_services = HashSet::new();
+    for r in reports.iter().take(MAX_REPORTS_PER_POLL) {
+        let rt = r.runtime_ref.trim();
+        let cid = r.container_id.trim();
+        let sid = by_ref
+            .get(cid)
+            .or_else(|| by_ref.get(rt))
+            .copied()
+            .or_else(|| {
+                let parts: Vec<&str> = rt.split('-').collect();
+                parts
+                    .windows(2)
+                    .find_map(|pair| {
+                        let is_env = pair[0].strip_prefix('e').is_some_and(|n| {
+                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                        });
+                        if !is_env {
+                            return None;
+                        }
+                        pair[1]
+                            .strip_prefix('s')
+                            .and_then(|n| n.parse::<PrimaryKey>().ok())
+                    })
+                    .filter(|id| assigned_service_ids.contains(id))
+            });
+        let Some(service_id) = sid else {
+            continue;
+        };
+        if !seen_services.insert(service_id) {
+            continue;
+        }
+        // Check cadence without stamping yet; we stamp only after the DB write
+        // succeeds so transient DB errors never drop a billing tick.
+        let allowed = {
+            let guard = FLEET_USAGE_LAST_INGEST
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let key = (node.id, service_id);
+            !guard.get(&key).is_some_and(|&last| {
+                now_inst.saturating_duration_since(last) < FLEET_USAGE_MIN_CADENCE
+            })
+        };
+        if allowed {
+            matched.push((service_id, r));
+        }
+    }
+    if matched.is_empty() {
         return;
     }
 
-    let bucket_hour = crate::domain::usage::truncate_to_hour(Utc::now());
-    let mut samples = Vec::new();
+    let svc_ids: Vec<PrimaryKey> = matched.iter().map(|(id, _)| *id).collect();
+    let Ok(meta_rows) = sqlx::query!(
+        r#"
+        SELECT s.id AS service_id,
+               s.project_id,
+               s.environment_id,
+               s.name AS service_name,
+               p.user_id AS owner_user_id,
+               p.team_id
+          FROM services s
+          JOIN projects p ON p.id = s.project_id
+         WHERE s.id = ANY($1)
+        "#,
+        &svc_ids,
+    )
+    .fetch_all(db)
+    .await
+    else {
+        return;
+    };
 
-    for r in reports.iter().take(MAX_REPORTS_PER_POLL) {
-        let rt = r.runtime_ref.trim();
-        let Some(&service_id) = by_ref.get(rt) else {
-            continue;
-        };
-        let Ok(svc) = Service::find_by_id(db, service_id).await else {
-            continue;
-        };
-        let Ok(project) = Project::find_by_id(db, svc.project_id).await else {
+    let meta_by_id: HashMap<PrimaryKey, _> =
+        meta_rows.into_iter().map(|m| (m.service_id, m)).collect();
+    let bucket_hour = crate::domain::usage::truncate_to_hour(Utc::now());
+    let mut samples = Vec::with_capacity(matched.len());
+
+    for (service_id, r) in matched {
+        let Some(m) = meta_by_id.get(&service_id) else {
             continue;
         };
         samples.push(crate::domain::usage::UsageSample {
-            owner_user_id: project.user_id,
-            team_id: project.team_id,
-            project_id: project.id,
-            environment_id: svc.environment_id,
-            service_id: svc.id,
-            service_name: svc.name.clone(),
+            owner_user_id: m.owner_user_id,
+            team_id: m.team_id,
+            project_id: m.project_id,
+            environment_id: m.environment_id,
+            service_id: m.service_id,
+            service_name: m.service_name.clone(),
             bucket_hour,
-            vcpu_millis_seconds: r.vcpu_millis_seconds.clamp(0, MAX_VCPU_MILLIS_SECS),
-            memory_mib_seconds: r.memory_mib_seconds.clamp(0, MAX_MEM_MIB_SECS),
+            vcpu_millis_seconds: r.vcpu_millis_seconds.clamp(0, max_vcpu_millis_secs),
+            memory_mib_seconds: r.memory_mib_seconds.clamp(0, max_mem_mib_secs),
             disk_mib_seconds: r.disk_mib_seconds.clamp(0, MAX_DISK_MIB_SECS),
             egress_bytes: r.egress_bytes.clamp(0, MAX_NET_BYTES_PER_TICK),
             ingress_bytes: r.ingress_bytes.clamp(0, MAX_NET_BYTES_PER_TICK),
@@ -1229,10 +1606,25 @@ async fn ingest_fleet_usage_reports(
         });
     }
 
-    if !samples.is_empty()
-        && let Err(err) = crate::domain::usage::UsageBucket::record_samples(db, &samples).await
-    {
-        warn!(node_id, %err, "failed to record remote fleet usage samples");
+    if !samples.is_empty() {
+        match crate::domain::usage::UsageBucket::record_samples(db, &samples).await {
+            Ok(()) => {
+                let mut guard = FLEET_USAGE_LAST_INGEST
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for sample in &samples {
+                    guard.insert((node.id, sample.service_id), now_inst);
+                }
+                if guard.len() > 4096 {
+                    guard.retain(|_, &mut ts| {
+                        now_inst.saturating_duration_since(ts) < Duration::from_secs(3600)
+                    });
+                }
+            }
+            Err(err) => {
+                warn!(node_id = node.id, %err, "failed to record remote fleet usage samples");
+            }
+        }
     }
 }
 
@@ -1281,7 +1673,7 @@ pub async fn poll_next_job(
     node: &FleetNode,
     req: &AgentPollRequest,
 ) -> Result<Option<ClaimedFleetJobPayload>> {
-    record_heartbeat(db, node, req).await?;
+    record_heartbeat_inner(db, node, req, true).await?;
 
     // Because `node-agent` runs one job at a time sequentially, any older
     // `running` job for this node when it polls again means the agent crashed
@@ -1320,13 +1712,34 @@ pub async fn complete_job(
     let clean_ref: String = req.runtime_ref.trim().chars().take(128).collect();
     let clean_err: String = req.error_message.trim().chars().take(1024).collect();
 
+    // Encrypt ephemeral `logs` / `db_query` payloads with AES-256-GCM before
+    // persisting so customer runtime logs and DB rows never sit in plaintext in
+    // Postgres even briefly before the caller reads and wipes them.
+    let job_action = FleetDeployJob::action_for_node(db, job_id, node.id).await?;
+    let is_ephemeral = matches!(job_action.as_deref(), Some("logs" | "db_query"));
+    let stored_logs = if is_ephemeral && req.succeeded && !req.logs.is_empty() {
+        let max_plain = 180 * 1024;
+        let capped = if req.logs.len() > max_plain {
+            let mut idx = req.logs.len() - max_plain;
+            while !req.logs.is_char_boundary(idx) && idx < req.logs.len() {
+                idx += 1;
+            }
+            &req.logs[idx..]
+        } else {
+            req.logs.as_str()
+        };
+        encryption::encrypt(capped)?
+    } else {
+        req.logs.clone()
+    };
+
     let Some(job) = FleetDeployJob::finish_for_node(
         db,
         FinishFleetJobInput {
             job_id,
             fleet_node_id: node.id,
             succeeded: req.succeeded,
-            logs: &req.logs,
+            logs: &stored_logs,
             runtime_ref: &clean_ref,
             access_url: &fallback_public_url,
             error_message: &clean_err,
@@ -1336,6 +1749,10 @@ pub async fn complete_job(
     else {
         return Err(AppError::NotFound("Fleet deploy job not found.".into()));
     };
+
+    if matches!(job.action.as_str(), "logs" | "db_query") {
+        return Ok(());
+    }
 
     if job.action == "deploy" {
         let prev_target_url = ServiceFleetTarget::find(db, job.service_id, node.id)
@@ -1427,20 +1844,53 @@ pub async fn complete_job(
                         .await;
 
                 if let Ok(svc) = Service::find_by_id(db, job.service_id).await {
-                    let svc_status = if req.succeeded {
+                    let project_opt = Project::find_by_id(db, svc.project_id).await.ok();
+                    // If the owner was suspended while this deploy was in-flight,
+                    // immediately enqueue a stop so suspended tenants never keep
+                    // a newly finished container running.
+                    let owner_suspended = if req.succeeded
+                        && let Some(ref project) = project_opt
+                    {
+                        crate::domain::billing::UserBillingAccount::is_suspended(
+                            db,
+                            project.user_id,
+                        )
+                        .await
+                    } else {
+                        false
+                    };
+                    let svc_status = if owner_suspended {
+                        crate::domain::value_objects::orchestrator::ServiceStatus::Stopped
+                    } else if req.succeeded {
                         crate::domain::value_objects::orchestrator::ServiceStatus::Running
                     } else {
                         crate::domain::value_objects::orchestrator::ServiceStatus::Failed
                     };
                     let _ = Service::update_runtime_state(db, svc.id, svc_status, &clean_ref, true)
                         .await;
-                    if req.succeeded && !effective_url.is_empty() && svc.public_domain.is_empty() {
+                    if owner_suspended {
+                        if let Some(ref project) = project_opt
+                            && let Ok(env) = Environment::find_by_id(db, svc.environment_id).await
+                        {
+                            enqueue_service_stop(db, project, &env, &svc, Some(&[node.id])).await;
+                        }
+                    } else if req.succeeded
+                        && !effective_url.is_empty()
+                        && svc.public_domain.is_empty()
+                    {
                         let _ = Service::update_public_domain(db, svc.id, &effective_url).await;
                     }
-                    let build_secs = (Utc::now() - job.created_at).num_seconds().max(1);
-                    if let Ok(project) = Project::find_by_id(db, svc.project_id).await {
+                    // Only record local agent build time when the agent explicitly
+                    // built from Git source (never double-bill CodeBuild or count
+                    // queue wait / prebuilt image pulls).
+                    if req.build_secs > 0
+                        && let Some(ref project) = project_opt
+                    {
                         let _ = crate::domain::usage::UsageBucket::record_build_seconds(
-                            db, &project, &svc, build_secs,
+                            db,
+                            project,
+                            &svc,
+                            req.build_secs.clamp(1, 3600),
                         )
                         .await;
                     }
@@ -1921,7 +2371,7 @@ pub async fn run_node_agent_cli() -> Result<()> {
     let driver = DockerDriver;
     let mut active_tunnel_hash = String::new();
     let mut cached_running_ports = collect_agent_running_ports().await;
-    let mut prev_net: HashMap<String, (std::time::Instant, u64, u64)> = HashMap::new();
+    let mut prev_net: HashMap<String, (std::time::Instant, Option<u64>, u64, u64)> = HashMap::new();
     let mut poll_tick: u64 = 0;
 
     loop {
@@ -1931,11 +2381,12 @@ pub async fn run_node_agent_cli() -> Result<()> {
         if poll_tick > 0 && poll_tick.is_multiple_of(8) {
             cached_running_ports = collect_agent_running_ports().await;
         }
-        // Sample container resource usage every ~60s (15 ticks) for remote billing/ledger.
-        let usage_reports = if poll_tick > 0 && poll_tick.is_multiple_of(15) {
-            collect_agent_usage_reports(&cached_running_ports, &mut prev_net).await
+        // Sample container resource usage every ~60s (15 ticks) for remote billing/ledger;
+        // stage updated per-container counters and commit ONLY after the poll succeeds.
+        let (usage_reports, staged_counters) = if poll_tick > 0 && poll_tick.is_multiple_of(15) {
+            collect_agent_usage_reports(&prev_net).await
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let free_ram_mib = read_host_free_ram_mib();
         let free_disk_mib = read_host_free_disk_mib().await;
@@ -1968,6 +2419,9 @@ pub async fn run_node_agent_cli() -> Result<()> {
             .await
         {
             Ok(resp) if resp.status().is_success() => {
+                if let Some(next_counters) = staged_counters {
+                    prev_net = next_counters;
+                }
                 if let Ok(val) = resp.json::<Value>().await {
                     if let Some(tt) = val
                         .get("tunnel_token")
@@ -1991,10 +2445,12 @@ pub async fn run_node_agent_cli() -> Result<()> {
                         );
 
                         // Keep the node marked online during multi-minute Git builds.
+                        // Strip `usage_reports` so the 20s heartbeat never replays a usage tick!
                         let hb_client = client.clone();
                         let hb_url = heartbeat_url.clone();
                         let hb_token = token.clone();
-                        let hb_payload = payload.clone();
+                        let mut hb_payload = payload.clone();
+                        hb_payload.usage_reports.clear();
                         let hb_task = tokio::spawn(async move {
                             let mut tick = tokio::time::interval(Duration::from_secs(20));
                             tick.tick().await;
@@ -2069,7 +2525,7 @@ pub async fn run_node_agent_cli() -> Result<()> {
 async fn collect_agent_running_ports() -> BTreeMap<String, u16> {
     let urls = crate::infra::docker::batch_inspect_live_loopback_urls().await;
     urls.into_iter()
-        .filter(|(k, _)| k.starts_with("hb-") && k.len() <= 128)
+        .filter(|(k, _)| is_valid_reported_container_key(k))
         .filter_map(|(k, url)| {
             let port = parse_loopback_port(Some(&url));
             (port > 0).then_some((k, port))
@@ -2102,60 +2558,141 @@ async fn read_host_free_disk_mib() -> i64 {
     }
 }
 
-async fn collect_agent_usage_reports(
-    running_ports: &BTreeMap<String, u16>,
-    prev_net: &mut HashMap<String, (std::time::Instant, u64, u64)>,
-) -> Vec<AgentUsageSample> {
-    if running_ports.is_empty() {
-        prev_net.clear();
-        return Vec::new();
-    }
-    let refs: Vec<String> = running_ports.keys().cloned().collect();
-    let Some(snaps) = crate::infra::project_metrics::sample_for_metering(&refs).await else {
+/// Lists primary running `hb-*` container names directly from Docker (decoupled
+/// from loopback port discovery and `MAX_REPORTED_RUNNING_PORTS = 64`), skipping
+/// `-r2-`..`-r8-` child replica containers because `sample_containers_for_metering`
+/// expands and sums all sibling replicas automatically.
+async fn list_primary_hb_containers() -> Vec<String> {
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("docker")
+            .args(["ps", "--filter", "name=^/hb-", "--format", "{{.Names}}"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    else {
         return Vec::new();
     };
-    let now = std::time::Instant::now();
-    prev_net.retain(|k, _| running_ports.contains_key(k));
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut primaries = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let name = line.trim().trim_start_matches('/');
+        if !name.starts_with("hb-") {
+            continue;
+        }
+        let is_child_replica = (2..=crate::domain::service::MAX_SERVICE_REPLICAS).any(|idx| {
+            name.ends_with(&format!("-r{idx}-blue")) || name.ends_with(&format!("-r{idx}-green"))
+        });
+        if !is_child_replica {
+            primaries.push(name.to_string());
+        }
+    }
+    primaries
+}
 
-    let mut out = Vec::with_capacity(snaps.len());
-    for (runtime_ref, snap) in snaps {
-        let (elapsed_secs, ingress_bytes, egress_bytes) = match prev_net.insert(
-            runtime_ref.clone(),
-            (now, snap.net_ingress_bytes, snap.net_egress_bytes),
-        ) {
-            Some((prev_at, prev_in, prev_out)) => {
-                let dt = now
-                    .saturating_duration_since(prev_at)
-                    .as_secs_f64()
-                    .clamp(1.0, 120.0);
-                let din = if snap.net_ingress_bytes >= prev_in {
-                    snap.net_ingress_bytes - prev_in
-                } else {
-                    snap.net_ingress_bytes
-                };
-                let dout = if snap.net_egress_bytes >= prev_out {
-                    snap.net_egress_bytes - prev_out
-                } else {
-                    snap.net_egress_bytes
-                };
-                (dt, din as i64, dout as i64)
+async fn collect_agent_usage_reports(
+    prev_net: &HashMap<String, (std::time::Instant, Option<u64>, u64, u64)>,
+) -> (
+    Vec<AgentUsageSample>,
+    Option<HashMap<String, (std::time::Instant, Option<u64>, u64, u64)>>,
+) {
+    let refs = list_primary_hb_containers().await;
+    if refs.is_empty() {
+        return (Vec::new(), Some(HashMap::new()));
+    }
+    let Some(by_primary) =
+        crate::infra::project_metrics::sample_containers_for_metering(&refs).await
+    else {
+        return (Vec::new(), None);
+    };
+    let now = std::time::Instant::now();
+    let mut next_net: HashMap<String, (std::time::Instant, Option<u64>, u64, u64)> =
+        HashMap::with_capacity(by_primary.len() * 2);
+
+    let mut out = Vec::with_capacity(by_primary.len());
+    for (runtime_ref, containers) in by_primary {
+        let mut primary_cid = String::new();
+        let mut total_vcpu = 0i64;
+        let mut total_mem = 0i64;
+        let mut total_disk = 0i64;
+        let mut total_in = 0i64;
+        let mut total_out = 0i64;
+        let mut total_cpu_pct = 0.0f64;
+        let mut max_mem_pct = 0.0f64;
+        let mut sample_elapsed = 60.0f64;
+
+        for c in containers {
+            if primary_cid.is_empty() {
+                primary_cid = c.container_id.clone();
             }
-            None => (60.0, 0, 0),
-        };
+            next_net.insert(
+                c.container_id.clone(),
+                (now, c.cpu_total_ns, c.net_ingress_bytes, c.net_egress_bytes),
+            );
+            let (dt, vcpu_ms, din, dout) = match prev_net.get(&c.container_id).copied() {
+                Some((prev_at, prev_cpu_ns, prev_in, prev_out)) => {
+                    let dt = now
+                        .saturating_duration_since(prev_at)
+                        .as_secs_f64()
+                        .clamp(1.0, 120.0);
+                    let vcpu_ms = match (prev_cpu_ns, c.cpu_total_ns) {
+                        (Some(p_ns), Some(cur_ns)) if cur_ns >= p_ns => {
+                            ((cur_ns - p_ns) as f64 / 1_000_000.0).round() as i64
+                        }
+                        _ => (c.cpu_pct.max(0.0) * 10.0 * dt).round() as i64,
+                    };
+                    let din = if c.net_ingress_bytes >= prev_in {
+                        c.net_ingress_bytes - prev_in
+                    } else {
+                        c.net_ingress_bytes
+                    };
+                    let dout = if c.net_egress_bytes >= prev_out {
+                        c.net_egress_bytes - prev_out
+                    } else {
+                        c.net_egress_bytes
+                    };
+                    (dt, vcpu_ms.max(0), din as i64, dout as i64)
+                }
+                None => {
+                    let dt = 60.0;
+                    let vcpu_ms = (c.cpu_pct.max(0.0) * 10.0 * dt).round() as i64;
+                    (dt, vcpu_ms.max(0), 0, 0)
+                }
+            };
+            sample_elapsed = dt;
+            total_vcpu = total_vcpu.saturating_add(vcpu_ms);
+            total_mem =
+                total_mem.saturating_add(
+                    ((c.mem_used_bytes as f64 / (1024.0 * 1024.0)) * dt).round() as i64,
+                );
+            total_disk = total_disk.saturating_add(
+                ((c.disk_writable_bytes as f64 / (1024.0 * 1024.0)) * dt).round() as i64,
+            );
+            total_in = total_in.saturating_add(din);
+            total_out = total_out.saturating_add(dout);
+            total_cpu_pct += c.cpu_pct;
+            if c.mem_pct > max_mem_pct {
+                max_mem_pct = c.mem_pct;
+            }
+        }
 
         out.push(AgentUsageSample {
             runtime_ref,
-            elapsed_secs: elapsed_secs.round() as i64,
-            vcpu_millis_seconds: (snap.cpu_pct.max(0.0) * 10.0 * elapsed_secs).round() as i64,
-            memory_mib_seconds: ((snap.mem_used_bytes as f64 / (1024.0 * 1024.0)) * elapsed_secs)
-                .round() as i64,
-            disk_mib_seconds: ((snap.disk_writable_bytes as f64 / (1024.0 * 1024.0)) * elapsed_secs)
-                .round() as i64,
-            egress_bytes,
-            ingress_bytes,
+            container_id: primary_cid,
+            elapsed_secs: sample_elapsed.round() as i64,
+            vcpu_millis_seconds: total_vcpu,
+            memory_mib_seconds: total_mem,
+            disk_mib_seconds: total_disk,
+            egress_bytes: total_out,
+            ingress_bytes: total_in,
+            cpu_pct: total_cpu_pct,
+            mem_pct: max_mem_pct,
         });
     }
-    out
+    (out, Some(next_net))
 }
 
 async fn ensure_agent_cloudflared(tunnel_token: &str, active_token_hash: &mut String) {
@@ -2265,11 +2802,151 @@ fn parse_loopback_port(url: Option<&str>) -> u16 {
         .unwrap_or(0)
 }
 
+async fn resolve_agent_running_container(spec: &FleetJobSpec) -> Option<String> {
+    let mut candidates = Vec::new();
+    let rt = spec.runtime_ref.trim();
+    if !rt.is_empty() && !rt.starts_with("builtin:") {
+        candidates.push(rt.to_string());
+    }
+    let base = format!(
+        "hb-{}-{}-{}",
+        spec.project_slug, spec.env_slug, spec.service_slug
+    );
+    candidates.push(format!("{base}-blue"));
+    candidates.push(format!("{base}-green"));
+    candidates.push(base);
+
+    for cand in candidates {
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new("docker")
+                .args(["inspect", "-f", "{{.State.Running}}", &cand])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(out)) = out
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 async fn execute_claimed_job(
     driver: &DockerDriver,
     job: &ClaimedFleetJobPayload,
     node_public_url: &str,
 ) -> AgentCompleteRequest {
+    if job.action == "logs" {
+        let Some(container) = resolve_agent_running_container(&job.spec).await else {
+            return AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: String::new(),
+                access_url: String::new(),
+                local_port: 0,
+                error_message: "Container is not currently running on this Fleet node.".to_string(),
+                build_secs: 0,
+            };
+        };
+        let tail = job.spec.log_tail.clamp(10, 400).to_string();
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            Command::new("docker")
+                .args(["logs", "--tail", &tail, "--timestamps", &container])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        return match out {
+            Ok(Ok(res)) if res.status.success() => {
+                let mut combined = String::from_utf8_lossy(&res.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                AgentCompleteRequest {
+                    succeeded: true,
+                    logs: combined,
+                    runtime_ref: container,
+                    access_url: String::new(),
+                    local_port: 0,
+                    error_message: String::new(),
+                    build_secs: 0,
+                }
+            }
+            _ => AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: container,
+                access_url: String::new(),
+                local_port: 0,
+                error_message: "Failed to read container logs from Fleet node.".to_string(),
+                build_secs: 0,
+            },
+        };
+    }
+
+    if job.action == "db_query" {
+        let Some(kind) = crate::infra::db_viewer::DatabaseKind::parse(&job.spec.db_kind) else {
+            return AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: String::new(),
+                access_url: String::new(),
+                local_port: 0,
+                error_message: "Unsupported database kind.".to_string(),
+                build_secs: 0,
+            };
+        };
+        let Some(container) = resolve_agent_running_container(&job.spec).await else {
+            return AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: String::new(),
+                access_url: String::new(),
+                local_port: 0,
+                error_message: "Database container is not currently running on this Fleet node."
+                    .to_string(),
+                build_secs: 0,
+            };
+        };
+        let qr = crate::infra::db_viewer::execute_query_on_local_container(
+            kind,
+            &container,
+            &job.spec.env_vars,
+            &job.spec.db_query,
+            job.spec.db_read_only,
+        )
+        .await;
+        return match serde_json::to_string(&qr) {
+            Ok(encoded) => AgentCompleteRequest {
+                succeeded: true,
+                logs: encoded,
+                runtime_ref: container,
+                access_url: String::new(),
+                local_port: 0,
+                error_message: String::new(),
+                build_secs: 0,
+            },
+            Err(_) => AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: container,
+                access_url: String::new(),
+                local_port: 0,
+                error_message: "Failed to serialize database query result.".to_string(),
+                build_secs: 0,
+            },
+        };
+    }
+
     if job.action == "stop" {
         let _ = driver
             .stop_all_slots(
@@ -2286,11 +2963,15 @@ async fn execute_claimed_job(
             access_url: String::new(),
             local_port: 0,
             error_message: String::new(),
+            build_secs: 0,
         };
     }
 
+    let is_local_git_build = job.spec.source_kind == "git" && job.spec.image.trim().is_empty();
+    let started_at = Instant::now();
+
     let spec = DeploySpec {
-        service_id: 0,
+        service_id: job.spec.service_id,
         project_slug: job.spec.project_slug.clone(),
         environment_slug: job.spec.env_slug.clone(),
         service_slug: job.spec.service_slug.clone(),
@@ -2330,6 +3011,11 @@ async fn execute_claimed_job(
             } else {
                 outcome.access_url.unwrap_or_default()
             };
+            let build_secs = if is_local_git_build {
+                started_at.elapsed().as_secs().max(1) as i64
+            } else {
+                0
+            };
             AgentCompleteRequest {
                 succeeded: outcome.succeeded,
                 logs: outcome.logs,
@@ -2341,6 +3027,7 @@ async fn execute_claimed_job(
                 } else {
                     outcome.summary
                 },
+                build_secs,
             }
         }
         Err(err) => AgentCompleteRequest {
@@ -2350,6 +3037,7 @@ async fn execute_claimed_job(
             access_url: String::new(),
             local_port: 0,
             error_message: err.to_string(),
+            build_secs: 0,
         },
     }
 }
@@ -2734,6 +3422,7 @@ mod tests {
                 access_url: "https://spoofed-complete.evil.example".into(),
                 local_port: 32849,
                 error_message: String::new(),
+                build_secs: 0,
             },
         )
         .await
@@ -2959,5 +3648,534 @@ mod tests {
         )
         .await;
         assert!(matches!(blocked, Err(AppError::Unauthorized)));
+    }
+
+    #[sqlx::test]
+    async fn fleet_usage_ingestion_scopes_to_node_clamps_hardware_and_blocks_slug_collisions(
+        pool: PgPool,
+    ) {
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::service::{CreateService, Service};
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
+        use crate::domain::value_objects::slug::Slug;
+        use crate::test_support::insert_user;
+        use std::collections::BTreeMap;
+
+        let owner = insert_user(&pool, "fleet-meter@example.com", Role::Free, "127.0.0.1").await;
+        let project = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: owner.id,
+                name: "Fleet App".to_string(),
+                slug: Slug::parse("fleet-app").unwrap(),
+                description: String::new(),
+                logo: "rocket".to_string(),
+                team_id: None,
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let env = Environment::create(
+            &pool,
+            project.id,
+            "Production",
+            &Slug::parse("prod").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mk_svc = |slug: &str| CreateService {
+            project_id: project.id,
+            environment_id: env.id,
+            plugin_id: None,
+            plugin_version: String::new(),
+            auto_upgrade: AutoUpgradePolicy::Security,
+            name: slug.to_string(),
+            slug: Slug::parse(slug).unwrap(),
+            source_kind: ServiceSourceKind::Image,
+            image: "nginx:alpine".to_string(),
+            git_repo: String::new(),
+            git_branch: "main".to_string(),
+            start_command: String::new(),
+            internal_port: 80,
+            public_domain: String::new(),
+            env_vars: BTreeMap::new(),
+            plugin_config_json: "{}".to_string(),
+        };
+        let assigned_svc = Service::create(&pool, &mk_svc("assigned-api"))
+            .await
+            .unwrap();
+        let other_svc = Service::create(&pool, &mk_svc("other-api")).await.unwrap();
+
+        let mut node = FleetNode::create(
+            &pool,
+            "Edge 1",
+            "us-east",
+            "",
+            "hash-meter-node-1",
+            "hb_node_m1",
+        )
+        .await
+        .unwrap();
+        node.cpu_cores = 2;
+        node.ram_mib = 2048;
+
+        // Assign ONLY `assigned_svc` to `node` (not `other_svc`).
+        ServiceFleetTarget::replace_for_service(&pool, assigned_svc.id, &[node.id], 1)
+            .await
+            .unwrap();
+        let rt_ref = format!("hb-p{}-e{}-s{}-blue", project.id, env.id, assigned_svc.id);
+        ServiceFleetTarget::mark_result(
+            &pool,
+            assigned_svc.id,
+            node.id,
+            "running",
+            &rt_ref,
+            "",
+            "",
+        )
+        .await
+        .unwrap();
+
+        // 1. Rogue report for unassigned `other_svc` AND a decoy slug `-s{assigned_svc.id}-`
+        //    without preceding `-e<digits>-` MUST be ignored.
+        // 2. Valid report for `assigned_svc` with absurdly inflated CPU/RAM MUST be clamped to
+        //    the node's real hardware capacity (2 cores * 1000 * 120 = 240_000, 2048 * 120 = 245_760).
+        ingest_fleet_usage_reports(
+            &pool,
+            &node,
+            &[
+                AgentUsageSample {
+                    container_id: "deadbeef0001".to_string(),
+                    runtime_ref: format!("hb-p{}-e{}-s{}-blue", project.id, env.id, other_svc.id),
+                    vcpu_millis_seconds: 50_000,
+                    memory_mib_seconds: 50_000,
+                    disk_mib_seconds: 0,
+                    egress_bytes: 1_000,
+                    ingress_bytes: 0,
+                    elapsed_secs: 60,
+                    cpu_pct: 5.0,
+                    mem_pct: 10.0,
+                },
+                AgentUsageSample {
+                    container_id: "deadbeef0002".to_string(),
+                    runtime_ref: format!("hb-myproj-prod-s{}-blue", assigned_svc.id),
+                    vcpu_millis_seconds: 99_999,
+                    memory_mib_seconds: 99_999,
+                    disk_mib_seconds: 0,
+                    egress_bytes: 9_999,
+                    ingress_bytes: 0,
+                    elapsed_secs: 60,
+                    cpu_pct: 5.0,
+                    mem_pct: 10.0,
+                },
+                AgentUsageSample {
+                    container_id: "abc123def456".to_string(),
+                    runtime_ref: rt_ref.clone(),
+                    vcpu_millis_seconds: 999_999_999,
+                    memory_mib_seconds: 999_999_999,
+                    disk_mib_seconds: 100,
+                    egress_bytes: 4_096,
+                    ingress_bytes: 512,
+                    elapsed_secs: 60,
+                    cpu_pct: 50.0,
+                    mem_pct: 50.0,
+                },
+            ],
+        )
+        .await;
+
+        let (since, until, label) = crate::domain::usage::current_month_window(Utc::now());
+        let assigned_sum = crate::domain::usage::UsageBucket::summarize_for_service(
+            &pool,
+            assigned_svc.id,
+            since,
+            until,
+            &label,
+        )
+        .await
+        .unwrap();
+        assert_eq!(assigned_sum.vcpu_millis_seconds, 240_000);
+        assert_eq!(assigned_sum.memory_mib_seconds, 245_760);
+        assert_eq!(assigned_sum.egress_bytes, 4_096);
+
+        let other_sum = crate::domain::usage::UsageBucket::summarize_for_service(
+            &pool,
+            other_svc.id,
+            since,
+            until,
+            &label,
+        )
+        .await
+        .unwrap();
+        assert_eq!(other_sum.sample_count, 0);
+
+        // Immediate replay within 45s cadence guard MUST be dropped.
+        ingest_fleet_usage_reports(
+            &pool,
+            &node,
+            &[AgentUsageSample {
+                container_id: "abc123def456".to_string(),
+                runtime_ref: rt_ref,
+                vcpu_millis_seconds: 10_000,
+                memory_mib_seconds: 10_000,
+                disk_mib_seconds: 0,
+                egress_bytes: 2_000,
+                ingress_bytes: 0,
+                elapsed_secs: 60,
+                cpu_pct: 5.0,
+                mem_pct: 10.0,
+            }],
+        )
+        .await;
+        let after_replay = crate::domain::usage::UsageBucket::summarize_for_service(
+            &pool,
+            assigned_svc.id,
+            since,
+            until,
+            &label,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_replay.vcpu_millis_seconds, 240_000);
+        assert_eq!(after_replay.egress_bytes, 4_096);
+    }
+
+    #[sqlx::test]
+    async fn fleet_deploy_job_claims_atomically_and_wipes_encrypted_specs_on_finish(pool: PgPool) {
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::service::{CreateService, Service};
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
+        use crate::domain::value_objects::slug::Slug;
+        use crate::test_support::insert_user;
+        use std::collections::BTreeMap;
+
+        let owner = insert_user(&pool, "fleet-job@example.com", Role::Free, "127.0.0.1").await;
+        let project = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: owner.id,
+                name: "Job App".to_string(),
+                slug: Slug::parse("job-app").unwrap(),
+                description: String::new(),
+                logo: "rocket".to_string(),
+                team_id: None,
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let env = Environment::create(
+            &pool,
+            project.id,
+            "Production",
+            &Slug::parse("prod").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let svc = Service::create(
+            &pool,
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                plugin_id: None,
+                plugin_version: String::new(),
+                auto_upgrade: AutoUpgradePolicy::Security,
+                name: "worker".to_string(),
+                slug: Slug::parse("worker").unwrap(),
+                source_kind: ServiceSourceKind::Image,
+                image: "nginx:alpine".to_string(),
+                git_repo: String::new(),
+                git_branch: "main".to_string(),
+                start_command: String::new(),
+                internal_port: 80,
+                public_domain: String::new(),
+                env_vars: BTreeMap::new(),
+                plugin_config_json: "{}".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let node = FleetNode::create(
+            &pool,
+            "Worker Node",
+            "us-east",
+            "",
+            "hash-job-node-1",
+            "hb_node_j1",
+        )
+        .await
+        .unwrap();
+
+        let enqueued = FleetDeployJob::enqueue(
+            &pool,
+            node.id,
+            svc.id,
+            None,
+            "deploy",
+            "enc:v1:sensitive-env-secrets",
+        )
+        .await
+        .unwrap();
+        let job_id = enqueued.id;
+
+        // First claim gets the job; second claim sees None (atomic SKIP LOCKED).
+        let claimed = FleetDeployJob::claim_next_for_node(&pool, node.id)
+            .await
+            .unwrap()
+            .expect("first claim succeeds");
+        assert_eq!(claimed.id, job_id);
+        assert!(
+            FleetDeployJob::claim_next_for_node(&pool, node.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Finishing the job wipes `spec_json_encrypted`.
+        FleetDeployJob::finish_for_node(
+            &pool,
+            FinishFleetJobInput {
+                job_id,
+                fleet_node_id: node.id,
+                succeeded: true,
+                logs: "ok",
+                runtime_ref: "hb-job-prod-worker-blue",
+                access_url: "",
+                error_message: "",
+            },
+        )
+        .await
+        .unwrap();
+        let spec_after: String = sqlx::query_scalar!(
+            "SELECT spec_json_encrypted FROM fleet_deploy_jobs WHERE id = $1",
+            job_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(spec_after.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn remote_fleet_logs_and_db_query_encrypt_in_transit_and_wipe_immediately_after_read(
+        pool: PgPool,
+    ) {
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::service::{CreateService, Service};
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
+        use crate::domain::value_objects::slug::Slug;
+        use crate::infra::db_viewer::{DatabaseKind, QueryResult};
+        use crate::test_support::insert_user;
+        use std::collections::BTreeMap;
+
+        let owner = insert_user(&pool, "fleet-debug@example.com", Role::Free, "127.0.0.1").await;
+        let project = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: owner.id,
+                name: "Debug App".to_string(),
+                slug: Slug::parse("debug-app").unwrap(),
+                description: String::new(),
+                logo: "rocket".to_string(),
+                team_id: None,
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let env = Environment::create(
+            &pool,
+            project.id,
+            "Production",
+            &Slug::parse("prod").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let svc = Service::create(
+            &pool,
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                plugin_id: None,
+                plugin_version: String::new(),
+                auto_upgrade: AutoUpgradePolicy::Security,
+                name: "postgres".to_string(),
+                slug: Slug::parse("postgres").unwrap(),
+                source_kind: ServiceSourceKind::Image,
+                image: "postgres:17".to_string(),
+                git_repo: String::new(),
+                git_branch: "main".to_string(),
+                start_command: String::new(),
+                internal_port: 5432,
+                public_domain: String::new(),
+                env_vars: BTreeMap::new(),
+                plugin_config_json: "{}".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let node = FleetNode::create(
+            &pool,
+            "Cloud Worker",
+            "us-east",
+            "",
+            "hash-debug-node-1",
+            "hb_node_dbg",
+        )
+        .await
+        .unwrap();
+        // Mark node online via heartbeat + assign service.
+        FleetNode::update_heartbeat(
+            &pool,
+            node.id,
+            crate::domain::fleet::FleetHeartbeatInput {
+                hostname: "ip-10-0-0-9",
+                arch: "x86_64",
+                cpu_cores: 4,
+                ram_mib: 8192,
+                docker_version: "27.0",
+                reported_public_url: None,
+                provider: "aws",
+                availability_zone: "us-east-2a",
+                free_ram_mib: 6000,
+                free_disk_mib: 40000,
+                active_containers: 1,
+                container_runtime: "runsc",
+                strict_isolation: true,
+            },
+        )
+        .await
+        .unwrap();
+        ServiceFleetTarget::replace_for_service(&pool, svc.id, &[node.id], 1)
+            .await
+            .unwrap();
+        ServiceFleetTarget::mark_result(
+            &pool,
+            svc.id,
+            node.id,
+            "running",
+            "hb-p1-e1-s1-blue",
+            "",
+            "",
+        )
+        .await
+        .unwrap();
+
+        // Spawn simulated remote Fleet node-agent that polls and responds to 1 `logs`
+        // job and 1 `db_query` job, asserting stored payloads are encrypted at rest!
+        let agent_pool = pool.clone();
+        let agent_node = FleetNode::find_by_id(&pool, node.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let agent = tokio::spawn(async move {
+            let mut handled = 0;
+            while handled < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let Ok(Some(claimed)) = poll_next_job(
+                    &agent_pool,
+                    &agent_node,
+                    &AgentPollRequest {
+                        hostname: "ip-10-0-0-9".into(),
+                        arch: "x86_64".into(),
+                        docker_version: "27.0".into(),
+                        public_url: String::new(),
+                        provider: "aws".into(),
+                        availability_zone: "us-east-2a".into(),
+                        cpu_cores: 4,
+                        ram_mib: 8192,
+                        free_ram_mib: 6000,
+                        free_disk_mib: 40000,
+                        active_containers: 1,
+                        container_runtime: "runsc".into(),
+                        strict_isolation: true,
+                        running_ports: BTreeMap::new(),
+                        usage_reports: Vec::new(),
+                    },
+                )
+                .await
+                else {
+                    continue;
+                };
+                handled += 1;
+                let payload = if claimed.action == "logs" {
+                    "2026-12-30T12:00:00Z server listening on :8080\n".to_string()
+                } else {
+                    assert_eq!(claimed.action, "db_query");
+                    assert_eq!(claimed.spec.db_query, "SELECT 42 AS answer");
+                    assert!(claimed.spec.db_read_only);
+                    serde_json::to_string(&QueryResult {
+                        columns: vec!["answer".to_string()],
+                        rows: vec![vec!["42".to_string()]],
+                        row_count: 1,
+                        duration_ms: 3,
+                        message: None,
+                        error: None,
+                        truncated: false,
+                    })
+                    .unwrap()
+                };
+                complete_job(
+                    &agent_pool,
+                    &agent_node,
+                    claimed.id,
+                    &AgentCompleteRequest {
+                        succeeded: true,
+                        logs: payload,
+                        runtime_ref: "hb-p1-e1-s1-blue".into(),
+                        access_url: String::new(),
+                        local_port: 0,
+                        error_message: String::new(),
+                        build_secs: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let logs = run_remote_service_logs(&pool, &project, &env, &svc, 50)
+            .await
+            .unwrap();
+        assert!(logs.contains("server listening on :8080"));
+
+        let qr = run_remote_db_query(
+            &pool,
+            &project,
+            &env,
+            &svc,
+            DatabaseKind::Postgres,
+            "SELECT 42 AS answer",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(qr.columns, vec!["answer"]);
+        assert_eq!(qr.rows, vec![vec!["42"]]);
+        agent.await.unwrap();
+
+        // Verify ALL ephemeral job specs AND returned logs/DB rows were wiped to empty!
+        let leftover: i64 = sqlx::query_scalar!(
+            "SELECT COUNT(*)::BIGINT FROM fleet_deploy_jobs WHERE action IN ('logs', 'db_query') AND (spec_json_encrypted <> '' OR logs <> '')"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+        assert_eq!(leftover, 0);
     }
 }

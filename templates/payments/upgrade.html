@@ -3,31 +3,85 @@
 {% block title %}{{ shared.title_tag() }}{% endblock %}
 
 {% block content %}
+<div class="space-y-6">
   <header class="page-header">
     <div>
       <h1 class="page-title">Choose your plan</h1>
-      <p class="page-subtitle">Cancel anytime. Secure checkout with Stripe.</p>
+      <p class="page-subtitle">
+        {% if cloud_compute_enabled %}
+          Self-host free forever, or deploy on Homebody Cloud with transparent pay-as-you-go compute. Cancel anytime.
+        {% else %}
+          Self-host free forever, or upgrade for Teams and more Homebody Connect servers. Cancel anytime.
+        {% endif %}
+      </p>
+    </div>
+    <div class="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950/60 p-1">
+      <button type="button" class="btn-primary px-3.5 py-1 text-xs" data-billing-toggle="monthly">Monthly</button>
+      <button type="button" class="btn-ghost px-3.5 py-1 text-xs" data-billing-toggle="annual">
+        Annually <span class="ml-1 font-mono text-[10px] opacity-80">-20%</span>
+      </button>
     </div>
   </header>
 
-  <div class="mb-6 flex justify-center">
-    <div class="inline-flex border border-zinc-800 bg-[#0d0d11] p-1">
-      <button type="button" class="btn-primary rounded-full px-4 py-1 text-sm" data-billing-toggle="monthly">Monthly</button>
-      <button type="button" class="btn-ghost rounded-full px-4 py-1 text-sm" data-billing-toggle="annual">Annually</button>
-    </div>
-  </div>
-
   <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
     <article class="card flex flex-col justify-between">
-      <div class="card-body">
-        <h2 class="text-lg font-semibold text-zinc-100">Free</h2>
-        <p class="mt-1 text-sm text-zinc-400">Everything you need for personal home servers.</p>
-        <p class="mt-4 text-3xl font-bold">$0</p>
-        <ul class="mt-4 space-y-1.5 text-sm text-zinc-300">
-          <li>Unlimited self-hosted projects, services, plugins, and fleet regions</li>
-          <li>Up to 3 Homebody Connect (<code class="font-mono text-xs">*.homebody.nexus</code>) servers</li>
-          <li>Built-in Load Balancer, Status Pages, DB viewer, and encrypted backups</li>
-          <li>Full CLI and MCP server access</li>
+      <div class="card-body space-y-4">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h2 class="text-lg font-semibold text-zinc-100">Free</h2>
+            <p class="mt-0.5 text-sm cozy-muted">
+              {% if cloud_compute_enabled %}
+                Personal home servers plus starter credit for Homebody Cloud.
+              {% else %}
+                Everything you need for personal home servers.
+              {% endif %}
+            </p>
+          </div>
+          <span class="badge-neutral text-[10px]">Self-Host Free</span>
+        </div>
+
+        <div class="flex items-baseline gap-2">
+          <p class="font-mono text-3xl font-bold text-zinc-100">$0</p>
+          <span class="text-xs cozy-muted">forever for self-hosting</span>
+        </div>
+
+        <ul class="space-y-2 text-sm text-zinc-300">
+          {% if cloud_compute_enabled %}
+            {% if pricing.free_trial_credit_cents > 0 %}
+              <li class="flex items-start gap-2.5">
+                <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+                  <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+                </svg>
+                <span>
+                  <strong class="text-zinc-100">{{ pricing.free_trial_credit_display() }} starter credit</strong> included to try Homebody Cloud
+                </span>
+              </li>
+            {% endif %}
+            <li class="flex items-start gap-2.5">
+              <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+                <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+              </svg>
+              <span>Up to {{ pricing.max_cloud_services_free }} active cloud services (1 replica each) and {{ pricing.max_builds_per_hour_free }} builds/hr</span>
+            </li>
+          {% endif %}
+          <li class="flex items-start gap-2.5">
+            <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+              <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+            </svg>
+            <span>Unlimited self-hosted projects, services, plugins, and fleet regions ($0 compute)</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+              <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+            </svg>
+            <span>Up to 3 Homebody Connect (<code class="font-mono text-xs">*.homebody.nexus</code>) servers</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+              <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+            </svg>
+            <span>Built-in Load Balancer, Status Pages, DB viewer, encrypted backups, CLI, and MCP</span>
+          </li>
         </ul>
       </div>
       <div class="card-body pt-0">
@@ -36,26 +90,80 @@
             <button class="btn-ghost w-full" disabled>Current plan</button>
           {% endif %}
         {% else %}
-          <a href="/sign-in" class="btn-primary block w-full text-center">Get started</a>
+          <a href="/sign-in" class="btn-secondary block w-full text-center">Get started</a>
         {% endif %}
       </div>
     </article>
 
-    <article class="card flex flex-col justify-between">
-      <div class="card-body">
-        <h2 class="text-lg font-semibold text-zinc-100">Professional</h2>
-        <p class="mt-1 text-sm text-zinc-400">For teams and multi-node home server fleets.</p>
-        <p class="mt-4 text-3xl font-bold" data-billing-price="monthly">
-          $5<span class="text-sm font-normal text-zinc-400">/month</span>
-        </p>
-        <p class="mt-4 text-3xl font-bold hidden" data-billing-price="annual">
-          $48<span class="text-sm font-normal text-zinc-400">/year</span>
-        </p>
-        <ul class="mt-4 space-y-1.5 text-sm text-zinc-300">
-          <li>Everything in Free</li>
-          <li>Up to 20 Homebody Connect (<code class="font-mono text-xs">*.homebody.nexus</code>) servers</li>
-          <li>Create Teams and share servers and projects with role-based access</li>
-          <li>Directly funds ongoing Homebody development</li>
+    <article class="card flex flex-col justify-between border-amber-500/40">
+      <div class="card-body space-y-4">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h2 class="text-lg font-semibold text-zinc-100">Professional</h2>
+            <p class="mt-0.5 text-sm cozy-muted">
+              {% if cloud_compute_enabled %}
+                For teams, multi-node fleets, and production Cloud Compute.
+              {% else %}
+                For teams and multi-node home server fleets.
+              {% endif %}
+            </p>
+          </div>
+          <span class="badge-accent text-[10px]">Recommended</span>
+        </div>
+
+        <div>
+          <p class="font-mono text-3xl font-bold text-zinc-100" data-billing-price="monthly">
+            $5<span class="text-sm font-normal cozy-muted">/month</span>
+          </p>
+          <p class="hidden font-mono text-3xl font-bold text-zinc-100" data-billing-price="annual">
+            $48<span class="text-sm font-normal cozy-muted">/year ($4/mo)</span>
+          </p>
+          {% if cloud_compute_enabled %}
+            <p class="mt-1 font-mono text-[11px] cozy-muted">Plus pay-as-you-go cloud usage below (self-hosted nodes stay $0)</p>
+          {% endif %}
+        </div>
+
+        <ul class="space-y-2 text-sm text-zinc-300">
+          <li class="flex items-start gap-2.5">
+            <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+              <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+            </svg>
+            <span>Everything in Free</span>
+          </li>
+          {% if cloud_compute_enabled %}
+            <li class="flex items-start gap-2.5">
+              <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+                <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+              </svg>
+              <span>
+                Up to <strong class="text-zinc-100">{{ pricing.max_cloud_services_pro }} active cloud services</strong>, up to 4 replicas each, and {{ pricing.max_builds_per_hour_pro }} builds/hr
+              </span>
+            </li>
+            <li class="flex items-start gap-2.5">
+              <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+                <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+              </svg>
+              <span>Pay-as-you-go Cloud Compute with customizable soft alerts and hard monthly spend caps</span>
+            </li>
+          {% endif %}
+          <li class="flex items-start gap-2.5">
+            <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+              <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+            </svg>
+            <span>Up to 20 Homebody Connect (<code class="font-mono text-xs">*.homebody.nexus</code>) servers</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+              <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+            </svg>
+            <span>Create Teams with role-based access and per-team usage tracking</span>
+          </li>
+          <li class="flex items-start gap-2.5">
+            <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+              <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+            </svg>
+            <span>Directly funds ongoing Homebody development</span>
+          </li>
         </ul>
       </div>
       <div class="card-body pt-0">
@@ -71,7 +179,7 @@
                 data-plan-monthly="monthly_pro"
                 data-plan-annual="annual_pro"
               />
-              <button type="submit" class="btn-primary w-full">Subscribe</button>
+              <button type="submit" class="btn-primary w-full">Subscribe with Stripe</button>
             </form>
           {% endif %}
         {% else %}
@@ -81,5 +189,56 @@
     </article>
   </div>
 
-  <script src="{{ shared.asset("/assets/scripts/upgrade.js") }}" defer></script>
+  {% if cloud_compute_enabled %}
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Homebody Cloud Pay-As-You-Go Rates</h2>
+          <p class="card-subtitle">
+            Only pay for active container usage on Homebody-hosted servers. Move any project to your own server anytime for $0 compute.
+          </p>
+        </div>
+        <span class="badge-success text-[10px]">Credit: {{ user_credit_display }}</span>
+      </div>
+      <div class="card-body space-y-4">
+        <div class="grid grid-cols-2 gap-3 sm:grid-cols-5">
+          <div class="rounded-md border border-zinc-800/80 bg-zinc-950/60 p-3">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Compute</div>
+            <div class="mt-1 font-mono text-base font-semibold text-zinc-100">${{ pricing.vcpu_rate_dollars_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">per vCPU-hour</div>
+          </div>
+          <div class="rounded-md border border-zinc-800/80 bg-zinc-950/60 p-3">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Memory</div>
+            <div class="mt-1 font-mono text-base font-semibold text-zinc-100">${{ pricing.memory_rate_dollars_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">per GiB-hour</div>
+          </div>
+          <div class="rounded-md border border-zinc-800/80 bg-zinc-950/60 p-3">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Writable Disk</div>
+            <div class="mt-1 font-mono text-base font-semibold text-zinc-100">${{ pricing.disk_rate_dollars_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">per GiB-hour</div>
+          </div>
+          <div class="rounded-md border border-zinc-800/80 bg-zinc-950/60 p-3">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Net Egress</div>
+            <div class="mt-1 font-mono text-base font-semibold text-zinc-100">${{ pricing.egress_rate_dollars_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">per GiB (RX free)</div>
+          </div>
+          <div class="col-span-2 rounded-md border border-zinc-800/80 bg-zinc-950/60 p-3 sm:col-span-1">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Cloud Builds</div>
+            <div class="mt-1 font-mono text-base font-semibold text-zinc-100">${{ pricing.build_rate_dollars_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">per build minute</div>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/70 pt-3 text-xs cozy-muted">
+          <span>
+            Built-in safety rails: default {{ pricing.default_soft_limit_display() }} warning and {{ pricing.default_hard_limit_display() }} hard monthly cap, editable anytime on <a href="/usage" class="cozy-accent underline underline-offset-2">Usage</a>.
+          </span>
+          <span class="font-mono text-[11px]">No surprise bills · Cancel anytime</span>
+        </div>
+      </div>
+    </section>
+  {% endif %}
+</div>
+
+<script src="{{ shared.asset("/assets/scripts/upgrade.js") }}" defer></script>
 {% endblock %}

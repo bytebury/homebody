@@ -97,6 +97,16 @@ fn http() -> &'static reqwest::Client {
 
 /// Builds the GitHub authorize URL and PKCE verifier with a signed `state`.
 pub fn auth_url(target: &str, nonce: &str) -> Result<(String, String)> {
+    build_authorize_url(target, nonce, "read:user user:email")
+}
+
+/// Builds the GitHub authorize URL for connecting a signed-in user's GitHub
+/// account so they can browse/deploy their repositories and auto-sync webhooks.
+pub fn connect_auth_url(target: &str, nonce: &str) -> Result<(String, String)> {
+    build_authorize_url(target, nonce, "repo admin:repo_hook read:org read:packages")
+}
+
+fn build_authorize_url(target: &str, nonce: &str, scope: &str) -> Result<(String, String)> {
     let cfg = config();
     let state = OAuthState::sign(target.to_string(), nonce.to_string())?;
     let (pkce_challenge, pkce_verifier) = new_pkce_s256();
@@ -106,7 +116,7 @@ pub fn auth_url(target: &str, nonce: &str) -> Result<(String, String)> {
             ("response_type", "code"),
             ("client_id", cfg.client_id.as_str()),
             ("redirect_uri", cfg.redirect_uri.as_str()),
-            ("scope", "read:user user:email"),
+            ("scope", scope),
             ("state", state.as_str()),
             ("code_challenge", pkce_challenge.as_str()),
             ("code_challenge_method", "S256"),
@@ -114,6 +124,57 @@ pub fn auth_url(target: &str, nonce: &str) -> Result<(String, String)> {
     )
     .map_err(|e| AppError::Internal(format!("Invalid GitHub auth URL: {e}")))?;
     Ok((url.to_string(), pkce_verifier))
+}
+
+/// Exchanges the callback `code` + PKCE `verifier` for a GitHub repository
+/// access token and verified `@login` handle.
+pub async fn exchange_repo_code(code: &str, verifier: &str) -> Result<(String, String)> {
+    let cfg = config();
+    let token: OAuthTokenResponse = http()
+        .post(GITHUB_TOKEN_URL)
+        .header("Accept", "application/json")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", cfg.redirect_uri.as_str()),
+            ("client_id", cfg.client_id.as_str()),
+            ("client_secret", cfg.client_secret.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::Internal(format!("GitHub token exchange failed: {}", e.without_url()))
+        })?
+        .error_for_status()
+        .map_err(|e| {
+            AppError::Internal(format!(
+                "GitHub token exchange rejected: {}",
+                e.without_url()
+            ))
+        })?
+        .json()
+        .await
+        .map_err(|e| AppError::Internal(format!("GitHub token response invalid: {e}")))?;
+
+    let access_token = token.access_token.trim().to_string();
+    if access_token.is_empty() {
+        return Err(AppError::BadRequest(
+            "GitHub did not return an access token.".to_string(),
+        ));
+    }
+
+    let gh_user = http()
+        .get("https://api.github.com/user")
+        .header("Accept", "application/vnd.github+json")
+        .bearer_auth(&access_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<GithubUser>()
+        .await?;
+
+    Ok((gh_user.login, access_token))
 }
 
 /// Exchanges the callback `code` + PKCE `verifier` for the user's GitHub

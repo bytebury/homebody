@@ -220,6 +220,15 @@ async fn run_service_command_job(
     job: &CronJob,
     run_id: PrimaryKey,
 ) -> (&'static str, Option<i32>, String) {
+    let caps = crate::infra::capabilities::current();
+    if !caps.local_docker_workloads_enabled() {
+        return (
+            "failed",
+            None,
+            "One-shot container command cron jobs are disabled on Cloud Compute control planes. Use an HTTP Endpoint cron job instead."
+                .to_string(),
+        );
+    }
     let Some(target_id) = job.target_service_id else {
         return (
             "failed",
@@ -317,6 +326,7 @@ async fn run_service_command_job(
         }
     });
 
+    let effective_limits = caps.effective_limits(target.resource_limits());
     let driver = DockerDriver;
     let outcome = driver
         .run_oneshot_job(
@@ -332,9 +342,9 @@ async fn run_service_command_job(
                 env_vars: resolved.resolved,
                 volumes,
                 timeout_secs: job.timeout_secs.clamp(5, 1800) as u64,
-                cpu_limit_millicores: target.cpu_limit_millicores,
-                memory_limit_mb: target.memory_limit_mb,
-                pids_limit: target.pids_limit,
+                cpu_limit_millicores: effective_limits.cpu_limit_millicores,
+                memory_limit_mb: effective_limits.memory_limit_mb,
+                pids_limit: effective_limits.pids_limit,
             },
             Some(log_tx),
         )

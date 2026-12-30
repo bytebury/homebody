@@ -2331,6 +2331,7 @@
     border-color: var(--hb-border);
 }
 :root .divide-zinc-800 > :not(:last-child),
+:root .divide-zinc-800\/60 > :not(:last-child),
 :root .divide-zinc-800\/80 > :not(:last-child) {
     border-color: var(--hb-border);
 }
@@ -2469,7 +2470,8 @@
 [data-theme="light"] .text-rose-100\/90,
 [data-theme="light"] .text-rose-200,
 [data-theme="light"] .text-rose-300,
-[data-theme="light"] .text-rose-400 {
+[data-theme="light"] .text-rose-400,
+[data-theme="light"] .hover\:text-rose-200:hover {
     color: var(--hb-danger);
 }
 [data-theme="light"] .bg-indigo-950\/30,
@@ -2487,7 +2489,8 @@
 }
 [data-theme="light"] .text-sky-300,
 [data-theme="light"] .text-sky-400,
-[data-theme="light"] .text-blue-300 {
+[data-theme="light"] .text-blue-300,
+[data-theme="light"] .text-blue-400 {
     color: var(--hb-info);
 }
 [data-theme="light"] .bg-purple-950\/30,
@@ -2511,9 +2514,13 @@
 [data-theme="light"] .border-rose-500\/30 {
     border-color: var(--hb-danger-border);
 }
+[data-theme="light"] .border-amber-500\/40,
 [data-theme="light"] .border-amber-500\/35,
 [data-theme="light"] .border-amber-500\/30 {
     border-color: var(--hb-amber-border);
+}
+[data-theme="light"] .border-zinc-950 {
+    border-color: var(--hb-border);
 }
 
 /* Native Status Page & Uptime Monitor */

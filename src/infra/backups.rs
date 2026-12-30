@@ -1207,6 +1207,11 @@ async fn resolve_running_container(
     env: &Environment,
     service: &Service,
 ) -> Result<String> {
+    if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+        return Err(AppError::Forbidden(
+            "Local Docker backup/restore exec is disabled on Cloud Compute control planes.".into(),
+        ));
+    }
     let mut candidates = Vec::new();
     if !service.runtime_id.trim().is_empty() && !service.runtime_id.starts_with("builtin:") {
         candidates.push(service.runtime_id.trim().to_string());

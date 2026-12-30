@@ -1,9 +1,16 @@
 //! Authenticated HTTP API + 1-command installer script for paired
 //! Homebody Build Machines (`./app builder-worker`).
 
+use crate::infra::api::extract::real_ip::RealIp;
 use crate::infra::build_worker::{self, MAX_CHUNK_BYTES, WorkerHeartbeat};
+use crate::infra::rate_limit::RateLimiter;
 use crate::infra::{connect, origin};
 use crate::prelude::*;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+static WORKER_AUTH_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(240, Duration::from_secs(60)));
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -61,9 +68,16 @@ async fn require_worker(db: &sqlx::PgPool, headers: &HeaderMap) -> Option<Primar
 
 async fn claim_job(
     State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
     headers: HeaderMap,
     Json(hb): Json<WorkerHeartbeat>,
 ) -> impl IntoResponse {
+    if !WORKER_AUTH_LIMITER.allow(&client_ip, Instant::now()) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "Too many build worker requests." })),
+        );
+    }
     let Some(worker_id) = require_worker(state.db.as_ref(), &headers).await else {
         return (
             StatusCode::UNAUTHORIZED,

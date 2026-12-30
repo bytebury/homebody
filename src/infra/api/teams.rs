@@ -7,7 +7,7 @@ use crate::infra::connect;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::IntoResponse;
@@ -44,11 +44,17 @@ pub fn routes() -> Router<SharedState> {
         )
 }
 
+struct TeamCardView {
+    summary: TeamSummary,
+    month_spend_display: String,
+    has_month_usage: bool,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "teams/index.html")]
 struct TeamsIndexTemplate {
     shared: SharedContext,
-    teams: Vec<TeamSummary>,
+    teams: Vec<TeamCardView>,
     can_create_teams: bool,
     cloud_synced: bool,
     shared_team_name: Option<String>,
@@ -71,11 +77,37 @@ async fn list_teams(
         shared_team_name = connect::sync_client_teams_cached(state.db.clone(), &user).await;
     }
 
-    let (teams_res, shared) = tokio::join!(
+    let (teams_res, pricing_res, shared) = tokio::join!(
         Team::list_summaries_for_user(state.db.as_ref(), &user),
+        crate::domain::billing::BillingPricingConfig::load(state.db.as_ref()),
         SharedContext::new(&state),
     );
-    let teams = teams_res?;
+    let raw_teams = teams_res?;
+    let pricing = pricing_res.unwrap_or_default();
+    let team_ids: Vec<PrimaryKey> = raw_teams.iter().map(|t| t.team.id).collect();
+    let usage_by_team = crate::domain::usage::UsageBucket::current_month_totals_by_teams(
+        state.db.as_ref(),
+        &team_ids,
+    )
+    .await
+    .unwrap_or_default();
+
+    let teams: Vec<TeamCardView> = raw_teams
+        .into_iter()
+        .map(|summary| {
+            let (vcpu, mem, disk, egress, builds) = usage_by_team
+                .get(&summary.team.id)
+                .copied()
+                .unwrap_or((0, 0, 0, 0, 0));
+            let has_month_usage = vcpu > 0 || mem > 0 || disk > 0 || egress > 0 || builds > 0;
+            let cost = pricing.estimate_cost(vcpu, mem, disk, egress, builds);
+            TeamCardView {
+                summary,
+                month_spend_display: cost.total_display(),
+                has_month_usage,
+            }
+        })
+        .collect();
     let can_create_teams = user.can_create_teams();
 
     Ok(TeamsIndexTemplate {
@@ -268,6 +300,17 @@ async fn delete_team_logo(
     Ok(refresh!(&headers))
 }
 
+#[derive(Deserialize, Default)]
+struct TeamShowQuery {
+    #[serde(default)]
+    period: String,
+}
+
+struct TeamProjectUsageView {
+    row: crate::domain::usage::ProjectUsagePeriodRow,
+    cost_display: String,
+}
+
 #[derive(Template, WebTemplate)]
 #[template(path = "teams/show.html")]
 struct TeamShowTemplate {
@@ -275,6 +318,11 @@ struct TeamShowTemplate {
     team: Team,
     members: Vec<TeamMember>,
     projects: Vec<Project>,
+    team_usage: crate::domain::usage::AccountUsageSummary,
+    team_project_usage: Vec<TeamProjectUsageView>,
+    team_cost: crate::domain::billing::UsageCostBreakdown,
+    pricing: crate::domain::billing::BillingPricingConfig,
+    cloud_compute_enabled: bool,
     logos: &'static [LogoChoice],
     can_manage: bool,
     is_owner: bool,
@@ -286,12 +334,14 @@ async fn show_team(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
+    Query(query): Query<TeamShowQuery>,
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let team = Team::find_by_id(db, id).await?;
-    let (members_res, projects_res, shared) = tokio::join!(
+    let (members_res, projects_res, pricing_res, shared) = tokio::join!(
         Team::list_members(db, team.id),
         Project::list_for_team(db, team.id),
+        crate::domain::billing::BillingPricingConfig::load(db),
         SharedContext::new(&state),
     );
     let members = members_res?;
@@ -301,9 +351,7 @@ async fn show_team(
     } else {
         members
             .iter()
-            .find(|m| {
-                m.user_id == Some(user.id) || m.email.trim().eq_ignore_ascii_case(user.email.trim())
-            })
+            .find(|m| m.is_user(&user.id, &user.email))
             .map(|m| m.role.as_str())
     };
     if member_role.is_none() && !user.is_admin() {
@@ -313,6 +361,43 @@ async fn show_team(
     }
 
     let projects = projects_res?;
+    let pricing = pricing_res.unwrap_or_default();
+    let (period_key, since, until, period_label) =
+        crate::domain::usage::usage_period_window(&query.period, Utc::now());
+    let mut team_usage = crate::domain::usage::UsageBucket::summarize_for_team(
+        db,
+        team.id,
+        &projects,
+        since,
+        until,
+        period_key,
+        period_label,
+    )
+    .await?;
+    let team_cost = pricing.estimate_cost(
+        team_usage.vcpu_millis_seconds,
+        team_usage.memory_mib_seconds,
+        team_usage.disk_mib_seconds,
+        team_usage.egress_bytes,
+        team_usage.build_seconds,
+    );
+    let team_project_usage: Vec<TeamProjectUsageView> = std::mem::take(&mut team_usage.projects)
+        .into_iter()
+        .map(|row| {
+            let c = pricing.estimate_cost(
+                row.vcpu_millis_seconds,
+                row.memory_mib_seconds,
+                row.disk_mib_seconds,
+                row.egress_bytes,
+                row.build_seconds,
+            );
+            TeamProjectUsageView {
+                row,
+                cost_display: c.total_display(),
+            }
+        })
+        .collect();
+
     let is_owner = member_role == Some("owner");
     let can_manage = matches!(member_role, Some("owner" | "admin"));
     let current_user_id = user.id;
@@ -326,6 +411,11 @@ async fn show_team(
         team,
         members,
         projects,
+        team_usage,
+        team_project_usage,
+        team_cost,
+        pricing,
+        cloud_compute_enabled: crate::infra::capabilities::current().cloud_compute_enabled,
         logos: &PROJECT_LOGOS,
         can_manage,
         is_owner,

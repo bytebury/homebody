@@ -362,6 +362,28 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
+    // 13b. user_github_connections (per-user GitHub OAuth / PAT tokens).
+    {
+        let rows = sqlx::query!(
+            "SELECT user_id, token_encrypted FROM user_github_connections WHERE $1 OR (token_encrypted <> '' AND token_encrypted NOT LIKE 'enc:v1:%')",
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            if let Some(enc) = rotate_non_empty(ring, &row.token_encrypted)? {
+                sqlx::query!(
+                    "UPDATE user_github_connections SET token_encrypted = $1 WHERE user_id = $2",
+                    enc,
+                    row.user_id
+                )
+                .execute(&mut *tx)
+                .await?;
+                updated += 1;
+            }
+        }
+    }
+
     // 14. homebody_builds_config (registry_token_encrypted, aws_secret_access_key_encrypted)
     {
         let rows = sqlx::query!(

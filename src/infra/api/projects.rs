@@ -52,6 +52,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/projects/browse-dir", get(browse_dir_partial))
         .route("/projects/pick-local-folder", post(pick_local_folder))
         .route("/projects/github/repos", get(github_repos_partial))
+        .route("/projects/github/token", post(github_token_partial))
         .route("/projects/github/login", post(github_login_partial))
         .route("/projects/github/logout", post(github_logout_partial))
         .route("/projects/{id}", get(show_project).delete(delete_project))
@@ -77,6 +78,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/projects/{id}/webhook/sync", post(sync_project_webhook))
         .route("/projects/{id}/usage", get(project_usage_partial))
         .route("/usage", get(account_usage_page))
+        .route("/usage/spend-limits", post(update_spend_limits_handler))
         .route("/usage/projects/{id}", get(account_usage_project_detail))
         .route(
             "/projects/{id}/environments/new",
@@ -361,37 +363,28 @@ pub fn routes() -> Router<SharedState> {
         )
 }
 
-struct ProjectCard {
-    project: Project,
-    service_count: i64,
-    team_name: Option<String>,
-    usage: crate::infra::project_metrics::ProjectCardUsage,
+pub struct ProjectCard {
+    pub project: Project,
+    pub service_count: i64,
+    pub team_name: Option<String>,
+    pub usage: crate::infra::project_metrics::ProjectCardUsage,
 }
 
-#[derive(Template, WebTemplate)]
-#[template(path = "projects/index.html")]
-struct ProjectsIndexTemplate {
-    shared: SharedContext,
-    projects: Vec<ProjectCard>,
-}
-
-async fn list_projects(
-    CurrentUser(user): CurrentUser,
-    State(state): State<SharedState>,
-) -> Result<impl IntoResponse> {
+/// Loads all projects visible to `user` along with their team labels and
+/// batched live/runtime summaries (shared by `/projects` and `/` dashboard).
+pub async fn load_project_cards_for_user(
+    db: &sqlx::PgPool,
+    user: &crate::domain::user::User,
+) -> Result<Vec<ProjectCard>> {
     let (teams, raw_projects) = tokio::try_join!(
-        Team::list_for_user(state.db.as_ref(), &user),
-        Project::list_visible(state.db.as_ref(), &user),
+        Team::list_for_user(db, user),
+        Project::list_visible(db, user),
     )?;
     let team_names: std::collections::HashMap<PrimaryKey, String> =
         teams.into_iter().map(|t| (t.id, t.name)).collect();
     let project_ids: Vec<PrimaryKey> = raw_projects.iter().map(|p| p.id).collect();
-    let summaries =
-        Service::list_runtime_summaries_for_projects(state.db.as_ref(), &project_ids).await?;
-    let (mut usage_map, shared_base) = tokio::join!(
-        project_metrics::collect_project_card_usages(&summaries),
-        SharedContext::new(&state),
-    );
+    let summaries = Service::list_runtime_summaries_for_projects(db, &project_ids).await?;
+    let mut usage_map = project_metrics::collect_project_card_usages(&summaries).await;
 
     let mut projects = Vec::with_capacity(raw_projects.len());
     for project in raw_projects {
@@ -407,6 +400,25 @@ async fn list_projects(
             usage,
         });
     }
+    Ok(projects)
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/index.html")]
+struct ProjectsIndexTemplate {
+    shared: SharedContext,
+    projects: Vec<ProjectCard>,
+}
+
+async fn list_projects(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    let (projects_res, shared_base) = tokio::join!(
+        load_project_cards_for_user(state.db.as_ref(), &user),
+        SharedContext::new(&state),
+    );
+    let projects = projects_res?;
 
     Ok(ProjectsIndexTemplate {
         shared: shared_base
@@ -647,8 +659,10 @@ async fn resolve_project_webhook_url(
 fn spawn_project_webhook_sync(
     db: crate::infra::db::SharedDatabase,
     project_id: PrimaryKey,
+    actor_user_id: PrimaryKey,
     webhook_url: String,
     force_update: bool,
+    allow_host_github_token: bool,
 ) {
     tokio::spawn(async move {
         let Ok(project) = Project::find_by_id(db.as_ref(), project_id).await else {
@@ -662,10 +676,15 @@ fn spawn_project_webhook_sync(
         };
         let report = source_picker::sync_project_github_webhooks(
             db.as_ref(),
-            project.id,
-            &webhook_url,
-            &secret,
-            force_update,
+            source_picker::ProjectWebhookSyncInput {
+                project_id: project.id,
+                actor_user_id: Some(actor_user_id),
+                project_owner_id: project.user_id,
+                webhook_url: &webhook_url,
+                webhook_secret: &secret,
+                force_update,
+                allow_host_github_token,
+            },
         )
         .await;
         for r in report.results {
@@ -696,9 +715,21 @@ async fn render_project_settings_modal(
         .filter(|e| !e.is_pr_preview())
         .collect();
     let webhook_url = resolve_project_webhook_url(db, project.id, headers).await;
+    let allow_host_gh =
+        user.is_admin() || !crate::infra::capabilities::current().cloud_compute_enabled;
     let webhook_sync = match live_sync_report {
         Some(report) => report,
-        None => source_picker::project_webhook_status_preview(db, project.id, &webhook_url).await,
+        None => {
+            source_picker::project_webhook_status_preview(
+                db,
+                project.id,
+                Some(user.id),
+                project.user_id,
+                &webhook_url,
+                allow_host_gh,
+            )
+            .await
+        }
     };
     Ok(ProjectSettingsModal {
         project,
@@ -782,8 +813,17 @@ async fn update_project_settings(
         )
         .await?;
     if form.auto_deploy.is_some() || form.pr_environments.is_some() {
+        let allow_host_gh =
+            user.is_admin() || !crate::infra::capabilities::current().cloud_compute_enabled;
         let webhook_url = resolve_project_webhook_url(state.db.as_ref(), id, &headers).await;
-        spawn_project_webhook_sync(state.db.clone(), id, webhook_url, false);
+        spawn_project_webhook_sync(
+            state.db.clone(),
+            id,
+            user.id,
+            webhook_url,
+            false,
+            allow_host_gh,
+        );
     }
     Ok(refresh!(&headers))
 }
@@ -799,12 +839,19 @@ async fn rotate_project_webhook(
     Project::ensure_user_can_write(db, &user, &project).await?;
     let new_secret = Project::rotate_webhook_secret(db, project.id).await?;
     let webhook_url = resolve_project_webhook_url(db, project.id, &headers).await;
+    let allow_host_gh =
+        user.is_admin() || !crate::infra::capabilities::current().cloud_compute_enabled;
     let report = source_picker::sync_project_github_webhooks(
         db,
-        project.id,
-        &webhook_url,
-        &new_secret,
-        true,
+        source_picker::ProjectWebhookSyncInput {
+            project_id: project.id,
+            actor_user_id: Some(user.id),
+            project_owner_id: project.user_id,
+            webhook_url: &webhook_url,
+            webhook_secret: &new_secret,
+            force_update: true,
+            allow_host_github_token: allow_host_gh,
+        },
     )
     .await;
     if headers
@@ -833,9 +880,21 @@ async fn sync_project_webhook(
     Project::ensure_user_can_write(db, &user, &project).await?;
     let secret = Project::ensure_webhook_secret(db, &project).await?;
     let webhook_url = resolve_project_webhook_url(db, project.id, &headers).await;
-    let report =
-        source_picker::sync_project_github_webhooks(db, project.id, &webhook_url, &secret, true)
-            .await;
+    let allow_host_gh =
+        user.is_admin() || !crate::infra::capabilities::current().cloud_compute_enabled;
+    let report = source_picker::sync_project_github_webhooks(
+        db,
+        source_picker::ProjectWebhookSyncInput {
+            project_id: project.id,
+            actor_user_id: Some(user.id),
+            project_owner_id: project.user_id,
+            webhook_url: &webhook_url,
+            webhook_secret: &secret,
+            force_update: true,
+            allow_host_github_token: allow_host_gh,
+        },
+    )
+    .await;
     if headers
         .get("HX-Target")
         .and_then(|v| v.to_str().ok())
@@ -1367,6 +1426,8 @@ async fn delete_project(
 struct UsagePeriodQuery {
     #[serde(default)]
     period: String,
+    #[serde(default)]
+    limits_saved: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -1374,6 +1435,11 @@ struct UsagePeriodQuery {
 struct AccountUsageTemplate {
     shared: SharedContext,
     usage: crate::domain::usage::AccountUsageSummary,
+    pricing: crate::domain::billing::BillingPricingConfig,
+    period_cost: crate::domain::billing::UsageCostBreakdown,
+    billing: crate::domain::billing::AccountBillingOverview,
+    cloud_compute_enabled: bool,
+    limits_saved: bool,
 }
 
 async fn account_usage_page(
@@ -1383,27 +1449,82 @@ async fn account_usage_page(
 ) -> Result<impl IntoResponse> {
     let (period_key, since, until, period_label) =
         crate::domain::usage::usage_period_window(&query.period, Utc::now());
-    let (shared_base, projects) = tokio::join!(
+    let cloud_compute_enabled = crate::infra::capabilities::current().cloud_compute_enabled;
+    let (shared_base, projects, pricing_res) = tokio::join!(
         SharedContext::new(&state),
         Project::list_visible(state.db.as_ref(), &user),
+        crate::domain::billing::BillingPricingConfig::load(state.db.as_ref()),
     );
     let projects = projects?;
-    let usage = crate::domain::usage::UsageBucket::summarize_for_projects(
-        state.db.as_ref(),
-        &projects,
-        since,
-        until,
-        period_key,
-        period_label,
-    )
-    .await?;
+    let pricing = pricing_res.unwrap_or_default();
+    let (usage_res, billing_res) = tokio::join!(
+        crate::domain::usage::UsageBucket::summarize_for_projects(
+            state.db.as_ref(),
+            &projects,
+            since,
+            until,
+            period_key,
+            period_label,
+        ),
+        crate::domain::billing::load_account_billing_overview(
+            state.db.as_ref(),
+            user.id,
+            &pricing,
+            cloud_compute_enabled,
+        ),
+    );
+    let usage = usage_res?;
+    let billing = billing_res?;
+    let period_cost = pricing.estimate_cost(
+        usage.vcpu_millis_seconds,
+        usage.memory_mib_seconds,
+        usage.disk_mib_seconds,
+        usage.egress_bytes,
+        usage.build_seconds,
+    );
 
     let shared = shared_base
         .with_user(Some(user))
         .with_canonical_path("/usage")
         .with_meta(PageMeta::private("Usage"));
 
-    Ok(AccountUsageTemplate { shared, usage })
+    Ok(AccountUsageTemplate {
+        shared,
+        usage,
+        pricing,
+        period_cost,
+        billing,
+        cloud_compute_enabled,
+        limits_saved: query.limits_saved.is_some(),
+    })
+}
+
+#[derive(Deserialize)]
+struct UpdateSpendLimitsForm {
+    soft_limit_dollars: i64,
+    hard_limit_dollars: i64,
+}
+
+async fn update_spend_limits_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<UpdateSpendLimitsForm>,
+) -> Result<impl IntoResponse> {
+    let soft_cents = form.soft_limit_dollars.clamp(1, 100_000) * 100;
+    let hard_cents = form.hard_limit_dollars.clamp(1, 100_000) * 100;
+    crate::domain::billing::UserBillingAccount::update_spend_limits(
+        state.db.as_ref(),
+        &user,
+        soft_cents,
+        hard_cents.max(soft_cents),
+    )
+    .await?;
+    info!(
+        user_id = user.id,
+        soft_cents, hard_cents, "updated account cloud spend limits"
+    );
+    Ok(redirect!("/usage?limits_saved=1", &headers))
 }
 
 #[derive(Template, WebTemplate)]
@@ -1619,7 +1740,16 @@ async fn run_service_database_query(
         return Err(AppError::NotFound("Service not found.".into()));
     }
     let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
-    let db = crate::infra::db_viewer::run_query(&project, &env, &service, &form.sql).await;
+    let db = crate::infra::db_viewer::run_query_for_service(
+        state.db.as_ref(),
+        &project,
+        &env,
+        &service,
+        &form.sql,
+        false,
+        true,
+    )
+    .await;
     Ok(ServiceDatabasePartial {
         project,
         service,
@@ -1951,7 +2081,9 @@ async fn save_project_as_template(
         &plugins_by_id,
     )?;
 
-    let auto_approve = !connect::is_relay_enabled() || user.is_admin();
+    let caps = crate::infra::capabilities::current();
+    let auto_approve =
+        user.is_admin() || (!connect::is_relay_enabled() && !caps.cloud_compute_enabled);
     let template = ProjectTemplate::submit(db, &manifest_toml, user.id, auto_approve).await?;
     crate::infra::api::templates::invalidate_registry_cache();
     let url = if template.is_approved() {
@@ -1981,6 +2113,7 @@ async fn delete_environment(
 struct NewServiceModal {
     project: Project,
     environment_id: PrimaryKey,
+    can_use_local_folder: bool,
 }
 
 async fn new_service_modal(
@@ -1997,9 +2130,12 @@ async fn new_service_modal(
         .filter(|eid| envs.iter().any(|e| e.id == *eid))
         .or_else(|| envs.first().map(|e| e.id))
         .ok_or_else(|| AppError::NotFound("Environment not found.".into()))?;
+    let can_use_local_folder =
+        user.is_admin() && crate::infra::capabilities::current().local_docker_workloads_enabled();
     Ok(NewServiceModal {
         project,
         environment_id,
+        can_use_local_folder,
     })
 }
 
@@ -2055,17 +2191,50 @@ struct GitHubPickerPartial {
     gh: GitHubReposState,
 }
 
+fn allow_host_github_for_user(user: &crate::domain::user::User) -> bool {
+    let caps = crate::infra::capabilities::current();
+    user.is_admin() && caps.local_docker_workloads_enabled()
+}
+
 async fn github_repos_partial(
     State(state): State<SharedState>,
     CurrentUser(user): CurrentUser,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to access host GitHub sign-in.".to_string(),
-        ));
-    }
-    let gh = source_picker::fetch_github_repos(state.db.as_ref()).await;
+    let gh = source_picker::fetch_github_repos_for_user(
+        state.db.as_ref(),
+        user.id,
+        allow_host_github_for_user(&user),
+    )
+    .await;
     Ok(GitHubPickerPartial { gh })
+}
+
+#[derive(Deserialize)]
+struct GitHubTokenForm {
+    token: String,
+}
+
+async fn github_token_partial(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    axum::Form(form): axum::Form<GitHubTokenForm>,
+) -> Result<impl IntoResponse> {
+    let allow_host = allow_host_github_for_user(&user);
+    match source_picker::connect_user_github_pat(state.db.as_ref(), user.id, &form.token).await {
+        Ok(_) => {
+            let gh =
+                source_picker::fetch_github_repos_for_user(state.db.as_ref(), user.id, allow_host)
+                    .await;
+            Ok(GitHubPickerPartial { gh })
+        }
+        Err(err) => {
+            let mut gh =
+                source_picker::fetch_github_repos_for_user(state.db.as_ref(), user.id, allow_host)
+                    .await;
+            gh.error = Some(err.to_string());
+            Ok(GitHubPickerPartial { gh })
+        }
+    }
 }
 
 #[derive(Template, WebTemplate)]
@@ -2078,9 +2247,9 @@ async fn github_login_partial(
     State(state): State<SharedState>,
     CurrentUser(user): CurrentUser,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
+    if !allow_host_github_for_user(&user) {
         return Err(AppError::Forbidden(
-            "Admin privileges are required to connect host GitHub CLI.".to_string(),
+            "Host GitHub CLI sign-in is only available to self-hosted node admins.".to_string(),
         ));
     }
     let challenge = source_picker::start_github_device_login(state.db.as_ref().clone()).await?;
@@ -2091,13 +2260,10 @@ async fn github_logout_partial(
     State(state): State<SharedState>,
     CurrentUser(user): CurrentUser,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "Admin privileges are required to disconnect GitHub.".to_string(),
-        ));
-    }
-    source_picker::disconnect_github(state.db.as_ref()).await?;
-    let gh = source_picker::fetch_github_repos(state.db.as_ref()).await;
+    let allow_host = allow_host_github_for_user(&user);
+    source_picker::disconnect_user_github(state.db.as_ref(), user.id, allow_host).await?;
+    let gh =
+        source_picker::fetch_github_repos_for_user(state.db.as_ref(), user.id, allow_host).await;
     Ok(GitHubPickerPartial { gh })
 }
 
@@ -2171,7 +2337,16 @@ async fn create_service(
         && source_picker::parse_github_owner_repo(&form.git_repo).is_some()
     {
         let webhook_url = resolve_project_webhook_url(state.db.as_ref(), id, &headers).await;
-        spawn_project_webhook_sync(state.db.clone(), id, webhook_url, false);
+        let allow_host_token =
+            !crate::infra::capabilities::current().cloud_compute_enabled || user.is_admin();
+        spawn_project_webhook_sync(
+            state.db.clone(),
+            id,
+            user.id,
+            webhook_url,
+            false,
+            allow_host_token,
+        );
     }
 
     let url = format!("/projects/{}?env={}", id, form.environment_id);
@@ -2484,6 +2659,7 @@ async fn load_inspect_modal_ext(
     backups_notice: Option<String>,
     backups_error: Option<String>,
 ) -> Result<InspectServiceModal> {
+    Project::ensure_user_can_read(state.db.as_ref(), user, &project).await?;
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
@@ -2532,8 +2708,18 @@ async fn load_inspect_modal_ext(
         crate::infra::builds::load_config(db),
         crate::infra::builds::detect_target_platform(),
     );
-    let cloudflare = cloudflare_res.ok().flatten();
-    let connect_client = connect_client_res.ok().flatten();
+    let hide_host_infra =
+        crate::infra::capabilities::current().cloud_compute_enabled && !user.is_admin();
+    let cloudflare = if hide_host_infra {
+        None
+    } else {
+        cloudflare_res.ok().flatten()
+    };
+    let connect_client = if hide_host_infra {
+        None
+    } else {
+        connect_client_res.ok().flatten()
+    };
     let connect_domain = connect::relay_domain();
     let default_subdomain = match &connect_client {
         Some(hc) => hc.default_app_subdomain(service.slug.as_str()),
@@ -3138,7 +3324,7 @@ async fn load_inspect_modal_ext(
             String::new(),
         )
     };
-    let fleet_choices: Vec<FleetTargetChoice> = if service.supports_replicas() {
+    let fleet_choices: Vec<FleetTargetChoice> = if service.supports_replicas() && !hide_host_infra {
         let (all_nodes, assigned_targets) = tokio::join!(
             crate::domain::fleet::FleetNode::list_all(state.db.as_ref()),
             crate::domain::fleet::ServiceFleetTarget::list_for_service(
@@ -4643,6 +4829,7 @@ async fn update_load_balancer_config_handler(
     axum::Form(form): axum::Form<UpdateLoadBalancerConfigForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let res = state
         .orchestrator
         .update_load_balancer_config(
@@ -4702,6 +4889,7 @@ async fn add_load_balancer_backend_handler(
     axum::Form(form): axum::Form<AddLoadBalancerBackendForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let target_service_id = form
         .target_service_id
         .trim()
@@ -4780,6 +4968,7 @@ async fn add_cron_job_handler(
     axum::Form(form): axum::Form<AddCronJobForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let kind = crate::domain::cron_job::normalize_job_kind(&form.job_kind);
     let raw_target = if kind == "http_request" {
         form.http_target_service_id.trim()
@@ -4830,6 +5019,7 @@ async fn toggle_cron_job_handler(
     Path((project_id, service_id, job_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let res = state
         .orchestrator
         .toggle_cron_job(&user, project.id, service_id, job_id)
@@ -4898,6 +5088,7 @@ async fn run_cron_job_now_handler(
     Path((project_id, service_id, job_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let res = state
         .orchestrator
         .start_cron_job_now(&user, project.id, service_id, job_id)
@@ -4923,6 +5114,7 @@ async fn delete_cron_job_handler(
     Path((project_id, service_id, job_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let res = state
         .orchestrator
         .delete_cron_job(&user, project.id, service_id, job_id)
@@ -4965,6 +5157,7 @@ async fn update_load_balancer_backend_handler(
     axum::Form(form): axum::Form<UpdateLoadBalancerBackendForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let res = state
         .orchestrator
         .update_load_balancer_backend(
@@ -5007,6 +5200,7 @@ async fn delete_load_balancer_backend_handler(
     Path((project_id, service_id, backend_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let res = state
         .orchestrator
         .remove_load_balancer_backend(&user, project.id, service_id, backend_id)
@@ -5039,6 +5233,7 @@ async fn update_service_fleet_targets(
     axum_extra::extract::Form(form): axum_extra::extract::Form<UpdateFleetTargetsForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let res = state
         .orchestrator
         .set_service_fleet_targets(&user, project.id, service_id, &form.fleet_node_ids, None)
@@ -5076,6 +5271,7 @@ async fn toggle_load_balancer_geo_router_handler(
     axum::Form(form): axum::Form<ToggleGeoRouterForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
     let enable = matches!(form.enable.trim(), "1" | "true" | "on");
     let res = state
         .orchestrator
@@ -5114,6 +5310,13 @@ async fn wake_service_handler(
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
+    crate::domain::billing::check_cloud_compute_deploy_allowed(
+        db,
+        &user,
+        project.user_id,
+        &service,
+    )
+    .await?;
     crate::infra::app_proxy::wake_service(db, service.id).await?;
 
     if headers

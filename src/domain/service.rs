@@ -1218,6 +1218,7 @@ impl Service {
               JOIN projects p ON p.id = s.project_id
              WHERE s.status = 'running'
                AND s.build_only = FALSE
+               AND s.scheduled_delete_at IS NULL
                AND s.runtime_id <> ''
                AND s.runtime_id NOT LIKE 'builtin:%'
              ORDER BY s.id ASC

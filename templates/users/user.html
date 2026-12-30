@@ -39,8 +39,10 @@
 
       <details class="menu relative shrink-0">
         <summary class="btn-ghost h-9 w-9 cursor-pointer list-none [&::-webkit-details-marker]:hidden" aria-label="More actions">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="5" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="12" cy="19" r="1" />
+          <svg width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+            <rect x="7" y="2" width="2" height="2" fill="currentColor" />
+            <rect x="7" y="7" width="2" height="2" fill="currentColor" />
+            <rect x="7" y="12" width="2" height="2" fill="currentColor" />
           </svg>
         </summary>
         <div class="menu-items absolute right-0 top-full z-30 mt-2 flex w-52 flex-col gap-1 rounded-md border border-zinc-700 bg-zinc-900 p-2 shadow-md">
@@ -110,6 +112,99 @@
     </div>
 
     <div class="min-w-0 space-y-4">
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">Cloud Compute &amp; Billing</h2>
+          {% if billing.cloud_compute_suspended %}
+            <span class="badge-danger text-[10px]">Suspended</span>
+          {% else %}
+            <span class="badge-success text-[10px]">Active</span>
+          {% endif %}
+        </div>
+        <div class="card-body space-y-4">
+          <dl class="grid grid-cols-2 gap-3 font-mono text-xs">
+            <div>
+              <dt class="text-[10px] uppercase tracking-wider cozy-muted">{{ billing.period_label }} Spend</dt>
+              <dd class="mt-0.5 text-sm font-semibold">{{ billing.cost.total_display() }}</dd>
+            </div>
+            <div>
+              <dt class="text-[10px] uppercase tracking-wider cozy-muted">Credit Balance</dt>
+              <dd class="mt-0.5 text-sm font-semibold">{{ billing.credit_display() }}</dd>
+            </div>
+            <div>
+              <dt class="text-[10px] uppercase tracking-wider cozy-muted">Soft / Hard Cap</dt>
+              <dd class="mt-0.5">{{ billing.soft_limit_display() }} / {{ billing.hard_limit_display() }}</dd>
+            </div>
+            <div>
+              <dt class="text-[10px] uppercase tracking-wider cozy-muted">Est. Net Due</dt>
+              <dd class="mt-0.5">{{ billing.net_due_display() }}</dd>
+            </div>
+          </dl>
+
+          {% if billing.cloud_compute_suspended && !billing.suspended_reason.is_empty() %}
+            <div class="border border-rose-500/40 bg-rose-950/30 px-3 py-2 font-mono text-[11px] text-rose-200">
+              {{ billing.suspended_reason }}
+            </div>
+          {% endif %}
+
+          {% if !user.is_admin() %}
+            <div class="flex flex-wrap items-center gap-2 border-t border-zinc-800/80 pt-3">
+              {% if billing.cloud_compute_suspended %}
+                <form hx-post="/users/{{ user.id }}/cloud-resume" hx-swap="none" hx-disabled-elt="find button">
+                  <button type="submit" class="btn-primary px-3 py-1.5 text-xs">Resume Cloud Compute</button>
+                </form>
+              {% else %}
+                <form
+                  hx-post="/users/{{ user.id }}/cloud-suspend"
+                  hx-swap="none"
+                  hx-confirm="Immediately stop all running Cloud Compute services for {{ user.full_name }} and block new deploys?"
+                  hx-disabled-elt="find button"
+                  class="flex flex-1 flex-wrap items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    name="reason"
+                    aria-label="Suspension reason"
+                    placeholder="Reason (optional, e.g. Abuse / crypto mining)"
+                    class="input min-w-[180px] flex-1 py-1.5 font-mono text-xs"
+                  />
+                  <button type="submit" class="btn-danger px-3 py-1.5 text-xs">Suspend Cloud Compute</button>
+                </form>
+              {% endif %}
+            </div>
+          {% endif %}
+
+          <form
+            hx-post="/users/{{ user.id }}/credits"
+            hx-swap="none"
+            hx-disabled-elt="find button"
+            class="flex flex-wrap items-center gap-2 border-t border-zinc-800/80 pt-3"
+          >
+            <div class="threshold-input-group">
+              <span class="threshold-addon threshold-addon-prefix" aria-hidden="true">$</span>
+              <input
+                type="number"
+                name="delta_dollars"
+                aria-label="Credit amount in USD"
+                min="-10000"
+                max="10000"
+                value="10"
+                class="threshold-input w-20"
+                required
+              />
+            </div>
+            <input
+              type="text"
+              name="reason"
+              aria-label="Credit note"
+              placeholder="Credit note (e.g. Beta tester credit)"
+              class="input min-w-[160px] flex-1 py-1.5 font-mono text-xs"
+            />
+            <button type="submit" class="btn-secondary px-3 py-1.5 text-xs">Grant Credit</button>
+          </form>
+        </div>
+      </section>
+
       <section class="card" id="shared-ips">
         {% include "users/_shared_ips.html" %}
       </section>

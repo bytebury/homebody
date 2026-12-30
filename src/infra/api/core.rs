@@ -66,10 +66,73 @@ struct HomepageTemplate {
     plugins: Vec<Plugin>,
 }
 
+#[derive(Template, WebTemplate)]
+#[template(path = "dashboard.html")]
+struct DashboardTemplate {
+    shared: SharedContext,
+    projects: Vec<crate::infra::api::projects::ProjectCard>,
+    nodes: Vec<crate::infra::connect::ConnectNodeSummary>,
+    max_nodes: i64,
+    domain: String,
+    relay_enabled: bool,
+    cloud_compute_enabled: bool,
+    can_use_projects: bool,
+    github_account: Option<String>,
+}
+
 async fn homepage(
     MaybeCurrentUser(user): MaybeCurrentUser,
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
+    if let Some(user) = user {
+        let db = state.db.as_ref();
+        let caps = crate::infra::capabilities::current();
+        let relay_enabled = crate::infra::connect::is_relay_enabled();
+        let can_use_projects =
+            caps.projects_enabled() && (caps.cloud_compute_enabled || user.is_admin());
+
+        let (shared, projects_res, nodes_res, github_account) = tokio::join!(
+            SharedContext::new(&state),
+            async {
+                if can_use_projects {
+                    crate::infra::api::projects::load_project_cards_for_user(db, &user).await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            async {
+                if relay_enabled {
+                    crate::infra::connect::relay_list_user_nodes(db, &user).await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            async {
+                if can_use_projects {
+                    crate::infra::source_picker::user_github_account(db, user.id).await
+                } else {
+                    None
+                }
+            },
+        );
+        let max_nodes = crate::infra::connect::max_nodes_for_user(&user);
+        return Ok(DashboardTemplate {
+            shared: shared
+                .with_user(Some(user))
+                .with_canonical_path("/")
+                .with_meta(PageMeta::private("Dashboard")),
+            projects: projects_res?,
+            nodes: nodes_res?,
+            max_nodes,
+            domain: crate::infra::connect::relay_domain(),
+            relay_enabled,
+            cloud_compute_enabled: caps.cloud_compute_enabled,
+            can_use_projects,
+            github_account,
+        }
+        .into_response());
+    }
+
     let (plugins_res, shared) = tokio::join!(
         Plugin::list_enabled(state.db.as_ref()),
         SharedContext::new(&state),
@@ -80,13 +143,14 @@ async fn homepage(
         .collect();
     Ok(HomepageTemplate {
         shared: shared
-            .with_user(user)
+            .with_user(None)
             .with_canonical_path("/")
             .with_meta(PageMeta::new().description(
                 "Self-hosted Railway alternative in a 19 MB Rust binary. Ship Docker apps from GitHub with instant HTTPS, a built-in database viewer, serverless sleep, and encrypted backups.",
             )),
         plugins,
-    })
+    }
+    .into_response())
 }
 
 static_page!(
@@ -902,5 +966,103 @@ mod tests {
         assert!(script.contains("docker compose --env-file $EnvFile"));
         assert!(script.contains("DOCKER_GID=0"));
         assert!(script.contains("ghcr.io/bytebury/homebody:latest"));
+    }
+
+    #[sqlx::test]
+    async fn root_shows_marketing_to_guests_dashboard_to_signed_in_users_and_blocks_cross_tenant_idor(
+        pool: sqlx::PgPool,
+    ) {
+        use crate::AppState;
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::slug::Slug;
+        use crate::infra::api::auth::auth_cookie;
+        use crate::test_support::insert_user;
+        use std::sync::Arc;
+
+        let state = Arc::new(AppState::new_for_test(Arc::new(pool.clone())).await);
+        let admin = insert_user(&pool, "dash-admin@example.com", Role::Admin, "127.0.0.1").await;
+        let bob = insert_user(&pool, "dash-bob@example.com", Role::Free, "127.0.0.1").await;
+
+        let admin_proj = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: admin.id,
+                name: "Orbit Control".to_string(),
+                slug: Slug::parse("orbit-control").unwrap(),
+                description: String::new(),
+                logo: "rocket".to_string(),
+                team_id: None,
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes()
+            .merge(crate::infra::api::projects::routes())
+            .with_state(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Guest visitor on `/` sees the public marketing homepage.
+        let guest_body = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(guest_body.contains("Your own cloud"));
+
+        // 2. Signed-in user on `/` sees the Dashboard with their projects and NO marketing hero.
+        let admin_cookie = auth_cookie(&admin).unwrap();
+        let cookie_hdr = format!("{}={}", admin_cookie.name(), admin_cookie.value());
+        let dash_resp = client
+            .get(format!("{base}/"))
+            .header(axum::http::header::COOKIE, &cookie_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dash_resp.status(), StatusCode::OK);
+        let dash_body = dash_resp.text().await.unwrap();
+        assert!(dash_body.contains("Dashboard"));
+        assert!(dash_body.contains("Orbit Control"));
+        assert!(!dash_body.contains("Your own cloud"));
+
+        // 3. Cross-tenant HTTP IDOR: Bob gets 403 Forbidden on Admin's project & usage detail.
+        let bob_cookie = auth_cookie(&bob).unwrap();
+        let bob_hdr = format!("{}={}", bob_cookie.name(), bob_cookie.value());
+        for path in [
+            format!("/projects/{}", admin_proj.id),
+            format!("/usage/projects/{}", admin_proj.id),
+        ] {
+            let res = client
+                .get(format!("{base}{path}"))
+                .header(axum::http::header::COOKIE, &bob_hdr)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 Forbidden on {path}"
+            );
+        }
+
+        server.abort();
     }
 }

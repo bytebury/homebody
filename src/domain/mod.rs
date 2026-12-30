@@ -1,6 +1,7 @@
 pub mod announcement;
 pub mod api_token;
 pub mod avatar;
+pub mod billing;
 pub mod city;
 pub mod country;
 pub mod cron_job;

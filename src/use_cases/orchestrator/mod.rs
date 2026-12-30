@@ -462,10 +462,12 @@ impl OrchestratorUseCases {
             crate::infra::app_proxy::evict_service(svc.id);
         }
         crate::infra::project_metrics::evict_environment(project.id, env.id);
-        let _ = self
-            .docker
-            .remove_network(project.slug.as_str(), env.slug.as_str())
-            .await;
+        if crate::infra::capabilities::current().local_docker_workloads_enabled() {
+            let _ = self
+                .docker
+                .remove_network(project.slug.as_str(), env.slug.as_str())
+                .await;
+        }
     }
 
     pub async fn delete_project(&self, user: &User, project_id: PrimaryKey) -> Result<()> {
@@ -2282,10 +2284,18 @@ impl OrchestratorUseCases {
             "Building & deploying..."
         };
 
-        // Atomically claim the in-progress deploy lock and insert the deployment
-        // row in the same transaction so a failure in `Deployment::create` rolls
-        // back the `'deploying'` status instead of stranding the service.
+        // Atomically check Phase 3 & 4 Cloud Compute quotas under a per-owner
+        // advisory lock, claim the in-progress deploy lock, and insert the
+        // deployment row in the same transaction so concurrent deploys can
+        // never race past service/build caps and failures roll back cleanly.
         let mut tx = self.db.begin().await?;
+        crate::domain::billing::check_cloud_compute_deploy_allowed_tx(
+            &mut tx,
+            user,
+            project.user_id,
+            &service,
+        )
+        .await?;
         let claimed = sqlx::query_scalar!(
             r#"
             UPDATE services
@@ -2359,7 +2369,11 @@ impl OrchestratorUseCases {
                         .await;
                     }
                     None => {
-                        let msg = "No healthy hardened Fleet compute nodes have enough capacity. Pair or resume a compute node in /node.";
+                        let msg = if user.is_admin() {
+                            "No healthy hardened Fleet compute nodes have enough capacity. Scale or resume compute servers on /admin/cloud or /node."
+                        } else {
+                            "Cloud Compute capacity is currently scaling up. Please retry your deploy in about 60 seconds."
+                        };
                         let _ = Deployment::finish(
                             self.db.as_ref(),
                             deployment.id,
@@ -2386,7 +2400,24 @@ impl OrchestratorUseCases {
                 && service.git_repo.starts_with("https://github.com/"))
                 || service.image.trim().starts_with("ghcr.io/");
             let fleet_gh_token = if needs_gh_token {
-                crate::infra::source_picker::cached_github_token()
+                let explicit = resolved_env
+                    .resolved
+                    .get("GITHUB_TOKEN")
+                    .or_else(|| resolved_env.resolved.get("GH_TOKEN"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match explicit {
+                    Some(tok) => Some(tok),
+                    None => {
+                        crate::infra::source_picker::resolve_github_token_for_project(
+                            self.db.as_ref(),
+                            Some(user.id),
+                            project.user_id,
+                            user.is_admin() || !caps.cloud_compute_enabled,
+                        )
+                        .await
+                    }
+                }
             } else {
                 None
             };
@@ -2969,8 +3000,26 @@ impl OrchestratorUseCases {
                 let needs_gh_token = (service.source_kind == ServiceSourceKind::Git
                     && service.git_repo.starts_with("https://github.com/"))
                     || service.image.trim().starts_with("ghcr.io/");
+                let allow_host_gh = !crate::infra::capabilities::current().cloud_compute_enabled;
                 let gh_token = if needs_gh_token {
-                    crate::infra::source_picker::cached_github_token()
+                    let explicit = spec
+                        .env_vars
+                        .get("GITHUB_TOKEN")
+                        .or_else(|| spec.env_vars.get("GH_TOKEN"))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    match explicit {
+                        Some(tok) => Some(tok),
+                        None => {
+                            crate::infra::source_picker::resolve_github_token_for_project(
+                                db.as_ref(),
+                                None,
+                                project.user_id,
+                                allow_host_gh,
+                            )
+                            .await
+                        }
+                    }
                 } else {
                     None
                 };
@@ -3107,6 +3156,19 @@ impl OrchestratorUseCases {
             }
             return None;
         }
+        if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+            let db = self.db.as_ref();
+            if let Ok(project) = Project::find_by_id(db, service.project_id).await
+                && let Ok(env) = Environment::find_by_id(db, service.environment_id).await
+            {
+                return crate::infra::fleet::run_remote_service_logs(
+                    db, &project, &env, service, 200,
+                )
+                .await
+                .ok();
+            }
+            return None;
+        }
         self.docker.container_logs(&service.runtime_id).await
     }
 
@@ -3130,17 +3192,21 @@ impl OrchestratorUseCases {
             || is_cron
             || is_worm_audit;
         if !is_native {
+            let local_docker =
+                crate::infra::capabilities::current().local_docker_workloads_enabled();
             if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
             {
-                let _ = self
-                    .docker
-                    .stop_all_slots(
-                        project.slug.as_str(),
-                        env.slug.as_str(),
-                        service.slug.as_str(),
-                        &service.runtime_id,
-                    )
-                    .await;
+                if local_docker {
+                    let _ = self
+                        .docker
+                        .stop_all_slots(
+                            project.slug.as_str(),
+                            env.slug.as_str(),
+                            service.slug.as_str(),
+                            &service.runtime_id,
+                        )
+                        .await;
+                }
                 crate::infra::fleet::enqueue_service_stop(
                     self.db.as_ref(),
                     &project,
@@ -3149,7 +3215,7 @@ impl OrchestratorUseCases {
                     None,
                 )
                 .await;
-            } else {
+            } else if local_docker {
                 let _ = self.docker.stop(&service.runtime_id).await;
             }
         }
@@ -3646,15 +3712,17 @@ impl OrchestratorUseCases {
                 .await;
         }
 
-        let _ = self
-            .docker
-            .cleanup_service_artifacts(
-                project.slug.as_str(),
-                env.slug.as_str(),
-                service.slug.as_str(),
-                &service.runtime_id,
-            )
-            .await;
+        if crate::infra::capabilities::current().local_docker_workloads_enabled() {
+            let _ = self
+                .docker
+                .cleanup_service_artifacts(
+                    project.slug.as_str(),
+                    env.slug.as_str(),
+                    service.slug.as_str(),
+                    &service.runtime_id,
+                )
+                .await;
+        }
     }
 
     /// Schedules a service for permanent deletion in 7 days while keeping its
@@ -4225,7 +4293,18 @@ impl OrchestratorUseCases {
                 "Only stateless application services support multiple replicas (databases and built-in plugins stay at 1).".into(),
             ));
         }
-        let clamped = replicas.clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
+        let caps = crate::infra::capabilities::current();
+        let max_replicas = if caps.cloud_compute_enabled && !user.is_admin() {
+            if user.is_pro() { 4 } else { 1 }
+        } else {
+            crate::domain::service::MAX_SERVICE_REPLICAS
+        };
+        if caps.cloud_compute_enabled && !user.is_admin() && replicas > max_replicas {
+            return Err(AppError::Forbidden(format!(
+                "Your plan supports up to {max_replicas} replica(s) per Cloud Compute service. Upgrade on /upgrade for higher replica limits."
+            )));
+        }
+        let clamped = replicas.clamp(1, max_replicas);
         let changed = service.replicas != clamped || (clamped > 1 && service.serverless);
         Service::update_replicas(self.db.as_ref(), service.id, clamped).await?;
         if changed {
@@ -4287,6 +4366,12 @@ impl OrchestratorUseCases {
             ));
         }
         limits.validate()?;
+        let caps = crate::infra::capabilities::current();
+        let limits = if caps.cloud_compute_enabled && !user.is_admin() {
+            caps.effective_limits(limits)
+        } else {
+            limits
+        };
         let previous = service.resource_limits();
         let changed = previous != limits;
         Service::update_resource_limits(self.db.as_ref(), service.id, limits).await?;
@@ -4554,8 +4639,21 @@ impl OrchestratorUseCases {
             ));
         }
 
+        let caps = crate::infra::capabilities::current();
+        if caps.cloud_compute_enabled && !user.is_admin() {
+            return Err(AppError::Forbidden(
+                "Cloud Compute automatically schedules workloads onto isolated Fleet nodes.".into(),
+            ));
+        }
+
         let valid_nodes = crate::domain::fleet::FleetNode::list_all(self.db.as_ref()).await?;
-        let valid_set: HashSet<PrimaryKey> = valid_nodes.iter().map(|n| n.id).collect();
+        let valid_set: HashSet<PrimaryKey> = valid_nodes
+            .iter()
+            .filter(|n| {
+                n.accepts_workloads && (!caps.require_strict_compute_nodes || n.strict_isolation)
+            })
+            .map(|n| n.id)
+            .collect();
         let mut clean_ids: Vec<PrimaryKey> = node_ids
             .iter()
             .copied()
@@ -4617,7 +4715,24 @@ impl OrchestratorUseCases {
                 && service.git_repo.starts_with("https://github.com/"))
                 || service.image.trim().starts_with("ghcr.io/");
             let gh_token = if needs_gh_token {
-                crate::infra::source_picker::cached_github_token()
+                let explicit = resolved
+                    .resolved
+                    .get("GITHUB_TOKEN")
+                    .or_else(|| resolved.resolved.get("GH_TOKEN"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match explicit {
+                    Some(tok) => Some(tok),
+                    None => {
+                        crate::infra::source_picker::resolve_github_token_for_project(
+                            self.db.as_ref(),
+                            Some(user.id),
+                            project.user_id,
+                            user.is_admin() || !caps.cloud_compute_enabled,
+                        )
+                        .await
+                    }
+                }
             } else {
                 None
             };
@@ -4822,6 +4937,14 @@ impl OrchestratorUseCases {
             .await?
             .filter(|j| j.cron_service_id == cron_svc.id)
             .ok_or_else(|| AppError::NotFound("Cron job not found.".into()))?;
+        if job.job_kind == "service_command"
+            && !crate::infra::capabilities::current().local_docker_workloads_enabled()
+        {
+            return Err(AppError::Forbidden(
+                "One-shot container command cron jobs are disabled on Cloud Compute control planes. Use an HTTP Endpoint cron job instead."
+                    .into(),
+            ));
+        }
         let job_name = job.name.clone();
         let run = crate::infra::cron_runner::trigger_job_background(self.db.clone(), job, "manual")
             .await?;
@@ -4847,6 +4970,14 @@ impl OrchestratorUseCases {
             .await?
             .filter(|j| j.cron_service_id == cron_svc.id)
             .ok_or_else(|| AppError::NotFound("Cron job not found.".into()))?;
+        if job.job_kind == "service_command"
+            && !crate::infra::capabilities::current().local_docker_workloads_enabled()
+        {
+            return Err(AppError::Forbidden(
+                "One-shot container command cron jobs are disabled on Cloud Compute control planes. Use an HTTP Endpoint cron job instead."
+                    .into(),
+            ));
+        }
         crate::infra::cron_runner::execute_job(self.db.as_ref(), &job, "manual").await
     }
 

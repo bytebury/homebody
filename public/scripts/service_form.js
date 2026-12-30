@@ -240,7 +240,11 @@
       }
     }
 
-    activate("local");
+    const initialMode =
+      (tabs.find((t) => t.classList.contains("is-selected")) || tabs[0])?.getAttribute(
+        "data-source-tab",
+      ) || "git";
+    activate(initialMode);
   }
 
   function wireInspectTabs(root) {

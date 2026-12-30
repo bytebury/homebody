@@ -34,6 +34,9 @@ pub fn routes() -> Router<SharedState> {
         .route("/users/{id}/sign-ins", get(sign_ins_card))
         .route("/users/{id}/map", get(location_map))
         .route("/users/{id}/flag", post(flag_user).delete(unflag_user))
+        .route("/users/{id}/cloud-suspend", post(suspend_user_cloud))
+        .route("/users/{id}/cloud-resume", post(resume_user_cloud))
+        .route("/users/{id}/credits", post(adjust_user_credits))
 }
 
 #[derive(Template, WebTemplate)]
@@ -64,6 +67,7 @@ struct UserPageTemplate {
     sign_in_retention_days: i32,
     suggestions: Vec<SharedIpAccount>,
     suggestion_total: i64,
+    billing: crate::domain::billing::AccountBillingOverview,
 }
 
 /// How many same-IP accounts the user page lists before summarising.
@@ -192,13 +196,17 @@ async fn user_page(
     let db = state.db.as_ref();
     let user = User::find_by_id(db, id).await?;
     admin.ensure_can_read(&user)?;
-    let (activity, notes, sign_ins, suggestions, flag) = tokio::join!(
+    let (activity, notes, sign_ins, suggestions, flag, pricing_res) = tokio::join!(
         ActiveDay::recent_for_user(db, user.id),
         UserNote::find_by_user_id(db, user.id),
         SignIn::locations_for_user(db, user.id, 1, SIGN_INS_PAGE_SIZE),
         SignIn::accounts_sharing_ips(db, user.id, SUGGESTION_LIMIT),
         UserFlag::find(db, user.id),
+        crate::domain::billing::BillingPricingConfig::load(db),
     );
+    let pricing = pricing_res.unwrap_or_default();
+    let billing =
+        crate::domain::billing::load_account_billing_overview(db, user.id, &pricing, false).await?;
     let (suggestions, suggestion_total) = suggestions?;
     let page_title = user.full_name.clone();
     Ok(UserPageTemplate {
@@ -217,7 +225,104 @@ async fn user_page(
         sign_in_retention_days: SIGN_IN_RETENTION_DAYS,
         suggestions,
         suggestion_total,
+        billing,
     })
+}
+
+#[derive(Deserialize)]
+struct SuspendCloudForm {
+    #[serde(default)]
+    reason: String,
+}
+
+/// Phase 4 1-click admin tenant kill switch: immediately marks Cloud Compute
+/// suspended and stops every running Fleet service owned by this user.
+async fn suspend_user_cloud(
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    Admin(admin): Admin,
+    headers: HeaderMap,
+    Form(form): Form<SuspendCloudForm>,
+) -> Result<impl IntoResponse> {
+    let target = User::find_by_id(state.db.as_ref(), id).await?;
+    admin.ensure_can_write(&target)?;
+    if target.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin accounts cannot be suspended via the Cloud Compute kill switch.".into(),
+        ));
+    }
+    crate::domain::billing::UserBillingAccount::set_suspended(
+        state.db.as_ref(),
+        target.id,
+        true,
+        &form.reason,
+    )
+    .await?;
+    let stopped =
+        crate::domain::billing::stop_all_user_cloud_services(state.db.as_ref(), target.id).await?;
+    info!(
+        admin_id = admin.id,
+        target_user_id = target.id,
+        stopped_services = stopped,
+        "admin suspended tenant Cloud Compute workloads"
+    );
+    Ok(refresh!(headers))
+}
+
+async fn resume_user_cloud(
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    Admin(admin): Admin,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    let target = User::find_by_id(state.db.as_ref(), id).await?;
+    admin.ensure_can_write(&target)?;
+    crate::domain::billing::UserBillingAccount::set_suspended(
+        state.db.as_ref(),
+        target.id,
+        false,
+        "",
+    )
+    .await?;
+    info!(
+        admin_id = admin.id,
+        target_user_id = target.id,
+        "admin resumed tenant Cloud Compute access"
+    );
+    Ok(refresh!(headers))
+}
+
+#[derive(Deserialize)]
+struct AdjustCreditsForm {
+    delta_dollars: i64,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn adjust_user_credits(
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    Admin(admin): Admin,
+    headers: HeaderMap,
+    Form(form): Form<AdjustCreditsForm>,
+) -> Result<impl IntoResponse> {
+    let target = User::find_by_id(state.db.as_ref(), id).await?;
+    admin.ensure_can_write(&target)?;
+    let delta_cents = form.delta_dollars.clamp(-10_000, 10_000) * 100;
+    crate::domain::billing::UserBillingAccount::adjust_credits(
+        state.db.as_ref(),
+        target.id,
+        delta_cents,
+        &form.reason,
+    )
+    .await?;
+    info!(
+        admin_id = admin.id,
+        target_user_id = target.id,
+        delta_cents,
+        "admin adjusted user cloud credits"
+    );
+    Ok(refresh!(headers))
 }
 
 /// Flags an account to keep an eye on it. Purely informational — the account

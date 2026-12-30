@@ -108,6 +108,32 @@ impl AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub async fn new_for_test(db: SharedDatabase) -> Self {
+        Jwt::init(db.as_ref()).await;
+        let app_name = seo::app_name_from_env();
+        let seo = SeoConfig::from_env(&app_name);
+        let web_app = WebAppConfig::from_env(&app_name);
+        let images = Images::new(db.clone(), bytebury::init());
+        Self {
+            release_note_use_cases: ReleaseNoteUseCases::new(db.clone(), images.clone()),
+            orchestrator: OrchestratorUseCases::new(db.clone()),
+            user_use_cases: UserUseCases::new(
+                db.clone(),
+                Arc::new(AdminEmails::from_env()),
+                images.clone(),
+            ),
+            images,
+            app_name,
+            seo,
+            web_app,
+            payments_use_cases: None,
+            assets: AssetManifest::load("public"),
+            site_cache: SiteSnapshotCache::new(),
+            db,
+        }
+    }
+
     pub fn payments(&self) -> Result<&PaymentsUseCases> {
         self.payments_use_cases
             .as_ref()

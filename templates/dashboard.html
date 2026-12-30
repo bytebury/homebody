@@ -1,0 +1,246 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/logos.html" as logos %}
+{% import "_macros/mascot.html" as mascot %}
+
+{% block content %}
+<div class="space-y-7">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Dashboard</h1>
+      <p class="page-subtitle">
+        {% if cloud_compute_enabled %}
+          Deploy on Homebody Cloud or manage your linked self-hosted servers.
+        {% else if relay_enabled %}
+          Your projects and linked self-hosted servers.
+        {% else %}
+          Your projects and services running on this Homebody server.
+        {% endif %}
+      </p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      {% if can_use_projects %}
+        <a href="/templates" class="btn-secondary">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M1 1h10v3H1V1zm1 1v1h8V2H2zM1 5h4v6H1V5zm1 1v4h2V6H2zm4-1h5v2H6V5zm0 3h5v3H6V8z" />
+          </svg>
+          <span>Templates</span>
+        </a>
+        <button type="button" hx-get="/projects/new" hx-target="#modal" class="btn-primary">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M5 2h2v3h3v2H7v3H5V7H2V5h3V2z" />
+          </svg>
+          <span>New Project</span>
+        </button>
+      {% endif %}
+      {% if relay_enabled %}
+        <a href="/link" class="btn-secondary">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M1 2h10v3H1V2zm1 1v1h1V3H2zM1 7h10v3H1V7zm1 1v1h1V8H2z" />
+          </svg>
+          <span>Link Server</span>
+        </a>
+      {% else if shared.can_manage_local_host() %}
+        <a href="/node" class="btn-secondary">
+          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+            <path fill="currentColor" d="M6 1l4 2v4c0 2-2 3-4 4-2-1-4-2-4-4V3l4-2zm0 2L4 4v3l2 1 2-1V4L6 3z" />
+          </svg>
+          <span>Node</span>
+        </a>
+      {% endif %}
+    </div>
+  </div>
+
+  {# Projects Section #}
+  {% if can_use_projects %}
+    <section class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <h2 class="text-sm font-semibold">Projects</h2>
+          <span class="badge-neutral font-mono text-[10px]">{{ projects.len() }}</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-3 font-mono text-xs">
+          {% if let Some(acct) = &github_account %}
+            <a href="/settings?tab=github" class="inline-flex items-center gap-1.5 cozy-muted hover:underline">
+              <span class="led led-running" aria-hidden="true"></span>
+              <span>GitHub: @{{ acct }}</span>
+            </a>
+          {% else %}
+            <a href="/settings?tab=github" class="cozy-accent hover:underline">Connect GitHub &rarr;</a>
+          {% endif %}
+          <a href="/usage" class="cozy-muted hover:underline">Usage</a>
+          {% if !projects.is_empty() %}
+            <a href="/projects" class="cozy-muted hover:underline">All projects &rarr;</a>
+          {% endif %}
+        </div>
+      </div>
+
+      {% if projects.is_empty() %}
+        <div class="card flex flex-col items-center justify-center px-6 py-12 text-center">
+          {% call mascot::server_buddy("h-10 w-10") %}{% endcall %}
+          <h3 class="mt-3 text-sm font-semibold">Deploy your first project</h3>
+          <p class="mt-1.5 max-w-md text-xs cozy-muted">
+            {% if cloud_compute_enabled %}
+              Ship apps from GitHub or Docker images on Homebody Cloud with automatic HTTPS, databases, and usage metering.
+            {% else %}
+              Create a project to deploy GitHub repos or Docker images with instant HTTPS, backing databases, and encrypted backups.
+            {% endif %}
+          </p>
+          <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <button type="button" hx-get="/projects/new" hx-target="#modal" class="btn-primary text-xs">
+              Create Project
+            </button>
+            <a href="/templates" class="btn-secondary text-xs">Start from a Template</a>
+            {% if github_account.is_none() %}
+              <a href="/settings?tab=github" class="btn-ghost text-xs">Connect GitHub</a>
+            {% endif %}
+          </div>
+        </div>
+      {% else %}
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {% for card in &projects %}
+            <a href="/projects/{{ card.project.id }}" class="card card-hover flex flex-col justify-between p-5">
+              <div>
+                <div class="flex items-start justify-between gap-2">
+                  <div class="flex min-w-0 items-center gap-3">
+                    <div class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                      {% let card_custom_logo = card.project.custom_logo_url() %}
+                      {% call logos::project_icon(card.project.logo.as_str(), card_custom_logo.as_str(), "h-6 w-6") %}{% endcall %}
+                    </div>
+                    <div class="min-w-0">
+                      <h3 class="truncate text-sm font-semibold">{{ card.project.name }}</h3>
+                      <div class="mt-0.5 truncate font-mono text-xs cozy-muted">{{ card.project.slug }}</div>
+                    </div>
+                  </div>
+                  <span class="badge-neutral shrink-0">{{ card.service_count }} svc</span>
+                </div>
+
+                {% if !card.project.description.is_empty() %}
+                  <p class="mt-3 line-clamp-2 text-xs leading-relaxed cozy-muted">{{ card.project.description }}</p>
+                {% endif %}
+
+                {% if let Some(team_name) = &card.team_name %}
+                  <div class="mt-3 flex flex-wrap gap-1.5">
+                    <span class="badge-success text-[10px]">{{ team_name }}</span>
+                  </div>
+                {% endif %}
+
+                {% if card.service_count > 0 %}
+                  <div class="mt-3.5 space-y-2 border border-zinc-800/90 bg-[#0a0a0d] p-2.5 font-mono">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                      <span class="inline-flex items-center gap-1.5 text-zinc-300">
+                        <span class="led {% if card.usage.running_count > 0 %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+                        <span>{{ card.usage.running_count }}/{{ card.usage.total_services }} live</span>
+                      </span>
+                      {% if card.usage.total_requests > 0 %}
+                        <span class="text-amber-300">
+                          {{ card.usage.requests_per_min }} req/m &middot; {{ card.usage.latency_display() }}
+                          {% if card.usage.errors_5xx > 0 %}
+                            <span class="text-rose-400">&middot; {{ card.usage.errors_5xx }} 5xx</span>
+                          {% endif %}
+                        </span>
+                      {% else if card.usage.running_count > 0 %}
+                        <span class="text-sky-300">{{ card.usage.net_egress_human() }} out</span>
+                      {% else %}
+                        <span class="cozy-muted">idle</span>
+                      {% endif %}
+                    </div>
+
+                    {% if !cloud_compute_enabled %}
+                      <div class="grid grid-cols-3 gap-2 border-t border-zinc-800/70 pt-2">
+                        <div>
+                          <div class="text-[9px] uppercase tracking-wider cozy-muted">CPU</div>
+                          <div class="text-[11px] font-medium text-emerald-300">{{ card.usage.cpu_display() }}</div>
+                        </div>
+                        <div>
+                          <div class="text-[9px] uppercase tracking-wider cozy-muted">RAM</div>
+                          <div class="text-[11px] font-medium">{{ card.usage.mem_used_human() }}</div>
+                        </div>
+                        <div>
+                          <div class="text-[9px] uppercase tracking-wider cozy-muted">Egress</div>
+                          <div class="text-[11px] font-medium text-sky-300">{{ card.usage.net_egress_human() }}</div>
+                        </div>
+                      </div>
+                      <svg viewBox="0 0 100 3" class="h-0.5 w-full" preserveAspectRatio="none" aria-hidden="true">
+                        <rect x="0" y="0" width="100" height="3" fill="var(--hb-border)" />
+                        <rect x="0" y="0" width="{{ card.usage.mem_bar_width() }}" height="3" fill="var(--hb-success)" />
+                      </svg>
+                    {% endif %}
+                  </div>
+                {% endif %}
+              </div>
+
+              <div class="mt-4 flex items-center justify-between border-t border-zinc-800/80 pt-3 font-mono text-[11px] cozy-muted">
+                <span>Updated <time data-utc="{{ card.project.updated_at }}"></time></span>
+                <span class="cozy-accent">Open &rarr;</span>
+              </div>
+            </a>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </section>
+  {% endif %}
+
+  {# Self-Hosted Servers Section (Homebody Cloud Hub) #}
+  {% if relay_enabled %}
+    <section class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <h2 class="text-sm font-semibold">Self-Hosted Servers</h2>
+          <span class="badge-neutral font-mono text-[10px]">{{ nodes.len() }}/{{ max_nodes }}</span>
+        </div>
+        <a href="/connect" class="font-mono text-xs cozy-muted hover:underline">Manage servers &rarr;</a>
+      </div>
+
+      {% if nodes.is_empty() %}
+        <div class="card flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div class="min-w-0 space-y-1">
+            <div class="text-xs font-semibold">Bring your own hardware anytime</div>
+            <p class="text-xs cozy-muted">
+              Self-host Homebody for $0 on a Raspberry Pi, VPS, or home server and link it here for instant <code class="font-mono">*.{{ domain }}</code> HTTPS with zero open router ports.
+            </p>
+          </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <a href="/connect" class="btn-secondary px-3 py-1.5 text-xs">Self-Host Setup</a>
+            <a href="/link" class="btn-ghost px-3 py-1.5 text-xs">Enter Link Code</a>
+          </div>
+        </div>
+      {% else %}
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {% for node in &nodes %}
+            <article class="card flex flex-col justify-between gap-3 p-4">
+              <div class="min-w-0 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="led led-running" aria-hidden="true"></span>
+                  <h3 class="truncate text-sm font-semibold">{{ node.name }}</h3>
+                  <span class="badge-success text-[10px]">{{ node.route_count }} routes</span>
+                  {% if let Some(tname) = &node.team_name %}
+                    <span class="badge-info text-[10px]">{{ tname }}</span>
+                  {% endif %}
+                </div>
+                <a href="{{ node.dashboard_url }}" target="_blank" rel="noopener noreferrer" data-pwa-same-tab class="block truncate font-mono text-xs text-emerald-400 hover:underline">
+                  {{ node.dashboard_url }} &nearr;
+                </a>
+                <div class="font-mono text-[11px] cozy-muted">
+                  Last active <time data-utc="{{ node.last_seen_at }}"></time>
+                </div>
+              </div>
+              <div class="flex items-center justify-between border-t border-zinc-800/80 pt-3">
+                <a href="/connect" class="font-mono text-[11px] cozy-muted hover:underline">Settings</a>
+                <button
+                  type="button"
+                  hx-post="/connect/nodes/{{ node.id }}/open"
+                  hx-swap="none"
+                  hx-disabled-elt="this"
+                  class="btn-mint px-3 py-1.5 text-xs"
+                >
+                  Open Dashboard &nearr;
+                </button>
+              </div>
+            </article>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </section>
+  {% endif %}
+</div>
+{% endblock %}

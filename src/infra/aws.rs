@@ -97,15 +97,58 @@ struct CachedEcrAuth {
 static ECR_TOKEN_CACHE: LazyLock<Mutex<HashMap<String, CachedEcrAuth>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static AWS_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("AWS HTTP client")
+});
+
+/// Clears cached short-lived ECR pull credentials (called when disconnecting AWS).
+pub fn clear_ecr_token_cache() {
+    ECR_TOKEN_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 static LAST_AUTOSCALE_AT: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 
 const AUTOSCALE_COOLDOWN: Duration = Duration::from_secs(300);
 const AUTOSCALE_MIN_FREE_RAM_MIB: i64 = 1024;
 
+/// Decides whether the Fleet headroom auto-scaler may safely request `+1` EC2
+/// node. Never scales out when:
+/// - 0 Fleet nodes have enrolled yet (prevents runaway loops when EC2 instances
+///   cannot reach a local/private control plane URL)
+/// - fewer Fleet nodes are online than `desired_capacity` (waits for booting or
+///   un-enrolled EC2 instances instead of stacking extra scale-out calls)
+/// - any online schedulable node still has >= 1 GiB free RAM headroom
+/// - `desired_capacity` is already at or above `max_size` (or 0 / paused)
+fn should_autoscale_fleet_out(
+    online_fleet_nodes: usize,
+    any_node_has_headroom: bool,
+    asg: &AwsAsgStatus,
+) -> bool {
+    if any_node_has_headroom {
+        return false;
+    }
+    if online_fleet_nodes == 0 || asg.desired_capacity <= 0 {
+        return false;
+    }
+    if online_fleet_nodes < asg.desired_capacity as usize {
+        return false;
+    }
+    if asg.running_instances < asg.desired_capacity as usize {
+        return false;
+    }
+    asg.desired_capacity < asg.max_size
+}
+
 /// Checks Fleet headroom every 60s when AWS auto-scaling is enabled in Cloud
 /// Compute mode. If every online compute node has dropped below 1 GiB free RAM
-/// (or hit its container cap) and the ASG is below `max_size`, automatically
-/// requests `+1` EC2 compute node from AWS Auto Scaling with a 5-min cooldown.
+/// (or hit its container cap) and all desired EC2 nodes are already enrolled,
+/// automatically requests `+1` EC2 compute node with a 5-min cooldown.
 pub async fn maybe_autoscale_fleet(db: &sqlx::PgPool) {
     let caps = crate::infra::capabilities::current();
     if !caps.cloud_compute_enabled {
@@ -130,7 +173,13 @@ pub async fn maybe_autoscale_fleet(db: &sqlx::PgPool) {
     let Ok(nodes) = crate::domain::fleet::FleetNode::list_all(db).await else {
         return;
     };
-    let schedulable_with_headroom = nodes.iter().any(|n| {
+    let online_nodes: Vec<_> = nodes.iter().filter(|n| n.is_online()).collect();
+    if online_nodes.is_empty() {
+        // Never scale out blindly when zero Fleet nodes have enrolled yet;
+        // otherwise unreachable/local control planes would runaway-scale to max.
+        return;
+    }
+    let schedulable_with_headroom = online_nodes.iter().any(|n| {
         n.is_schedulable(
             AUTOSCALE_MIN_FREE_RAM_MIB,
             caps.require_strict_compute_nodes,
@@ -148,11 +197,7 @@ pub async fn maybe_autoscale_fleet(db: &sqlx::PgPool) {
     let Ok(Some(asg)) = describe_asg(&creds, &cfg.aws_asg_name).await else {
         return;
     };
-    // Avoid stacking extra scale-out calls while a new EC2 node is already booting.
-    if asg.running_instances < asg.desired_capacity as usize {
-        return;
-    }
-    if asg.desired_capacity >= asg.max_size {
+    if !should_autoscale_fleet_out(online_nodes.len(), schedulable_with_headroom, &asg) {
         return;
     }
     let next = (asg.desired_capacity + 1).min(asg.max_size);
@@ -332,11 +377,8 @@ pub fn sign_aws_query_v4(
     }
 }
 
-fn http_client() -> Result<Client> {
-    Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| AppError::Internal(format!("AWS HTTP client error: {e}")))
+fn http_client() -> Result<&'static Client> {
+    Ok(&AWS_HTTP_CLIENT)
 }
 
 async fn aws_json_rpc(
@@ -546,7 +588,7 @@ pub async fn get_ecr_pull_auth(
     }
     let client = http_client().ok()?;
     let val = aws_json_rpc(
-        &client,
+        client,
         &scoped,
         "ecr",
         "api.ecr",
@@ -636,7 +678,7 @@ pub async fn sts_get_caller_identity(creds: &AwsCredentials) -> Result<String> {
     validate_aws_region(&creds.region)?;
     let client = http_client()?;
     let xml = aws_query_xml(
-        &client,
+        client,
         creds,
         AwsQueryService::Sts,
         "GetCallerIdentity",
@@ -658,7 +700,7 @@ pub async fn describe_asg(creds: &AwsCredentials, asg_name: &str) -> Result<Opti
     }
     let client = http_client()?;
     let xml = aws_query_xml(
-        &client,
+        client,
         creds,
         AwsQueryService::AutoScaling,
         "DescribeAutoScalingGroups",
@@ -722,28 +764,35 @@ pub async fn set_asg_desired_capacity(
     }
     let clamped = desired.clamp(0, 32);
     let client = http_client()?;
-    if clamped == 0 {
+    let current_min = describe_asg(creds, name)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.min_size)
+        .unwrap_or(0);
+    if clamped == 0 || clamped < current_min {
+        let desired_str = clamped.to_string();
         aws_query_xml(
-            &client,
+            client,
             creds,
             AwsQueryService::AutoScaling,
             "UpdateAutoScalingGroup",
             &[
                 ("AutoScalingGroupName", name),
-                ("MinSize", "0"),
-                ("DesiredCapacity", "0"),
+                ("MinSize", &desired_str),
+                ("DesiredCapacity", &desired_str),
             ],
         )
         .await
         .map_err(|(code, msg)| {
-            AppError::BadRequest(format!("AWS pause/scale-to-zero failed ({code}): {msg}"))
+            AppError::BadRequest(format!("AWS scale-down failed ({code}): {msg}"))
         })?;
         return Ok(());
     }
 
     let desired_str = clamped.to_string();
     aws_query_xml(
-        &client,
+        client,
         creds,
         AwsQueryService::AutoScaling,
         "SetDesiredCapacity",
@@ -830,13 +879,13 @@ pub async fn provision_aws_infrastructure(input: &ProvisionAwsInput) -> Result<P
 
     // 2. Ensure immutable ECR repository exists
     let (ecr_repo_uri, ecr_repo_arn) =
-        ensure_ecr_repository(&client, &input.creds, ecr_repo).await?;
+        ensure_ecr_repository(client, &input.creds, ecr_repo).await?;
     steps.push(format!("ECR repository ready: {ecr_repo_uri}"));
 
     // 3. Ensure CodeBuild IAM service role + least-privilege ECR push policy
     let cb_role_name = format!("homebody-cb-role-{region}");
     let cb_role_arn = ensure_codebuild_role(
-        &client,
+        client,
         &input.creds,
         &cb_role_name,
         &account_id,
@@ -848,15 +897,15 @@ pub async fn provision_aws_infrastructure(input: &ProvisionAwsInput) -> Result<P
     steps.push(format!("CodeBuild IAM role ready: {cb_role_name}"));
 
     // 4. Ensure AWS CodeBuild project exists
-    ensure_codebuild_project(&client, &input.creds, cb_project, &cb_role_arn).await?;
+    ensure_codebuild_project(client, &input.creds, cb_project, &cb_role_arn).await?;
     steps.push(format!("AWS CodeBuild project ready: {cb_project}"));
 
     // 5. Resolve latest Ubuntu 24.04 AMI ID via SSM
-    let ami_id = resolve_ubuntu_ami(&client, &input.creds).await?;
+    let ami_id = resolve_ubuntu_ami(client, &input.creds).await?;
     steps.push(format!("Resolved Ubuntu 24.04 AMI: {ami_id}"));
 
     // 6. Find default VPC + public subnets
-    let (vpc_id, subnet_ids) = find_default_vpc_and_subnets(&client, &input.creds).await?;
+    let (vpc_id, subnet_ids) = find_default_vpc_and_subnets(client, &input.creds).await?;
     steps.push(format!(
         "Using AWS VPC {vpc_id} ({} subnets)",
         subnet_ids.len()
@@ -864,7 +913,7 @@ pub async fn provision_aws_infrastructure(input: &ProvisionAwsInput) -> Result<P
 
     // 7. Ensure zero-inbound Security Group exists
     let sg_name = "homebody-fleet-compute-sg";
-    let sg_id = ensure_zero_inbound_sg(&client, &input.creds, &vpc_id, sg_name).await?;
+    let sg_id = ensure_zero_inbound_sg(client, &input.creds, &vpc_id, sg_name).await?;
     steps.push(format!("Zero-inbound Security Group ready: {sg_id}"));
 
     // 8. Ensure EC2 Launch Template exists with Homebody Auto-Enrollment User Data
@@ -883,7 +932,7 @@ pub async fn provision_aws_infrastructure(input: &ProvisionAwsInput) -> Result<P
     );
     let user_data_b64 = BASE64.encode(user_data_sh.as_bytes());
     let lt_id = ensure_launch_template(
-        &client,
+        client,
         &input.creds,
         lt_name,
         &ami_id,
@@ -898,7 +947,7 @@ pub async fn provision_aws_infrastructure(input: &ProvisionAwsInput) -> Result<P
 
     // 9. Ensure Auto Scaling Group + 65% CPU Target Tracking policy
     ensure_auto_scaling_group(
-        &client,
+        client,
         &input.creds,
         asg_name,
         &lt_id,
@@ -1076,9 +1125,7 @@ async fn ensure_codebuild_role(
                     "ecr:CompleteLayerUpload",
                     "ecr:InitiateLayerUpload",
                     "ecr:PutImage",
-                    "ecr:UploadLayerPart",
-                    "ecr:BatchGetImage",
-                    "ecr:GetDownloadUrlForLayer"
+                    "ecr:UploadLayerPart"
                 ],
                 "Resource": ecr_repo_arn
             }
@@ -1545,5 +1592,37 @@ mod tests {
             encode_form_params(&[("Action", "SetDesiredCapacity"), ("Val", "a/b c")]),
             "Action=SetDesiredCapacity&Val=a%2Fb%20c"
         );
+    }
+
+    #[test]
+    fn autoscale_never_runs_away_when_fleet_nodes_have_not_enrolled() {
+        let asg = AwsAsgStatus {
+            asg_name: "homebody-fleet-asg".to_string(),
+            desired_capacity: 1,
+            min_size: 1,
+            max_size: 10,
+            running_instances: 1,
+            healthy_instances: 1,
+        };
+        // 0 enrolled nodes -> MUST NOT scale out (prevents runaway EC2 billing!)
+        assert!(!should_autoscale_fleet_out(0, false, &asg));
+        // 1 enrolled node with headroom -> MUST NOT scale out
+        assert!(!should_autoscale_fleet_out(1, true, &asg));
+        // 1 enrolled node at capacity & all desired nodes enrolled -> scales out
+        assert!(should_autoscale_fleet_out(1, false, &asg));
+        // 2 desired but only 1 enrolled so far -> waits for node 2 to enroll
+        let scaling = AwsAsgStatus {
+            desired_capacity: 2,
+            running_instances: 2,
+            ..asg.clone()
+        };
+        assert!(!should_autoscale_fleet_out(1, false, &scaling));
+        // Paused at 0 -> never scales out
+        let paused = AwsAsgStatus {
+            desired_capacity: 0,
+            running_instances: 0,
+            ..asg
+        };
+        assert!(!should_autoscale_fleet_out(1, false, &paused));
     }
 }

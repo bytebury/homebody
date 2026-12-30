@@ -192,6 +192,27 @@ pub(crate) fn ensure_local_host_admin(user: &User) -> Result<()> {
     Ok(())
 }
 
+/// Enforces project/service authorization parity between Web (`/projects`) and
+/// MCP (`/mcp`):
+/// - Cloud Compute (`caps.cloud_compute_enabled`): any signed-in user (per-project
+///   IDOR/RBAC is enforced by every handler/tool).
+/// - Self-hosted (`!caps.cloud_compute_enabled`): administrators only.
+/// - Relay-only hub (`!caps.projects_enabled()`): forbidden.
+pub(crate) fn ensure_projects_access(user: &User) -> Result<()> {
+    let caps = crate::infra::capabilities::current();
+    if !caps.projects_enabled() {
+        return Err(AppError::Forbidden(
+            "Projects are only available on self-hosted or Cloud Compute Homebody servers.".into(),
+        ));
+    }
+    if !caps.cloud_compute_enabled && !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Only administrators can manage projects on a self-hosted Homebody server.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Guards `/projects`, `/usage`, and `/node`:
 /// - On a relay-only `homebody.cloud` hub (`!caps.projects_enabled()`), GET
 ///   visits to `/projects` or `/node` redirect cleanly to `/connect`, while all
