@@ -2030,6 +2030,11 @@ async fn tool_install_plugin(
         }
     }
 
+    let auto_deploy = args
+        .get("auto_deploy")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     match state
         .orchestrator
         .install_plugin(
@@ -2042,13 +2047,26 @@ async fn tool_install_plugin(
         )
         .await
     {
-        Ok(svc) => tool_ok(json!({
-            "service_id": svc.id,
-            "name": svc.name,
-            "slug": svc.slug.as_str(),
-            "status": svc.status.as_str(),
-            "internal_host": format!("{}:{}", svc.internal_hostname(), svc.internal_port),
-        })),
+        Ok(mut svc) => {
+            if auto_deploy
+                && !svc.is_native_builtin_plugin()
+                && state
+                    .orchestrator
+                    .deploy_service(user, svc.id)
+                    .await
+                    .is_ok()
+                && let Ok(refreshed) = Service::find_by_id(state.db.as_ref(), svc.id).await
+            {
+                svc = refreshed;
+            }
+            tool_ok(json!({
+                "service_id": svc.id,
+                "name": svc.name,
+                "slug": svc.slug.as_str(),
+                "status": svc.status.as_str(),
+                "internal_host": format!("{}:{}", svc.internal_hostname(), svc.internal_port),
+            }))
+        }
         Err(e) => tool_err(e.to_string()),
     }
 }

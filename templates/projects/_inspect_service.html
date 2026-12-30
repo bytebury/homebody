@@ -30,30 +30,32 @@
   {# Compact Action Row #}
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-wrap items-center gap-2">
-      {% if service.status.is_in_progress() %}
-        <button type="button" class="btn-mint py-1 px-3 text-xs opacity-60" disabled>{% if service.build_only %}Building...{% else %}Deploying...{% endif %}</button>
-      {% else if !(service.is_native_builtin_plugin() && service.status.as_str() == "running") %}
-        {% let deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
-        {% if service.is_native_builtin_plugin() %}
-          {% call ui::spinner_button("post", deploy_url.as_str(), "Enable", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
-        {% else if service.build_only %}
-          {% call ui::spinner_button("post", deploy_url.as_str(), "Build Image", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
-        {% else %}
-          {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy Now", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+      {% if can_write %}
+        {% if service.status.is_in_progress() %}
+          <button type="button" class="btn-mint py-1 px-3 text-xs opacity-60" disabled>{% if service.build_only %}Building...{% else %}Deploying...{% endif %}</button>
+        {% else if !(service.is_native_builtin_plugin() && service.status.as_str() == "running") %}
+          {% let deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
+          {% if service.is_native_builtin_plugin() %}
+            {% call ui::spinner_button("post", deploy_url.as_str(), "Enable", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+          {% else if service.build_only %}
+            {% call ui::spinner_button("post", deploy_url.as_str(), "Build Image", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+          {% else %}
+            {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy Now", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+          {% endif %}
         {% endif %}
-      {% endif %}
 
-      {% if service.is_sleeping() %}
-        <button
-          type="button"
-          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/wake"
-          hx-target="#modal"
-          hx-swap="innerHTML"
-          hx-disabled-elt="this"
-          class="btn-primary py-1 px-3 text-xs"
-        >
-          Wake Now
-        </button>
+        {% if service.is_sleeping() %}
+          <button
+            type="button"
+            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/wake"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+            hx-disabled-elt="this"
+            class="btn-primary py-1 px-3 text-xs"
+          >
+            Wake Now
+          </button>
+        {% endif %}
       {% endif %}
 
       {% let open_url = service.primary_url() %}
@@ -63,7 +65,7 @@
         </a>
       {% endif %}
 
-      {% if service.status.as_str() == "running" %}
+      {% if can_write && (service.status.as_str() == "running" || service.status.is_in_progress()) %}
         {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, self.service.id) %}
         {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-3 text-xs") %}{% endcall %}
       {% endif %}
@@ -1490,8 +1492,9 @@
     <div data-inspect-panel="database" {% if active_tab != "database" %}hidden{% endif %}>
       <div
         id="service-database-panel"
+        data-lazy-load="1"
         hx-get="/projects/{{ project.id }}/services/{{ service.id }}/database"
-        hx-trigger="load"
+        hx-trigger="{% if active_tab == "database" %}load{% else %}hb-tab-activated{% endif %}"
         hx-target="#service-database-panel"
         hx-swap="outerHTML"
         class="border border-zinc-800 bg-[#0d0d11] p-6 text-center font-mono text-xs text-zinc-500"
@@ -2121,18 +2124,20 @@
         <span class="text-[11px] text-zinc-500">Internal (Private Docker)</span>
         <span class="text-zinc-200">{{ service.internal_hostname() }}:{{ service.internal_port }}</span>
       </div>
-      <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
-        <span class="text-[11px] text-zinc-500">Local Preview (Loopback)</span>
-        {% if !service.local_url.is_empty() %}
-          <a href="{{ service.local_url }}" target="_blank" rel="noopener noreferrer" class="text-emerald-400 hover:underline">
-            {{ service.local_url }} &nearr;
-          </a>
-        {% else if service.is_load_balancer_plugin() %}
-          <span class="text-emerald-400">Homebody native L7 proxy (ready for domains)</span>
-        {% else %}
-          <span class="text-zinc-500">Deploy this service to assign a loopback port</span>
-        {% endif %}
-      </div>
+      {% if local_docker_enabled %}
+        <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+          <span class="text-[11px] text-zinc-500">Local Preview (Loopback)</span>
+          {% if !service.local_url.is_empty() %}
+            <a href="{{ service.local_url }}" target="_blank" rel="noopener noreferrer" class="text-emerald-400 hover:underline">
+              {{ service.local_url }} &nearr;
+            </a>
+          {% else if service.is_load_balancer_plugin() %}
+            <span class="text-emerald-400">Homebody native L7 proxy (ready for domains)</span>
+          {% else %}
+            <span class="text-zinc-500">Deploy this service to assign a loopback port</span>
+          {% endif %}
+        </div>
+      {% endif %}
     </div>
 
     {% if let Some(err) = domain_error %}
@@ -2179,7 +2184,18 @@
       </div>
     {% endif %}
 
-    {# Custom Domain (1-Click Cloudflare — works side-by-side with Homebody Connect!) #}
+    {% if !local_docker_enabled %}
+      {% if service_domains.is_empty() %}
+        <div class="border border-zinc-800 bg-[#0d0d11] p-4 font-mono text-xs text-zinc-400">
+          {% if service.source_kind.as_str() == "plugin" %}
+            Database and plugin services stay private on the environment network (<code class="text-zinc-200">{{ service.internal_hostname() }}:{{ service.internal_port }}</code>) with zero public ports.
+          {% else %}
+            Deploy this service to automatically receive an HTTPS URL on Homebody Cloud.
+          {% endif %}
+        </div>
+      {% endif %}
+    {% else %}
+    {# Custom Domain (1-Click Cloudflare: works side-by-side with Homebody Connect!) #}
     <div class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
@@ -2329,6 +2345,7 @@
         </div>
       {% endif %}
     </div>
+    {% endif %}
   </div>
 
   {# TAB 4: Settings (Rename, Source Picker, Delete) #}
@@ -2473,7 +2490,7 @@
       </form>
     {% endif %}
 
-    {% if service.supports_replicas() %}
+    {% if service.supports_replicas() && can_manage_fleet %}
       <form
         hx-post="/projects/{{ project.id }}/services/{{ service.id }}/fleet"
         hx-target="#modal"
@@ -2557,7 +2574,7 @@
       </form>
     {% endif %}
 
-    {% if service.supports_serverless() %}
+    {% if service.supports_serverless() && local_docker_enabled %}
       <form
         hx-post="/projects/{{ project.id }}/services/{{ service.id }}/serverless"
         hx-target="#modal"
@@ -2853,21 +2870,23 @@
       class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5"
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="label">Source (Local Folder, Git URL, or Docker Image)</span>
+        <span class="label">Source ({% if can_use_local_folder %}Local Folder, {% endif %}Git URL, or Docker Image)</span>
         <div class="flex flex-wrap items-center gap-1.5">
-          <button type="button" data-open-native-folder class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]">
-            Choose Folder...
-          </button>
-          <button
-            type="button"
-            data-open-server-browser
-            hx-get="/projects/browse-dir"
-            hx-target="#inspect-folder-browser-slot"
-            hx-swap="innerHTML"
-            class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]"
-          >
-            Browse
-          </button>
+          {% if can_use_local_folder %}
+            <button type="button" data-open-native-folder class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]">
+              Choose Folder...
+            </button>
+            <button
+              type="button"
+              data-open-server-browser
+              hx-get="/projects/browse-dir"
+              hx-target="#inspect-folder-browser-slot"
+              hx-swap="innerHTML"
+              class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]"
+            >
+              Browse
+            </button>
+          {% endif %}
           <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Update Source</button>
         </div>
       </div>

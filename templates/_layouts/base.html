@@ -35,7 +35,7 @@
     <link rel="icon" type="image/png" sizes="192x192" href="{{ shared.asset("/assets/images/app-icon-192.png") }}" />
     <link rel="apple-touch-icon" sizes="180x180" href="{{ shared.asset("/assets/images/apple-touch-icon.png") }}" />
     <meta name="csrf-token" content="{{ shared.csrf_token() }}" />
-    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}' />
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"attributesToSettle":["class","width","height"]}' />
     <script type="application/ld+json">{{ shared.structured_data_json()|safe }}</script>
     <link rel="stylesheet" href="{{ shared.asset("/assets/styles.css") }}" />
     {% include "_partials/scripts.html" %}

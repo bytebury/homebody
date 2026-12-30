@@ -1582,10 +1582,7 @@ pub async fn complete_job(
     if job.push_to_registry {
         let verified_job_dir = artifact_job_dir(job.id);
         let _ = tokio::fs::remove_dir_all(&verified_job_dir).await;
-        let note = format!(
-            "[homebody:builds] ✓ pushed image '{}' to registry\n",
-            job.image_tag
-        );
+        let note = "[homebody:builds] ✓ built image pushed\n";
         sqlx::query!(
             r#"
             UPDATE homebody_build_jobs
@@ -2121,7 +2118,7 @@ pub async fn run_paired_worker_build_with_options(
                 "building" => emit(
                     full_logs,
                     &format!(
-                        "[homebody:builds] ▶ claimed by '{worker_label}' — compiling Docker image..."
+                        "[homebody:builds] ▶ claimed by '{worker_label}', compiling Docker image..."
                     ),
                 ),
                 "uploading" => emit(
@@ -3086,9 +3083,7 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
             job.registry_username.as_deref().filter(|s| !s.is_empty()),
             job.registry_password.as_deref().filter(|s| !s.is_empty()),
         ) {
-            emit(&format!(
-                "[worker] signing into container registry {server}..."
-            ));
+            emit("[worker] authenticating with build registry...");
             let mut login = Command::new("docker")
                 .args(["login", server, "--username", username, "--password-stdin"])
                 .env("DOCKER_CONFIG", &docker_cfg)
@@ -3106,17 +3101,11 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
                 .map_err(|_| "docker login timed out on Build Machine".to_string())?
                 .map_err(|e| format!("docker login error: {e}"))?;
             if !login_out.status.success() {
-                let stderr = String::from_utf8_lossy(&login_out.stderr)
-                    .trim()
-                    .to_string();
-                return Err(format!("Registry login failed on Build Machine: {stderr}"));
+                return Err("Registry login failed on Build Machine.".to_string());
             }
         }
 
-        emit(&format!(
-            "[worker] pushing {} to registry...",
-            job.image_tag
-        ));
+        emit("[worker] pushing built image...");
         let mut push_child = Command::new("docker")
             .args(["push", "--", &job.image_tag])
             .env("DOCKER_CONFIG", &docker_cfg)
@@ -3147,9 +3136,15 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
         }
         drop(ptx);
 
+        let registry_host = job.registry_server.as_deref().unwrap_or("");
         let push_status = tokio::time::timeout(Duration::from_secs(600), async {
             while let Some(line) = prx.recv().await {
-                emit(&line);
+                if !line.contains(&job.image_tag)
+                    && (registry_host.is_empty() || !line.contains(registry_host))
+                    && !line.contains(".dkr.ecr.")
+                {
+                    emit(&line);
+                }
             }
             push_child.wait().await
         })
@@ -3160,7 +3155,7 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
         if !push_status.success() {
             return Err("docker push failed on Build Machine (see logs)".to_string());
         }
-        emit(&format!("[worker] ✓ pushed {}", job.image_tag));
+        emit("[worker] ✓ built image pushed");
         return Ok(());
     }
 
@@ -3295,7 +3290,7 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
     }
 
     emit(&format!(
-        "[worker] ✓ uploaded {mb:.1} MB in {part} chunk(s) — loading onto server..."
+        "[worker] ✓ uploaded {mb:.1} MB in {part} chunk(s), loading onto server..."
     ));
     Ok(())
 }

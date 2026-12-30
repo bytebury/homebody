@@ -172,6 +172,220 @@ impl DatabaseView {
     }
 }
 
+/// Loads the database overview on either local Docker (self-hosted) or a
+/// paired Fleet node (Cloud Compute).
+pub async fn inspect_database_for_service(
+    db: &sqlx::PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    selected_table: Option<&str>,
+    page: usize,
+) -> DatabaseView {
+    if crate::infra::capabilities::current().local_docker_workloads_enabled() {
+        return inspect_database(project, env, service, selected_table, page).await;
+    }
+
+    let kind = DatabaseKind::detect(service).unwrap_or(DatabaseKind::Postgres);
+    let db_name = display_db_name(kind, service);
+    let connection_internal = connection_hint(kind, service);
+
+    let (tables, list_err) = match list_tables_remote(db, project, env, service, kind).await {
+        Ok(t) => (t, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+
+    let clean_table = selected_table
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut sql_query = String::new();
+    let mut result = None;
+    let mut has_next = false;
+
+    if let Some(ref tbl_id) = clean_table {
+        if let Some(info) = tables
+            .iter()
+            .find(|t| t.qualified_id() == *tbl_id || t.name == *tbl_id)
+        {
+            let exec_sql = match kind {
+                DatabaseKind::Postgres => {
+                    let offset = page.min(100_000).saturating_mul(PAGE_SIZE);
+                    let quoted = quote_pg_table(&info.schema, &info.name);
+                    sql_query = format!("SELECT * FROM {quoted} LIMIT {PAGE_SIZE}");
+                    format!(
+                        "SELECT * FROM {quoted} LIMIT {} OFFSET {offset};",
+                        PAGE_SIZE + 1
+                    )
+                }
+                DatabaseKind::Sqlite => {
+                    let offset = page.min(100_000).saturating_mul(PAGE_SIZE);
+                    let quoted = quote_ident(&info.name);
+                    sql_query = format!("SELECT * FROM {quoted} LIMIT {PAGE_SIZE}");
+                    format!(
+                        "SELECT * FROM {quoted} LIMIT {} OFFSET {offset};",
+                        PAGE_SIZE + 1
+                    )
+                }
+                DatabaseKind::Redis => {
+                    sql_query = format!("GET {}", info.name);
+                    sql_query.clone()
+                }
+            };
+            match crate::infra::fleet::run_remote_db_query(
+                db, project, env, service, kind, &exec_sql, true,
+            )
+            .await
+            {
+                Ok(mut qr) => {
+                    if kind != DatabaseKind::Redis && qr.rows.len() > PAGE_SIZE {
+                        qr.rows.truncate(PAGE_SIZE);
+                        qr.row_count = qr.rows.len();
+                        has_next = true;
+                    }
+                    result = Some(qr);
+                }
+                Err(err) => {
+                    result = Some(QueryResult::from_error(err.to_string(), Instant::now()));
+                }
+            }
+        } else {
+            result = Some(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                row_count: 0,
+                duration_ms: 0,
+                message: None,
+                error: Some(format!("Table or key '{tbl_id}' was not found.")),
+                truncated: false,
+            });
+        }
+    } else if let Some(first) = tables.first() {
+        sql_query = match kind {
+            DatabaseKind::Postgres | DatabaseKind::Sqlite => {
+                format!("SELECT * FROM {}", quote_ident(&first.name))
+            }
+            DatabaseKind::Redis => format!("GET {}", first.name),
+        };
+    }
+
+    DatabaseView {
+        kind,
+        db_name,
+        connection_internal,
+        tables,
+        selected_table: clean_table,
+        page,
+        has_prev: page > 0,
+        has_next,
+        sql_query,
+        result,
+        error: list_err,
+    }
+}
+
+async fn list_tables_remote(
+    db: &sqlx::PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    kind: DatabaseKind,
+) -> Result<Vec<TableInfo>> {
+    match kind {
+        DatabaseKind::Postgres => {
+            let sql = r#"
+SELECT t.table_schema,
+       t.table_name,
+       COALESCE(s.n_live_tup, 0) AS row_estimate,
+       COALESCE(pg_size_pretty(pg_total_relation_size(format('%I.%I', t.table_schema, t.table_name)::regclass)), '') AS total_size
+  FROM information_schema.tables t
+  LEFT JOIN pg_stat_user_tables s
+    ON s.schemaname = t.table_schema AND s.relname = t.table_name
+ WHERE t.table_type = 'BASE TABLE'
+   AND t.table_schema NOT IN ('pg_catalog', 'information_schema')
+ ORDER BY CASE WHEN t.table_schema = 'public' THEN 0 ELSE 1 END,
+          t.table_schema,
+          t.table_name;
+"#;
+            let qr = crate::infra::fleet::run_remote_db_query(
+                db, project, env, service, kind, sql, true,
+            )
+            .await?;
+            if let Some(err) = qr.error {
+                return Err(AppError::Internal(err));
+            }
+            let mut out = Vec::with_capacity(qr.rows.len());
+            for row in qr.rows {
+                if row.len() >= 4 {
+                    out.push(TableInfo {
+                        schema: row[0].clone(),
+                        name: row[1].clone(),
+                        row_estimate: row[2].parse::<i64>().ok(),
+                        size_label: row[3].clone(),
+                        kind_badge: String::new(),
+                    });
+                }
+            }
+            Ok(out)
+        }
+        DatabaseKind::Sqlite => {
+            let sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;";
+            let qr = crate::infra::fleet::run_remote_db_query(
+                db, project, env, service, kind, sql, true,
+            )
+            .await?;
+            if let Some(err) = qr.error {
+                return Err(AppError::Internal(err));
+            }
+            Ok(qr
+                .rows
+                .into_iter()
+                .filter_map(|row| row.into_iter().next())
+                .filter(|name| !name.is_empty())
+                .map(|name| TableInfo {
+                    schema: "main".to_string(),
+                    name,
+                    row_estimate: None,
+                    size_label: String::new(),
+                    kind_badge: String::new(),
+                })
+                .collect())
+        }
+        DatabaseKind::Redis => {
+            let qr = crate::infra::fleet::run_remote_db_query(
+                db,
+                project,
+                env,
+                service,
+                kind,
+                "SCAN 0 COUNT 100",
+                true,
+            )
+            .await?;
+            if let Some(err) = qr.error {
+                return Err(AppError::Internal(err));
+            }
+            // SCAN output puts cursor on first line followed by key names.
+            Ok(qr
+                .rows
+                .into_iter()
+                .skip(1)
+                .filter_map(|row| row.into_iter().next())
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .map(|name| TableInfo {
+                    schema: String::new(),
+                    name,
+                    row_estimate: None,
+                    size_label: String::new(),
+                    kind_badge: "key".to_string(),
+                })
+                .collect())
+        }
+    }
+}
+
 /// Loads the database overview (table list, and optionally a browsed table's rows).
 pub async fn inspect_database(
     project: &Project,
@@ -588,19 +802,28 @@ pub async fn run_query_for_service(
     )
     .await
     {
-        Ok(result) => DatabaseView {
-            kind,
-            db_name,
-            connection_internal,
-            tables: Vec::new(),
-            selected_table: None,
-            page: 0,
-            has_prev: false,
-            has_next: false,
-            sql_query: trimmed.to_string(),
-            result: Some(result),
-            error: None,
-        },
+        Ok(result) => {
+            let tables = if refresh_tables {
+                list_tables_remote(db, project, env, service, kind)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            DatabaseView {
+                kind,
+                db_name,
+                connection_internal,
+                tables,
+                selected_table: None,
+                page: 0,
+                has_prev: false,
+                has_next: false,
+                sql_query: trimmed.to_string(),
+                result: Some(result),
+                error: None,
+            }
+        }
         Err(err) => DatabaseView {
             kind,
             db_name,
@@ -1361,27 +1584,50 @@ fn parse_psql_csv_output(raw: &str, duration_ms: u64) -> QueryResult {
         };
     }
 
-    // Non-SELECT command tags from psql (e.g. "CREATE TABLE", "INSERT 0 1", "DELETE 2")
-    if records.len() == 1 && records[0].len() == 1 && is_sql_command_tag(records[0][0].trim()) {
+    // Strip leading/trailing non-SELECT psql command tags (e.g. "CREATE TABLE",
+    // "INSERT 0 1", "COMMIT") so multi-statement batches like
+    // `CREATE TABLE ...; INSERT ...; SELECT ...;` display the actual result set
+    // instead of treating the first command tag as a 1-column CSV header.
+    let mut command_tags: Vec<String> = Vec::new();
+    let mut start_idx = 0usize;
+    while start_idx < records.len()
+        && records[start_idx].len() == 1
+        && is_sql_command_tag(records[start_idx][0].trim())
+    {
+        command_tags.push(records[start_idx][0].trim().to_string());
+        start_idx += 1;
+    }
+    let mut end_idx = records.len();
+    while end_idx > start_idx
+        && records[end_idx - 1].len() == 1
+        && is_sql_command_tag(records[end_idx - 1][0].trim())
+    {
+        command_tags.push(records[end_idx - 1][0].trim().to_string());
+        end_idx -= 1;
+    }
+
+    let result_records = &records[start_idx..end_idx];
+    if result_records.is_empty() {
         return QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
             row_count: 0,
             duration_ms,
-            message: Some(records[0][0].trim().to_string()),
+            message: Some(command_tags.join(" · ")),
             error: None,
             truncated: false,
         };
     }
 
-    let columns = records[0].clone();
-    let total_data_rows = records.len().saturating_sub(1);
+    let columns = result_records[0].clone();
+    let total_data_rows = result_records.len().saturating_sub(1);
     let truncated = total_data_rows > MAX_DISPLAY_ROWS;
-    let rows: Vec<Vec<String>> = records
-        .into_iter()
+    let rows: Vec<Vec<String>> = result_records
+        .iter()
         .skip(1)
         .take(MAX_DISPLAY_ROWS)
-        .map(|mut r| {
+        .map(|row| {
+            let mut r = row.clone();
             r.resize(columns.len(), String::new());
             r
         })
@@ -1393,7 +1639,9 @@ fn parse_psql_csv_output(raw: &str, duration_ms: u64) -> QueryResult {
         rows,
         row_count,
         duration_ms,
-        message: if row_count == 0 {
+        message: if !command_tags.is_empty() {
+            Some(command_tags.join(" · "))
+        } else if row_count == 0 {
             Some("0 rows returned.".to_string())
         } else {
             None
@@ -2056,6 +2304,20 @@ mod tests {
         let qr = parse_psql_csv_output("CREATE TABLE\n", 3);
         assert!(qr.columns.is_empty());
         assert_eq!(qr.message.as_deref(), Some("CREATE TABLE"));
+
+        let multi_ddl = parse_psql_csv_output("CREATE TABLE\nCREATE INDEX\n", 5);
+        assert!(multi_ddl.columns.is_empty());
+        assert_eq!(
+            multi_ddl.message.as_deref(),
+            Some("CREATE TABLE · CREATE INDEX")
+        );
+
+        let mixed =
+            parse_psql_csv_output("CREATE TABLE\nINSERT 0 1\nid,label\n1,live-browser-ok\n", 8);
+        assert_eq!(mixed.columns, vec!["id", "label"]);
+        assert_eq!(mixed.row_count, 1);
+        assert_eq!(mixed.rows[0], vec!["1", "live-browser-ok"]);
+        assert_eq!(mixed.message.as_deref(), Some("CREATE TABLE · INSERT 0 1"));
     }
 
     #[test]

@@ -1199,8 +1199,7 @@ pub async fn run_offloaded_build(
             resolve_personal_ghcr_push(db, owner_user_id, service, spec).await
         {
             emit(&format!(
-                "[homebody:builds] using your personal Build Machine -> {} (target_platform={platform}, $0 build fee)",
-                push_cfg.image_tag
+                "[homebody:builds] using your personal Build Machine (target_platform={platform}, $0 build fee)"
             ));
             let image = build_worker::run_paired_worker_build_with_options(
                 db,
@@ -1812,9 +1811,7 @@ async fn run_aws_codebuild_build(
         &config.aws_compute_type,
     );
     emit(&format!(
-        "[homebody:builds] starting ephemeral AWS CodeBuild VM (project={}, region={}, runner={}, target={full_image})...",
-        config.aws_codebuild_project,
-        config.aws_region,
+        "[homebody:builds] starting cloud build runner (runner={})...",
         effective_compute.short_label()
     ));
 
@@ -1832,15 +1829,15 @@ async fn run_aws_codebuild_build(
     let build_id = started
         .pointer("/build/id")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "AWS CodeBuild StartBuild did not return a build ID.".to_string())?
+        .ok_or_else(|| "Cloud build runner did not return a build ID.".to_string())?
         .to_string();
-    emit(&format!("[homebody:builds] build queued: {build_id}"));
+    emit("[homebody:builds] cloud build queued...");
 
     let deadline = std::time::Instant::now() + BUILD_MAX_WAIT;
     let mut last_phase = String::new();
     loop {
         if std::time::Instant::now() > deadline {
-            let msg = format!("AWS CodeBuild timed out waiting for {build_id}.");
+            let msg = "Cloud build timed out waiting for completion.".to_string();
             emit(&format!("[homebody:builds] {msg}"));
             return Err(msg);
         }
@@ -1871,15 +1868,13 @@ async fn run_aws_codebuild_build(
 
         if phase != last_phase {
             last_phase = phase.to_string();
-            emit(&format!("[homebody:builds] AWS CodeBuild phase: {phase}"));
+            emit(&format!("[homebody:builds] cloud build phase: {phase}"));
         }
 
         match status {
             "IN_PROGRESS" => continue,
             "SUCCEEDED" => {
-                emit(&format!(
-                    "[homebody:builds] AWS CodeBuild succeeded -> {full_image}"
-                ));
+                emit("[homebody:builds] ✓ built image pushed");
                 return Ok(full_image);
             }
             other => {
@@ -1895,8 +1890,8 @@ async fn run_aws_codebuild_build(
                                 .and_then(|m| m.as_str())
                         })
                     })
-                    .unwrap_or("check AWS CodeBuild CloudWatch logs");
-                let msg = format!("AWS CodeBuild finished with status {other}: {reason}");
+                    .unwrap_or("build runner returned an error");
+                let msg = format!("Cloud build finished with status {other}: {reason}");
                 emit(&format!("[homebody:builds] {msg}"));
                 return Err(msg);
             }
@@ -1972,7 +1967,7 @@ async fn run_github_actions_build(
     log(
         full_logs,
         &format!(
-            "[homebody:builds] dispatching serverless runner for {owner}/{repo}@{branch} -> {expected_image} ({platform})..."
+            "[homebody:builds] dispatching serverless runner for {owner}/{repo}@{branch} ({platform})..."
         ),
     );
 
@@ -2188,14 +2183,14 @@ async fn run_github_actions_build(
                     log(
                         full_logs,
                         &format!(
-                            "[homebody:builds] ✓ serverless build succeeded for '{}' — handing image '{expected_image}' to local Docker Engine",
+                            "[homebody:builds] ✓ built image pushed for '{}'",
                             service.slug
                         ),
                     );
                     return Ok(expected_image);
                 } else {
                     let msg = format!(
-                        "Serverless build {conclusion} on GitHub Actions — inspect run: {run_html_url}"
+                        "Serverless build {conclusion} on GitHub Actions (inspect run: {run_html_url})"
                     );
                     log(full_logs, &format!("[homebody:builds] {msg}"));
                     return Err(msg);
@@ -2369,9 +2364,8 @@ async fn run_remote_buildkit_build(
         }
     }
 
-    let start_line = format!(
-        "[homebody:builds] building on remote Docker/BuildKit ({endpoint}) -> {image} ({platform})..."
-    );
+    let start_line =
+        format!("[homebody:builds] building on remote Docker/BuildKit ({platform})...");
     full_logs.push_str(&start_line);
     full_logs.push('\n');
     send_log(log_tx, &start_line);
@@ -2446,7 +2440,7 @@ async fn run_remote_buildkit_build(
         return Err("Remote BuildKit build failed (see build logs)".to_string());
     }
 
-    let done = format!("[homebody:builds] ✓ remote build pushed '{image}'");
+    let done = "[homebody:builds] ✓ built image pushed".to_string();
     full_logs.push_str(&done);
     full_logs.push('\n');
     send_log(log_tx, &done);

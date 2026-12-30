@@ -62,10 +62,16 @@ pub async fn run_tick(state: &SharedState) {
 
     let caps = crate::infra::capabilities::current();
     if caps.projects_enabled() {
-        let (_, _) = tokio::join!(
+        let (_, _, stale_fleet_res) = tokio::join!(
             crate::domain::status_page::DailyRollup::prune_older_than(state.db.as_ref(), 90),
             crate::domain::usage::UsageBucket::prune_older_than_days(state.db.as_ref(), 400),
+            crate::domain::fleet::FleetDeployJob::fail_stale_running(state.db.as_ref(), None, 900),
         );
+        if let Ok(count) = stale_fleet_res
+            && count > 0
+        {
+            warn!(count, "recovered stale fleet deploy jobs");
+        }
     }
 
     if !crate::infra::connect::is_relay_enabled() {

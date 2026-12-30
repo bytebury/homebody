@@ -41,7 +41,7 @@
           class="input w-36 py-1 font-mono text-xs sm:w-44"
         />
       {% endif %}
-      {% if db.kind.as_str() != "redis" %}
+      {% if db.kind.as_str() != "redis" && can_dump_import %}
         <a
           href="/projects/{{ project.id }}/services/{{ service.id }}/database/dump?format=sql"
           download
@@ -81,6 +81,7 @@
     </details>
 
     {% if db.kind.as_str() != "redis" %}
+      {% if can_dump_import %}
       <details class="w-full min-w-0 border border-zinc-800 bg-[#0d0d11] md:min-w-[210px] md:flex-1">
         <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
           <span class="shrink-0">Dump &amp; Import</span>
@@ -141,6 +142,7 @@
           </form>
         </div>
       </details>
+      {% endif %}
 
       <details class="w-full min-w-0 border border-zinc-800 bg-[#0d0d11] md:min-w-[180px] md:flex-1">
         <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
