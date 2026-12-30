@@ -21,8 +21,100 @@ pub struct DeploySpec {
     pub build_only: bool,
     pub cdn_caching: bool,
     pub replicas: i32,
+    pub cpu_limit_millicores: Option<i32>,
+    pub memory_limit_mb: Option<i32>,
+    pub pids_limit: Option<i32>,
     pub env_vars: BTreeMap<String, String>,
     pub volumes: Vec<String>,
+}
+
+/// Builds deterministic `docker run` resource cap flags for a container.
+/// Clamps values defensively even if callers already validated via `ServiceLimits`.
+pub fn resource_limit_docker_args(
+    cpu_limit_millicores: Option<i32>,
+    memory_limit_mb: Option<i32>,
+    pids_limit: Option<i32>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(cpu) = cpu_limit_millicores
+        && cpu > 0
+    {
+        let clamped = cpu.clamp(
+            crate::domain::service::MIN_CPU_MILLICORES,
+            crate::domain::service::MAX_CPU_MILLICORES,
+        );
+        args.push("--cpus".to_string());
+        args.push(format!("{:.2}", clamped as f64 / 1000.0));
+    }
+    if let Some(mem) = memory_limit_mb
+        && mem > 0
+    {
+        let clamped = mem.clamp(
+            crate::domain::service::MIN_MEMORY_LIMIT_MB,
+            crate::domain::service::MAX_MEMORY_LIMIT_MB,
+        );
+        let spec = format!("{clamped}m");
+        args.push("--memory".to_string());
+        args.push(spec.clone());
+        args.push("--memory-swap".to_string());
+        args.push(spec);
+    }
+    if let Some(pids) = pids_limit
+        && pids > 0
+    {
+        let clamped = pids.clamp(
+            crate::domain::service::MIN_PIDS_LIMIT,
+            crate::domain::service::MAX_PIDS_LIMIT,
+        );
+        args.push("--pids-limit".to_string());
+        args.push(clamped.to_string());
+    }
+    args
+}
+
+/// Minimal Linux capability allowlist retained after `--cap-drop=ALL` in strict
+/// multi-tenant isolation mode. Drops privileged/network-sniffing caps
+/// (`SYS_ADMIN`, `NET_RAW`, `NET_ADMIN`, `SYS_PTRACE`, `MKNOD`, etc.) while
+/// still letting standard app and database images (`nginx`, `postgres`, `redis`)
+/// drop privileges and bind ports cleanly.
+const STRICT_SAFE_CAPS: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "SETGID",
+    "SETUID",
+    "NET_BIND_SERVICE",
+];
+
+/// Builds runtime, capability-drop, and effective resource-limit flags for
+/// `docker run` based on the service's requested limits and host `Capabilities`.
+pub fn isolation_and_limit_docker_args(
+    requested: crate::domain::service::ServiceLimits,
+    caps: &crate::infra::capabilities::Capabilities,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(rt) = &caps.container_runtime
+        && let Some(clean_rt) = crate::infra::capabilities::normalize_container_runtime(rt)
+        && clean_rt != "runc"
+    {
+        args.push("--runtime".to_string());
+        args.push(clean_rt);
+    }
+    if caps.strict_isolation {
+        args.push("--cap-drop".to_string());
+        args.push("ALL".to_string());
+        for cap in STRICT_SAFE_CAPS {
+            args.push("--cap-add".to_string());
+            args.push((*cap).to_string());
+        }
+    }
+    let effective = caps.effective_limits(requested);
+    args.extend(resource_limit_docker_args(
+        effective.cpu_limit_millicores,
+        effective.memory_limit_mb,
+        effective.pids_limit,
+    ));
+    args
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +257,9 @@ pub struct OneshotJobSpec {
     pub env_vars: BTreeMap<String, String>,
     pub volumes: Vec<String>,
     pub timeout_secs: u64,
+    pub cpu_limit_millicores: Option<i32>,
+    pub memory_limit_mb: Option<i32>,
+    pub pids_limit: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +313,7 @@ impl DockerDriver {
                 };
             }
             if !Self::image_exists_locally(img).await {
+                ensure_ecr_docker_login_if_needed(img).await;
                 let pull = tokio::time::timeout(
                     Duration::from_secs(120),
                     Self::command()
@@ -326,6 +422,15 @@ impl DockerDriver {
             "--label",
             &format!("homebody.service={}", spec.service_slug),
         ]);
+        let host_caps = crate::infra::capabilities::current();
+        run.args(isolation_and_limit_docker_args(
+            crate::domain::service::ServiceLimits {
+                cpu_limit_millicores: spec.cpu_limit_millicores,
+                memory_limit_mb: spec.memory_limit_mb,
+                pids_limit: spec.pids_limit,
+            },
+            &host_caps,
+        ));
 
         for (idx, mount) in spec.volumes.iter().enumerate() {
             let m = mount.trim();
@@ -1195,6 +1300,7 @@ impl DockerDriver {
                         let _ = docker_login_ghcr(&token).await;
                     }
                 }
+                ensure_ecr_docker_login_if_needed(img).await;
                 emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
                 let pull_child = Self::command()
                     .args(["pull", "--", img])
@@ -1553,6 +1659,15 @@ impl DockerDriver {
                 "--label",
                 &format!("homebody.replica={replica_idx}"),
             ]);
+            let host_caps = crate::infra::capabilities::current();
+            run.args(isolation_and_limit_docker_args(
+                crate::domain::service::ServiceLimits {
+                    cpu_limit_millicores: spec.cpu_limit_millicores,
+                    memory_limit_mb: spec.memory_limit_mb,
+                    pids_limit: spec.pids_limit,
+                },
+                &host_caps,
+            ));
 
             for (vol_name, mount) in &valid_volumes {
                 run.arg("-v").arg(format!("{vol_name}:{mount}"));
@@ -2474,6 +2589,88 @@ fn extract_published_container_port(ports_json: &str) -> Option<i32> {
     None
 }
 
+/// Extracts `(registry_host, aws_region)` from an AWS ECR image URI like
+/// `978355607776.dkr.ecr.us-east-2.amazonaws.com/homebody/release:api-hb-1`.
+pub fn parse_aws_ecr_host_and_region(image: &str) -> Option<(String, String)> {
+    let host = image.trim().split('/').next()?;
+    let after_ecr = host.split_once(".dkr.ecr.")?.1;
+    let region = after_ecr.strip_suffix(".amazonaws.com")?;
+    if region.is_empty()
+        || region.len() > 32
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    Some((host.to_string(), region.to_string()))
+}
+
+static ECR_LOGIN_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Ensures Docker is logged into AWS ECR before pulling a private ECR image.
+/// Uses the host `aws` CLI (which picks up EC2 IAM Instance Roles automatically)
+/// and caches logins for 6 hours (ECR tokens are valid for 12 hours).
+async fn ensure_ecr_docker_login_if_needed(image: &str) {
+    let Some((host, region)) = parse_aws_ecr_host_and_region(image) else {
+        return;
+    };
+    {
+        let cache = ECR_LOGIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = cache.get(&host)
+            && last.elapsed() < Duration::from_secs(6 * 3600)
+        {
+            return;
+        }
+    }
+
+    let pw_out = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new("aws")
+            .args(["ecr", "get-login-password", "--region", &region])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    let Ok(Ok(out)) = pw_out else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let password = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if password.is_empty() {
+        return;
+    }
+
+    let Ok(mut child) = DockerDriver::command()
+        .args(["login", "--username", "AWS", "--password-stdin", &host])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(password.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(15), child.wait()).await
+        && status.success()
+    {
+        ECR_LOGIN_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host, std::time::Instant::now());
+    }
+}
+
 async fn docker_login_ghcr(token: &str) -> bool {
     use tokio::io::AsyncWriteExt;
     let mut cmd = DockerDriver::command();
@@ -3267,6 +3464,76 @@ mod tests {
         assert!(validate_runtime_id("hb-test-production-web").is_ok());
         assert!(validate_runtime_id("--all").is_err());
         assert!(validate_runtime_id("abc;id").is_err());
+    }
+
+    #[test]
+    fn builds_resource_limit_docker_args_cleanly() {
+        assert!(resource_limit_docker_args(None, None, None).is_empty());
+        assert_eq!(
+            resource_limit_docker_args(Some(500), Some(512), Some(256)),
+            vec![
+                "--cpus",
+                "0.50",
+                "--memory",
+                "512m",
+                "--memory-swap",
+                "512m",
+                "--pids-limit",
+                "256",
+            ]
+        );
+        // Out-of-bounds values clamp defensively to safe bounds
+        assert_eq!(
+            resource_limit_docker_args(Some(10), Some(16), Some(5)),
+            vec![
+                "--cpus",
+                "0.10",
+                "--memory",
+                "64m",
+                "--memory-swap",
+                "64m",
+                "--pids-limit",
+                "32",
+            ]
+        );
+
+        // Strict isolation adds gVisor runtime, --cap-drop ALL, safe caps, and fallback limits
+        let strict_caps = crate::infra::capabilities::Capabilities {
+            relay_enabled: false,
+            cloud_compute_enabled: true,
+            usage_billing_enabled: false,
+            strict_isolation: true,
+            require_strict_compute_nodes: true,
+            container_runtime: Some("runsc".to_string()),
+            default_cpu_limit_millicores: Some(500),
+            default_memory_limit_mb: Some(512),
+            default_pids_limit: Some(256),
+            cloud_provider: "aws".to_string(),
+            availability_zone: "us-east-1a".to_string(),
+        };
+        let strict_args = isolation_and_limit_docker_args(
+            crate::domain::service::ServiceLimits::default(),
+            &strict_caps,
+        );
+        assert!(strict_args.windows(2).any(|w| w == ["--runtime", "runsc"]));
+        assert!(strict_args.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+        assert!(strict_args.windows(2).any(|w| w == ["--cpus", "0.50"]));
+        assert!(strict_args.windows(2).any(|w| w == ["--memory", "512m"]));
+        assert!(strict_args.windows(2).any(|w| w == ["--pids-limit", "256"]));
+
+        assert_eq!(
+            parse_aws_ecr_host_and_region(
+                "978355607776.dkr.ecr.us-east-2.amazonaws.com/homebody/release:api-hb-1"
+            ),
+            Some((
+                "978355607776.dkr.ecr.us-east-2.amazonaws.com".to_string(),
+                "us-east-2".to_string(),
+            ))
+        );
+        assert_eq!(
+            parse_aws_ecr_host_and_region("ghcr.io/bytebury/homebody:latest"),
+            None
+        );
     }
 
     #[test]

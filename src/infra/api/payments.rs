@@ -106,7 +106,7 @@ async fn checkout_success(
         ),
         (
             "Supporting Homebody",
-            "Thank you for funding ongoing open-source Homebody development.",
+            "Thank you for funding ongoing Homebody development.",
         ),
     ];
     let shared = SharedContext::new(&state)
