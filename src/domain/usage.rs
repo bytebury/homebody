@@ -154,6 +154,151 @@ pub fn current_month_window(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>
     (start, now, label)
 }
 
+/// Resolves a query period (`"this-month"`, `"last-month"`, or `"30d"`) into
+/// `(canonical_key, since_inclusive, until_inclusive, display_label)`.
+pub fn usage_period_window(
+    period: &str,
+    now: DateTime<Utc>,
+) -> (&'static str, DateTime<Utc>, DateTime<Utc>, String) {
+    match period.trim() {
+        "last-month" => {
+            let (prev_year, prev_month) = if now.month() == 1 {
+                (now.year() - 1, 12)
+            } else {
+                (now.year(), now.month() - 1)
+            };
+            let start = Utc
+                .with_ymd_and_hms(prev_year, prev_month, 1, 0, 0, 0)
+                .single()
+                .unwrap_or(now);
+            let this_month_start = Utc
+                .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+                .single()
+                .unwrap_or(now);
+            let end = this_month_start - chrono::Duration::seconds(1);
+            let label = start.format("%B %Y").to_string();
+            ("last-month", start, end, label)
+        }
+        "30d" => {
+            let start = truncate_to_hour(now - chrono::Duration::days(30));
+            ("30d", start, now, "Last 30 days".to_string())
+        }
+        _ => {
+            let (start, end, label) = current_month_window(now);
+            ("this-month", start, end, label)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ProjectUsagePeriodRow {
+    pub project_id: PrimaryKey,
+    pub project_name: String,
+    pub project_slug: String,
+    pub team_name: Option<String>,
+    pub vcpu_millis_seconds: i64,
+    pub memory_mib_seconds: i64,
+    pub disk_mib_seconds: i64,
+    pub egress_bytes: i64,
+    pub ingress_bytes: i64,
+    pub build_seconds: i64,
+    pub sample_count: i64,
+}
+
+impl ProjectUsagePeriodRow {
+    pub fn has_usage(&self) -> bool {
+        self.sample_count > 0 || self.build_seconds > 0 || self.egress_bytes > 0
+    }
+
+    pub fn vcpu_hours(&self) -> f64 {
+        self.vcpu_millis_seconds.max(0) as f64 / 3_600_000.0
+    }
+
+    pub fn memory_gib_hours(&self) -> f64 {
+        self.memory_mib_seconds.max(0) as f64 / (1024.0 * 3600.0)
+    }
+
+    pub fn disk_gib_hours(&self) -> f64 {
+        self.disk_mib_seconds.max(0) as f64 / (1024.0 * 3600.0)
+    }
+
+    pub fn vcpu_hours_display(&self) -> String {
+        format_resource_hours(self.vcpu_hours(), "vCPU-hr")
+    }
+
+    pub fn memory_gib_hours_display(&self) -> String {
+        format_resource_hours(self.memory_gib_hours(), "GiB-hr")
+    }
+
+    pub fn disk_gib_hours_display(&self) -> String {
+        format_resource_hours(self.disk_gib_hours(), "GiB-hr")
+    }
+
+    pub fn egress_human(&self) -> String {
+        format_usage_bytes(self.egress_bytes.max(0) as u64)
+    }
+
+    pub fn build_minutes_display(&self) -> String {
+        format_build_duration(self.build_seconds.max(0))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AccountUsageSummary {
+    pub period_key: String,
+    pub period_label: String,
+    pub vcpu_millis_seconds: i64,
+    pub memory_mib_seconds: i64,
+    pub disk_mib_seconds: i64,
+    pub egress_bytes: i64,
+    pub ingress_bytes: i64,
+    pub build_seconds: i64,
+    pub sample_count: i64,
+    pub projects: Vec<ProjectUsagePeriodRow>,
+}
+
+impl AccountUsageSummary {
+    pub fn has_data(&self) -> bool {
+        self.sample_count > 0 || self.build_seconds > 0 || self.egress_bytes > 0
+    }
+
+    pub fn vcpu_hours(&self) -> f64 {
+        self.vcpu_millis_seconds.max(0) as f64 / 3_600_000.0
+    }
+
+    pub fn memory_gib_hours(&self) -> f64 {
+        self.memory_mib_seconds.max(0) as f64 / (1024.0 * 3600.0)
+    }
+
+    pub fn disk_gib_hours(&self) -> f64 {
+        self.disk_mib_seconds.max(0) as f64 / (1024.0 * 3600.0)
+    }
+
+    pub fn vcpu_hours_display(&self) -> String {
+        format_resource_hours(self.vcpu_hours(), "vCPU-hr")
+    }
+
+    pub fn memory_gib_hours_display(&self) -> String {
+        format_resource_hours(self.memory_gib_hours(), "GiB-hr")
+    }
+
+    pub fn disk_gib_hours_display(&self) -> String {
+        format_resource_hours(self.disk_gib_hours(), "GiB-hr")
+    }
+
+    pub fn egress_human(&self) -> String {
+        format_usage_bytes(self.egress_bytes.max(0) as u64)
+    }
+
+    pub fn ingress_human(&self) -> String {
+        format_usage_bytes(self.ingress_bytes.max(0) as u64)
+    }
+
+    pub fn build_minutes_display(&self) -> String {
+        format_build_duration(self.build_seconds.max(0))
+    }
+}
+
 fn format_resource_hours(hours: f64, unit: &str) -> String {
     if hours <= 0.0 {
         format!("0 {unit}")
@@ -507,6 +652,106 @@ impl UsageBucket {
         })
     }
 
+    pub async fn summarize_for_projects<'e, E>(
+        exec: E,
+        visible_projects: &[crate::domain::project::Project],
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        period_key: &str,
+        period_label: impl Into<String>,
+    ) -> Result<AccountUsageSummary>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let mut summary = AccountUsageSummary {
+            period_key: period_key.to_string(),
+            period_label: period_label.into(),
+            ..Default::default()
+        };
+        if visible_projects.is_empty() {
+            return Ok(summary);
+        }
+
+        let project_ids: Vec<PrimaryKey> = visible_projects.iter().map(|p| p.id).collect();
+        let rows = sqlx::query!(
+            r#"
+            SELECT p.id AS project_id,
+                   t.name AS "team_name?",
+                   COALESCE(SUM(ub.vcpu_millis_seconds), 0)::BIGINT AS "vcpu_millis_seconds!",
+                   COALESCE(SUM(ub.memory_mib_seconds), 0)::BIGINT AS "memory_mib_seconds!",
+                   COALESCE(SUM(ub.disk_mib_seconds), 0)::BIGINT AS "disk_mib_seconds!",
+                   COALESCE(SUM(ub.egress_bytes), 0)::BIGINT AS "egress_bytes!",
+                   COALESCE(SUM(ub.ingress_bytes), 0)::BIGINT AS "ingress_bytes!",
+                   COALESCE(SUM(ub.build_seconds), 0)::BIGINT AS "build_seconds!",
+                   COALESCE(SUM(ub.sample_count), 0)::BIGINT AS "sample_count!"
+              FROM projects p
+              LEFT JOIN teams t ON t.id = p.team_id
+              LEFT JOIN usage_buckets ub
+                ON ub.project_id = p.id
+               AND ub.bucket_hour >= $2
+               AND ub.bucket_hour <= $3
+             WHERE p.id = ANY($1)
+             GROUP BY p.id, t.name
+            "#,
+            &project_ids,
+            since,
+            until,
+        )
+        .fetch_all(exec)
+        .await?;
+
+        let mut by_id: std::collections::HashMap<PrimaryKey, _> =
+            rows.into_iter().map(|r| (r.project_id, r)).collect();
+
+        let mut project_rows = Vec::with_capacity(visible_projects.len());
+        for p in visible_projects {
+            let r = by_id.remove(&p.id);
+            let (vcpu, mem, disk, egress, ingress, builds, samples, team_name) = match r {
+                Some(row) => (
+                    row.vcpu_millis_seconds,
+                    row.memory_mib_seconds,
+                    row.disk_mib_seconds,
+                    row.egress_bytes,
+                    row.ingress_bytes,
+                    row.build_seconds,
+                    row.sample_count,
+                    row.team_name,
+                ),
+                None => (0, 0, 0, 0, 0, 0, 0, None),
+            };
+            summary.vcpu_millis_seconds = summary.vcpu_millis_seconds.saturating_add(vcpu);
+            summary.memory_mib_seconds = summary.memory_mib_seconds.saturating_add(mem);
+            summary.disk_mib_seconds = summary.disk_mib_seconds.saturating_add(disk);
+            summary.egress_bytes = summary.egress_bytes.saturating_add(egress);
+            summary.ingress_bytes = summary.ingress_bytes.saturating_add(ingress);
+            summary.build_seconds = summary.build_seconds.saturating_add(builds);
+            summary.sample_count = summary.sample_count.saturating_add(samples);
+            project_rows.push(ProjectUsagePeriodRow {
+                project_id: p.id,
+                project_name: p.name.clone(),
+                project_slug: p.slug.to_string(),
+                team_name,
+                vcpu_millis_seconds: vcpu,
+                memory_mib_seconds: mem,
+                disk_mib_seconds: disk,
+                egress_bytes: egress,
+                ingress_bytes: ingress,
+                build_seconds: builds,
+                sample_count: samples,
+            });
+        }
+
+        project_rows.sort_by(|a, b| {
+            b.vcpu_millis_seconds
+                .cmp(&a.vcpu_millis_seconds)
+                .then_with(|| b.memory_mib_seconds.cmp(&a.memory_mib_seconds))
+                .then_with(|| b.build_seconds.cmp(&a.build_seconds))
+                .then_with(|| a.project_name.cmp(&b.project_name))
+        });
+        summary.projects = project_rows;
+        Ok(summary)
+    }
+
     pub async fn prune_older_than_days<'e, E>(exec: E, days: i32) -> Result<u64>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
@@ -553,6 +798,18 @@ mod tests {
 
         s.build_seconds = 3660;
         assert_eq!(s.build_minutes_display(), "1h 1m");
+
+        // Verify year rollover for last-month in January
+        let jan = Utc.with_ymd_and_hms(2027, 1, 15, 12, 0, 0).unwrap();
+        let (key, start, end, label) = usage_period_window("last-month", jan);
+        assert_eq!(key, "last-month");
+        assert_eq!(start.year(), 2026);
+        assert_eq!(start.month(), 12);
+        assert_eq!(start.day(), 1);
+        assert_eq!(end.year(), 2026);
+        assert_eq!(end.month(), 12);
+        assert_eq!(end.day(), 31);
+        assert_eq!(label, "December 2026");
     }
 
     #[sqlx::test]
@@ -658,5 +915,21 @@ mod tests {
         assert_eq!(env_sum.services.len(), 1);
         assert!(env_sum.services[0].is_deleted());
         assert_eq!(env_sum.services[0].service_name, "API");
+
+        // Account-wide summary aggregates across visible projects and never leaks others
+        let acct_sum = UsageBucket::summarize_for_projects(
+            &db,
+            std::slice::from_ref(&project),
+            since,
+            until,
+            "this-month",
+            &label,
+        )
+        .await
+        .unwrap();
+        assert_eq!(acct_sum.vcpu_millis_seconds, 60_000);
+        assert_eq!(acct_sum.build_seconds, 42);
+        assert_eq!(acct_sum.projects.len(), 1);
+        assert_eq!(acct_sum.projects[0].project_id, project.id);
     }
 }

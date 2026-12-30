@@ -76,6 +76,7 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/projects/{id}/webhook/sync", post(sync_project_webhook))
         .route("/projects/{id}/usage", get(project_usage_partial))
+        .route("/usage", get(account_usage_page))
         .route(
             "/projects/{id}/environments/new",
             get(new_environment_modal),
@@ -1355,6 +1356,49 @@ async fn delete_project(
 ) -> Result<impl IntoResponse> {
     state.orchestrator.delete_project(&user, id).await?;
     Ok(redirect!("/projects", &headers))
+}
+
+#[derive(Deserialize, Default)]
+struct UsagePeriodQuery {
+    #[serde(default)]
+    period: String,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "usage/index.html")]
+struct AccountUsageTemplate {
+    shared: SharedContext,
+    usage: crate::domain::usage::AccountUsageSummary,
+}
+
+async fn account_usage_page(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Query(query): Query<UsagePeriodQuery>,
+) -> Result<impl IntoResponse> {
+    let (period_key, since, until, period_label) =
+        crate::domain::usage::usage_period_window(&query.period, Utc::now());
+    let (shared_base, projects) = tokio::join!(
+        SharedContext::new(&state),
+        Project::list_visible(state.db.as_ref(), &user),
+    );
+    let projects = projects?;
+    let usage = crate::domain::usage::UsageBucket::summarize_for_projects(
+        state.db.as_ref(),
+        &projects,
+        since,
+        until,
+        period_key,
+        period_label,
+    )
+    .await?;
+
+    let shared = shared_base
+        .with_user(Some(user))
+        .with_canonical_path("/usage")
+        .with_meta(PageMeta::private("Usage"));
+
+    Ok(AccountUsageTemplate { shared, usage })
 }
 
 #[derive(Template, WebTemplate)]

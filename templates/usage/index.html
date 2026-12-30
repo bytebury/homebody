@@ -1,0 +1,161 @@
+{% extends "_layouts/base.html" %}
+{% import "_macros/mascot.html" as mascot %}
+
+{% block content %}
+<div class="space-y-6">
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Usage</h1>
+      <p class="page-subtitle">
+        Resource usage across all projects you can access for <span class="text-zinc-200">{{ usage.period_label }}</span>.
+      </p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <a
+        href="/usage?period=this-month"
+        class="{% if usage.period_key == "this-month" %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+      >
+        This Month
+      </a>
+      <a
+        href="/usage?period=last-month"
+        class="{% if usage.period_key == "last-month" %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+      >
+        Last Month
+      </a>
+      <a
+        href="/usage?period=30d"
+        class="{% if usage.period_key == "30d" %}filter-chip filter-chip-active{% else %}filter-chip{% endif %}"
+      >
+        Last 30 Days
+      </a>
+    </div>
+  </div>
+
+  {# Top-Level Account Totals #}
+  <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+    <div class="card">
+      <div class="card-body space-y-1.5">
+        <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Compute</div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.vcpu_hours_display() }}</div>
+        <div class="font-mono text-[10px] text-zinc-500">vCPU-hours consumed</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body space-y-1.5">
+        <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Memory</div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.memory_gib_hours_display() }}</div>
+        <div class="font-mono text-[10px] text-zinc-500">RAM GiB-hours</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body space-y-1.5">
+        <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Writable Disk</div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.disk_gib_hours_display() }}</div>
+        <div class="font-mono text-[10px] text-zinc-500">Container layer GiB-hours</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body space-y-1.5">
+        <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+          <span>Net Egress</span>
+          <span class="text-sky-400">RX {{ usage.ingress_human() }}</span>
+        </div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.egress_human() }}</div>
+        <div class="font-mono text-[10px] text-zinc-500">Outbound container traffic</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body space-y-1.5">
+        <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Build Time</div>
+        <div class="font-mono text-lg font-semibold text-zinc-100">{{ usage.build_minutes_display() }}</div>
+        <div class="font-mono text-[10px] text-zinc-500">Total deploy &amp; build duration</div>
+      </div>
+    </div>
+  </div>
+
+  {# Per-Project Breakdown #}
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Usage by Project</h2>
+        <p class="card-subtitle">
+          Hourly ledger totals across {{ usage.projects.len() }} project{% if usage.projects.len() != 1 %}s{% endif %}, including usage from deleted services.
+        </p>
+      </div>
+      <span class="badge-neutral font-mono text-[10px]">{{ usage.sample_count }} samples</span>
+    </div>
+
+    <div class="card-body">
+      {% if usage.projects.is_empty() %}
+        <div class="flex flex-col items-center justify-center px-4 py-12 text-center">
+          {% call mascot::server_buddy("h-10 w-10") %}{% endcall %}
+          <h3 class="mt-3 text-sm font-medium text-zinc-100">No projects yet</h3>
+          <p class="mt-1 max-w-md text-xs text-zinc-400">
+            Create a project and deploy a service to start recording persistent hourly usage across compute, memory, disk, egress, and builds.
+          </p>
+          <a href="/projects" class="btn-primary mt-4">Go to Projects</a>
+        </div>
+      {% else %}
+        <div class="overflow-x-auto border border-zinc-800 bg-[#0a0a0d]">
+          <table class="w-full whitespace-nowrap text-left font-mono text-xs">
+            <thead class="border-b border-zinc-800 bg-[#111116] text-[10px] uppercase tracking-wider text-zinc-500">
+              <tr>
+                <th class="px-3.5 py-2.5">Project</th>
+                <th class="px-3.5 py-2.5">Scope</th>
+                <th class="px-3.5 py-2.5">Compute</th>
+                <th class="px-3.5 py-2.5">Memory</th>
+                <th class="px-3.5 py-2.5">Disk</th>
+                <th class="px-3.5 py-2.5">Egress</th>
+                <th class="px-3.5 py-2.5 text-right">Builds</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-zinc-800/70">
+              {% for row in &usage.projects %}
+                <tr class="hover:bg-zinc-900/40">
+                  <td class="px-3.5 py-2.5">
+                    <a href="/projects/{{ row.project_id }}" class="font-medium text-zinc-100 hover:text-emerald-300 hover:underline">
+                      {{ row.project_name }}
+                    </a>
+                  </td>
+                  <td class="px-3.5 py-2.5">
+                    {% if let Some(team) = &row.team_name %}
+                      <span class="badge-info text-[10px]">{{ team }}</span>
+                    {% else %}
+                      <span class="badge-neutral text-[10px]">Personal</span>
+                    {% endif %}
+                  </td>
+                  <td class="px-3.5 py-2.5 {% if row.has_usage() %}text-zinc-200{% else %}text-zinc-500{% endif %}">
+                    {{ row.vcpu_hours_display() }}
+                  </td>
+                  <td class="px-3.5 py-2.5 {% if row.has_usage() %}text-zinc-200{% else %}text-zinc-500{% endif %}">
+                    {{ row.memory_gib_hours_display() }}
+                  </td>
+                  <td class="px-3.5 py-2.5 {% if row.has_usage() %}text-zinc-300{% else %}text-zinc-500{% endif %}">
+                    {{ row.disk_gib_hours_display() }}
+                  </td>
+                  <td class="px-3.5 py-2.5 {% if row.egress_bytes > 0 %}text-sky-300{% else %}text-zinc-500{% endif %}">
+                    {{ row.egress_human() }}
+                  </td>
+                  <td class="px-3.5 py-2.5 text-right {% if row.build_seconds > 0 %}text-zinc-200{% else %}text-zinc-500{% endif %}">
+                    {{ row.build_minutes_display() }}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% if !usage.has_data() %}
+          <p class="mt-3 font-mono text-[11px] text-zinc-500">
+            No samples recorded in {{ usage.period_label }} yet. Running containers are metered every 60 seconds and build times are logged automatically on deploy.
+          </p>
+        {% endif %}
+      {% endif %}
+    </div>
+  </section>
+</div>
+{% endblock %}
