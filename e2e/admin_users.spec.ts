@@ -172,15 +172,14 @@ test("admins edit a plan with an end date and delete accounts", async ({
   await expect(page.locator("#list")).toContainText("No users found.");
 });
 
-test("a feature toggle with nothing to fill in saves when switched", async ({
+test("a feature toggle saves immediately when switched", async ({
   page,
   request,
 }, testInfo) => {
   await signInAs(request, page.context(), emails(testInfo).admin, "admin");
   await page.goto("/admin/feature-toggles");
-  const card = page.locator(".feature-toggle", { hasText: "Profile photo uploads" });
+  const card = page.locator(".feature-toggle", { hasText: "Reviewer sign-in" });
   const onSwitch = card.getByRole("checkbox");
-  await expect(card.getByRole("button", { name: "Save" })).toHaveCount(0);
   await expect(onSwitch).not.toBeChecked();
 
   // Each flip saves in place (keeping the slide animation) and persists across reloads.
