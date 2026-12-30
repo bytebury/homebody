@@ -1,10 +1,8 @@
 use crate::AppError;
 use crate::SharedState;
-use crate::domain::feature_toggle::Feature;
 use crate::domain::user::User;
 use crate::infra::csrf;
 use crate::infra::origin;
-use crate::infra::security;
 use crate::infra::seo::{PageMeta, SeoConfig, WebAppConfig};
 use crate::infra::site::SiteSnapshot;
 use crate::infra::theme::{self, Theme};
@@ -97,6 +95,7 @@ pub mod auth;
 pub mod auth_test;
 pub mod avatars;
 pub mod builds_worker;
+pub mod cloud;
 pub mod connect;
 pub mod core;
 pub mod countries;
@@ -131,6 +130,7 @@ pub fn routes(state: SharedState) -> Router<SharedState> {
         .merge(docs::routes())
         .merge(mcp::routes())
         .merge(admin::routes())
+        .merge(cloud::routes())
         .merge(feature_toggles::routes())
         .merge(auth::routes())
         .merge(users::routes())
@@ -174,28 +174,31 @@ pub(crate) fn ensure_cloud_hub_admin(user: &User) -> Result<()> {
     Ok(())
 }
 
-/// Ensures the caller is an admin on a self-hosted Homebody installation
-/// (never on the hosted `homebody.cloud` Connect hub).
+/// Ensures the caller is an admin on a host that supports local or cloud fleet
+/// administration (self-hosted admin or Cloud PaaS admin).
 pub(crate) fn ensure_local_host_admin(user: &User) -> Result<()> {
-    if crate::infra::connect::is_relay_enabled() {
+    let caps = crate::infra::capabilities::current();
+    if !caps.fleet_enabled() {
         return Err(AppError::Forbidden(
-            "In-house orchestration is only available on self-hosted Homebody installations."
+            "In-house orchestration is only available on self-hosted or Cloud Compute Homebody servers."
                 .into(),
         ));
     }
     if !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Only local administrators can manage projects and node settings.".into(),
+            "Only administrators can manage host and fleet settings.".into(),
         ));
     }
     Ok(())
 }
 
-/// Guards `/projects` and `/node`:
-/// - On the hosted `homebody.cloud` hub (`connect::is_relay_enabled()`), GET
-///   visits to the top-level pages redirect cleanly to `/connect` (the
-///   in-house setup & connected servers hub), while all sub-routes and
-///   mutations return `403 Forbidden`.
+/// Guards `/projects`, `/usage`, and `/node`:
+/// - On a relay-only `homebody.cloud` hub (`!caps.projects_enabled()`), GET
+///   visits to `/projects` or `/node` redirect cleanly to `/connect`, while all
+///   sub-routes and mutations return `403 Forbidden`.
+/// - On a Cloud PaaS control plane (`caps.cloud_compute_enabled`), any signed-in
+///   user may access `/projects` and `/usage` (per-project IDOR/RBAC is enforced
+///   by every handler), while `/node` remains strictly admin-only.
 /// - On self-hosted installations, only signed-in administrators may access
 ///   local orchestration and host security controls.
 async fn require_local_host_admin(
@@ -209,9 +212,10 @@ async fn require_local_host_admin(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let headers = req.headers().clone();
+    let caps = crate::infra::capabilities::current();
 
-    if crate::infra::connect::is_relay_enabled() {
-        if method == Method::GET && matches!(path.as_str(), "/projects" | "/node") {
+    if !caps.projects_enabled() {
+        if method == Method::GET && matches!(path.as_str(), "/projects" | "/node" | "/usage") {
             return redirect!("/connect", &headers).into_response();
         }
         return AppError::Forbidden(
@@ -221,16 +225,21 @@ async fn require_local_host_admin(
         .into_response();
     }
 
+    let is_node_admin_route = path == "/node" || path.starts_with("/node/");
     let (mut parts, body) = req.into_parts();
     match extract::session_user(&mut parts, &state).await {
         Ok(Some(user)) if user.is_admin() => {
             next.run(axum::extract::Request::from_parts(parts, body))
                 .await
         }
-        Ok(Some(_)) => AppError::Forbidden(
-            "Only local administrators can manage projects and node settings.".into(),
-        )
-        .into_response(),
+        Ok(Some(_)) if caps.cloud_compute_enabled && !is_node_admin_route => {
+            next.run(axum::extract::Request::from_parts(parts, body))
+                .await
+        }
+        Ok(Some(_)) => {
+            AppError::Forbidden("Only administrators can manage host and node settings.".into())
+                .into_response()
+        }
         Ok(None) => AppError::Unauthorized.into_response(),
         Err(err) => err.into_response(),
     }
@@ -261,9 +270,6 @@ pub struct SharedContext {
 impl SharedContext {
     pub async fn new(state: &SharedState) -> Self {
         let site = state.site_cache.get_or_load(state.db.as_ref()).await;
-        if site.toggles.value(Feature::GoogleAnalytics).is_some() {
-            security::allow_google_analytics();
-        }
         let site_url = origin::resolve(None);
         let seo = state.seo.with_site_url(site_url);
         let web_app = state.web_app.clone();
@@ -322,10 +328,16 @@ impl SharedContext {
         crate::infra::connect::is_relay_enabled()
     }
 
+    /// Whether the current visitor is an administrator on this server
+    /// (works on both self-hosted servers and the Cloud Hub).
+    pub fn is_admin(&self) -> bool {
+        self.user.as_ref().is_some_and(|u| u.is_admin())
+    }
+
     /// Whether the current visitor is a site admin on the hosted
     /// `homebody.cloud` hub (Control Panel + official plugin registry).
     pub fn is_cloud_admin(&self) -> bool {
-        self.is_cloud_hub() && self.user.as_ref().is_some_and(|u| u.is_admin())
+        self.is_cloud_hub() && self.is_admin()
     }
 
     /// Whether the current visitor is a Homebody admin on the hosted
@@ -335,10 +347,24 @@ impl SharedContext {
     }
 
     /// Whether the current visitor can manage local host orchestration
-    /// (`/projects`, `/node`): only true on self-hosted
-    /// installations for signed-in administrators.
+    /// (`/projects`, `/node`): true on self-hosted installations for admins,
+    /// and also true for Cloud PaaS admins managing Fleet compute nodes.
     pub fn can_manage_local_host(&self) -> bool {
-        !self.is_cloud_hub() && self.user.as_ref().is_some_and(|u| u.is_admin())
+        let caps = crate::infra::capabilities::current();
+        caps.fleet_enabled() && self.user.as_ref().is_some_and(|u| u.is_admin())
+    }
+
+    /// Whether the signed-in visitor can use `/projects` and `/usage`.
+    pub fn can_use_projects(&self) -> bool {
+        let caps = crate::infra::capabilities::current();
+        if !caps.projects_enabled() {
+            return false;
+        }
+        if caps.cloud_compute_enabled {
+            self.user.is_some()
+        } else {
+            self.user.as_ref().is_some_and(|u| u.is_admin())
+        }
     }
 
     /// True when a newer Homebody image is published and ready to install on
@@ -365,16 +391,10 @@ impl SharedContext {
         self.state.payments_use_cases.is_some()
     }
 
-    /// The Google tag to load on every page, when that toggle is on.
-    pub fn google_analytics_tag(&self) -> Option<&str> {
-        self.site.toggles.value(Feature::GoogleAnalytics)
-    }
-
-    /// Whether `user` may upload their own profile photo: the "Profile photo
-    /// uploads" toggle is on and they sign in with an emailed code (a Google
-    /// account always shows its Google photo).
+    /// Whether `user` may upload their own profile photo (any email account;
+    /// Google and GitHub accounts show their OAuth avatar).
     pub fn can_upload_photo(&self, user: &User) -> bool {
-        user.signs_in_with_email() && self.site.toggles.is_on(Feature::ProfilePhotoUploads)
+        user.signs_in_with_email()
     }
 
     /// Whether Google sign-in is configured.
