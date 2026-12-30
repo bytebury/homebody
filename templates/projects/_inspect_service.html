@@ -1,6 +1,6 @@
 {% import "_macros/buttons.html" as ui %}
 {% import "_macros/logos.html" as logos %}
-<div class="space-y-4" data-service-id="{{ service.id }}" data-inspect-tabs-root data-default-tab="{{ active_tab }}"{% if service.is_database_service() %} data-wide-modal{% endif %}>
+<div class="space-y-4" data-service-id="{{ service.id }}" data-inspect-tabs-root data-default-tab="{{ active_tab }}"{% if service.is_database_service() || service.is_worm_audit_plugin() %} data-wide-modal{% endif %}>
   {# Compact Header + Primary Actions #}
   <div class="flex items-start justify-between gap-3">
     <div class="flex min-w-0 items-center gap-3">
@@ -1081,23 +1081,44 @@
         <span>Database</span>
       </button>
     {% endif %}
-    <button type="button" role="tab" data-inspect-tab="logs" class="modal-tab {% if active_tab == "logs" %}modal-tab-active{% endif %}">
-      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-        <path fill="currentColor" d="M1 2h10v8H1V2zm1 1v6h8V3H2zm1 1h1v1h1v1H4v1H3V6h1V5H3V4zm3 3h3v1H6V7z" />
-      </svg>
-      <span>
-        {% if service.is_builds_plugin() %}
-          Build Jobs{% if active_build_count > 0 %} ({{ active_build_count }}){% endif %}
-        {% else if service.is_backups_plugin() %}
-          Snapshots ({{ backups_list.len() }})
-        {% else if service.is_status_page_plugin() %}
-          Activity
-        {% else %}
-          Logs &amp; Deploys
-        {% endif %}
-      </span>
-    </button>
-    {% if !service.is_status_page_plugin() %}
+    {% if service.is_worm_audit_plugin() %}
+      <button type="button" role="tab" data-inspect-tab="worm-log" class="modal-tab {% if active_tab == "worm-log" %}modal-tab-active{% endif %}">
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M2 1h8v10H2V1zm1 2v1h6V3H3zm0 2v1h6V5H3zm0 2v1h4V7H3z" />
+        </svg>
+        <span>Audit Log ({{ worm_total_count }})</span>
+      </button>
+      <button type="button" role="tab" data-inspect-tab="worm-tutorial" class="modal-tab {% if active_tab == "worm-tutorial" %}modal-tab-active{% endif %}">
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M1 2h4v8H1V2zm6 0h4v8H7V2zm-5 1v6h2V3H2zm6 0v6h2V3H8z" />
+        </svg>
+        <span>Setup &amp; Tutorial</span>
+      </button>
+      <button type="button" role="tab" data-inspect-tab="worm-policy" class="modal-tab {% if active_tab == "worm-policy" %}modal-tab-active{% endif %}">
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M6 1L2 3v3c0 3 4 5 4 5s4-2 4-5V3L6 1zm0 2l2 1v2c0 1.6-2 2.9-2 2.9S4 7.6 4 6V4l2-1z" />
+        </svg>
+        <span>Auto-Capture</span>
+      </button>
+    {% else %}
+      <button type="button" role="tab" data-inspect-tab="logs" class="modal-tab {% if active_tab == "logs" %}modal-tab-active{% endif %}">
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M1 2h10v8H1V2zm1 1v6h8V3H2zm1 1h1v1h1v1H4v1H3V6h1V5H3V4zm3 3h3v1H6V7z" />
+        </svg>
+        <span>
+          {% if service.is_builds_plugin() %}
+            Build Jobs{% if active_build_count > 0 %} ({{ active_build_count }}){% endif %}
+          {% else if service.is_backups_plugin() %}
+            Snapshots ({{ backups_list.len() }})
+          {% else if service.is_status_page_plugin() %}
+            Activity
+          {% else %}
+            Logs &amp; Deploys
+          {% endif %}
+        </span>
+      </button>
+    {% endif %}
+    {% if !service.is_status_page_plugin() && !service.is_worm_audit_plugin() %}
       <button type="button" role="tab" data-inspect-tab="usage" class="modal-tab {% if active_tab == "usage" %}modal-tab-active{% endif %}">
         <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
           <path fill="currentColor" d="M1 7h2v4H1V7zm4-3h2v7H5V4zm4-3h2v10H9V1z" />
@@ -1138,6 +1159,415 @@
       >
         Loading tables &amp; schema...
       </div>
+    </div>
+  {% endif %}
+
+  {% if service.is_worm_audit_plugin() %}
+    {% if let Some(msg) = worm_notice %}
+      <div role="status" class="border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 font-mono text-[11px] text-emerald-300">
+        {{ msg }}
+      </div>
+    {% endif %}
+    {% if let Some(err) = worm_error %}
+      <div role="alert" class="border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-300">
+        {{ err }}
+      </div>
+    {% endif %}
+
+    {# WORM TAB 1: Legal Audit Log, Search & Integrity Verification #}
+    <div data-inspect-panel="worm-log" class="space-y-3" {% if active_tab != "worm-log" %}hidden{% endif %}>
+      {% if let Some(vault) = &worm_vault %}
+        <div class="flex flex-wrap items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] p-3">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-mono text-[11px] font-medium uppercase tracking-wider text-emerald-400">
+                Permanent WORM Vault
+              </span>
+              <span class="badge-success text-[10px]">Kept Forever</span>
+              <span class="badge-neutral font-mono text-[10px]">{{ vault.vault_slug }}</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-zinc-400">
+              <span>Records: <strong class="text-zinc-100">{{ vault.last_sequence }}</strong></span>
+              <span>Chain Tip: <code class="text-emerald-300">{{ vault.short_tip_hash() }}</code></span>
+              <span>Immutability: <strong class="text-zinc-200">PostgreSQL Trigger + SHA-256 &amp; HMAC Seal</strong></span>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/worm/verify"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+              hx-disabled-elt="this"
+              class="btn-mint px-3 py-1 text-xs"
+            >
+              Verify Chain Integrity
+            </button>
+            <button
+              type="button"
+              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/worm/test-event"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+              hx-disabled-elt="this"
+              class="btn-secondary px-2.5 py-1 text-xs"
+            >
+              + Test Event
+            </button>
+          </div>
+        </div>
+
+        {% if let Some(ver) = &worm_verification %}
+          <div class="border {% if ver.verified %}border-emerald-500/40 bg-emerald-500/10{% else %}border-rose-500/45 bg-rose-500/10{% endif %} p-3 font-mono text-[11px]">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="{% if ver.verified %}text-emerald-300{% else %}text-rose-300{% endif %} font-semibold uppercase tracking-wider">
+                {% if ver.verified %}Legal Integrity Certificate: Verified{% else %}Integrity Failure Detected{% endif %}
+              </span>
+              <span class="text-[10px] text-zinc-400">Checked {{ ver.checked_count }} entries</span>
+            </div>
+            <div class="mt-1.5 grid gap-1 text-[10px] text-zinc-300 sm:grid-cols-2">
+              <div>Root Hash: <code class="break-all text-emerald-200">{{ ver.root_hash }}</code></div>
+              <div>
+                Sequence Range:
+                {% if let Some(first) = ver.first_sequence %}
+                  #{{ first }} to #{% if let Some(last) = ver.last_sequence %}{{ last }}{% endif %}
+                {% else %}
+                  Empty vault
+                {% endif %}
+              </div>
+            </div>
+          </div>
+        {% endif %}
+
+        {# Legal Discovery Search & Date Filter Bar #}
+        <form
+          hx-get="/projects/{{ project.id }}/services/{{ service.id }}/worm/events"
+          hx-target="#worm-events-list"
+          hx-swap="outerHTML"
+          class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3"
+        >
+          <div class="grid gap-2 sm:grid-cols-4">
+            <input
+              type="search"
+              name="q"
+              placeholder="Search event, actor, resource, JSON, or hash..."
+              class="input sm:col-span-2 py-1.5 text-xs font-mono"
+            />
+            <select name="source" class="input py-1.5 text-xs font-mono">
+              <option value="">All sources</option>
+              <option value="app">app (SDK / API)</option>
+              <option value="webhook">webhook (external)</option>
+              <option value="platform">platform (deploys/env)</option>
+              <option value="http">http (proxy mutations)</option>
+              <option value="vault">vault (security)</option>
+            </select>
+            <select name="severity" class="input py-1.5 text-xs font-mono">
+              <option value="">All severities</option>
+              <option value="info">info</option>
+              <option value="notice">notice</option>
+              <option value="warning">warning</option>
+              <option value="critical">critical</option>
+            </select>
+          </div>
+          <div class="grid gap-2 sm:grid-cols-4 items-center">
+            <input
+              type="text"
+              name="actor"
+              placeholder="Filter actor (e.g. user_42)"
+              class="input py-1.5 text-xs font-mono"
+            />
+            <input
+              type="date"
+              name="from"
+              aria-label="From date (UTC)"
+              class="input py-1.5 text-xs font-mono"
+            />
+            <input
+              type="date"
+              name="to"
+              aria-label="To date (UTC)"
+              class="input py-1.5 text-xs font-mono"
+            />
+            <div class="flex items-center justify-end gap-1.5">
+              <button type="submit" class="btn-primary px-3 py-1.5 text-xs">Search</button>
+              <button
+                type="button"
+                hx-get="/projects/{{ project.id }}/services/{{ service.id }}/worm/events"
+                hx-target="#worm-events-list"
+                hx-swap="outerHTML"
+                class="btn-ghost px-2 py-1.5 text-xs"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <div
+          id="worm-events-list"
+          hx-get="/projects/{{ project.id }}/services/{{ service.id }}/worm/events"
+          hx-trigger="load"
+          hx-target="this"
+          hx-swap="outerHTML"
+          class="border border-zinc-800 bg-[#0d0d11] p-4 text-center font-mono text-xs text-zinc-500"
+        >
+          Loading permanent audit ledger...
+        </div>
+      {% endif %}
+    </div>
+
+    {# WORM TAB 2: Setup & Application Tutorial #}
+    <div data-inspect-panel="worm-tutorial" class="space-y-3" {% if active_tab != "worm-tutorial" %}hidden{% endif %}>
+      {% if let Some(vault) = &worm_vault %}
+        <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="font-mono text-[11px] font-medium uppercase tracking-wider text-emerald-400">
+                How Audit Log (WORM) Works
+              </h3>
+              <p class="mt-0.5 text-xs text-zinc-300">
+                Think of this plugin as a write-only webhook sink for legal compliance. Events can only be appended, never edited or deleted, and are kept forever.
+              </p>
+            </div>
+            <a href="/docs/worm-audit" target="_blank" rel="noopener noreferrer" class="btn-secondary px-2.5 py-1 text-xs">
+              Full Docs &nearr;
+            </a>
+          </div>
+          <ol class="list-decimal space-y-1 pl-4 text-xs text-zinc-400">
+            <li><strong class="text-zinc-200">Automatic platform recording:</strong> deploys, env var key updates, scaling, stops, deletes, and backups in this environment are logged automatically.</li>
+            <li><strong class="text-zinc-200">Wire your app in 1 click:</strong> inject <code class="text-zinc-200">WORM_INGEST_URL</code> and <code class="text-zinc-200">WORM_WRITE_TOKEN</code> into any service below.</li>
+            <li><strong class="text-zinc-200">Fire events like a webhook:</strong> POST structured JSON from your app or point external webhooks directly at the ingest URL. The write token can only append and can never read, edit, or delete records.</li>
+          </ol>
+        </div>
+
+        {# Write-Once Ingest Credentials #}
+        <div class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+              Write-Once Ingest Endpoint &amp; Token
+            </span>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                hx-post="/projects/{{ project.id }}/services/{{ service.id }}/worm/rotate-token"
+                hx-target="#modal"
+                hx-swap="innerHTML"
+                hx-confirm="Rotate WORM_WRITE_TOKEN? Existing records stay intact, and this rotation is logged permanently. Services using the old token will need updated env vars."
+                class="btn-secondary px-2.5 py-1 text-[11px]"
+              >
+                Rotate Write Token
+              </button>
+            </div>
+          </div>
+
+          <div class="grid gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800 bg-[#111116] px-3 py-2 font-mono text-xs">
+              <div class="min-w-0">
+                <div class="text-[10px] uppercase text-zinc-500">WORM_INGEST_URL (POST only)</div>
+                <div class="truncate text-emerald-300">{{ worm_ingest_url }}</div>
+              </div>
+              <button type="button" data-copy-text="{{ worm_ingest_url }}" class="btn-secondary shrink-0 px-2 py-0.5 text-[11px]">Copy URL</button>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800 bg-[#111116] px-3 py-2 font-mono text-xs">
+              <div class="min-w-0">
+                <div class="text-[10px] uppercase text-zinc-500">WORM_WRITE_TOKEN (write-only, prefix {{ vault.write_token_prefix }})</div>
+                <div class="truncate text-amber-200">{{ worm_write_token }}</div>
+              </div>
+              <button type="button" data-copy-text="{{ worm_write_token }}" class="btn-secondary shrink-0 px-2 py-0.5 text-[11px]">Copy Token</button>
+            </div>
+          </div>
+        </div>
+
+        {# 1-Click Service Attachment & Env Injection #}
+        <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+              Attach &amp; Wire Into Project Services
+            </span>
+            <span class="font-mono text-[10px] text-zinc-500">injects WORM_INGEST_URL + WORM_WRITE_TOKEN</span>
+          </div>
+          {% if worm_targets.is_empty() %}
+            <p class="font-mono text-[11px] text-zinc-500">Add an app service to this environment to wire WORM credentials in one click.</p>
+          {% else %}
+            <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#111116]">
+              {% for target in &worm_targets %}
+                <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-2">
+                      <span class="truncate text-xs font-medium text-zinc-100">{{ target.name }}</span>
+                      {% if target.env_wired %}
+                        <span class="badge-success text-[10px]">env wired</span>
+                      {% endif %}
+                    </div>
+                    <div class="truncate font-mono text-[10px] text-zinc-500">{{ target.slug }}</div>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <form
+                      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/worm/wire-env"
+                      hx-target="#modal"
+                      hx-swap="innerHTML"
+                    >
+                      <input type="hidden" name="target_service_id" value="{{ target.id }}" />
+                      <button type="submit" class="btn-primary px-2.5 py-1 text-[11px]">
+                        {% if target.env_wired %}Re-inject Env{% else %}Wire Env Vars{% endif %}
+                      </button>
+                    </form>
+                    <form
+                      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/worm/attach"
+                      hx-target="#modal"
+                      hx-swap="innerHTML"
+                    >
+                      <input type="hidden" name="target_service_id" value="{{ target.id }}" />
+                      <input type="hidden" name="attached" value="{% if target.attached %}0{% else %}1{% endif %}" />
+                      <button type="submit" class="{% if target.attached %}btn-secondary{% else %}btn-ghost{% endif %} px-2.5 py-1 text-[11px]">
+                        {% if target.attached %}Attached{% else %}Attach{% endif %}
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              {% endfor %}
+            </div>
+          {% endif %}
+        </div>
+
+        {# Copy-Paste Integration Examples #}
+        <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-mono text-[10px] font-medium uppercase tracking-wider text-emerald-400">
+              Application Integration Examples
+            </span>
+            <span class="font-mono text-[10px] text-zinc-500">pass Idempotency-Key to deduplicate retries</span>
+          </div>
+
+          <details open class="border border-zinc-800 bg-[#111116]">
+            <summary class="cursor-pointer px-3 py-2 font-mono text-xs font-medium text-zinc-200">
+              1. Quick Test with curl
+            </summary>
+            <div class="space-y-1.5 border-t border-zinc-800/80 p-3">
+              <div class="flex justify-end">
+                <button type="button" data-copy-text="{{ worm_curl_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
+              </div>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_curl_snippet }}</code></pre>
+            </div>
+          </details>
+
+          <details class="border border-zinc-800 bg-[#111116]">
+            <summary class="cursor-pointer px-3 py-2 font-mono text-xs font-medium text-zinc-200">
+              2. JavaScript / TypeScript (Node, Bun, Deno, Next.js)
+            </summary>
+            <div class="space-y-1.5 border-t border-zinc-800/80 p-3">
+              <div class="flex justify-end">
+                <button type="button" data-copy-text="{{ worm_js_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
+              </div>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_js_snippet }}</code></pre>
+            </div>
+          </details>
+
+          <details class="border border-zinc-800 bg-[#111116]">
+            <summary class="cursor-pointer px-3 py-2 font-mono text-xs font-medium text-zinc-200">
+              3. Python (FastAPI, Django, Flask)
+            </summary>
+            <div class="space-y-1.5 border-t border-zinc-800/80 p-3">
+              <div class="flex justify-end">
+                <button type="button" data-copy-text="{{ worm_python_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
+              </div>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_python_snippet }}</code></pre>
+            </div>
+          </details>
+
+          <details class="border border-zinc-800 bg-[#111116]">
+            <summary class="cursor-pointer px-3 py-2 font-mono text-xs font-medium text-zinc-200">
+              4. Rust (Axum / reqwest)
+            </summary>
+            <div class="space-y-1.5 border-t border-zinc-800/80 p-3">
+              <div class="flex justify-end">
+                <button type="button" data-copy-text="{{ worm_rust_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
+              </div>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_rust_snippet }}</code></pre>
+            </div>
+          </details>
+
+          <details class="border border-zinc-800 bg-[#111116]">
+            <summary class="cursor-pointer px-3 py-2 font-mono text-xs font-medium text-zinc-200">
+              5. Drop-in Immutable Webhook Sink (Stripe, GitHub, Clerk, Custom)
+            </summary>
+            <div class="space-y-1.5 border-t border-zinc-800/80 p-3">
+              <p class="text-xs text-zinc-400">
+                Send any JSON webhook payload with <code class="text-zinc-200">Authorization: Bearer</code> or <code class="text-zinc-200">X-Worm-Token</code>. Homebody automatically extracts the event name from <code class="text-zinc-200">X-Webhook-Event</code>, <code class="text-zinc-200">X-GitHub-Event</code>, <code class="text-zinc-200">type</code>, or <code class="text-zinc-200">event</code> and seals the raw JSON permanently.
+              </p>
+              <div class="flex justify-end">
+                <button type="button" data-copy-text="{{ worm_webhook_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
+              </div>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_webhook_snippet }}</code></pre>
+            </div>
+          </details>
+        </div>
+      {% endif %}
+    </div>
+
+    {# WORM TAB 3: Automatic Capture Policy #}
+    <div data-inspect-panel="worm-policy" class="space-y-3" {% if active_tab != "worm-policy" %}hidden{% endif %}>
+      {% if let Some(vault) = &worm_vault %}
+        <div class="border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs text-emerald-200">
+          <strong>Permanent Retention Policy:</strong> All WORM records in this vault are kept forever. PostgreSQL triggers unconditionally block every <code class="text-emerald-100">UPDATE</code>, <code class="text-emerald-100">DELETE</code>, and <code class="text-emerald-100">TRUNCATE</code>, and the ledger survives even if services are deleted.
+        </div>
+
+        <form
+          hx-post="/projects/{{ project.id }}/services/{{ service.id }}/worm/settings"
+          hx-target="#modal"
+          hx-swap="innerHTML"
+          class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5"
+        >
+          <label class="flex items-start gap-2.5 text-xs text-zinc-200">
+            <input
+              type="checkbox"
+              name="capture_platform_events"
+              value="1"
+              {% if vault.capture_platform_events %}checked{% endif %}
+              class="mt-0.5"
+            />
+            <span>
+              <strong class="block text-zinc-100">Automatic Platform Audit Events</strong>
+              <span class="text-[11px] text-zinc-400">
+                Automatically record deploys, env var key changes (never secret values), scaling, stops, scheduled deletes, restores, and backups in this environment.
+              </span>
+            </span>
+          </label>
+
+          <label class="flex items-start gap-2.5 text-xs text-zinc-200">
+            <input
+              type="checkbox"
+              name="capture_http_mutations"
+              value="1"
+              {% if vault.capture_http_mutations %}checked{% endif %}
+              class="mt-0.5"
+            />
+            <span>
+              <strong class="block text-zinc-100">Automatic HTTP Mutation Capture (Opt-in)</strong>
+              <span class="text-[11px] text-zinc-400">
+                Record POST, PUT, PATCH, and DELETE requests routed through Homebody's proxy to attached services (logs method, path, status, latency, and hashed client fingerprint; never stores cookies, tokens, or request bodies).
+              </span>
+            </span>
+          </label>
+
+          <div class="space-y-1">
+            <label for="worm-http-prefixes" class="block font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+              HTTP Path Prefixes (optional, comma-separated)
+            </label>
+            <input
+              id="worm-http-prefixes"
+              type="text"
+              name="http_path_prefixes"
+              value="{{ vault.http_path_prefixes }}"
+              placeholder="/api/admin, /billing, /webhooks (leave blank for all mutation paths)"
+              class="input w-full py-1.5 font-mono text-xs"
+            />
+          </div>
+
+          <div class="flex justify-end">
+            <button type="submit" class="btn-primary px-3 py-1.5 text-xs">Save Capture Policy</button>
+          </div>
+        </form>
+      {% endif %}
     </div>
   {% endif %}
 

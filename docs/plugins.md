@@ -18,6 +18,8 @@ Want to build and share your own? Read the full [Building Community Plugins](/do
 | `homebody-builds` | Homebody Builds | Remote build offloading to a paired builder worker or registry |
 | `homebody-backups` | Homebody Backups | Built-in zero-container AES-256-GCM backup and restore engine |
 | `status-page` | Status Page & Uptime | Built-in zero-container uptime monitor and Hearth/Daylight public or private status page with SVG badges |
+| `load-balancer` | Load Balancer | Built-in zero-container native L7 load balancer with weighted/canary splits and active health checks |
+| `worm-audit` | Audit Log (WORM) | Built-in zero-container permanent Write-Once Read-Many legal audit ledger with SHA-256 hash chaining, search, and legal exports ([Guide](/docs/worm-audit)) |
 
 You can install multiple instances of the same plugin in a single project (for example two separate Cron jobs or two PostgreSQL databases).
 

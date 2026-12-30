@@ -58,8 +58,16 @@ pub const DOC_PAGES: &[DocPage] = &[
         title: "Plugins & Plugin Hub",
         short_title: "Plugin Hub",
         section: "Extending Homebody",
-        description: "Official 1-click plugins (PostgreSQL 18, Redis, SQLite, MinIO, Cron, Telemetry, Builds, Backups) and auto-upgrade policies.",
+        description: "Official 1-click plugins (PostgreSQL 18, Redis, SQLite, MinIO, Cron, Telemetry, Builds, Backups, Audit Log WORM) and auto-upgrade policies.",
         markdown: include_str!("../../docs/plugins.md"),
+    },
+    DocPage {
+        slug: "worm-audit",
+        title: "Audit Log (WORM)",
+        short_title: "Audit Log (WORM)",
+        section: "Core Platform",
+        description: "Permanent Write-Once Read-Many legal audit ledger with automatic event capture, write-only webhook ingest, SHA-256 hash chaining, search, and legal exports.",
+        markdown: include_str!("../../docs/worm-audit.md"),
     },
     DocPage {
         slug: "creating-plugins",

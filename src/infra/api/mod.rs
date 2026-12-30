@@ -115,6 +115,7 @@ pub mod status;
 pub mod teams;
 pub mod templates;
 pub mod users;
+pub mod worm;
 
 pub fn routes(state: SharedState) -> Router<SharedState> {
     let local_host_routes = Router::new()
@@ -144,6 +145,7 @@ pub fn routes(state: SharedState) -> Router<SharedState> {
         .merge(templates::routes())
         .merge(teams::routes())
         .merge(projects::webhook_routes())
+        .merge(worm::routes())
         .merge(builds_worker::routes())
         .merge(fleet::routes())
         .merge(connect::routes())
