@@ -538,7 +538,7 @@ Resources:
             export HOMEBODY_ENROLL_TOKEN="${{FleetEnrollToken}}"
             export HOMEBODY_NODE_REGION="${{FleetRegionTag}}"
             export HOMEBODY_STRICT_ISOLATION="{strict}"
-            curl -fsSL "${{HomebodyServerUrl}}/api/fleet/agent.sh" | sh
+            curl -fsSL --retry 5 --retry-delay 5 "${{HomebodyServerUrl}}/api/fleet/agent.sh" | sh
 
   FleetAutoScalingGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
@@ -1216,7 +1216,7 @@ if [ -z "${{HOMEBODY_NODE_TOKEN:-}}" ] && [ -n "${{HOMEBODY_ENROLL_TOKEN:-}}" ];
     "$(printf '%s' "${{AZ}}" | tr -cd 'A-Za-z0-9._-')" \
     "$(printf '%s' "${{INSTANCE_ID}}" | tr -cd 'A-Za-z0-9._-')")"
   echo "==> Enrolling compute node with ${{CLEAN_URL}} (provider=${{PROVIDER:-custom}}, az=${{AZ:-auto}}, instance=${{INSTANCE_ID:-host}})..."
-  ENROLL_RESP="$(curl -fsS -X POST "${{CLEAN_URL}}/api/fleet/enroll" \
+  ENROLL_RESP="$(curl -fsS --retry 5 --retry-delay 5 -X POST "${{CLEAN_URL}}/api/fleet/enroll" \
     -H "Authorization: Bearer ${{HOMEBODY_ENROLL_TOKEN}}" \
     -H "Content-Type: application/json" \
     -d "${{ENROLL_BODY}}")"

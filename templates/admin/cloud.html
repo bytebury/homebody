@@ -433,6 +433,12 @@
         {% endif %}
       </div>
 
+      {% if !caps.fleet_enabled() %}
+        <div role="alert" class="border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+          <strong>Cloud Compute Mode is currently off.</strong> Enable <strong>Cloud Compute Mode</strong> in the section above and click Save, otherwise AWS nodes calling <code class="font-mono">POST /api/fleet/enroll</code> will be rejected with 403 Forbidden.
+        </div>
+      {% endif %}
+
       <form
         hx-post="/admin/cloud/enrollment"
         hx-swap="none"

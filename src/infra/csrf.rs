@@ -115,6 +115,7 @@ fn is_exempt_path(path: &str) -> bool {
         || path.starts_with("/api/worm/")
         || path.starts_with("/api/builds/worker/")
         || path == "/api/builds/worker.sh"
+        || path == "/api/fleet/enroll"
         || path.starts_with("/api/fleet/agent/")
         || path == "/api/fleet/agent.sh"
 }
@@ -399,10 +400,13 @@ mod tests {
     #[test]
     fn exempts_only_signed_server_to_server_routes() {
         assert!(is_exempt_path("/stripe"));
+        assert!(is_exempt_path("/api/fleet/enroll"));
+        assert!(is_exempt_path("/api/fleet/agent/poll"));
         assert!(is_exempt_path("/auth/test/sign-in"));
         assert!(is_exempt_path("/auth/test/sign-in-code"));
         assert!(!is_exempt_path("/sign-in/code/verify"));
         assert!(!is_exempt_path("/settings"));
         assert!(!is_exempt_path("/stripe/extra"));
+        assert!(!is_exempt_path("/api/fleet/enroll/extra"));
     }
 }
