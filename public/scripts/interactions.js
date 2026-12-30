@@ -928,7 +928,27 @@ initCooldowns();
         }
     }
 
+    function syncBuildsForm(form) {
+        if (!form) return;
+        const checked = form.querySelector("input[data-builds-backend]:checked");
+        const backend = checked ? checked.value : "github_actions";
+        form.querySelectorAll('[data-builds-section="aws_codebuild"]').forEach(function (el) {
+            el.hidden = backend !== "aws_codebuild";
+        });
+        form.querySelectorAll('[data-builds-section="remote_buildkit"]').forEach(function (el) {
+            el.hidden = backend !== "remote_buildkit";
+        });
+        form.querySelectorAll('[data-builds-section="registry"]').forEach(function (el) {
+            el.hidden = backend === "github_actions";
+        });
+    }
+
     document.addEventListener("change", function (event) {
+        const buildsBackend = event.target.closest("input[data-builds-backend]");
+        if (buildsBackend) {
+            syncBuildsForm(buildsBackend.closest("[data-builds-form]"));
+            return;
+        }
         const cronKind = event.target.closest("input[data-cron-kind]");
         if (cronKind) {
             syncCronForm(cronKind.closest("[data-cron-form]"));
@@ -993,6 +1013,7 @@ initCooldowns();
             syncS3Settings(box, false);
         });
         root.querySelectorAll("[data-cron-form]").forEach(syncCronForm);
+        root.querySelectorAll("[data-builds-form]").forEach(syncBuildsForm);
         enhanceExternalLinks(root);
     }
 

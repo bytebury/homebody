@@ -61,8 +61,9 @@ pub async fn run_tick(state: &SharedState) {
     }
 
     if !crate::infra::connect::is_relay_enabled() {
-        let (_, backup_res, plugin_sync_res, template_sync_res, ()) = tokio::join!(
+        let (_, _, backup_res, plugin_sync_res, template_sync_res, ()) = tokio::join!(
             crate::domain::status_page::DailyRollup::prune_older_than(state.db.as_ref(), 90),
+            crate::domain::usage::UsageBucket::prune_older_than_days(state.db.as_ref(), 400),
             crate::infra::backups::run_due_scheduled_backups(state.db.as_ref()),
             state.orchestrator.sync_plugin_registry_and_auto_upgrade(),
             state.orchestrator.sync_template_registry(),

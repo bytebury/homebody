@@ -36,10 +36,23 @@
                 <time data-utc="{{ item.run.started_at }}"></time>
               </span>
             </summary>
-            {% if item.run.output.trim().is_empty() && item.run.status == "running" %}
-              <pre class="terminal-box mt-2 max-h-48 overflow-auto p-2.5 font-mono text-[11px] whitespace-pre-wrap text-zinc-400">Running container... waiting for output.</pre>
+            {% if item.log_lines.is_empty() && item.run.status == "running" %}
+              <div class="terminal-box mt-2 p-2.5 font-mono text-[11px] text-zinc-400">Running container... waiting for output.</div>
+            {% else if !item.log_lines.is_empty() %}
+              <div class="log-viewer mt-2 max-h-48" role="log" aria-label="Cron run logs">
+                {% for line in &item.log_lines %}
+                  <div class="{{ line.row_class() }}">
+                    {% if let Some(ts) = line.timestamp_utc %}
+                      <time class="log-num log-ts" data-utc="{{ ts }}" data-format="log-time">{{ line.timestamp_fallback }}</time>
+                    {% else %}
+                      <span class="log-num">{{ line.num }}</span>
+                    {% endif %}
+                    <span class="log-text">{{ line.text }}</span>
+                  </div>
+                {% endfor %}
+              </div>
             {% else %}
-              <pre class="terminal-box mt-2 max-h-48 overflow-auto p-2.5 font-mono text-[11px] whitespace-pre-wrap">{{ item.run.output }}</pre>
+              <div class="terminal-box mt-2 p-2.5 font-mono text-[11px] text-zinc-500">No output recorded.</div>
             {% endif %}
           </details>
         {% endfor %}
