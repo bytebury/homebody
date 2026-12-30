@@ -720,10 +720,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_releases",
-            "description": "List recent Homebody release notes.",
+            "description": "List Homebody release notes (paginated, 10 per page by default).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "limit": { "type": "integer" } },
+                "properties": {
+                    "page": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true }
@@ -2688,17 +2691,23 @@ async fn tool_draft_release_from_github(state: &SharedState, user: &User, args: 
 }
 
 async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
-    let limit = args
+    let page = args.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let page_size = args
         .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(15)
-        .clamp(1, 50) as usize;
+        .and_then(Value::as_i64)
+        .unwrap_or(10)
+        .clamp(1, 50);
+    let paging = crate::infra::pagination::PagingInfo {
+        page: Some(page),
+        page_size: Some(page_size),
+    };
     if !crate::infra::connect::is_relay_enabled() {
         let synced = crate::infra::releases_sync::synced_releases().await;
         if !synced.is_empty() {
-            let items: Vec<Value> = synced
+            let paged = crate::infra::releases_sync::paginate_slice(&synced, &paging);
+            let items: Vec<Value> = paged
+                .data
                 .iter()
-                .take(limit)
                 .map(|b| {
                     let contribs = b.contributors();
                     json!({
@@ -2713,21 +2722,28 @@ async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
                     })
                 })
                 .collect();
-            return tool_ok(json!({ "releases": items, "count": items.len() }));
+            return tool_ok(json!({
+                "releases": items,
+                "count": items.len(),
+                "page": paged.page,
+                "page_size": paged.page_size,
+                "total": paged.total,
+                "total_pages": paged.total_pages(),
+                "has_next_page": paged.has_next_page,
+                "has_previous_page": paged.has_previous_page,
+            }));
         }
     }
-    let summaries = match ReleaseNote::list_recent_summaries(state.db.as_ref(), limit as i64).await
-    {
+    let paged = match ReleaseNote::paginate_summaries(&state.db, &paging).await {
         Ok(r) => r,
         Err(e) => return tool_err(e.to_string()),
     };
-    let items: Vec<Value> = summaries
-        .into_iter()
+    let items: Vec<Value> = paged
+        .data
+        .iter()
         .map(|b| {
             let contribs = b.contributors();
-            let slug = crate::domain::value_objects::slug::Slug::from_name(&b.title)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|_| b.id.to_string());
+            let slug = b.slug();
             json!({
                 "id": b.id,
                 "title": b.title,
@@ -2740,7 +2756,16 @@ async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
             })
         })
         .collect();
-    tool_ok(json!({ "releases": items, "count": items.len() }))
+    tool_ok(json!({
+        "releases": items,
+        "count": items.len(),
+        "page": paged.page,
+        "page_size": paged.page_size,
+        "total": paged.total,
+        "total_pages": paged.total_pages(),
+        "has_next_page": paged.has_next_page,
+        "has_previous_page": paged.has_previous_page,
+    }))
 }
 
 async fn tool_get_release(state: &SharedState, args: &Value) -> Value {

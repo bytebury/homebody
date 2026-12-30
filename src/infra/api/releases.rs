@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 static RELEASES_FEED_CACHE: LazyLock<RwLock<Option<(Instant, String, Bytes)>>> =
     LazyLock::new(|| RwLock::new(None));
 const RELEASES_FEED_TTL: Duration = Duration::from_secs(60);
+const RELEASES_PAGE_SIZE: i64 = 10;
 
 pub fn invalidate_releases_feed_cache() {
     *RELEASES_FEED_CACHE
@@ -68,6 +69,7 @@ fn video_upload_limit() -> DefaultBodyLimit {
 struct ReleasesTemplate {
     shared: SharedContext,
     releases: Paginated<ReleaseNote>,
+    pagination_base: String,
 }
 
 #[derive(Template, WebTemplate)]
@@ -162,7 +164,7 @@ async fn releases_feed(
         ));
     }
 
-    let rows = ReleaseNote::list_recent(state.db.as_ref(), 50).await?;
+    let rows = ReleaseNote::list_recent(state.db.as_ref(), 100).await?;
     let releases: Vec<SyncedReleaseEntry> = rows
         .iter()
         .map(|b| SyncedReleaseEntry::from_release_note(b, &base_origin))
@@ -184,41 +186,62 @@ async fn releases_feed(
     ))
 }
 
+fn releases_paging(params: &PagingInfo) -> (PagingInfo, String) {
+    let paging = PagingInfo {
+        page: params.page.or(Some(1)),
+        page_size: params.page_size.or(Some(RELEASES_PAGE_SIZE)),
+    };
+    let (_, clamped_size) = paging.clamped();
+    let pagination_base = if params.page_size.is_some() && clamped_size != RELEASES_PAGE_SIZE {
+        format!("/releases?page_size={clamped_size}&")
+    } else {
+        "/releases?".to_string()
+    };
+    (paging, pagination_base)
+}
+
 async fn releases(
     State(state): State<SharedState>,
     MaybeCurrentUser(user): MaybeCurrentUser,
     Query(params): Query<PagingInfo>,
 ) -> Result<ReleasesTemplate> {
+    let (paging, pagination_base) = releases_paging(&params);
     let (releases, shared) = tokio::join!(
         async {
             if !crate::infra::connect::is_relay_enabled() {
                 let synced = releases_sync::synced_releases().await;
                 if !synced.is_empty() {
-                    return Ok(releases_sync::paginate_slice(&synced, &params));
+                    return Ok(releases_sync::paginate_slice(&synced, &paging));
                 }
             }
             ReleaseNote::paginate_where(
                 &state.db,
                 "ORDER BY created_at DESC, id DESC",
                 vec![],
-                &params,
+                &paging,
             )
             .await
         },
         SharedContext::new(&state),
     );
     let releases = releases?;
+    let canonical_path = if releases.page > 1 {
+        format!("/releases?page={}", releases.page)
+    } else {
+        "/releases".to_string()
+    };
 
     Ok(ReleasesTemplate {
         shared: shared
             .with_user(user)
-            .with_canonical_path("/releases")
+            .with_canonical_path(canonical_path)
             .with_meta(
                 PageMeta::new()
                     .title("Releases")
                     .description("Changelog, release notes, and platform updates for Homebody."),
             ),
         releases,
+        pagination_base,
     })
 }
 
@@ -435,4 +458,29 @@ async fn destroy_release(
         .execute(&release)
         .await?;
     Ok(crate::redirect!("/releases", &headers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releases_paging_defaults_to_ten_per_page() {
+        let (paging, base) = releases_paging(&PagingInfo {
+            page: None,
+            page_size: None,
+        });
+        assert_eq!(paging.clamped(), (1, 10));
+        assert_eq!(base, "/releases?");
+    }
+
+    #[test]
+    fn releases_paging_preserves_custom_page_size() {
+        let (paging, base) = releases_paging(&PagingInfo {
+            page: Some(2),
+            page_size: Some(5),
+        });
+        assert_eq!(paging.clamped(), (2, 5));
+        assert_eq!(base, "/releases?page_size=5&");
+    }
 }

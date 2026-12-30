@@ -101,7 +101,7 @@
       {% endfor %}
     </div>
 
-    {% call pagination::pager(self.releases, "/releases?") %}{% endcall %}
+    {% call pagination::pager(self.releases, self.pagination_base.as_str()) %}{% endcall %}
   {% endif %}
 </div>
 {% endblock %}

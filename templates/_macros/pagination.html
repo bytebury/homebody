@@ -8,21 +8,23 @@
 -#}
 {% macro pager(paged, base, target = "") %}
 {% if paged.has_previous_page || paged.has_next_page %}
-<nav class="mt-4 flex items-center justify-between text-sm">
-  <span class="font-mono text-xs text-zinc-400">Page {{ paged.page }} of {{ paged.total_pages() }}</span>
-  <div class="flex gap-2">
+<nav aria-label="Pagination" class="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
+  <span class="font-mono text-xs cozy-muted">
+    Page {{ paged.page }} of {{ paged.total_pages() }} ({{ paged.start }}-{{ paged.end }} of {{ paged.total_formatted() }})
+  </span>
+  <div class="flex items-center gap-2">
     {% if paged.has_previous_page %}
       {% if target.is_empty() %}
-        <a class="btn-link" href="{{ base }}page={{ paged.page - 1 }}">Previous</a>
+        <a class="btn-secondary" href="{{ base }}page={{ paged.page - 1 }}">&larr; Previous</a>
       {% else %}
-        <button type="button" class="btn-link" hx-get="{{ base }}page={{ paged.page - 1 }}" hx-target="{{ target }}" hx-swap="outerHTML">Previous</button>
+        <button type="button" class="btn-secondary" hx-get="{{ base }}page={{ paged.page - 1 }}" hx-target="{{ target }}" hx-swap="outerHTML">&larr; Previous</button>
       {% endif %}
     {% endif %}
     {% if paged.has_next_page %}
       {% if target.is_empty() %}
-        <a class="btn-link" href="{{ base }}page={{ paged.page + 1 }}">Next</a>
+        <a class="btn-secondary" href="{{ base }}page={{ paged.page + 1 }}">Next &rarr;</a>
       {% else %}
-        <button type="button" class="btn-link" hx-get="{{ base }}page={{ paged.page + 1 }}" hx-target="{{ target }}" hx-swap="outerHTML">Next</button>
+        <button type="button" class="btn-secondary" hx-get="{{ base }}page={{ paged.page + 1 }}" hx-target="{{ target }}" hx-swap="outerHTML">Next &rarr;</button>
       {% endif %}
     {% endif %}
   </div>

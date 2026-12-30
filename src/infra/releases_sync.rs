@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
-const MAX_SYNCED_RELEASES: usize = 50;
+const MAX_SYNCED_RELEASES: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncedReleaseEntry {
@@ -208,7 +208,9 @@ pub async fn warm_cache() {
 pub fn paginate_slice(items: &[ReleaseNote], paging: &PagingInfo) -> Paginated<ReleaseNote> {
     let (page, page_size) = paging.clamped();
     let total = items.len() as i64;
-    let offset = ((page - 1) * page_size).min(total) as usize;
+    let last_page = ((total + page_size - 1) / page_size).max(1);
+    let page = page.clamp(1, last_page);
+    let offset = ((page - 1) * page_size) as usize;
     let end = (offset + page_size as usize).min(items.len());
     let slice = if offset < items.len() {
         items[offset..end].to_vec()
@@ -314,6 +316,56 @@ mod tests {
             },
         );
         assert_eq!(page3.data.len(), 1);
+        assert!(!page3.has_next_page);
+        assert!(page3.has_previous_page);
+
+        let clamped = paginate_slice(
+            &blogs,
+            &PagingInfo {
+                page: Some(99),
+                page_size: Some(2),
+            },
+        );
+        assert_eq!(clamped.page, 3);
+        assert_eq!(clamped.data.len(), 1);
+        assert!(!clamped.has_next_page);
+        assert!(clamped.has_previous_page);
+    }
+
+    #[test]
+    fn paginates_synced_releases_ten_at_a_time() {
+        let releases: Vec<ReleaseNote> = (1..=25)
+            .map(|id| ReleaseNote {
+                id,
+                title: format!("v0.1.{id}"),
+                ..ReleaseNote::default()
+            })
+            .collect();
+        let page1 = paginate_slice(
+            &releases,
+            &PagingInfo {
+                page: Some(1),
+                page_size: Some(10),
+            },
+        );
+        assert_eq!(page1.total, 25);
+        assert_eq!(page1.total_pages(), 3);
+        assert_eq!(page1.data.len(), 10);
+        assert_eq!(page1.start, 1);
+        assert_eq!(page1.end, 10);
+        assert!(page1.has_next_page);
+        assert!(!page1.has_previous_page);
+
+        let page3 = paginate_slice(
+            &releases,
+            &PagingInfo {
+                page: Some(3),
+                page_size: Some(10),
+            },
+        );
+        assert_eq!(page3.data.len(), 5);
+        assert_eq!(page3.start, 21);
+        assert_eq!(page3.end, 25);
         assert!(!page3.has_next_page);
         assert!(page3.has_previous_page);
     }

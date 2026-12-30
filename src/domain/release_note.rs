@@ -1,8 +1,9 @@
 use crate::domain::Access;
 use crate::domain::user::User;
 use crate::domain::value_objects::markdown::Markdown;
+use crate::infra::db::SharedDatabase;
 use crate::infra::markdown;
-use crate::infra::pagination::Paginate;
+use crate::infra::pagination::{Paginate, Paginated, PagingInfo};
 use crate::prelude::*;
 
 /// Where an uploaded image (by its id) is served from.
@@ -168,6 +169,10 @@ pub fn slugify_title(title: &str) -> String {
 impl ReleaseNoteSummary {
     pub fn contributors(&self) -> Vec<ReleaseContributor> {
         serde_json::from_str(&self.contributors_json).unwrap_or_default()
+    }
+
+    pub fn slug(&self) -> String {
+        slugify_title(&self.title)
     }
 }
 
@@ -487,14 +492,14 @@ impl ReleaseNote {
         Ok(blogs)
     }
 
-    pub async fn list_recent_summaries<'e, E>(
-        exec: E,
-        limit: i64,
-    ) -> Result<Vec<ReleaseNoteSummary>>
-    where
-        E: Executor<'e, Database = sqlx::Postgres>,
-    {
-        let rows = sqlx::query_as!(
+    pub async fn paginate_summaries(
+        db: &SharedDatabase,
+        paging: &PagingInfo,
+    ) -> Result<Paginated<ReleaseNoteSummary>> {
+        let (page, page_size) = paging.clamped();
+        let count_fut = sqlx::query_scalar!(r#"SELECT COUNT(*) AS "count!" FROM release_notes"#)
+            .fetch_one(db.as_ref());
+        let rows_fut = sqlx::query_as!(
             ReleaseNoteSummary,
             r#"
             SELECT
@@ -507,13 +512,40 @@ impl ReleaseNote {
                 updated_at
             FROM release_notes
             ORDER BY created_at DESC, id DESC
-            LIMIT $1
+            LIMIT $1 OFFSET $2
             "#,
-            limit.clamp(1, 100)
+            page_size,
+            (page - 1) * page_size,
         )
-        .fetch_all(exec)
-        .await?;
-        Ok(rows)
+        .fetch_all(db.as_ref());
+
+        let (total, rows) = tokio::try_join!(count_fut, rows_fut)?;
+        if rows.is_empty() && total > 0 && page > 1 {
+            let last_page = ((total + page_size - 1) / page_size).max(1);
+            let rows = sqlx::query_as!(
+                ReleaseNoteSummary,
+                r#"
+                SELECT
+                    id,
+                    title,
+                    image_url,
+                    contributors_json,
+                    commit_sha,
+                    created_at,
+                    updated_at
+                FROM release_notes
+                ORDER BY created_at DESC, id DESC
+                LIMIT $1 OFFSET $2
+                "#,
+                page_size,
+                (last_page - 1) * page_size,
+            )
+            .fetch_all(db.as_ref())
+            .await?;
+            return Ok(Paginated::new(rows, total, last_page, page_size));
+        }
+
+        Ok(Paginated::new(rows, total, page, page_size))
     }
 
     pub async fn update<'e, E>(
@@ -816,5 +848,77 @@ mod tests {
         );
         assert_eq!(referenced_image_ids(&content), vec![A, B]);
         assert!(referenced_image_ids("no images").is_empty());
+    }
+
+    #[sqlx::test]
+    async fn paginates_releases_ten_at_a_time_and_clamps_out_of_range_pages(db: sqlx::PgPool) {
+        let user = crate::test_support::insert_user(
+            &db,
+            "rel@example.com",
+            crate::domain::user::Role::Admin,
+            "127.0.0.1",
+        )
+        .await;
+
+        for i in 1..=12 {
+            let f = ReleaseNoteForm {
+                title: format!("v0.1.{i}"),
+                content: Markdown(format!("Release notes for {i}")),
+                image_url: String::new(),
+                remove_image: false,
+                contributors_json: String::new(),
+                commit_sha: String::new(),
+            };
+            ReleaseNote::create(&db, user.id, &f, &cover("", None))
+                .await
+                .unwrap();
+        }
+
+        let db = std::sync::Arc::new(db);
+        let page1 = ReleaseNote::paginate_where(
+            &db,
+            "ORDER BY created_at DESC, id DESC",
+            vec![],
+            &PagingInfo {
+                page: Some(1),
+                page_size: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page1.total, 12);
+        assert_eq!(page1.total_pages(), 2);
+        assert_eq!(page1.data.len(), 10);
+        assert!(page1.has_next_page);
+        assert!(!page1.has_previous_page);
+
+        let page_oob = ReleaseNote::paginate_where(
+            &db,
+            "ORDER BY created_at DESC, id DESC",
+            vec![],
+            &PagingInfo {
+                page: Some(99),
+                page_size: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page_oob.page, 2);
+        assert_eq!(page_oob.data.len(), 2);
+        assert!(!page_oob.has_next_page);
+        assert!(page_oob.has_previous_page);
+
+        let summary_page2 = ReleaseNote::paginate_summaries(
+            &db,
+            &PagingInfo {
+                page: Some(2),
+                page_size: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary_page2.total, 12);
+        assert_eq!(summary_page2.page, 2);
+        assert_eq!(summary_page2.data.len(), 2);
     }
 }
