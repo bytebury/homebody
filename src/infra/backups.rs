@@ -237,6 +237,38 @@ impl BackupsConfig {
             && !self.s3_access_key_id.trim().is_empty()
             && !self.s3_secret_access_key.trim().is_empty()
     }
+
+    /// Infers the active off-site S3 provider preset from `s3_endpoint` so the
+    /// `/node` form opens on the matching radio chip without extra DB state.
+    pub fn s3_provider(&self) -> &'static str {
+        let ep = self.s3_endpoint.trim();
+        if ep.is_empty() {
+            return "aws";
+        }
+        let host = url::Url::parse(ep)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if host.ends_with(".amazonaws.com") {
+            "aws"
+        } else if host.ends_with(".r2.cloudflarestorage.com") {
+            "r2"
+        } else if host.ends_with(".backblazeb2.com") {
+            "b2"
+        } else {
+            "custom"
+        }
+    }
+
+    /// Extracts the Cloudflare Account ID from a saved R2 endpoint URL.
+    pub fn r2_account_id(&self) -> &str {
+        let ep = self.s3_endpoint.trim();
+        let Some(rest) = ep.strip_prefix("https://") else {
+            return "";
+        };
+        let host = rest.split('/').next().unwrap_or("");
+        host.strip_suffix(".r2.cloudflarestorage.com").unwrap_or("")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2229,5 +2261,37 @@ mod tests {
         assert!(validate_s3_endpoint("http://[::ffff:8.8.8.8]/").is_err());
         assert!(validate_s3_endpoint("http://127.0.0.1:9000").is_ok());
         assert!(validate_s3_endpoint("https://example.r2.cloudflarestorage.com").is_ok());
+    }
+
+    #[test]
+    fn infers_s3_provider_presets_and_r2_account_id() {
+        let default_cfg = BackupsConfig::default();
+        assert_eq!(default_cfg.s3_provider(), "aws");
+        assert_eq!(default_cfg.r2_account_id(), "");
+
+        let aws_cfg = BackupsConfig {
+            s3_endpoint: "https://s3.us-west-2.amazonaws.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(aws_cfg.s3_provider(), "aws");
+
+        let r2_cfg = BackupsConfig {
+            s3_endpoint: "https://abc123def456.r2.cloudflarestorage.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(r2_cfg.s3_provider(), "r2");
+        assert_eq!(r2_cfg.r2_account_id(), "abc123def456");
+
+        let b2_cfg = BackupsConfig {
+            s3_endpoint: "https://s3.us-west-004.backblazeb2.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(b2_cfg.s3_provider(), "b2");
+
+        let custom_cfg = BackupsConfig {
+            s3_endpoint: "http://127.0.0.1:9000".into(),
+            ..Default::default()
+        };
+        assert_eq!(custom_cfg.s3_provider(), "custom");
     }
 }

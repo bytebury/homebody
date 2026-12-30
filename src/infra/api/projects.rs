@@ -2141,6 +2141,7 @@ struct FleetTargetChoice {
     node: crate::domain::fleet::FleetNode,
     assigned: bool,
     status: String,
+    public_url: String,
     last_error: String,
 }
 
@@ -2857,6 +2858,7 @@ async fn load_inspect_modal_ext(
                     node,
                     assigned: t.is_some(),
                     status: t.map(|x| x.status.clone()).unwrap_or_default(),
+                    public_url: t.map(|x| x.public_url.clone()).unwrap_or_default(),
                     last_error: t.map(|x| x.last_error.clone()).unwrap_or_default(),
                 }
             })

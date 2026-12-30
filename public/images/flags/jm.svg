@@ -1,8 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" id="flag-icons-jm" viewBox="0 0 640 480">
-  <g fill-rule="evenodd">
-    <path fill="#000001" d="m0 0 320 240L0 480zm640 0L320 240l320 240z"/>
-    <path fill="#090" d="m0 0 320 240L640 0zm0 480 320-240 320 240z"/>
-    <path fill="#fc0" d="M640 0h-59.6L0 435.3V480h59.6L640 44.7z"/>
-    <path fill="#fc0" d="M0 0v44.7L580.4 480H640v-44.7L59.6 0z"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 12" shape-rendering="crispEdges">
+  <rect width="16" height="12" fill="#009900"/>
+  <rect x="0" y="0" width="2" height="1" fill="#ffcc00"/>
+  <rect x="14" y="0" width="2" height="1" fill="#ffcc00"/>
+  <rect x="0" y="1" width="1" height="1" fill="#000001"/>
+  <rect x="1" y="1" width="2" height="1" fill="#ffcc00"/>
+  <rect x="13" y="1" width="2" height="1" fill="#ffcc00"/>
+  <rect x="15" y="1" width="1" height="1" fill="#000001"/>
+  <rect x="0" y="2" width="2" height="1" fill="#000001"/>
+  <rect x="2" y="2" width="3" height="1" fill="#ffcc00"/>
+  <rect x="11" y="2" width="3" height="1" fill="#ffcc00"/>
+  <rect x="14" y="2" width="2" height="1" fill="#000001"/>
+  <rect x="0" y="3" width="3" height="1" fill="#000001"/>
+  <rect x="3" y="3" width="3" height="1" fill="#ffcc00"/>
+  <rect x="10" y="3" width="3" height="1" fill="#ffcc00"/>
+  <rect x="13" y="3" width="3" height="1" fill="#000001"/>
+  <rect x="0" y="4" width="5" height="1" fill="#000001"/>
+  <rect x="5" y="4" width="2" height="1" fill="#ffcc00"/>
+  <rect x="9" y="4" width="2" height="1" fill="#ffcc00"/>
+  <rect x="11" y="4" width="5" height="1" fill="#000001"/>
+  <rect x="0" y="5" width="6" height="1" fill="#000001"/>
+  <rect x="6" y="5" width="4" height="1" fill="#ffcc00"/>
+  <rect x="10" y="5" width="6" height="1" fill="#000001"/>
+  <rect x="0" y="6" width="6" height="1" fill="#000001"/>
+  <rect x="6" y="6" width="4" height="1" fill="#ffcc00"/>
+  <rect x="10" y="6" width="6" height="1" fill="#000001"/>
+  <rect x="0" y="7" width="5" height="1" fill="#000001"/>
+  <rect x="5" y="7" width="2" height="1" fill="#ffcc00"/>
+  <rect x="9" y="7" width="2" height="1" fill="#ffcc00"/>
+  <rect x="11" y="7" width="5" height="1" fill="#000001"/>
+  <rect x="0" y="8" width="3" height="1" fill="#000001"/>
+  <rect x="3" y="8" width="3" height="1" fill="#ffcc00"/>
+  <rect x="10" y="8" width="3" height="1" fill="#ffcc00"/>
+  <rect x="13" y="8" width="3" height="1" fill="#000001"/>
+  <rect x="0" y="9" width="2" height="1" fill="#000001"/>
+  <rect x="2" y="9" width="3" height="1" fill="#ffcc00"/>
+  <rect x="11" y="9" width="3" height="1" fill="#ffcc00"/>
+  <rect x="14" y="9" width="2" height="1" fill="#000001"/>
+  <rect x="0" y="10" width="1" height="1" fill="#000001"/>
+  <rect x="1" y="10" width="2" height="1" fill="#ffcc00"/>
+  <rect x="13" y="10" width="2" height="1" fill="#ffcc00"/>
+  <rect x="15" y="10" width="1" height="1" fill="#000001"/>
+  <rect x="0" y="11" width="2" height="1" fill="#ffcc00"/>
+  <rect x="14" y="11" width="2" height="1" fill="#ffcc00"/>
 </svg>

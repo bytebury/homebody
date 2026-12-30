@@ -35,7 +35,13 @@
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span class="truncate text-xs font-medium text-zinc-100">{{ node.name }}</span>
-                <span class="badge-info font-mono text-[10px]">{{ node.region }}</span>
+                <span class="badge-info inline-flex items-center gap-1.5 font-mono text-[10px]">
+                  <img src="/assets/images/flags/{{ node.region_flag_code() }}.svg" alt="" width="14" height="10" class="pixel-art shrink-0" />
+                  <span>{{ node.region }}</span>
+                </span>
+                {% if node.has_tunnel() %}
+                  <span class="badge-success font-mono text-[10px]" data-tooltip="Zero-port HTTPS tunnel auto-provisioned">{{ node.tunnel_badge() }}</span>
+                {% endif %}
                 <span class="{% if node.is_online() %}badge-success{% else %}badge-neutral{% endif %} text-[10px]">
                   {% if node.is_online() %}online{% else %}offline{% endif %}
                 </span>
@@ -85,7 +91,7 @@
           hx-disabled-elt="find button"
           class="space-y-3 border-t border-zinc-800 p-3.5"
         >
-          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div>
               <label for="fleet-node-name" class="label">Server Name</label>
               <input
@@ -97,28 +103,42 @@
                 required
               />
             </div>
-            <div>
-              <label for="fleet-node-region" class="label">Region Tag</label>
-              <select id="fleet-node-region" name="region" class="input w-full py-1.5 font-mono text-xs">
-                {% for reg in fleet_regions %}
-                  <option value="{{ reg.0 }}">{{ reg.0 }} ({{ reg.1 }})</option>
-                {% endfor %}
-              </select>
-            </div>
-            <div>
-              <label for="fleet-node-url" class="label">Public HTTPS URL (optional)</label>
-              <input
-                id="fleet-node-url"
-                type="url"
-                name="public_url"
-                placeholder="https://eu.myapp.com"
-                class="input w-full py-1.5 font-mono text-xs"
-              />
+            <div data-region-picker>
+              <span class="label">Region Tag</span>
+              <input type="hidden" name="region" value="us-east" data-region-value />
+              <details class="menu relative">
+                <summary class="input flex w-full cursor-pointer list-none items-center justify-between gap-2 py-1.5 font-mono text-xs [&::-webkit-details-marker]:hidden">
+                  <span class="inline-flex items-center gap-2">
+                    <img src="/assets/images/flags/us.svg" alt="" width="16" height="12" class="pixel-art shrink-0 border border-zinc-700/50" data-region-flag />
+                    <span data-region-label>us-east</span>
+                  </span>
+                  <svg width="10" height="6" viewBox="0 0 10 6" shape-rendering="crispEdges" class="pixel-art shrink-0 opacity-70" aria-hidden="true">
+                    <rect x="0" y="0" width="2" height="2" fill="currentColor" />
+                    <rect x="2" y="2" width="2" height="2" fill="currentColor" />
+                    <rect x="4" y="4" width="2" height="2" fill="currentColor" />
+                    <rect x="6" y="2" width="2" height="2" fill="currentColor" />
+                    <rect x="8" y="0" width="2" height="2" fill="currentColor" />
+                  </svg>
+                </summary>
+                <div class="menu-items absolute left-0 right-0 z-30 mt-1 flex max-h-60 flex-col gap-0.5 overflow-y-auto p-1">
+                  {% for reg in fleet_regions %}
+                    <button
+                      type="button"
+                      data-region-option="{{ reg.0 }}"
+                      data-region-flag-src="/assets/images/flags/{{ reg.1 }}.svg"
+                      class="btn-ghost w-full justify-start gap-2 px-2.5 py-1.5 font-mono text-xs"
+                    >
+                      <img src="/assets/images/flags/{{ reg.1 }}.svg" alt="" width="16" height="12" class="pixel-art shrink-0 border border-zinc-700/50" />
+                      <span>{{ reg.0 }}</span>
+                    </button>
+                  {% endfor %}
+                </div>
+              </details>
             </div>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="font-mono text-[10px] text-zinc-500">
-              If this server exposes a public HTTPS URL (e.g. via Cloudflare Tunnel), Homebody auto-registers it into your Load Balancer after deploy.
+              Auto-provisions a zero-port HTTPS tunnel (via Cloudflare or Homebody Connect) and wires deployed services into your Load Balancer.
             </span>
             <button type="submit" class="btn-primary shrink-0 px-3 py-1.5 text-xs">Generate Pairing Command</button>
           </div>

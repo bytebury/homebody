@@ -2953,6 +2953,121 @@ pub async fn remove_app_route(db: &PgPool, hostname: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct FleetConnectTunnel {
+    pub node_slug: String,
+    pub domain: String,
+    pub node_token: String,
+    pub tunnel_token: String,
+}
+
+/// Provisions an instant `*.homebody.nexus` Cloudflare Tunnel via the Homebody
+/// Connect relay for a paired regional Fleet server (zero open ports, zero DNS
+/// setup).
+pub async fn register_fleet_tunnel(
+    relay_url: &str,
+    node_name: &str,
+    region: &str,
+) -> Result<FleetConnectTunnel> {
+    let relay = relay_url.trim().trim_end_matches('/');
+    let label = format!("{region}-{node_name}");
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{relay}/api/connect/register"))
+        .json(&json!({
+            "node_name": label,
+            "local_port": 8080,
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            AppError::BadRequest(format!(
+                "Could not reach Homebody Connect relay at {relay}: {e}"
+            ))
+        })?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Failed to provision fleet tunnel via Homebody Connect",
+        ));
+    }
+    let reg: InstantConnectResponse = serde_json::from_str(&text)
+        .map_err(|e| AppError::BadRequest(format!("Invalid relay response: {e}")))?;
+    Ok(FleetConnectTunnel {
+        node_slug: reg.node_slug,
+        domain: reg.domain,
+        node_token: reg.node_token,
+        tunnel_token: reg.tunnel_token,
+    })
+}
+
+/// Publishes a regional service route (`https://<subdomain>.<domain>`) on a
+/// Fleet node's Homebody Connect tunnel pointing to `http://127.0.0.1:<port>`.
+pub async fn publish_fleet_route(
+    relay_url: &str,
+    node_token: &str,
+    subdomain: &str,
+    local_target: &str,
+) -> Result<String> {
+    if !cloudflare::is_valid_loopback_target(local_target) {
+        return Err(AppError::BadRequest(
+            "Invalid loopback target for fleet tunnel route.".to_string(),
+        ));
+    }
+    let relay = relay_url.trim().trim_end_matches('/');
+    let client = http_client()?;
+    let resp = client
+        .put(format!("{relay}/api/connect/node/routes"))
+        .bearer_auth(node_token)
+        .json(&json!({
+            "subdomain": subdomain.trim(),
+            "local_target": local_target,
+        }))
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Homebody Connect fleet route failed: {e}")))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Could not publish fleet service route",
+        ));
+    }
+    let published: PublishedConnectRoute = serde_json::from_str(&text)
+        .map_err(|e| AppError::BadRequest(format!("Invalid relay response: {e}")))?;
+    Ok(published.url)
+}
+
+/// Removes a published route from a Fleet node's Homebody Connect tunnel.
+pub async fn remove_fleet_route(relay_url: &str, node_token: &str, hostname: &str) -> Result<()> {
+    let relay = relay_url.trim().trim_end_matches('/');
+    let client = http_client()?;
+    let _ = client
+        .delete(format!("{relay}/api/connect/node/routes"))
+        .bearer_auth(node_token)
+        .json(&json!({ "hostname": hostname }))
+        .send()
+        .await;
+    Ok(())
+}
+
+/// Tears down a Fleet node's Homebody Connect tunnel when the node is deleted.
+pub async fn teardown_fleet_tunnel(relay_url: &str, node_token: &str) -> Result<()> {
+    let relay = relay_url.trim().trim_end_matches('/');
+    let client = http_client()?;
+    let _ = client
+        .delete(format!("{relay}/api/connect/node"))
+        .bearer_auth(node_token)
+        .send()
+        .await;
+    Ok(())
+}
+
 pub async fn disconnect_client(db: &PgPool) -> Result<()> {
     let existing = load_client(db).await?;
     if let Some(ref config) = existing
