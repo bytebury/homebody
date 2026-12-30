@@ -636,6 +636,52 @@ impl FleetNode {
         Ok(pick_best_node(&all, preferred_region, required_ram_mib, require_strict).cloned())
     }
 
+    /// Selects the best healthy compute node for a service in `environment_id`,
+    /// strongly preferring a node that already hosts sibling services in the
+    /// same environment so private `<slug>.homebody.internal` Docker DNS always
+    /// resolves between apps and their backing databases.
+    pub async fn select_best_node_for_environment(
+        db: &PgPool,
+        environment_id: PrimaryKey,
+        preferred_region: Option<&str>,
+        required_ram_mib: i64,
+        require_strict: bool,
+    ) -> Result<Option<Self>> {
+        let (all, sibling_node_ids) = tokio::join!(
+            Self::list_all(db),
+            sqlx::query_scalar!(
+                r#"
+                SELECT DISTINCT sft.fleet_node_id
+                  FROM service_fleet_targets sft
+                  JOIN services s ON s.id = sft.service_id
+                 WHERE s.environment_id = $1
+                   AND s.scheduled_delete_at IS NULL
+                "#,
+                environment_id
+            )
+            .fetch_all(db),
+        );
+        let all = all?;
+        if let Ok(sibling_ids) = sibling_node_ids
+            && !sibling_ids.is_empty()
+        {
+            let colocated: Vec<Self> = all
+                .iter()
+                .filter(|n| sibling_ids.contains(&n.id))
+                .cloned()
+                .collect();
+            if let Some(best_sibling) = pick_best_node(
+                &colocated,
+                preferred_region,
+                required_ram_mib,
+                require_strict,
+            ) {
+                return Ok(Some(best_sibling.clone()));
+            }
+        }
+        Ok(pick_best_node(&all, preferred_region, required_ram_mib, require_strict).cloned())
+    }
+
     /// Enrolls a newly booted cloud VM (e.g. from an AWS Auto Scaling Group)
     /// into Fleet, or reissues a fresh per-node token idempotently if the same
     /// `external_instance_id` (such as `i-0abc123...`) already exists.
@@ -1082,7 +1128,8 @@ impl FleetDeployJob {
     }
 
     /// Marks stale or interrupted `'running'` jobs as `'failed'`, wipes their
-    /// encrypted secret payloads, and clears stuck `'deploying'` target rows.
+    /// encrypted secret payloads, clears stuck `'deploying'` target rows, and
+    /// unblocks stuck Cloud Compute services/deployments.
     pub async fn fail_stale_running(
         db: &PgPool,
         fleet_node_id: Option<PrimaryKey>,
@@ -1098,14 +1145,14 @@ impl FleetDeployJob {
                        updated_at = NOW()
                  WHERE fleet_node_id = $1
                    AND status = 'running'
-                RETURNING service_id, fleet_node_id
+                RETURNING service_id, fleet_node_id, deployment_id
                 "#,
                 nid,
             )
             .fetch_all(db)
             .await?
             .into_iter()
-            .map(|r| (r.service_id, r.fleet_node_id))
+            .map(|r| (r.service_id, r.fleet_node_id, r.deployment_id))
             .collect::<Vec<_>>()
         } else {
             let cutoff = Utc::now() - chrono::Duration::seconds(max_age_secs.max(60));
@@ -1118,18 +1165,20 @@ impl FleetDeployJob {
                        updated_at = NOW()
                  WHERE status = 'running'
                    AND updated_at < $1
-                RETURNING service_id, fleet_node_id
+                RETURNING service_id, fleet_node_id, deployment_id
                 "#,
                 cutoff,
             )
             .fetch_all(db)
             .await?
             .into_iter()
-            .map(|r| (r.service_id, r.fleet_node_id))
+            .map(|r| (r.service_id, r.fleet_node_id, r.deployment_id))
             .collect::<Vec<_>>()
         };
 
-        for &(service_id, nid) in &rows {
+        let is_cloud_compute =
+            !crate::infra::capabilities::current().local_docker_workloads_enabled();
+        for &(service_id, nid, deployment_id) in &rows {
             let _ = sqlx::query!(
                 r#"
                 UPDATE service_fleet_targets
@@ -1142,6 +1191,37 @@ impl FleetDeployJob {
             )
             .execute(db)
             .await;
+
+            if is_cloud_compute {
+                if let Some(dep_id) = deployment_id {
+                    let _ = sqlx::query!(
+                        r#"
+                        UPDATE deployments
+                           SET status = 'failed',
+                               summary = 'Remote compute node disconnected before finishing deploy.',
+                               logs = logs || E'\n[fleet] remote compute node disconnected before reporting completion\n',
+                               finished_at = NOW()
+                         WHERE id = $1
+                           AND status IN ('queued', 'building', 'deploying')
+                        "#,
+                        dep_id,
+                    )
+                    .execute(db)
+                    .await;
+                }
+                let _ = sqlx::query!(
+                    r#"
+                    UPDATE services
+                       SET status = 'failed',
+                           updated_at = NOW()
+                     WHERE id = $1
+                       AND status IN ('building', 'deploying')
+                    "#,
+                    service_id,
+                )
+                .execute(db)
+                .await;
+            }
         }
         Ok(rows.len())
     }

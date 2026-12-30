@@ -314,13 +314,14 @@ pub struct ServiceDomain {
 
 impl ServiceDomain {
     pub fn is_custom(&self) -> bool {
-        self.provider != "connect"
+        self.provider != "connect" && self.provider != "fleet"
     }
 
     pub fn provider_badge(&self) -> &'static str {
         match self.provider.as_str() {
             "cloudflare" => "Cloudflare",
             "manual" => "Custom DNS",
+            "fleet" => "Homebody Cloud",
             _ => "Homebody Connect",
         }
     }
@@ -2006,6 +2007,28 @@ impl Service {
         }
 
         Self::sync_primary_public_domain(db, service_id).await
+    }
+
+    /// Replaces any prior auto-assigned Fleet HTTPS domain for `service_id`
+    /// with `hostname` / `url` and syncs `services.public_domain`.
+    pub async fn replace_fleet_domain(
+        db: &sqlx::PgPool,
+        service_id: PrimaryKey,
+        hostname: &str,
+        url: &str,
+    ) -> Result<()> {
+        let host = hostname.trim().to_ascii_lowercase();
+        if host.is_empty() || !url.trim().starts_with("https://") {
+            return Ok(());
+        }
+        sqlx::query!(
+            "DELETE FROM service_domains WHERE service_id = $1 AND provider = 'fleet' AND hostname <> $2",
+            service_id,
+            host
+        )
+        .execute(db)
+        .await?;
+        Self::upsert_domain(db, service_id, &host, url, "fleet", "").await
     }
 
     pub async fn remove_domain(

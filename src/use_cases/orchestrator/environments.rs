@@ -516,23 +516,84 @@ impl OrchestratorUseCases {
             .collect();
 
         let mut started = 0usize;
-        // Phase 1: plugins & Docker images (backing databases, caches, storage).
-        for svc in eligible
-            .iter()
-            .filter(|s| s.plugin_id.is_some() || s.source_kind != ServiceSourceKind::Git)
-        {
-            if self.deploy_service(user, svc.id).await.is_ok() {
-                started += 1;
+        let mut first_error: Option<AppError> = None;
+
+        // Phase 1: backing databases and container plugins first so private
+        // `.homebody.internal` DNS is live before apps try to connect.
+        let mut phase1_ids = Vec::new();
+        let mut phase2_ids = Vec::new();
+        for svc in eligible {
+            if svc.is_database_service() || svc.plugin_id.is_some() {
+                phase1_ids.push(svc.id);
+            } else {
+                phase2_ids.push(svc.id);
             }
         }
-        // Phase 2: Git app services.
-        for svc in eligible
-            .iter()
-            .filter(|s| s.plugin_id.is_none() && s.source_kind == ServiceSourceKind::Git)
-        {
-            if self.deploy_service(user, svc.id).await.is_ok() {
-                started += 1;
+
+        let mut started_phase1_ids = Vec::new();
+        for svc_id in phase1_ids {
+            match self.deploy_service(user, svc_id).await {
+                Ok(_) => {
+                    started += 1;
+                    started_phase1_ids.push(svc_id);
+                }
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
             }
+        }
+
+        // Phase 2: Image & Git app services. If Phase 1 started backing
+        // databases/plugins, wait up to 45s in the background for them to
+        // settle before kicking off Phase 2 apps so they don't race DB DNS.
+        if !phase2_ids.is_empty() {
+            if started_phase1_ids.is_empty() {
+                for svc_id in phase2_ids {
+                    match self.deploy_service(user, svc_id).await {
+                        Ok(_) => started += 1,
+                        Err(err) if first_error.is_none() => first_error = Some(err),
+                        Err(_) => {}
+                    }
+                }
+            } else {
+                let db = self.db.clone();
+                let u = user.clone();
+                let phase2_count = phase2_ids.len();
+                tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+                    loop {
+                        let mut all_settled = true;
+                        for &dep_id in &started_phase1_ids {
+                            if let Ok(svc) = Service::find_by_id(db.as_ref(), dep_id).await
+                                && svc.status.is_in_progress()
+                            {
+                                all_settled = false;
+                                break;
+                            }
+                        }
+                        if all_settled || tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    let orchestrator = OrchestratorUseCases::new(db);
+                    for svc_id in phase2_ids {
+                        if let Err(err) = orchestrator.deploy_service(&u, svc_id).await {
+                            warn!(
+                                service_id = svc_id,
+                                %err,
+                                "phase-2 app deploy after backing services failed"
+                            );
+                        }
+                    }
+                });
+                started += phase2_count;
+            }
+        }
+
+        if started == 0
+            && let Some(err) = first_error
+        {
+            return Err(err);
         }
         Ok(started)
     }

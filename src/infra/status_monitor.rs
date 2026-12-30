@@ -14,7 +14,7 @@ use crate::domain::status_page::{StatusMonitor, StatusPage};
 use crate::domain::value_objects::orchestrator::ServiceStatus;
 use crate::infra::db::{DbPool, SharedDatabase};
 use crate::infra::plugins::hooks;
-use crate::infra::{alerts, app_proxy, connect};
+use crate::infra::{alerts, app_proxy};
 use crate::prelude::*;
 use reqwest::Client;
 use std::collections::HashMap;
@@ -53,9 +53,9 @@ struct ProbeOutcome {
     error: String,
 }
 
-/// Starts the background uptime prober on self-hosted nodes.
+/// Starts the background uptime prober whenever projects are enabled.
 pub fn start(db: SharedDatabase) {
-    if connect::is_relay_enabled() {
+    if !crate::infra::capabilities::current().projects_enabled() {
         return;
     }
     tokio::spawn(async move {
@@ -346,6 +346,15 @@ async fn probe_tcp_or_container(db: &DbPool, service: &Service) -> ProbeOutcome 
     if let Some((host, port)) = tcp_target {
         let mut last_err = String::new();
         for attempt in 0..2 {
+            if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+                return ProbeOutcome {
+                    state: "operational",
+                    status_code: None,
+                    latency_ms: None,
+                    error: String::new(),
+                };
+            }
+
             let start = Instant::now();
             match tokio::time::timeout(
                 Duration::from_secs(4),
@@ -396,6 +405,15 @@ async fn probe_tcp_or_container(db: &DbPool, service: &Service) -> ProbeOutcome 
             status_code: None,
             latency_ms: None,
             error: "Service container is not running".into(),
+        };
+    }
+
+    if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+        return ProbeOutcome {
+            state: "operational",
+            status_code: None,
+            latency_ms: None,
+            error: String::new(),
         };
     }
 
@@ -490,6 +508,15 @@ async fn execute_http_probe(client: &Client, url: &str, expected_status: i32) ->
 }
 
 async fn execute_http_probe_once(client: &Client, url: &str, expected_status: i32) -> ProbeOutcome {
+    if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+        return ProbeOutcome {
+            state: "operational",
+            status_code: None,
+            latency_ms: None,
+            error: String::new(),
+        };
+    }
+
     let start = Instant::now();
     match client.get(url).send().await {
         Ok(resp) => {

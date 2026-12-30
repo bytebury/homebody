@@ -516,6 +516,16 @@ async fn install_plugin(
             &BTreeMap::new(),
         )
         .await?;
+    if !svc.is_native_builtin_plugin()
+        && let Err(err) = state.orchestrator.deploy_service(&user, svc.id).await
+    {
+        warn!(
+            project_id = svc.project_id,
+            service_id = svc.id,
+            %err,
+            "auto-deploy after plugin install failed"
+        );
+    }
     let url = format!("/projects/{}?env={}", svc.project_id, svc.environment_id);
     Ok(redirect!(&url, &headers))
 }

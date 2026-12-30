@@ -113,10 +113,13 @@
         ev.preventDefault();
         const image = pickImgBtn.getAttribute("data-pick-image") || "";
         const name = pickImgBtn.getAttribute("data-pick-image-name") || "";
+        const port = pickImgBtn.getAttribute("data-pick-image-port") || "";
         const imageInput = scope.querySelector("input[name='image']");
         const nameInput = scope.querySelector("input[name='name']");
+        const portInput = scope.querySelector("input[name='internal_port']");
         if (imageInput) imageInput.value = image;
         if (nameInput && !nameInput.value.trim() && name) nameInput.value = name;
+        if (portInput && port) portInput.value = port;
       }
     });
 

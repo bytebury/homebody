@@ -170,6 +170,34 @@ impl Deployment {
         Ok(())
     }
 
+    /// Marks any unfinished deployments for a single service as failed (used
+    /// when a user explicitly stops/cancels an in-progress deployment).
+    pub async fn cancel_active_for_service<'e, E>(
+        exec: E,
+        service_id: PrimaryKey,
+        summary: &str,
+    ) -> Result<u64>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let res = sqlx::query!(
+            r#"
+            UPDATE deployments
+               SET status = 'failed',
+                   summary = $2,
+                   logs = logs || E'\n[homebody] deployment stopped by user\n',
+                   finished_at = NOW()
+             WHERE service_id = $1
+               AND status IN ('queued', 'building', 'deploying')
+            "#,
+            service_id,
+            summary
+        )
+        .execute(exec)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     /// Marks any unfinished deployments left over from a previous server restart
     /// as failed so they never appear stuck in `deploying`.
     pub async fn fail_interrupted_on_startup<'e, E>(exec: E) -> Result<u64>

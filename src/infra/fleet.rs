@@ -75,6 +75,10 @@ pub struct CreatedFleetPairing {
     pub install_command: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FleetJobSpec {
     #[serde(default)]
@@ -116,6 +120,12 @@ pub struct FleetJobSpec {
     pub db_query: String,
     #[serde(default)]
     pub db_read_only: bool,
+    #[serde(default = "default_true")]
+    pub expose_loopback: bool,
+    #[serde(default)]
+    pub reuse_cached_image: bool,
+    #[serde(default)]
+    pub volumes: Vec<String>,
 }
 
 /// Server-side minimum cadence guard (`(node_id, service_id) -> last_ingested_at`)
@@ -1006,6 +1016,12 @@ echo "==> Homebody Fleet Node Agent is running! Check /node on your primary serv
 
 /// Enqueues encrypted deploy jobs for every regional fleet node assigned to
 /// `service`. Returns the number of remote nodes queued.
+#[derive(Debug, Clone, Default)]
+pub struct FleetDeployOptions {
+    pub github_token: Option<String>,
+    pub reuse_cached_image: bool,
+}
+
 pub async fn enqueue_service_deploy(
     db: &PgPool,
     project: &Project,
@@ -1015,7 +1031,35 @@ pub async fn enqueue_service_deploy(
     resolved_env: &BTreeMap<String, String>,
     github_token: Option<String>,
 ) -> usize {
-    if !service.supports_replicas() {
+    enqueue_service_deploy_with_options(
+        db,
+        project,
+        env,
+        service,
+        deployment_id,
+        resolved_env,
+        FleetDeployOptions {
+            github_token,
+            reuse_cached_image: false,
+        },
+    )
+    .await
+}
+
+pub async fn enqueue_service_deploy_with_options(
+    db: &PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    deployment_id: Option<PrimaryKey>,
+    resolved_env: &BTreeMap<String, String>,
+    options: FleetDeployOptions,
+) -> usize {
+    let FleetDeployOptions {
+        github_token,
+        reuse_cached_image,
+    } = options;
+    if service.is_native_builtin_plugin() || service.build_only {
         return 0;
     }
     let targets = match ServiceFleetTarget::list_for_service(db, service.id).await {
@@ -1027,6 +1071,18 @@ pub async fn enqueue_service_deploy(
         ServiceSourceKind::Git => "git",
         ServiceSourceKind::Image => "image",
         ServiceSourceKind::Plugin => "plugin",
+    };
+    let expose_loopback = service.source_kind != ServiceSourceKind::Plugin;
+    let volumes = if let Some(pid) = service.plugin_id {
+        crate::domain::plugin::Plugin::find_by_id(db, pid)
+            .await
+            .ok()
+            .and_then(|p| p.parsed_manifest().ok())
+            .and_then(|m| m.runtime)
+            .map(|rt| rt.volumes)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
     };
 
     let caps = crate::infra::capabilities::current();
@@ -1048,22 +1104,18 @@ pub async fn enqueue_service_deploy(
         });
     }
 
-    let (fleet_project_slug, fleet_env_slug, fleet_service_slug) = if caps.cloud_compute_enabled {
-        (
-            format!("p{}-{}", project.id, project.slug),
-            format!("e{}-{}", env.id, env.slug),
-            format!("s{}-{}", service.id, service.slug),
-        )
-    } else {
-        (
-            project.slug.to_string(),
-            env.slug.to_string(),
-            service.slug.to_string(),
-        )
-    };
+    let (fleet_project_slug, fleet_env_slug, fleet_service_slug) =
+        namespaced_fleet_slugs(project, env, service);
 
     let mut queued = 0usize;
     for target in targets {
+        let replicas = if service.supports_replicas() {
+            target
+                .replicas
+                .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS)
+        } else {
+            1
+        };
         let spec = FleetJobSpec {
             project_id: project.id,
             environment_id: env.id,
@@ -1078,15 +1130,16 @@ pub async fn enqueue_service_deploy(
             git_branch: service.git_branch.clone(),
             start_command: service.start_command.clone(),
             internal_port: service.internal_port,
-            replicas: target
-                .replicas
-                .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS),
+            replicas,
             cpu_limit_millicores: effective_limits.cpu_limit_millicores,
             memory_limit_mb: effective_limits.memory_limit_mb,
             pids_limit: effective_limits.pids_limit,
             env_vars: resolved_env.clone(),
             github_token: github_token.clone(),
             registry_auth: registry_auth.clone(),
+            expose_loopback,
+            reuse_cached_image,
+            volumes: volumes.clone(),
             ..Default::default()
         };
         let Ok(raw_json) = serde_json::to_string(&spec) else {
@@ -1141,20 +1194,8 @@ pub async fn enqueue_service_stop(
         return;
     }
 
-    let caps = crate::infra::capabilities::current();
-    let (fleet_project_slug, fleet_env_slug, fleet_service_slug) = if caps.cloud_compute_enabled {
-        (
-            format!("p{}-{}", project.id, project.slug),
-            format!("e{}-{}", env.id, env.slug),
-            format!("s{}-{}", service.id, service.slug),
-        )
-    } else {
-        (
-            project.slug.to_string(),
-            env.slug.to_string(),
-            service.slug.to_string(),
-        )
-    };
+    let (fleet_project_slug, fleet_env_slug, fleet_service_slug) =
+        namespaced_fleet_slugs(project, env, service);
 
     let spec = FleetJobSpec {
         project_id: project.id,
@@ -1179,14 +1220,21 @@ pub async fn enqueue_service_stop(
         registry_auth: None,
         ..Default::default()
     };
-    let Ok(raw_json) = serde_json::to_string(&spec) else {
-        return;
-    };
-    let Ok(encrypted) = encryption::encrypt(&raw_json) else {
-        return;
-    };
-
     for nid in node_ids {
+        let target_ref = existing_targets
+            .iter()
+            .find(|t| t.fleet_node_id == nid)
+            .map(|t| t.runtime_ref.as_str())
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or(service.runtime_id.as_str());
+        let mut node_spec = spec.clone();
+        node_spec.runtime_ref = target_ref.to_string();
+        let Ok(raw_json) = serde_json::to_string(&node_spec) else {
+            continue;
+        };
+        let Ok(encrypted) = encryption::encrypt(&raw_json) else {
+            continue;
+        };
         let _ = FleetDeployJob::enqueue(db, nid, service.id, None, "stop", &encrypted).await;
         if only_node_ids.is_none() {
             let _ =
@@ -1226,6 +1274,9 @@ async fn find_active_fleet_target_for_service(
     ))
 }
 
+/// Namespaces project and environment slugs by ID on Cloud Compute so each
+/// tenant environment has a globally unique Docker bridge network while keeping
+/// `service.slug` intact for private `<slug>.homebody.internal` DNS resolution.
 fn namespaced_fleet_slugs(
     project: &Project,
     env: &Environment,
@@ -1233,9 +1284,9 @@ fn namespaced_fleet_slugs(
 ) -> (String, String, String) {
     if crate::infra::capabilities::current().cloud_compute_enabled {
         (
-            format!("p{}", project.id),
-            format!("e{}", env.id),
-            format!("s{}", service.id),
+            format!("p{}-{}", project.id, project.slug),
+            format!("e{}-{}", env.id, env.slug),
+            service.slug.to_string(),
         )
     } else {
         (
@@ -1778,6 +1829,7 @@ pub async fn complete_job(
 
         let auto_route_url = if req.succeeded && req.local_port > 0 {
             if let Ok(svc) = Service::find_by_id(db, job.service_id).await
+                && svc.source_kind != ServiceSourceKind::Plugin
                 && let Ok(env) = Environment::find_by_id(db, svc.environment_id).await
             {
                 let published =
@@ -1859,10 +1911,14 @@ pub async fn complete_job(
 
                 if let Ok(svc) = Service::find_by_id(db, job.service_id).await {
                     let project_opt = Project::find_by_id(db, svc.project_id).await.ok();
-                    // If the owner was suspended while this deploy was in-flight,
-                    // immediately enqueue a stop so suspended tenants never keep
-                    // a newly finished container running.
+                    let cancelled_or_deleting = svc.status
+                        == crate::domain::value_objects::orchestrator::ServiceStatus::Stopped
+                        || svc.is_scheduled_for_deletion();
+                    // If the owner was suspended or the user stopped/deleted the
+                    // service while this deploy was in-flight, immediately enqueue
+                    // a stop so orphaned containers never stay running.
                     let owner_suspended = if req.succeeded
+                        && !cancelled_or_deleting
                         && let Some(ref project) = project_opt
                     {
                         crate::domain::billing::UserBillingAccount::is_suspended(
@@ -1873,7 +1929,8 @@ pub async fn complete_job(
                     } else {
                         false
                     };
-                    let svc_status = if owner_suspended {
+                    let should_abort = owner_suspended || cancelled_or_deleting;
+                    let svc_status = if should_abort {
                         crate::domain::value_objects::orchestrator::ServiceStatus::Stopped
                     } else if req.succeeded {
                         crate::domain::value_objects::orchestrator::ServiceStatus::Running
@@ -1882,17 +1939,37 @@ pub async fn complete_job(
                     };
                     let _ = Service::update_runtime_state(db, svc.id, svc_status, &clean_ref, true)
                         .await;
-                    if owner_suspended {
+                    if should_abort {
+                        if req.succeeded {
+                            let _ = Deployment::finish(
+                                db,
+                                dep_id,
+                                crate::domain::value_objects::orchestrator::DeploymentStatus::Failed,
+                                if owner_suspended {
+                                    "Stopped: account suspended during deploy"
+                                } else {
+                                    "Stopped while deploy was in progress"
+                                },
+                                &full_logs,
+                                &clean_ref,
+                            )
+                            .await;
+                        }
                         if let Some(ref project) = project_opt
                             && let Ok(env) = Environment::find_by_id(db, svc.environment_id).await
                         {
                             enqueue_service_stop(db, project, &env, &svc, Some(&[node.id])).await;
                         }
-                    } else if req.succeeded
-                        && !effective_url.is_empty()
-                        && svc.public_domain.is_empty()
-                    {
-                        let _ = Service::update_public_domain(db, svc.id, &effective_url).await;
+                    } else if req.succeeded && !effective_url.is_empty() {
+                        if let Ok(parsed) = reqwest::Url::parse(&effective_url)
+                            && let Some(host) = parsed.host_str()
+                            && effective_url.starts_with("https://")
+                        {
+                            let _ = Service::replace_fleet_domain(db, svc.id, host, &effective_url)
+                                .await;
+                        } else if svc.public_domain.is_empty() {
+                            let _ = Service::update_public_domain(db, svc.id, &effective_url).await;
+                        }
                     }
                     // Only record local agent build time when the agent explicitly
                     // built from Git source (never double-bill CodeBuild or count
@@ -2404,7 +2481,9 @@ pub async fn run_node_agent_cli() -> Result<()> {
         };
         let free_ram_mib = read_host_free_ram_mib();
         let free_disk_mib = read_host_free_disk_mib().await;
-        let active_containers = cached_running_ports.len() as i32;
+        let active_containers = count_agent_active_containers()
+            .await
+            .max(cached_running_ports.len() as i32);
         poll_tick = poll_tick.wrapping_add(1);
 
         let payload = AgentPollRequest {
@@ -2534,6 +2613,26 @@ pub async fn run_node_agent_cli() -> Result<()> {
 
         tokio::time::sleep(Duration::from_secs(4)).await;
     }
+}
+
+async fn count_agent_active_containers() -> i32 {
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("docker")
+            .args(["ps", "--filter", "name=^/hb-", "-q"])
+            .output(),
+    )
+    .await
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count() as i32
 }
 
 async fn collect_agent_running_ports() -> BTreeMap<String, u16> {
@@ -2967,7 +3066,7 @@ async fn execute_claimed_job(
                 &job.spec.project_slug,
                 &job.spec.env_slug,
                 &job.spec.service_slug,
-                "",
+                &job.spec.runtime_ref,
             )
             .await;
         return AgentCompleteRequest {
@@ -2997,8 +3096,8 @@ async fn execute_claimed_job(
         start_command: job.spec.start_command.clone(),
         internal_port: job.spec.internal_port,
         public_domain: String::new(),
-        expose_loopback: true,
-        reuse_cached_image: false,
+        expose_loopback: job.spec.expose_loopback,
+        reuse_cached_image: job.spec.reuse_cached_image,
         build_only: false,
         cdn_caching: true,
         replicas: job
@@ -3009,7 +3108,7 @@ async fn execute_claimed_job(
         memory_limit_mb: job.spec.memory_limit_mb,
         pids_limit: job.spec.pids_limit,
         env_vars: job.spec.env_vars.clone(),
-        volumes: Vec::new(),
+        volumes: job.spec.volumes.clone(),
     };
 
     match driver.deploy_with_logs(&spec, None).await {
@@ -4191,5 +4290,150 @@ mod tests {
         .unwrap()
         .unwrap_or(0);
         assert_eq!(leftover, 0);
+    }
+
+    #[sqlx::test]
+    async fn database_plugins_enqueue_on_fleet_with_volumes_and_colocation(pool: sqlx::PgPool) {
+        use crate::domain::environment::Environment;
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::service::{CreateService, Service};
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
+        use crate::domain::value_objects::slug::Slug;
+        use crate::test_support::insert_user;
+
+        crate::infra::plugins::seed_builtin_plugins(&pool)
+            .await
+            .unwrap();
+        let owner = insert_user(&pool, "fleet-db@example.com", Role::Free, "127.0.0.1").await;
+        let project = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: owner.id,
+                team_id: None,
+                name: "Db App".into(),
+                slug: Slug::parse("db-app").unwrap(),
+                description: String::new(),
+                logo: "rocket".into(),
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let env = Environment::create(
+            &pool,
+            project.id,
+            "Production",
+            &Slug::parse("production").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let node_a = FleetNode::create(&pool, "node-a", "us-east", "", "hash-a", "hbf_aaaa")
+            .await
+            .unwrap();
+        let node_b = FleetNode::create(&pool, "node-b", "us-east", "", "hash-b", "hbf_bbbb")
+            .await
+            .unwrap();
+        FleetNode::update_heartbeat(
+            &pool,
+            node_a.id,
+            crate::domain::fleet::FleetHeartbeatInput {
+                hostname: "node-a",
+                arch: "x86_64",
+                cpu_cores: 4,
+                ram_mib: 8192,
+                docker_version: "29.0",
+                reported_public_url: None,
+                provider: "aws",
+                availability_zone: "us-east-2a",
+                free_ram_mib: 4096,
+                free_disk_mib: 40_000,
+                active_containers: 1,
+                container_runtime: "runsc",
+                strict_isolation: true,
+            },
+        )
+        .await
+        .unwrap();
+        FleetNode::update_heartbeat(
+            &pool,
+            node_b.id,
+            crate::domain::fleet::FleetHeartbeatInput {
+                hostname: "node-b",
+                arch: "x86_64",
+                cpu_cores: 4,
+                ram_mib: 8192,
+                docker_version: "29.0",
+                reported_public_url: None,
+                provider: "aws",
+                availability_zone: "us-east-2b",
+                free_ram_mib: 7000,
+                free_disk_mib: 40_000,
+                active_containers: 0,
+                container_runtime: "runsc",
+                strict_isolation: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let pg_plugin = crate::domain::plugin::Plugin::find_by_slug(&pool, "postgres")
+            .await
+            .unwrap();
+        let pg_svc = Service::create(
+            &pool,
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                plugin_id: Some(pg_plugin.id),
+                plugin_version: pg_plugin.version.clone(),
+                auto_upgrade: AutoUpgradePolicy::Security,
+                name: "PostgreSQL 18".into(),
+                slug: Slug::parse("postgresql-18").unwrap(),
+                source_kind: ServiceSourceKind::Plugin,
+                image: "postgres:18-alpine".into(),
+                git_repo: String::new(),
+                git_branch: "main".into(),
+                start_command: String::new(),
+                internal_port: 5432,
+                public_domain: String::new(),
+                env_vars: BTreeMap::new(),
+                plugin_config_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Assign Postgres to node_a (even though node_b has more free RAM).
+        ServiceFleetTarget::replace_for_service(&pool, pg_svc.id, &[node_a.id], 1)
+            .await
+            .unwrap();
+
+        // Database plugin MUST enqueue on Fleet with expose_loopback=false, volumes, and exact service_slug.
+        let queued =
+            enqueue_service_deploy(&pool, &project, &env, &pg_svc, None, &BTreeMap::new(), None)
+                .await;
+        assert_eq!(queued, 1);
+
+        let claimed = FleetDeployJob::claim_next_for_node(&pool, node_a.id)
+            .await
+            .unwrap()
+            .expect("postgres job claimed");
+        let raw = encryption::decrypt(&claimed.spec_json_encrypted).unwrap();
+        let spec: FleetJobSpec = serde_json::from_str(&raw).unwrap();
+        assert_eq!(spec.service_slug, "postgresql-18");
+        assert!(!spec.expose_loopback);
+        assert!(!spec.volumes.is_empty());
+
+        // Sibling app in the same environment MUST co-locate onto node_a (despite node_b having more RAM).
+        let picked = FleetNode::select_best_node_for_environment(&pool, env.id, None, 512, true)
+            .await
+            .unwrap()
+            .expect("co-located node picked");
+        assert_eq!(picked.id, node_a.id);
     }
 }

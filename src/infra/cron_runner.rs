@@ -15,7 +15,6 @@ use crate::domain::project::Project;
 use crate::domain::service::Service;
 use crate::domain::value_objects::orchestrator::ServiceSourceKind;
 use crate::infra::cloudflare;
-use crate::infra::connect;
 use crate::infra::docker::{DockerDriver, OneshotJobSpec};
 use crate::infra::encryption;
 use crate::prelude::*;
@@ -45,6 +44,9 @@ fn active_job_and_run_ids() -> (Vec<PrimaryKey>, Vec<PrimaryKey>) {
 }
 
 async fn cleanup_orphan_cron_container(job_id: PrimaryKey, run_id: PrimaryKey) {
+    if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+        return;
+    }
     let cname = format!("hb-cron-j{job_id}-r{run_id}");
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
@@ -56,9 +58,11 @@ async fn cleanup_orphan_cron_container(job_id: PrimaryKey, run_id: PrimaryKey) {
     .await;
 }
 
-/// Starts the background UTC cron scheduler loop on self-hosted installations.
+/// Starts the background UTC cron scheduler loop whenever projects are enabled
+/// (HTTP Endpoint cron jobs run on both self-hosted and Cloud Compute; local
+/// service-command jobs remain gated on `local_docker_workloads_enabled()`).
 pub fn start_scheduler(db: Arc<PgPool>) {
-    if connect::is_relay_enabled() {
+    if !crate::infra::capabilities::current().projects_enabled() {
         return;
     }
     tokio::spawn(async move {

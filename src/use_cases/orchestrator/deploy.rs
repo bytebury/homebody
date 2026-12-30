@@ -434,8 +434,9 @@ impl OrchestratorUseCases {
                 if existing_targets.is_empty() {
                     let effective = caps.effective_limits(cloud_service.resource_limits());
                     let required_ram = i64::from(effective.memory_limit_mb.unwrap_or(512));
-                    match crate::domain::fleet::FleetNode::select_best_node(
+                    match crate::domain::fleet::FleetNode::select_best_node_for_environment(
                         self.db.as_ref(),
+                        env.id,
                         None,
                         required_ram,
                         caps.require_strict_compute_nodes,
@@ -544,7 +545,35 @@ impl OrchestratorUseCases {
             } else {
                 (false, false)
             };
-            if cloud_service.source_kind == ServiceSourceKind::Git
+            // If this is an env/scale/rename cached-image update and the service
+            // already has a live running Fleet target, skip the full Git build
+            // and let the Fleet node perform an instant cached-image restart.
+            let can_reuse_live_fleet_image = if reuse_cached_image
+                && cloud_service.source_kind == ServiceSourceKind::Git
+                && !cloud_service.build_only
+            {
+                let targets = crate::domain::fleet::ServiceFleetTarget::list_for_service(
+                    self.db.as_ref(),
+                    cloud_service.id,
+                )
+                .await
+                .unwrap_or_default();
+                let nodes = crate::domain::fleet::FleetNode::list_all(self.db.as_ref())
+                    .await
+                    .unwrap_or_default();
+                targets.iter().any(|t| {
+                    t.status == "running"
+                        && !t.runtime_ref.trim().is_empty()
+                        && nodes
+                            .iter()
+                            .any(|n| n.id == t.fleet_node_id && n.is_online())
+                })
+            } else {
+                false
+            };
+
+            if !can_reuse_live_fleet_image
+                && cloud_service.source_kind == ServiceSourceKind::Git
                 && !cloud_service.git_repo.trim().is_empty()
                 && (has_user_builder
                     || has_platform_builder
@@ -647,13 +676,13 @@ impl OrchestratorUseCases {
                                 return;
                             }
                             if latest.build_only {
-                                let msg = format!("Image built and ready ({})", outcome.image);
+                                let msg = "Image built and ready";
                                 let _ = Deployment::finish(
                                     bg_db.as_ref(),
                                     dep_id,
                                     DeploymentStatus::Succeeded,
-                                    &msg,
-                                    &format!("[cloud] {msg}\n"),
+                                    msg,
+                                    "[cloud] Image built and ready.\n",
                                     &outcome.image,
                                 )
                                 .await;
@@ -725,20 +754,13 @@ impl OrchestratorUseCases {
             }
 
             if cloud_service.build_only {
-                let msg = format!(
-                    "Image ready ({})",
-                    if cloud_service.image.is_empty() {
-                        "prebuilt"
-                    } else {
-                        cloud_service.image.as_str()
-                    }
-                );
+                let msg = "Image ready";
                 let _ = Deployment::finish(
                     self.db.as_ref(),
                     deployment.id,
                     DeploymentStatus::Succeeded,
-                    &msg,
-                    &format!("[cloud] {msg}\n"),
+                    msg,
+                    "[cloud] Image ready.\n",
                     &cloud_service.image,
                 )
                 .await;
@@ -753,14 +775,17 @@ impl OrchestratorUseCases {
                 return Ok(deployment);
             }
 
-            let queued = crate::infra::fleet::enqueue_service_deploy(
+            let queued = crate::infra::fleet::enqueue_service_deploy_with_options(
                 self.db.as_ref(),
                 &project,
                 &env,
                 &cloud_service,
                 Some(deployment.id),
                 &resolved_env.resolved,
-                fleet_gh_token,
+                crate::infra::fleet::FleetDeployOptions {
+                    github_token: fleet_gh_token,
+                    reuse_cached_image: can_reuse_live_fleet_image,
+                },
             )
             .await;
             if queued == 0 {
@@ -889,9 +914,9 @@ impl OrchestratorUseCases {
             // image and performs a zero-downtime blue/green rollout.
             let mut offloaded_build_error: Option<String> = None;
             if let Some(prebuilt_image) = prebuilt_image_override {
-                let msg = format!(
-                    "[homebody:builds] deploying prebuilt image '{prebuilt_image}' (zero-downtime pull & swap)\n"
-                );
+                let msg =
+                    "[homebody:builds] deploying prebuilt image (zero-downtime pull & swap)\n"
+                        .to_string();
                 let _ = log_tx.send(msg.clone());
                 full_logs.push_str(&msg);
                 spec.image = prebuilt_image;
@@ -1420,6 +1445,12 @@ impl OrchestratorUseCases {
             } else if local_docker {
                 let _ = self.docker.stop(&service.runtime_id).await;
             }
+            let _ = Deployment::cancel_active_for_service(
+                self.db.as_ref(),
+                service.id,
+                "Stopped by user",
+            )
+            .await;
         }
 
         Service::update_runtime_state(
@@ -1521,6 +1552,11 @@ impl OrchestratorUseCases {
             &service,
         )
         .await?;
+        if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+            self.deploy_service_with_options(user, service.id, true)
+                .await?;
+            return Ok(());
+        }
         crate::infra::app_proxy::wake_service(self.db.as_ref(), service.id).await?;
         Ok(())
     }

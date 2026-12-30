@@ -166,21 +166,40 @@ impl OrchestratorUseCases {
         tx.commit().await?;
 
         if new_slug != old_slug
-            && crate::infra::capabilities::current().local_docker_workloads_enabled()
-            && !service.runtime_id.trim().is_empty()
+            && !service.is_native_builtin_plugin()
             && let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
         {
-            // Update the live container's private Docker DNS alias immediately so sibling
-            // services can resolve `<new_slug>.homebody.internal` without restarting it.
-            self.docker
-                .update_network_aliases_for_service(
-                    project.slug.as_str(),
-                    env.slug.as_str(),
-                    old_slug.as_str(),
-                    new_slug.as_str(),
-                    &service.runtime_id,
+            if crate::infra::capabilities::current().local_docker_workloads_enabled()
+                && !service.runtime_id.trim().is_empty()
+            {
+                // Update the live container's private Docker DNS alias immediately so sibling
+                // services can resolve `<new_slug>.homebody.internal` without restarting it.
+                self.docker
+                    .update_network_aliases_for_service(
+                        project.slug.as_str(),
+                        env.slug.as_str(),
+                        old_slug.as_str(),
+                        new_slug.as_str(),
+                        &service.runtime_id,
+                    )
+                    .await;
+            } else if !crate::infra::capabilities::current().local_docker_workloads_enabled()
+                && service.status == ServiceStatus::Running
+            {
+                // Stop the old container (by old slug + runtime_ref) on Fleet and
+                // redeploy under the new slug so `.homebody.internal` DNS updates cleanly.
+                crate::infra::fleet::enqueue_service_stop(
+                    self.db.as_ref(),
+                    &project,
+                    &env,
+                    &service,
+                    None,
                 )
                 .await;
+                let _ = self
+                    .deploy_service_with_options(user, service.id, true)
+                    .await;
+            }
         }
 
         Ok(())

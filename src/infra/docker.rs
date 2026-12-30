@@ -1295,7 +1295,7 @@ impl DockerDriver {
                 emit(
                     &mut logs,
                     &log_tx,
-                    &format!("[docker] using image '{img}' loaded from paired Build Machine"),
+                    "[docker] using built image loaded from Build Machine",
                 );
             } else {
                 if img.starts_with("ghcr.io/") {
@@ -1313,7 +1313,12 @@ impl DockerDriver {
                     }
                 }
                 ensure_ecr_docker_login_if_needed(img, spec.registry_auth.as_ref()).await;
-                emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
+                let log_img = display_image_for_logs(img);
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!("[docker] pulling '{log_img}'..."),
+                );
                 let pull_child = Self::command()
                     .args(["pull", "--", img])
                     .stdout(std::process::Stdio::piped())
@@ -1345,13 +1350,14 @@ impl DockerDriver {
                 if let Some(first) = pull_error
                     && !Self::image_exists_locally(img).await
                 {
+                    let safe_err = first.replace(img, log_img);
                     emit(
                         &mut logs,
                         &log_tx,
-                        &format!("[docker] pull failed: {first}"),
+                        &format!("[docker] pull failed: {safe_err}"),
                     );
                     return Ok(DeployOutcome::failed(
-                        format!("Failed to pull image: {first}"),
+                        format!("Failed to pull image: {safe_err}"),
                         logs,
                         has_existing,
                     ));
@@ -1380,11 +1386,12 @@ impl DockerDriver {
             if spec.reuse_cached_image
                 && let Some(cached) = Self::find_cached_image(cache_probe, &latest_tag).await
             {
+                let log_cached = display_image_for_logs(&cached);
                 emit(
                     &mut logs,
                     &log_tx,
                     &format!(
-                        "[docker] env/scale update: reusing cached image '{cached}' (skipping build)"
+                        "[docker] env/scale update: reusing cached image '{log_cached}' (skipping build)"
                     ),
                 );
                 cached
@@ -1712,11 +1719,12 @@ impl DockerDriver {
                 run.arg(part);
             }
 
+            let log_img = display_image_for_logs(&image_to_run);
             emit(
                 &mut logs,
                 &log_tx,
                 &format!(
-                    "[docker] launching '{container}' ({replica_idx}/{desired_replicas}) from '{image_to_run}' on port {effective_port}"
+                    "[docker] launching '{container}' ({replica_idx}/{desired_replicas}) from '{log_img}' on port {effective_port}"
                 ),
             );
 
@@ -2599,6 +2607,18 @@ fn extract_published_container_port(ports_json: &str) -> Option<i32> {
         }
     }
     None
+}
+
+fn display_image_for_logs(image: &str) -> &str {
+    let trimmed = image.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.contains(".dkr.ecr.") && lower.contains(".amazonaws.com/"))
+        || lower.starts_with("hb-remote/")
+    {
+        "built image"
+    } else {
+        trimmed
+    }
 }
 
 /// Extracts `(registry_host, aws_region)` from an AWS ECR image URI like

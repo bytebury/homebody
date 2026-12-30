@@ -46,6 +46,20 @@
         {% endfor %}
       </div>
     </div>
+  {% else if !service.is_native_builtin_plugin() && service.status.as_str() == "running" %}
+    <div class="flex items-center justify-between gap-2 border border-zinc-800 bg-[#0d0d11] px-3 py-2">
+      <span class="font-mono text-[11px] text-zinc-400">Live container logs</span>
+      <button
+        type="button"
+        hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+        hx-target="#service-deployments-panel"
+        hx-swap="outerHTML"
+        hx-disabled-elt="this"
+        class="btn-link text-[11px]"
+      >
+        load live logs
+      </button>
+    </div>
   {% endif %}
 
   <div class="space-y-2">

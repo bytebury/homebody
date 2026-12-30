@@ -546,6 +546,20 @@ async fn create_project(
                 team_id,
             )
             .await?;
+        if let Ok(envs) = Environment::list_for_project(state.db.as_ref(), project.id).await
+            && let Some(prod) = envs.into_iter().find(|e| e.is_production)
+            && let Err(err) = state
+                .orchestrator
+                .deploy_environment(&user, project.id, prod.id)
+                .await
+        {
+            warn!(
+                project_id = project.id,
+                env_id = prod.id,
+                %err,
+                "auto-deploy after template project creation failed"
+            );
+        }
         project
     } else {
         let resolved_logo = if logo.trim() == "auto" || logo.trim().is_empty() {
@@ -1702,6 +1716,7 @@ struct ServiceDatabasePartial {
     project: Project,
     service: Service,
     db: crate::infra::db_viewer::DatabaseView,
+    can_dump_import: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1726,13 +1741,20 @@ async fn service_database_partial(
     }
     let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
     let selected = (!query.table.trim().is_empty()).then_some(query.table.as_str());
-    let db =
-        crate::infra::db_viewer::inspect_database(&project, &env, &service, selected, query.page)
-            .await;
+    let db = crate::infra::db_viewer::inspect_database_for_service(
+        state.db.as_ref(),
+        &project,
+        &env,
+        &service,
+        selected,
+        query.page,
+    )
+    .await;
     Ok(ServiceDatabasePartial {
         project,
         service,
         db,
+        can_dump_import: crate::infra::capabilities::current().local_docker_workloads_enabled(),
     })
 }
 
@@ -1775,6 +1797,7 @@ async fn run_service_database_query(
         project,
         service,
         db,
+        can_dump_import: crate::infra::capabilities::current().local_docker_workloads_enabled(),
     })
 }
 
@@ -1891,6 +1914,7 @@ async fn import_service_database(
         project,
         service,
         db,
+        can_dump_import: crate::infra::capabilities::current().local_docker_workloads_enabled(),
     })
 }
 
@@ -2372,6 +2396,17 @@ async fn create_service(
         );
     }
 
+    if !svc.is_native_builtin_plugin()
+        && let Err(err) = state.orchestrator.deploy_service(&user, svc.id).await
+    {
+        warn!(
+            project_id = id,
+            service_id = svc.id,
+            %err,
+            "auto-deploy after service creation failed"
+        );
+    }
+
     let url = format!("/projects/{}?env={}", id, form.environment_id);
     Ok(redirect!(&url, &headers))
 }
@@ -2384,8 +2419,13 @@ struct FormattedDeployment {
 }
 
 fn infer_builder_label(logs: &str) -> String {
-    if logs.contains("paired Build Machine") || logs.contains("[worker]") {
+    if logs.contains("Build Machine") || logs.contains("[worker]") {
         "Build Machine".to_string()
+    } else if logs.contains("cloud build runner")
+        || logs.contains("cloud build phase")
+        || logs.contains("AWS CodeBuild")
+    {
+        "Cloud Build".to_string()
     } else if logs.contains("GitHub Actions") || logs.contains("[serverless]") {
         "GitHub Cloud".to_string()
     } else if logs.contains("remote Docker/BuildKit") {
@@ -2616,6 +2656,10 @@ struct InspectServiceModal {
     fleet_notice: Option<String>,
     fleet_error: Option<String>,
     is_admin: bool,
+    can_write: bool,
+    local_docker_enabled: bool,
+    can_use_local_folder: bool,
+    can_manage_fleet: bool,
     deployments: Vec<FormattedDeployment>,
     has_active_deployments: bool,
     active_build_count: usize,
@@ -2695,6 +2739,14 @@ async fn load_inspect_modal_ext(
     let (deployments, has_active_deployments, active_build_count) =
         load_deployments_for_inspector(state.db.as_ref(), &service, &siblings).await?;
     let db = state.db.as_ref();
+    let local_docker_enabled =
+        crate::infra::capabilities::current().local_docker_workloads_enabled();
+    let can_write = Project::ensure_user_can_write(db, user, &project)
+        .await
+        .is_ok();
+    let fetch_runtime_logs = !service.is_native_builtin_plugin()
+        && !service.status.is_in_progress()
+        && (local_docker_enabled || active_tab == "logs");
     let (
         runtime_log_lines,
         cloudflare_res,
@@ -2705,7 +2757,7 @@ async fn load_inspect_modal_ext(
         builds_target_platform,
     ) = tokio::join!(
         async {
-            if service.is_native_builtin_plugin() {
+            if !fetch_runtime_logs {
                 Vec::new()
             } else {
                 state
@@ -3471,6 +3523,10 @@ async fn load_inspect_modal_ext(
         fleet_notice: None,
         fleet_error: None,
         is_admin: user.is_admin(),
+        can_write,
+        local_docker_enabled,
+        can_use_local_folder: user.is_admin() && local_docker_enabled,
+        can_manage_fleet: !hide_host_infra,
         deployments,
         has_active_deployments,
         active_build_count,
@@ -3533,7 +3589,7 @@ async fn service_deployments_partial(
     let (deploys_res, runtime_logs) = tokio::join!(
         load_deployments_for_inspector(state.db.as_ref(), &service, siblings),
         async {
-            if service.is_native_builtin_plugin() {
+            if service.is_native_builtin_plugin() || service.status.is_in_progress() {
                 None
             } else {
                 state

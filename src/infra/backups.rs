@@ -766,6 +766,11 @@ pub async fn run_service_backup(
             "Built-in host plugins cannot be backed up.".into(),
         ));
     }
+    if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
+        return Err(AppError::Forbidden(
+            "On-demand local Docker backups are not yet available on Cloud Compute nodes.".into(),
+        ));
+    }
 
     let cfg = load_config(db).await.unwrap_or_default();
     let engine = BackupEngine::detect(service);

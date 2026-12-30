@@ -299,7 +299,7 @@
                       {% endif %}
                     {% endif %}
 
-                    {% if svc.status.as_str() == "running" %}
+                    {% if svc.status.as_str() == "running" || svc.status.is_in_progress() %}
                       {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, svc.id) %}
                       {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-2.5 text-xs") %}{% endcall %}
                     {% endif %}
@@ -461,13 +461,15 @@
                     <span class="badge-success shrink-0 text-[10px]">&times;{{ opt.installed_count }}</span>
                   {% endif %}
                 </div>
-                <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="shrink-0">
-                  <input type="hidden" name="project_id" value="{{ project.id }}" />
-                  <input type="hidden" name="environment_id" value="{{ active_env.id }}" />
-                  <button type="submit" class="btn-secondary px-2.5 py-1 font-mono text-xs">
-                    {% if opt.installed_count > 0 %}+ add another{% else %}+ add{% endif %}
-                  </button>
-                </form>
+                {% if can_write %}
+                  <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="shrink-0">
+                    <input type="hidden" name="project_id" value="{{ project.id }}" />
+                    <input type="hidden" name="environment_id" value="{{ active_env.id }}" />
+                    <button type="submit" class="btn-secondary px-2.5 py-1 font-mono text-xs">
+                      {% if opt.installed_count > 0 %}+ add another{% else %}+ add{% endif %}
+                    </button>
+                  </form>
+                {% endif %}
               </div>
             </div>
           {% endfor %}
