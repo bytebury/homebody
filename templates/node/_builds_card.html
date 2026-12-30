@@ -260,11 +260,8 @@
       {% if (b.config.backend.as_str() == "remote_buildkit" || b.config.backend.as_str() == "aws_codebuild") && !b.ready %}open{% endif %}
     >
       <summary class="flex cursor-pointer list-none items-center justify-between gap-2 font-mono text-[11px] text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
-        <span>Advanced build settings</span>
-        <span class="text-zinc-600">
-          {% if b.config.auto_offload_small_host %}auto on small servers{% else %}plugin-only{% endif %}
-          &middot; {{ b.target_platform }}
-        </span>
+        <span>Build backend settings</span>
+        <span class="text-zinc-600">{{ b.target_platform }}</span>
       </summary>
 
       <form
@@ -368,20 +365,6 @@
             </label>
           </div>
         </div>
-
-        <label class="flex cursor-pointer items-center justify-between gap-3 rounded-md border border-zinc-800 bg-[#0d0d11] px-3 py-2 text-xs text-zinc-300">
-          <span class="leading-snug">
-            <span class="font-medium text-zinc-100">Automatic on small servers (&lt; 2 GB RAM)</span>
-            <span class="mt-0.5 block text-[11px] text-zinc-500">Turn off to only offload when you add the Homebody Builds plugin to a project.</span>
-          </span>
-          <input
-            type="checkbox"
-            name="auto_offload_small_host"
-            value="1"
-            {% if b.config.auto_offload_small_host %}checked{% endif %}
-            class="toggle"
-          />
-        </label>
 
         {# AWS CodeBuild credentials #}
         <div

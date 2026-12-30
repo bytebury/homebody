@@ -295,8 +295,6 @@ struct UpdateBuildsConfigForm {
     #[serde(default)]
     backend: String,
     #[serde(default)]
-    auto_offload_small_host: Option<String>,
-    #[serde(default)]
     remote_builder_endpoint: String,
     #[serde(default)]
     remote_registry_prefix: String,
@@ -334,7 +332,7 @@ async fn update_node_builds_config(
         state.db.as_ref(),
         UpdateBuildsConfig {
             backend: BuildsBackend::parse(&form.backend),
-            auto_offload_small_host: form.auto_offload_small_host.is_some(),
+            auto_offload_small_host: true,
             remote_builder_endpoint: form.remote_builder_endpoint,
             remote_registry_prefix: form.remote_registry_prefix,
             registry_username: form.registry_username,
