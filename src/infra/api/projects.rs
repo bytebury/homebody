@@ -77,6 +77,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/projects/{id}/webhook/sync", post(sync_project_webhook))
         .route("/projects/{id}/usage", get(project_usage_partial))
         .route("/usage", get(account_usage_page))
+        .route("/usage/projects/{id}", get(account_usage_project_detail))
         .route(
             "/projects/{id}/environments/new",
             get(new_environment_modal),
@@ -1399,6 +1400,33 @@ async fn account_usage_page(
         .with_meta(PageMeta::private("Usage"));
 
     Ok(AccountUsageTemplate { shared, usage })
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "usage/_project_detail.html")]
+struct AccountUsageProjectDetailPartial {
+    detail: crate::domain::usage::ProjectUsageDetail,
+}
+
+async fn account_usage_project_detail(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    Query(query): Query<UsagePeriodQuery>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
+    let (_key, since, until, period_label) =
+        crate::domain::usage::usage_period_window(&query.period, Utc::now());
+    let detail = crate::domain::usage::UsageBucket::detail_for_project(
+        state.db.as_ref(),
+        &project,
+        since,
+        until,
+        period_label,
+    )
+    .await?;
+    Ok(AccountUsageProjectDetailPartial { detail })
 }
 
 #[derive(Template, WebTemplate)]
