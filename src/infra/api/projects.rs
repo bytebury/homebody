@@ -2009,6 +2009,7 @@ impl Validate for CreateServiceForm {
             return Err(AppError::BadRequest("Service name is required.".into()));
         }
         ServiceSourceKind::parse(&self.source_kind)?;
+        crate::use_cases::orchestrator::validate_start_command(&self.start_command)?;
         Ok(())
     }
 }
@@ -4810,12 +4811,7 @@ struct UpdateStartCommandForm {
 
 impl Validate for UpdateStartCommandForm {
     fn validate(&self) -> Result<()> {
-        let cleaned = self.start_command.trim();
-        if cleaned.len() > 1024 || cleaned.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-            return Err(AppError::BadRequest(
-                "Start command must be a single line under 1024 characters.".into(),
-            ));
-        }
+        crate::use_cases::orchestrator::validate_start_command(&self.start_command)?;
         Ok(())
     }
 }

@@ -73,6 +73,16 @@ pub struct CreateCronJobRequest<'a> {
     pub timeout_secs: i32,
 }
 
+pub fn validate_start_command(raw: &str) -> Result<&str> {
+    let cleaned = raw.trim();
+    if cleaned.len() > 1024 || cleaned.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(AppError::BadRequest(
+            "Start command must be a single line under 1024 characters.".into(),
+        ));
+    }
+    Ok(cleaned)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PluginSyncReport {
     pub plugins_checked: usize,
@@ -1465,6 +1475,7 @@ impl OrchestratorUseCases {
         }
 
         let slug = Slug::from_name(name)?;
+        let clean_start_command = validate_start_command(start_command)?;
         let env_vars = Service::parse_env_text(raw_env)?;
         let service = Service::create(
             self.db.as_ref(),
@@ -1480,7 +1491,7 @@ impl OrchestratorUseCases {
                 image: image.to_string(),
                 git_repo: git_repo.to_string(),
                 git_branch: clean_branch.to_string(),
-                start_command: start_command.trim().to_string(),
+                start_command: clean_start_command.to_string(),
                 internal_port,
                 public_domain: public_domain.trim().to_string(),
                 env_vars,
@@ -3115,13 +3126,27 @@ impl OrchestratorUseCases {
                 "Built-in zero-container plugins do not support a container start command.".into(),
             ));
         }
-        let cleaned = start_command.trim();
-        if cleaned.len() > 1024 || cleaned.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-            return Err(AppError::BadRequest(
-                "Start command must be a single line under 1024 characters.".into(),
-            ));
-        }
-        Service::update_start_command(self.db.as_ref(), service.id, cleaned).await
+        let cleaned = validate_start_command(start_command)?;
+        Service::update_start_command(self.db.as_ref(), service.id, cleaned).await?;
+        crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+            self.db.clone(),
+            service.environment_id,
+            crate::domain::worm_audit::AppendWormEvent {
+                source: "platform".to_string(),
+                event_type: "service.start_command_updated".to_string(),
+                severity: "notice".to_string(),
+                actor: format!("user:{}", user.id),
+                resource: format!("service:{}", service.slug),
+                service_id: Some(service.id),
+                service_name: service.name.clone(),
+                idempotency_key: None,
+                payload: serde_json::json!({
+                    "service_id": service.id,
+                    "custom": !cleaned.is_empty(),
+                }),
+            },
+        );
+        Ok(())
     }
 
     /// Links a single variable from a sibling service in the same environment
@@ -6408,7 +6433,25 @@ plugin = "does-not-exist-plugin"
             Err(AppError::Forbidden(_))
         ));
 
-        // Multiline commands are rejected.
+        // Multiline start commands are rejected at both creation and update time.
+        assert!(matches!(
+            uc.create_service(
+                &owner,
+                project.id,
+                env_id,
+                "Bad Worker",
+                ServiceSourceKind::Image,
+                "alpine:3.20",
+                "",
+                "main",
+                "echo hi\nid",
+                8080,
+                "",
+                "",
+            )
+            .await,
+            Err(AppError::BadRequest(_))
+        ));
         assert!(matches!(
             uc.update_service_start_command(&owner, svc.id, "echo hi\nrm -rf /")
                 .await,
