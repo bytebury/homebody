@@ -417,6 +417,10 @@ impl TemplateManifest {
                     "status-page".to_string()
                 } else if svc.is_load_balancer_plugin() {
                     "load-balancer".to_string()
+                } else if svc.is_cron_plugin() {
+                    "cron-runner".to_string()
+                } else if svc.is_worm_audit_plugin() {
+                    "worm-audit".to_string()
                 } else {
                     String::new()
                 }
@@ -444,6 +448,10 @@ impl TemplateManifest {
                     svc.backups_attached_ids()
                 } else if svc.is_load_balancer_plugin() {
                     svc.load_balancer_attached_ids()
+                } else if svc.is_cron_plugin() {
+                    Vec::new()
+                } else if svc.is_worm_audit_plugin() {
+                    svc.worm_audit_attached_ids()
                 } else {
                     svc.status_page_attached_ids()
                 };

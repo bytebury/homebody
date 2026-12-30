@@ -238,13 +238,16 @@ pub async fn check_now() -> UpdateStatus {
 
     let current_version = current_short_version();
     let current_release = current_release_version();
-    let update_available = compute_update_available(
-        node::is_container_mode(),
-        &current_version,
-        current_digest.as_deref(),
-        latest_digest.as_deref(),
-        latest_commit.as_deref(),
-    );
+    let update_available = compute_update_available(&UpdateCheckInput {
+        in_container: node::is_container_mode(),
+        is_debug: cfg!(debug_assertions),
+        current_version: &current_version,
+        current_release: &current_release,
+        current_digest: current_digest.as_deref(),
+        latest_digest: latest_digest.as_deref(),
+        latest_release: latest_release.as_deref(),
+        latest_commit: latest_commit.as_deref(),
+    });
 
     status = UpdateStatus {
         current_version,
@@ -475,23 +478,41 @@ docker rmi "$ROLLBACK_TAG" >/dev/null 2>&1 || true
     Ok(guard.clone())
 }
 
-fn compute_update_available(
+struct UpdateCheckInput<'a> {
     in_container: bool,
-    current_version: &str,
-    current_digest: Option<&str>,
-    latest_digest: Option<&str>,
-    latest_commit: Option<&str>,
-) -> bool {
-    if in_container {
-        if let (Some(cur), Some(lat)) = (current_digest, latest_digest) {
+    is_debug: bool,
+    current_version: &'a str,
+    current_release: &'a str,
+    current_digest: Option<&'a str>,
+    latest_digest: Option<&'a str>,
+    latest_release: Option<&'a str>,
+    latest_commit: Option<&'a str>,
+}
+
+fn compute_update_available(input: &UpdateCheckInput<'_>) -> bool {
+    if input.in_container {
+        if let (Some(cur), Some(lat)) = (input.current_digest, input.latest_digest) {
             return !cur.is_empty() && !lat.is_empty() && !cur.eq_ignore_ascii_case(lat);
         }
         return false;
     }
-    if current_version.is_empty() || current_version == "dev" {
+    if input.current_version.is_empty() || input.current_version == "dev" {
         return false;
     }
-    latest_commit.is_some_and(|lat| !lat.is_empty() && !lat.eq_ignore_ascii_case(current_version))
+    // Prefer semver comparison for non-container builds so local branch commits
+    // on the same or newer release never trigger false-positive update banners.
+    if let (Some(cur_ver), Some(lat_ver)) = (
+        parse_semver_tuple(input.current_release),
+        input.latest_release.and_then(parse_semver_tuple),
+    ) {
+        return lat_ver > cur_ver;
+    }
+    if input.is_debug {
+        return false;
+    }
+    input
+        .latest_commit
+        .is_some_and(|lat| !lat.is_empty() && !lat.eq_ignore_ascii_case(input.current_version))
 }
 
 fn is_safe_compose_ident(raw: &str) -> bool {
@@ -839,27 +860,93 @@ mod tests {
             local,
             "sha256:89dbfe3a5b8765210cf100980c7245ffa330f235d271d26d643d78cfd84c7db2"
         );
-        assert!(compute_update_available(
-            true,
-            "dcdffeb",
-            Some(&local),
-            Some("sha256:bc5a1059429cb33e092f96264c4331333c16f625e85ece8d312aea16b77cf85a"),
-            Some("4deb0d7"),
-        ));
-        assert!(!compute_update_available(
-            true,
-            "4deb0d7",
-            Some(&local),
-            Some(&local),
-            Some("4deb0d7"),
-        ));
-        assert!(!compute_update_available(
-            false,
-            "dev",
-            None,
-            Some(&local),
-            Some("4deb0d7"),
-        ));
+        assert!(compute_update_available(&UpdateCheckInput {
+            in_container: true,
+            is_debug: false,
+            current_version: "dcdffeb",
+            current_release: "v0.5.0",
+            current_digest: Some(&local),
+            latest_digest: Some(
+                "sha256:bc5a1059429cb33e092f96264c4331333c16f625e85ece8d312aea16b77cf85a"
+            ),
+            latest_release: Some("v0.5.1"),
+            latest_commit: Some("4deb0d7"),
+        }));
+        assert!(!compute_update_available(&UpdateCheckInput {
+            in_container: true,
+            is_debug: false,
+            current_version: "4deb0d7",
+            current_release: "v0.5.1",
+            current_digest: Some(&local),
+            latest_digest: Some(&local),
+            latest_release: Some("v0.5.1"),
+            latest_commit: Some("4deb0d7"),
+        }));
+        assert!(!compute_update_available(&UpdateCheckInput {
+            in_container: false,
+            is_debug: true,
+            current_version: "dev",
+            current_release: "v0.5.0",
+            current_digest: None,
+            latest_digest: Some(&local),
+            latest_release: Some("v0.5.1"),
+            latest_commit: Some("4deb0d7"),
+        }));
+        // Same release with a different local commit hash must not flag an update.
+        assert!(!compute_update_available(&UpdateCheckInput {
+            in_container: false,
+            is_debug: true,
+            current_version: "663086b",
+            current_release: "v0.5.1",
+            current_digest: None,
+            latest_digest: Some(&local),
+            latest_release: Some("v0.5.1"),
+            latest_commit: Some("e5252d7"),
+        }));
+        // Newer local release than published release must not flag an update.
+        assert!(!compute_update_available(&UpdateCheckInput {
+            in_container: false,
+            is_debug: false,
+            current_version: "663086b",
+            current_release: "v0.5.2",
+            current_digest: None,
+            latest_digest: Some(&local),
+            latest_release: Some("v0.5.1"),
+            latest_commit: Some("e5252d7"),
+        }));
+        // Older release than published release flags an update.
+        assert!(compute_update_available(&UpdateCheckInput {
+            in_container: false,
+            is_debug: true,
+            current_version: "663086b",
+            current_release: "v0.5.0",
+            current_digest: None,
+            latest_digest: Some(&local),
+            latest_release: Some("v0.5.1"),
+            latest_commit: Some("e5252d7"),
+        }));
+        // Debug build without semver release metadata does not fall back to commit SHA diff.
+        assert!(!compute_update_available(&UpdateCheckInput {
+            in_container: false,
+            is_debug: true,
+            current_version: "663086b",
+            current_release: "v0.5.1",
+            current_digest: None,
+            latest_digest: None,
+            latest_release: None,
+            latest_commit: Some("e5252d7"),
+        }));
+        // Release binary without semver metadata still falls back to commit SHA comparison.
+        assert!(compute_update_available(&UpdateCheckInput {
+            in_container: false,
+            is_debug: false,
+            current_version: "663086b",
+            current_release: "v0.5.1",
+            current_digest: None,
+            latest_digest: None,
+            latest_release: None,
+            latest_commit: Some("e5252d7"),
+        }));
     }
 
     #[test]

@@ -112,6 +112,7 @@ fn is_exempt_path(path: &str) -> bool {
         || path.starts_with("/auth/test/")
         || path.starts_with("/api/connect/")
         || path.starts_with("/api/webhooks/")
+        || path.starts_with("/api/worm/")
         || path.starts_with("/api/builds/worker/")
         || path == "/api/builds/worker.sh"
         || path.starts_with("/api/fleet/agent/")

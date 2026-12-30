@@ -238,6 +238,38 @@ pub fn routes() -> Router<SharedState> {
             post(toggle_load_balancer_geo_router_handler),
         )
         .route(
+            "/projects/{id}/services/{service_id}/worm/events",
+            get(worm_events_partial),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/worm/export",
+            get(export_worm_events_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/worm/verify",
+            post(verify_worm_chain_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/worm/test-event",
+            post(send_worm_test_event_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/worm/attach",
+            post(toggle_worm_attachment_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/worm/wire-env",
+            post(wire_worm_env_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/worm/settings",
+            post(update_worm_settings_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/worm/rotate-token",
+            post(rotate_worm_token_handler),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/load-balancer/backends",
             post(add_load_balancer_backend_handler),
         )
@@ -246,8 +278,28 @@ pub fn routes() -> Router<SharedState> {
             post(update_load_balancer_backend_handler).delete(delete_load_balancer_backend_handler),
         )
         .route(
+            "/projects/{id}/services/{service_id}/cron/jobs",
+            post(add_cron_job_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/cron/jobs/{job_id}/toggle",
+            post(toggle_cron_job_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/cron/jobs/{job_id}/run",
+            post(run_cron_job_now_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/cron/jobs/{job_id}",
+            axum::routing::delete(delete_cron_job_handler),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/rename",
             post(rename_service),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/start-command",
+            post(update_service_start_command),
         )
         .route(
             "/projects/{id}/services/{service_id}/source",
@@ -1120,6 +1172,39 @@ async fn show_project(
         }
     }
 
+    let raw_service_ids: Vec<PrimaryKey> = raw_services.iter().map(|s| s.id).collect();
+    let (fleet_targets_all, lb_configs_env, cron_jobs_env) = if active_tab == "canvas" {
+        let (ft, lb, cj) = tokio::join!(
+            crate::domain::fleet::ServiceFleetTarget::list_for_services(db, &raw_service_ids),
+            crate::domain::load_balancer::LoadBalancerConfig::list_for_environment(
+                db,
+                active_env.id
+            ),
+            crate::domain::cron_job::CronJob::list_for_environment(db, active_env.id),
+        );
+        (
+            ft.unwrap_or_default(),
+            lb.unwrap_or_default(),
+            cj.unwrap_or_default(),
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    let mut cron_targets_by_service: std::collections::HashMap<
+        PrimaryKey,
+        std::collections::HashSet<PrimaryKey>,
+    > = std::collections::HashMap::new();
+    for j in &cron_jobs_env {
+        if j.enabled
+            && let Some(tid) = j.target_service_id
+        {
+            cron_targets_by_service
+                .entry(j.cron_service_id)
+                .or_default()
+                .insert(tid);
+        }
+    }
+
     let active_native_links: Vec<(
         PrimaryKey,
         String,
@@ -1129,41 +1214,41 @@ async fn show_project(
         .iter()
         .filter(|s| s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running)
         .filter_map(|s| {
-            let label = if s.is_telemetry_plugin() {
-                "HTTP telemetry"
+            let (label, targets) = if s.is_telemetry_plugin() {
+                (
+                    "HTTP telemetry",
+                    s.attached_service_ids().into_iter().collect(),
+                )
             } else if s.is_builds_plugin() {
-                "serverless build"
+                (
+                    "serverless build",
+                    s.attached_service_ids().into_iter().collect(),
+                )
             } else if s.is_backups_plugin() {
-                "backup"
+                ("backup", s.attached_service_ids().into_iter().collect())
             } else if s.is_status_page_plugin() {
-                "status monitor"
+                (
+                    "status monitor",
+                    s.attached_service_ids().into_iter().collect(),
+                )
             } else if s.is_load_balancer_plugin() {
-                "load balancer"
+                (
+                    "load balancer",
+                    s.attached_service_ids().into_iter().collect(),
+                )
+            } else if s.is_cron_plugin() {
+                (
+                    "cron schedule",
+                    cron_targets_by_service.remove(&s.id).unwrap_or_default(),
+                )
+            } else if s.is_worm_audit_plugin() {
+                ("WORM audit", s.attached_service_ids().into_iter().collect())
             } else {
                 return None;
             };
-            Some((
-                s.id,
-                s.slug.to_string(),
-                label,
-                s.attached_service_ids().into_iter().collect(),
-            ))
+            Some((s.id, s.slug.to_string(), label, targets))
         })
         .collect();
-
-    let raw_service_ids: Vec<PrimaryKey> = raw_services.iter().map(|s| s.id).collect();
-    let (fleet_targets_all, lb_configs_env) = if active_tab == "canvas" {
-        let (ft, lb) = tokio::join!(
-            crate::domain::fleet::ServiceFleetTarget::list_for_services(db, &raw_service_ids),
-            crate::domain::load_balancer::LoadBalancerConfig::list_for_environment(
-                db,
-                active_env.id
-            ),
-        );
-        (ft.unwrap_or_default(), lb.unwrap_or_default())
-    } else {
-        (Vec::new(), Vec::new())
-    };
     let mut fleet_counts_by_service: std::collections::HashMap<PrimaryKey, usize> =
         std::collections::HashMap::new();
     for t in fleet_targets_all {
@@ -1924,6 +2009,7 @@ impl Validate for CreateServiceForm {
             return Err(AppError::BadRequest("Service name is required.".into()));
         }
         ServiceSourceKind::parse(&self.source_kind)?;
+        crate::use_cases::orchestrator::validate_start_command(&self.start_command)?;
         Ok(())
     }
 }
@@ -2103,10 +2189,21 @@ struct LbBackendView {
     live: crate::infra::load_balancer::BackendLiveStatus,
 }
 
+struct CronJobView {
+    job: crate::domain::cron_job::CronJob,
+    target_summary: String,
+}
+
+struct CronRunView {
+    run: crate::domain::cron_job::CronRun,
+    job_name: String,
+}
+
 struct FleetTargetChoice {
     node: crate::domain::fleet::FleetNode,
     assigned: bool,
     status: String,
+    public_url: String,
     last_error: String,
 }
 
@@ -2152,6 +2249,29 @@ struct InspectServiceModal {
     lb_algorithms: &'static [crate::domain::load_balancer::LbAlgorithm],
     lb_notice: Option<String>,
     lb_error: Option<String>,
+    cron_jobs: Vec<CronJobView>,
+    cron_runs: Vec<CronRunView>,
+    cron_eligible_services: Vec<Service>,
+    cron_notice: Option<String>,
+    cron_error: Option<String>,
+    worm_vault: Option<crate::domain::worm_audit::WormVault>,
+    worm_ingest_url: String,
+    worm_write_token: String,
+    worm_targets: Vec<WormTargetOption>,
+    worm_total_count: i64,
+    worm_verification: Option<crate::domain::worm_audit::WormChainVerification>,
+    worm_curl_snippet: String,
+    worm_curl_html: String,
+    worm_js_snippet: String,
+    worm_js_html: String,
+    worm_python_snippet: String,
+    worm_python_html: String,
+    worm_rust_snippet: String,
+    worm_rust_html: String,
+    worm_webhook_snippet: String,
+    worm_webhook_html: String,
+    worm_notice: Option<String>,
+    worm_error: Option<String>,
     fleet_choices: Vec<FleetTargetChoice>,
     fleet_notice: Option<String>,
     fleet_error: Option<String>,
@@ -2693,6 +2813,168 @@ async fn load_inspect_modal_ext(
     } else {
         (None, Vec::new(), Vec::new())
     };
+    let (cron_jobs, cron_runs, cron_eligible_services) = if service.is_cron_plugin() {
+        let eligible: Vec<Service> = siblings
+            .iter()
+            .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
+            .cloned()
+            .collect();
+        let (jobs_res, runs_res) = tokio::join!(
+            crate::domain::cron_job::CronJob::list_for_cron_service(state.db.as_ref(), service.id),
+            crate::domain::cron_job::CronRun::list_recent_for_cron_service(
+                state.db.as_ref(),
+                service.id,
+                15,
+            ),
+        );
+        let jobs = jobs_res.unwrap_or_default();
+        let runs = runs_res.unwrap_or_default();
+        let svc_map: std::collections::HashMap<PrimaryKey, &Service> =
+            siblings.iter().map(|s| (s.id, s)).collect();
+        let job_name_map: std::collections::HashMap<PrimaryKey, String> =
+            jobs.iter().map(|j| (j.id, j.name.clone())).collect();
+
+        let job_views: Vec<CronJobView> = jobs
+            .into_iter()
+            .map(|job| {
+                let target_summary = if job.is_service_command() {
+                    let svc_name = job
+                        .target_service_id
+                        .and_then(|tid| svc_map.get(&tid))
+                        .map(|s| s.name.as_str())
+                        .unwrap_or("deleted service");
+                    let cmd = if !job.command_override.is_empty() {
+                        job.command_override.as_str()
+                    } else {
+                        job.target_service_id
+                            .and_then(|tid| svc_map.get(&tid))
+                            .map(|s| s.start_command.as_str())
+                            .unwrap_or("")
+                    };
+                    if cmd.is_empty() {
+                        format!("run {svc_name} (default command)")
+                    } else {
+                        format!("run {svc_name}: {cmd}")
+                    }
+                } else if let Some(tid) = job.target_service_id {
+                    let svc_slug = svc_map
+                        .get(&tid)
+                        .map(|s| s.slug.as_str())
+                        .unwrap_or("service");
+                    format!("{} {svc_slug}{}", job.http_method, job.http_url)
+                } else {
+                    format!("{} {}", job.http_method, job.http_url)
+                };
+                CronJobView {
+                    job,
+                    target_summary,
+                }
+            })
+            .collect();
+
+        let run_views: Vec<CronRunView> = runs
+            .into_iter()
+            .map(|run| {
+                let job_name = job_name_map
+                    .get(&run.job_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Job #{}", run.job_id));
+                CronRunView { run, job_name }
+            })
+            .collect();
+
+        (job_views, run_views, eligible)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let (
+        worm_vault,
+        worm_ingest_url,
+        worm_write_token,
+        worm_targets,
+        worm_total_count,
+        worm_curl_snippet,
+        worm_js_snippet,
+        worm_python_snippet,
+        worm_rust_snippet,
+        worm_webhook_snippet,
+    ) = if service.is_worm_audit_plugin() {
+        let env_opt = Environment::find_by_id(state.db.as_ref(), service.environment_id)
+            .await
+            .ok();
+        let vault = if let Some(ref env) = env_opt {
+            crate::domain::worm_audit::WormVault::ensure_for_service(
+                state.db.as_ref(),
+                &service,
+                &project,
+                env,
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        let attached_set: std::collections::HashSet<PrimaryKey> =
+            service.worm_audit_attached_ids().into_iter().collect();
+        let targets: Vec<WormTargetOption> = siblings
+            .iter()
+            .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
+            .map(|s| WormTargetOption {
+                id: s.id,
+                name: s.name.clone(),
+                slug: s.slug.to_string(),
+                attached: attached_set.contains(&s.id),
+                env_wired: s.env_vars.contains_key("WORM_INGEST_URL")
+                    && s.env_vars.contains_key("WORM_WRITE_TOKEN"),
+            })
+            .collect();
+        if let Some(ref v) = vault {
+            let base = origin::resolve(None);
+            let ingest_url = v.ingest_url(&base);
+            let write_token = v.decrypted_write_token().unwrap_or_default();
+            let total_count = v.last_sequence;
+            let (curl_s, js_s, py_s, rust_s, wh_s) = build_worm_tutorial_snippets(&ingest_url);
+            (
+                vault,
+                ingest_url,
+                write_token,
+                targets,
+                total_count,
+                curl_s,
+                js_s,
+                py_s,
+                rust_s,
+                wh_s,
+            )
+        } else {
+            (
+                None,
+                String::new(),
+                String::new(),
+                targets,
+                0,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
+        }
+    } else {
+        (
+            None,
+            String::new(),
+            String::new(),
+            Vec::new(),
+            0,
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+    };
     let fleet_choices: Vec<FleetTargetChoice> = if service.supports_replicas() {
         let (all_nodes, assigned_targets) = tokio::join!(
             crate::domain::fleet::FleetNode::list_all(state.db.as_ref()),
@@ -2718,6 +3000,7 @@ async fn load_inspect_modal_ext(
                     node,
                     assigned: t.is_some(),
                     status: t.map(|x| x.status.clone()).unwrap_or_default(),
+                    public_url: t.map(|x| x.public_url.clone()).unwrap_or_default(),
                     last_error: t.map(|x| x.last_error.clone()).unwrap_or_default(),
                 }
             })
@@ -2766,6 +3049,35 @@ async fn load_inspect_modal_ext(
         lb_algorithms: crate::domain::load_balancer::LbAlgorithm::ALL,
         lb_notice: None,
         lb_error: None,
+        cron_jobs,
+        cron_runs,
+        cron_eligible_services,
+        cron_notice: None,
+        cron_error: None,
+        worm_vault,
+        worm_ingest_url,
+        worm_write_token,
+        worm_targets,
+        worm_total_count,
+        worm_verification: None,
+        worm_curl_html: crate::infra::markdown::highlight_code_block("sh", &worm_curl_snippet),
+        worm_curl_snippet,
+        worm_js_html: crate::infra::markdown::highlight_code_block("ts", &worm_js_snippet),
+        worm_js_snippet,
+        worm_python_html: crate::infra::markdown::highlight_code_block(
+            "python",
+            &worm_python_snippet,
+        ),
+        worm_python_snippet,
+        worm_rust_html: crate::infra::markdown::highlight_code_block("rust", &worm_rust_snippet),
+        worm_rust_snippet,
+        worm_webhook_html: crate::infra::markdown::highlight_code_block(
+            "sh",
+            &worm_webhook_snippet,
+        ),
+        worm_webhook_snippet,
+        worm_notice: None,
+        worm_error: None,
         fleet_choices,
         fleet_notice: None,
         fleet_error: None,
@@ -2802,6 +3114,8 @@ async fn inspect_service_modal(
         && svc.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
     {
         "database"
+    } else if svc.is_worm_audit_plugin() {
+        "worm-log"
     } else {
         "logs"
     };
@@ -4113,6 +4427,163 @@ async fn add_load_balancer_backend_handler(
 }
 
 #[derive(Deserialize)]
+struct AddCronJobForm {
+    #[serde(default)]
+    name: String,
+    schedule: String,
+    #[serde(default)]
+    job_kind: String,
+    #[serde(default)]
+    target_service_id: String,
+    #[serde(default)]
+    http_target_service_id: String,
+    #[serde(default)]
+    command_override: String,
+    #[serde(default)]
+    http_method: String,
+    #[serde(default)]
+    http_url: String,
+    #[serde(default)]
+    http_headers: String,
+    #[serde(default)]
+    http_body: String,
+    #[serde(default = "default_cron_timeout")]
+    timeout_secs: i32,
+}
+
+fn default_cron_timeout() -> i32 {
+    300
+}
+
+async fn add_cron_job_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<AddCronJobForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let kind = crate::domain::cron_job::normalize_job_kind(&form.job_kind);
+    let raw_target = if kind == "http_request" {
+        form.http_target_service_id.trim()
+    } else {
+        form.target_service_id.trim()
+    };
+    let target_service_id = raw_target.parse::<PrimaryKey>().ok().filter(|&id| id > 0);
+    let res = state
+        .orchestrator
+        .create_cron_job(
+            &user,
+            project.id,
+            service_id,
+            crate::use_cases::orchestrator::CreateCronJobRequest {
+                name: &form.name,
+                schedule: &form.schedule,
+                job_kind: kind,
+                target_service_id,
+                command_override: &form.command_override,
+                http_method: &form.http_method,
+                http_url: &form.http_url,
+                http_headers: &form.http_headers,
+                http_body: &form.http_body,
+                timeout_secs: form.timeout_secs,
+            },
+        )
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(job) => {
+            modal.cron_notice = Some(format!("Scheduled '{}' ({}).", job.name, job.schedule))
+        }
+        Err(err) => modal.cron_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+async fn toggle_cron_job_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, job_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .toggle_cron_job(&user, project.id, service_id, job_id)
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(true) => modal.cron_notice = Some("Cron job resumed.".to_string()),
+        Ok(false) => modal.cron_notice = Some("Cron job paused.".to_string()),
+        Err(err) => modal.cron_error = Some(err.to_string()),
+    }
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+async fn run_cron_job_now_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, job_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .run_cron_job_now(&user, project.id, service_id, job_id)
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(run) if run.status == "succeeded" => {
+            modal.cron_notice = Some(format!("Job ran successfully in {}.", run.duration_label()));
+        }
+        Ok(run) => {
+            modal.cron_error = Some(format!(
+                "Job finished with status '{}' ({}). See Run History below for logs.",
+                run.status,
+                run.duration_label()
+            ));
+        }
+        Err(err) => modal.cron_error = Some(err.to_string()),
+    }
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+async fn delete_cron_job_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, job_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .delete_cron_job(&user, project.id, service_id, job_id)
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(()) => modal.cron_notice = Some("Cron job deleted.".to_string()),
+        Err(err) => modal.cron_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
 struct UpdateLoadBalancerBackendForm {
     #[serde(default)]
     label: String,
@@ -4328,6 +4799,42 @@ async fn rename_service(
             ("HX-Reswap", "innerHTML"),
             ("HX-Trigger", "canvasUpdated"),
         ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateStartCommandForm {
+    #[serde(default)]
+    start_command: String,
+}
+
+impl Validate for UpdateStartCommandForm {
+    fn validate(&self) -> Result<()> {
+        crate::use_cases::orchestrator::validate_start_command(&self.start_command)?;
+        Ok(())
+    }
+}
+
+async fn update_service_start_command(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<UpdateStartCommandForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    state
+        .orchestrator
+        .update_service_start_command(&user, service.id, &form.start_command)
+        .await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
     ))
 }
@@ -5024,4 +5531,688 @@ async fn remove_service_domain(
         ],
         modal,
     ))
+}
+
+struct WormTargetOption {
+    id: PrimaryKey,
+    name: String,
+    slug: String,
+    attached: bool,
+    env_wired: bool,
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "projects/_worm_events.html")]
+struct WormEventsPartial {
+    project_id: PrimaryKey,
+    service_id: PrimaryKey,
+    events: Vec<crate::domain::worm_audit::WormEvent>,
+    total_count: i64,
+    page: i64,
+    total_pages: i64,
+    has_active_filters: bool,
+    export_qs: String,
+}
+
+#[derive(Deserialize, Default)]
+struct WormSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    actor: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    page: Option<i64>,
+    #[serde(default)]
+    format: String,
+}
+
+fn parse_worm_date_bound(raw: &str, end_of_day: bool) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let naive = if end_of_day {
+            date.and_hms_micro_opt(23, 59, 59, 999_999)?
+        } else {
+            date.and_hms_opt(0, 0, 0)?
+        };
+        return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
+    }
+    None
+}
+
+fn encode_worm_export_qs(q: &WormSearchQuery) -> String {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    let mut push = |k: &str, v: &str| {
+        let t = v.trim();
+        if !t.is_empty() {
+            ser.append_pair(k, t);
+        }
+    };
+    push("q", &q.q);
+    push("source", &q.source);
+    push("severity", &q.severity);
+    push("actor", &q.actor);
+    push("from", &q.from);
+    push("to", &q.to);
+    let encoded = ser.finish();
+    if encoded.is_empty() {
+        String::new()
+    } else {
+        format!("&{encoded}")
+    }
+}
+
+fn build_worm_search_filter(
+    q: &WormSearchQuery,
+    limit: i64,
+    offset: i64,
+) -> (crate::domain::worm_audit::WormSearchFilter, bool) {
+    let from = parse_worm_date_bound(&q.from, false);
+    let to = parse_worm_date_bound(&q.to, true);
+    let has_active_filters = !q.q.trim().is_empty()
+        || !q.source.trim().is_empty()
+        || !q.severity.trim().is_empty()
+        || !q.actor.trim().is_empty()
+        || from.is_some()
+        || to.is_some();
+    let filter = crate::domain::worm_audit::WormSearchFilter {
+        query: q.q.trim().to_string(),
+        source: q.source.trim().to_string(),
+        severity: q.severity.trim().to_string(),
+        actor: q.actor.trim().to_string(),
+        from,
+        to,
+        limit,
+        offset,
+    };
+    (filter, has_active_filters)
+}
+
+fn build_worm_tutorial_snippets(ingest_url: &str) -> (String, String, String, String, String) {
+    let curl = format!(
+        r#"curl -X POST "{ingest_url}" \
+  -H "Authorization: Bearer $WORM_WRITE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: inv-9941-paid" \
+  -d '{{
+    "event": "invoice.paid",
+    "actor": "user_42",
+    "resource": "inv_9941",
+    "severity": "info",
+    "metadata": {{ "amount_cents": 4900, "currency": "USD" }}
+  }}'"#
+    );
+
+    let js = format!(
+        r#"await fetch(process.env.WORM_INGEST_URL ?? "{ingest_url}", {{
+  method: "POST",
+  headers: {{
+    "Authorization": `Bearer ${{process.env.WORM_WRITE_TOKEN}}`,
+    "Content-Type": "application/json",
+    "Idempotency-Key": eventId,
+  }},
+  body: JSON.stringify({{
+    event: "user.role_changed",
+    actor: currentUser.id,
+    resource: `user:${{targetUser.id}}`,
+    severity: "notice",
+    metadata: {{ previous_role: "member", new_role: "admin" }},
+  }}),
+}});"#
+    );
+
+    let py = format!(
+        r#"import os, requests
+
+requests.post(
+    os.environ.get("WORM_INGEST_URL", "{ingest_url}"),
+    headers={{
+        "Authorization": f"Bearer {{os.environ['WORM_WRITE_TOKEN']}}",
+        "Idempotency-Key": event_id,
+    }},
+    json={{
+        "event": "document.signed",
+        "actor": user_id,
+        "resource": f"doc:{{doc_id}}",
+        "severity": "info",
+        "metadata": {{"sha256": doc_sha256}},
+    }},
+    timeout=5,
+).raise_for_status()"#
+    );
+
+    let rust = format!(
+        r#"reqwest::Client::new()
+    .post(std::env::var("WORM_INGEST_URL").unwrap_or_else(|_| "{ingest_url}".into()))
+    .bearer_auth(std::env::var("WORM_WRITE_TOKEN")?)
+    .header("Idempotency-Key", event_id)
+    .json(&serde_json::json!({{
+        "event": "payout.approved",
+        "actor": format!("user:{{user_id}}"),
+        "resource": format!("payout:{{payout_id}}"),
+        "severity": "notice",
+        "metadata": {{ "amount_cents": 12500 }}
+    }}))
+    .send()
+    .await?
+    .error_for_status()?;"#
+    );
+
+    let webhook = format!(
+        r#"# Point any webhook emitter (or forward Stripe/GitHub/Clerk webhooks) here:
+curl -X POST "{ingest_url}" \
+  -H "X-Worm-Token: $WORM_WRITE_TOKEN" \
+  -H "X-Webhook-Event: charge.succeeded" \
+  -H "Content-Type: application/json" \
+  -d '{{ "id": "evt_1P9x", "type": "charge.succeeded", "amount": 4900 }}'"#
+    );
+
+    (curl, js, py, rust, webhook)
+}
+
+async fn load_worm_service_and_vault(
+    state: &SharedState,
+    user: &crate::domain::user::User,
+    project_id: PrimaryKey,
+    service_id: PrimaryKey,
+    require_write: bool,
+) -> Result<(Project, Service, crate::domain::worm_audit::WormVault)> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    if require_write {
+        Project::ensure_user_can_write(state.db.as_ref(), user, &project).await?;
+    } else {
+        Project::ensure_user_can_read(state.db.as_ref(), user, &project).await?;
+    }
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id || !service.is_worm_audit_plugin() {
+        return Err(AppError::NotFound(
+            "WORM Audit Log plugin not found.".into(),
+        ));
+    }
+    let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
+    let vault = crate::domain::worm_audit::WormVault::ensure_for_service(
+        state.db.as_ref(),
+        &service,
+        &project,
+        &env,
+    )
+    .await?;
+    Ok((project, service, vault))
+}
+
+struct WormModalUpdate {
+    active_tab: &'static str,
+    notice: Option<String>,
+    err: Option<String>,
+    verification: Option<crate::domain::worm_audit::WormChainVerification>,
+    trigger_canvas: bool,
+}
+
+async fn render_worm_modal(
+    state: &SharedState,
+    user: &crate::domain::user::User,
+    project: Project,
+    service_id: PrimaryKey,
+    update: WormModalUpdate,
+) -> Result<axum::response::Response> {
+    let mut modal =
+        load_inspect_modal(state, user, project, service_id, update.active_tab, None).await?;
+    modal.worm_notice = update.notice;
+    modal.worm_error = update.err;
+    modal.worm_verification = update.verification;
+    if update.trigger_canvas {
+        Ok((
+            [
+                ("HX-Retarget", "#modal"),
+                ("HX-Reswap", "innerHTML"),
+                ("HX-Trigger", "canvasUpdated"),
+            ],
+            modal,
+        )
+            .into_response())
+    } else {
+        Ok((
+            [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+            modal,
+        )
+            .into_response())
+    }
+}
+
+async fn worm_events_partial(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    Query(query): Query<WormSearchQuery>,
+) -> Result<impl IntoResponse> {
+    let (_project, _service, vault) =
+        load_worm_service_and_vault(&state, &user, project_id, service_id, false).await?;
+    let per_page: i64 = 25;
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * per_page;
+    let (filter, has_active_filters) = build_worm_search_filter(&query, per_page, offset);
+    let (events, total_count) =
+        crate::domain::worm_audit::WormEvent::search(state.db.as_ref(), vault.id, &filter).await?;
+    let total_pages = ((total_count + per_page - 1) / per_page).max(1);
+    let export_qs = encode_worm_export_qs(&query);
+
+    Ok(WormEventsPartial {
+        project_id,
+        service_id,
+        events,
+        total_count,
+        page: page.min(total_pages),
+        total_pages,
+        has_active_filters,
+        export_qs,
+    })
+}
+
+async fn export_worm_events_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    Query(query): Query<WormSearchQuery>,
+) -> Result<impl IntoResponse> {
+    let (_project, _service, vault) =
+        load_worm_service_and_vault(&state, &user, project_id, service_id, false).await?;
+    let (filter, _) =
+        build_worm_search_filter(&query, crate::domain::worm_audit::MAX_EXPORT_ROWS, 0);
+    let (events, _) =
+        crate::domain::worm_audit::WormEvent::search(state.db.as_ref(), vault.id, &filter).await?;
+    let date_stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let format = query.format.trim().to_ascii_lowercase();
+
+    match format.as_str() {
+        "csv" => {
+            let body = crate::domain::worm_audit::render_csv(&vault, &events);
+            let filename = format!("worm-{}-{date_stamp}.csv", vault.vault_slug);
+            Ok((
+                [
+                    (CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{filename}\""),
+                    ),
+                    (CACHE_CONTROL, "no-store".to_string()),
+                ],
+                body,
+            )
+                .into_response())
+        }
+        "bundle" => {
+            let verification =
+                crate::domain::worm_audit::WormEvent::verify_chain(state.db.as_ref(), &vault)
+                    .await?;
+            let bundle = crate::domain::worm_audit::render_legal_bundle(
+                &vault,
+                &events,
+                &verification,
+                &filter,
+            );
+            let body = serde_json::to_string_pretty(&bundle)
+                .map_err(|e| AppError::Internal(format!("Failed serializing legal bundle: {e}")))?;
+            let filename = format!("worm-{}-{date_stamp}-legal-bundle.json", vault.vault_slug);
+            Ok((
+                [
+                    (CONTENT_TYPE, "application/json; charset=utf-8".to_string()),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{filename}\""),
+                    ),
+                    (CACHE_CONTROL, "no-store".to_string()),
+                ],
+                body,
+            )
+                .into_response())
+        }
+        _ => {
+            let body = crate::domain::worm_audit::render_jsonl(&vault, &events);
+            let filename = format!("worm-{}-{date_stamp}.jsonl", vault.vault_slug);
+            Ok((
+                [
+                    (
+                        CONTENT_TYPE,
+                        "application/x-ndjson; charset=utf-8".to_string(),
+                    ),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{filename}\""),
+                    ),
+                    (CACHE_CONTROL, "no-store".to_string()),
+                ],
+                body,
+            )
+                .into_response())
+        }
+    }
+}
+
+async fn verify_worm_chain_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let (project, service, vault) =
+        load_worm_service_and_vault(&state, &user, project_id, service_id, false).await?;
+    let report =
+        crate::domain::worm_audit::WormEvent::verify_chain(state.db.as_ref(), &vault).await?;
+    let (notice, err) = if report.verified {
+        (
+            Some(format!(
+                "Chain verified: all {} permanent record(s) intact (tip {}).",
+                report.checked_count,
+                &report.root_hash[..report.root_hash.len().min(12)]
+            )),
+            None,
+        )
+    } else {
+        (
+            None,
+            Some(
+                report
+                    .failure_reason
+                    .clone()
+                    .unwrap_or_else(|| "Integrity verification failed.".to_string()),
+            ),
+        )
+    };
+    render_worm_modal(
+        &state,
+        &user,
+        project,
+        service.id,
+        WormModalUpdate {
+            active_tab: "worm-log",
+            notice,
+            err,
+            verification: Some(report),
+            trigger_canvas: false,
+        },
+    )
+    .await
+}
+
+async fn send_worm_test_event_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let (project, service, vault) =
+        load_worm_service_and_vault(&state, &user, project_id, service_id, true).await?;
+    let (recorded, _) = crate::domain::worm_audit::WormEvent::append(
+        state.db.as_ref(),
+        vault.id,
+        crate::domain::worm_audit::AppendWormEvent {
+            source: "app".to_string(),
+            event_type: "audit.test_event".to_string(),
+            severity: "notice".to_string(),
+            actor: format!("user:{}", user.id),
+            resource: vault.vault_slug.clone(),
+            service_id: Some(service.id),
+            service_name: service.name.clone(),
+            idempotency_key: None,
+            payload: json!({
+                "message": "Test event recorded from Homebody WORM inspector",
+                "retention": "permanent",
+            }),
+        },
+    )
+    .await?;
+    render_worm_modal(
+        &state,
+        &user,
+        project,
+        service.id,
+        WormModalUpdate {
+            active_tab: "worm-log",
+            notice: Some(format!(
+                "Recorded permanent test event #{} (hash {}).",
+                recorded.sequence_no,
+                recorded.short_hash()
+            )),
+            err: None,
+            verification: None,
+            trigger_canvas: false,
+        },
+    )
+    .await
+}
+
+async fn toggle_worm_attachment_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<ToggleTelemetryForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service, _vault) =
+        load_worm_service_and_vault(&state, &user, project_id, service_id, true).await?;
+    let attach = matches!(
+        form.attached.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    let (notice, err) = match state
+        .orchestrator
+        .set_worm_audit_attachment(
+            &user,
+            project.id,
+            service.id,
+            form.target_service_id,
+            attach,
+        )
+        .await
+    {
+        Ok(()) => (
+            Some(if attach {
+                "Service attached to WORM Audit Log.".to_string()
+            } else {
+                "Service detached from WORM Audit Log.".to_string()
+            }),
+            None,
+        ),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_worm_modal(
+        &state,
+        &user,
+        project,
+        service.id,
+        WormModalUpdate {
+            active_tab: "worm-tutorial",
+            notice,
+            err,
+            verification: None,
+            trigger_canvas: true,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct WireWormEnvForm {
+    target_service_id: PrimaryKey,
+}
+
+impl Validate for WireWormEnvForm {
+    fn validate(&self) -> Result<()> {
+        if self.target_service_id <= 0 {
+            return Err(AppError::BadRequest("Invalid target service.".into()));
+        }
+        Ok(())
+    }
+}
+
+async fn wire_worm_env_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<WireWormEnvForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service, _vault) =
+        load_worm_service_and_vault(&state, &user, project_id, service_id, true).await?;
+    let base_origin = origin::resolve(None);
+    let (notice, err) = match state
+        .orchestrator
+        .inject_worm_env_into_service(
+            &user,
+            project.id,
+            service.id,
+            form.target_service_id,
+            &base_origin,
+        )
+        .await
+    {
+        Ok(redeployed) => (
+            Some(if redeployed {
+                "Injected WORM_INGEST_URL and WORM_WRITE_TOKEN and triggered a rolling redeploy."
+                    .to_string()
+            } else {
+                "Injected WORM_INGEST_URL and WORM_WRITE_TOKEN into service environment variables."
+                    .to_string()
+            }),
+            None,
+        ),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_worm_modal(
+        &state,
+        &user,
+        project,
+        service.id,
+        WormModalUpdate {
+            active_tab: "worm-tutorial",
+            notice,
+            err,
+            verification: None,
+            trigger_canvas: true,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct WormCaptureSettingsForm {
+    #[serde(default)]
+    capture_platform_events: String,
+    #[serde(default)]
+    capture_http_mutations: String,
+    #[serde(default)]
+    http_path_prefixes: String,
+}
+
+impl Validate for WormCaptureSettingsForm {
+    fn validate(&self) -> Result<()> {
+        if self.http_path_prefixes.chars().count() > 500 {
+            return Err(AppError::BadRequest(
+                "HTTP path prefixes filter must be 500 characters or fewer.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn update_worm_settings_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<WormCaptureSettingsForm>,
+) -> Result<impl IntoResponse> {
+    let (project, service, _vault) =
+        load_worm_service_and_vault(&state, &user, project_id, service_id, true).await?;
+    let capture_platform = matches!(
+        form.capture_platform_events
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    let capture_http = matches!(
+        form.capture_http_mutations
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "on" | "yes"
+    );
+    let (notice, err) = match state
+        .orchestrator
+        .update_worm_capture_settings(
+            &user,
+            project.id,
+            service.id,
+            capture_platform,
+            capture_http,
+            &form.http_path_prefixes,
+        )
+        .await
+    {
+        Ok(_) => (
+            Some("Updated WORM capture policy and recorded the change in the audit log.".into()),
+            None,
+        ),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_worm_modal(
+        &state,
+        &user,
+        project,
+        service.id,
+        WormModalUpdate {
+            active_tab: "worm-policy",
+            notice,
+            err,
+            verification: None,
+            trigger_canvas: false,
+        },
+    )
+    .await
+}
+
+async fn rotate_worm_token_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let (project, service, _vault) =
+        load_worm_service_and_vault(&state, &user, project_id, service_id, true).await?;
+    let (notice, err) = match state
+        .orchestrator
+        .rotate_worm_write_token(&user, project.id, service.id)
+        .await
+    {
+        Ok((vault, _)) => (
+            Some(format!(
+                "Rotated write-only ingest token (new prefix {}). Existing records remain untouched; re-inject env vars on attached services.",
+                vault.write_token_prefix
+            )),
+            None,
+        ),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    render_worm_modal(
+        &state,
+        &user,
+        project,
+        service.id,
+        WormModalUpdate {
+            active_tab: "worm-tutorial",
+            notice,
+            err,
+            verification: None,
+            trigger_canvas: false,
+        },
+    )
+    .await
 }

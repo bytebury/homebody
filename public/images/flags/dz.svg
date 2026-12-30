@@ -1,5 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" id="flag-icons-dz" viewBox="0 0 640 480">
-  <path fill="#fff" d="M320 0h320v480H320z"/>
-  <path fill="#006233" d="M0 0h320v480H0z"/>
-  <path fill="#d21034" d="M424 180a120 120 0 1 0 0 120 96 96 0 1 1 0-120m4 60-108-35.2 67.2 92V183.2l-67.2 92z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 12" shape-rendering="crispEdges">
+  <rect width="16" height="12" fill="#ffffff"/>
+  <rect x="0" y="0" width="8" height="1" fill="#006233"/>
+  <rect x="0" y="1" width="8" height="1" fill="#006233"/>
+  <rect x="0" y="2" width="8" height="1" fill="#006233"/>
+  <rect x="0" y="3" width="6" height="1" fill="#006233"/>
+  <rect x="6" y="3" width="3" height="1" fill="#d21034"/>
+  <rect x="0" y="4" width="5" height="1" fill="#006233"/>
+  <rect x="5" y="4" width="2" height="1" fill="#d21034"/>
+  <rect x="7" y="4" width="1" height="1" fill="#006233"/>
+  <rect x="0" y="5" width="5" height="1" fill="#006233"/>
+  <rect x="5" y="5" width="1" height="1" fill="#d21034"/>
+  <rect x="6" y="5" width="2" height="1" fill="#006233"/>
+  <rect x="9" y="5" width="1" height="1" fill="#d21034"/>
+  <rect x="0" y="6" width="5" height="1" fill="#006233"/>
+  <rect x="5" y="6" width="1" height="1" fill="#d21034"/>
+  <rect x="6" y="6" width="2" height="1" fill="#006233"/>
+  <rect x="9" y="6" width="1" height="1" fill="#d21034"/>
+  <rect x="0" y="7" width="5" height="1" fill="#006233"/>
+  <rect x="5" y="7" width="2" height="1" fill="#d21034"/>
+  <rect x="7" y="7" width="1" height="1" fill="#006233"/>
+  <rect x="0" y="8" width="6" height="1" fill="#006233"/>
+  <rect x="6" y="8" width="3" height="1" fill="#d21034"/>
+  <rect x="0" y="9" width="8" height="1" fill="#006233"/>
+  <rect x="0" y="10" width="8" height="1" fill="#006233"/>
+  <rect x="0" y="11" width="8" height="1" fill="#006233"/>
 </svg>

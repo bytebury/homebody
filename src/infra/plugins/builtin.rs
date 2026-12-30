@@ -115,6 +115,28 @@ target = "builtin://homebody/load-balancer"
 timeout_secs = 5
 "#,
     r#"[plugin]
+slug = "worm-audit"
+name = "Audit Log (WORM)"
+version = "1.0.0"
+author = "homebody"
+description = "Zero-container Write-Once Read-Many (WORM) legal audit ledger. Automatically captures platform events and optional HTTP mutations, accepts write-only app and webhook events, seals every record forever in a verifiable SHA-256 + HMAC hash chain, and exports legal JSONL, CSV, and verification bundles."
+category = "observability"
+icon = "shield"
+repository = "https://github.com/bytebury/homebody"
+
+[[hooks]]
+event = "on_provision"
+runtime = "wasm"
+target = "builtin://homebody/worm-audit"
+timeout_secs = 5
+
+[[hooks]]
+event = "on_teardown"
+runtime = "wasm"
+target = "builtin://homebody/worm-audit"
+timeout_secs = 5
+"#,
+    r#"[plugin]
 slug = "postgres-18"
 name = "PostgreSQL 18"
 version = "18.7.0"
@@ -368,36 +390,24 @@ description = "Private registry endpoint for local builds and pulls."
     r#"[plugin]
 slug = "cron-runner"
 name = "Cron Scheduler"
-version = "1.0.0"
+version = "2.0.0"
 author = "homebody"
-description = "Lightweight in-house cron runner that invokes internal service endpoints or container jobs on a schedule."
+description = "Zero-container native cron scheduler. Run any service's start command in a fresh one-shot container (no API needed) or invoke internal/HTTPS endpoints on a 5-field cron schedule with live run logs."
 category = "runtime"
 icon = "clock"
-repository = "https://github.com/homebody-sh/plugins"
+repository = "https://github.com/bytebury/homebody"
 
-[runtime]
-image = "crazymax/yacron:latest"
-internal_port = 8080
+[[hooks]]
+event = "on_provision"
+runtime = "wasm"
+target = "builtin://homebody/cron-runner"
+timeout_secs = 5
 
-[runtime.default_env]
-CRON_SCHEDULE = "{{SCHEDULE}}"
-CRON_TARGET_URL = "{{TARGET_URL}}"
-
-[[config]]
-key = "SCHEDULE"
-label = "Cron Expression"
-field_type = "string"
-default = "*/5 * * * *"
-required = true
-description = "Standard 5-field cron expression."
-
-[[config]]
-key = "TARGET_URL"
-label = "Target Endpoint"
-field_type = "string"
-default = "http://api.homebody.internal:8080/internal/tick"
-required = true
-description = "Internal URL invoked on every schedule tick."
+[[hooks]]
+event = "on_teardown"
+runtime = "wasm"
+target = "builtin://homebody/cron-runner"
+timeout_secs = 5
 "#,
     r#"[plugin]
 slug = "tailscale"
@@ -610,12 +620,13 @@ mod tests {
     #[test]
     fn all_builtin_plugins_parse_cleanly() {
         let items = catalog();
-        assert_eq!(items.len(), 16);
+        assert_eq!(items.len(), 17);
         assert!(items.iter().any(|p| p.slug.as_str() == "homebody-backups"));
         assert!(items.iter().any(|p| p.slug.as_str() == "homebody-builds"));
         assert!(items.iter().any(|p| p.slug.as_str() == "telemetry"));
         assert!(items.iter().any(|p| p.slug.as_str() == "status-page"));
         assert!(items.iter().any(|p| p.slug.as_str() == "load-balancer"));
+        assert!(items.iter().any(|p| p.slug.as_str() == "worm-audit"));
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres-18"));
         assert!(items.iter().any(|p| p.slug.as_str() == "postgres"));
         let pg17 = items

@@ -1,12 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" id="flag-icons-cg" viewBox="0 0 640 480">
-  <defs>
-    <clipPath id="cg-a">
-      <path fill-opacity=".7" d="M-79.5 32h640v480h-640z"/>
-    </clipPath>
-  </defs>
-  <g fill-rule="evenodd" stroke-width="1pt" clip-path="url(#cg-a)" transform="translate(79.5 -32)">
-    <path fill="#ff0" d="M-119.5 32h720v480h-720z"/>
-    <path fill="#00ca00" d="M-119.5 32v480l480-480z"/>
-    <path fill="red" d="M120.5 512h480V32z"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 12" shape-rendering="crispEdges">
+  <rect width="16" height="12" fill="#ffff00"/>
+  <rect x="0" y="0" width="11" height="1" fill="#00ca00"/>
+  <rect x="0" y="1" width="10" height="1" fill="#00ca00"/>
+  <rect x="0" y="2" width="9" height="1" fill="#00ca00"/>
+  <rect x="15" y="2" width="1" height="1" fill="#ff0000"/>
+  <rect x="0" y="3" width="8" height="1" fill="#00ca00"/>
+  <rect x="14" y="3" width="2" height="1" fill="#ff0000"/>
+  <rect x="0" y="4" width="7" height="1" fill="#00ca00"/>
+  <rect x="13" y="4" width="3" height="1" fill="#ff0000"/>
+  <rect x="0" y="5" width="6" height="1" fill="#00ca00"/>
+  <rect x="12" y="5" width="4" height="1" fill="#ff0000"/>
+  <rect x="0" y="6" width="5" height="1" fill="#00ca00"/>
+  <rect x="11" y="6" width="5" height="1" fill="#ff0000"/>
+  <rect x="0" y="7" width="4" height="1" fill="#00ca00"/>
+  <rect x="10" y="7" width="6" height="1" fill="#ff0000"/>
+  <rect x="0" y="8" width="3" height="1" fill="#00ca00"/>
+  <rect x="9" y="8" width="7" height="1" fill="#ff0000"/>
+  <rect x="0" y="9" width="2" height="1" fill="#00ca00"/>
+  <rect x="8" y="9" width="8" height="1" fill="#ff0000"/>
+  <rect x="0" y="10" width="1" height="1" fill="#00ca00"/>
+  <rect x="7" y="10" width="9" height="1" fill="#ff0000"/>
+  <rect x="6" y="11" width="10" height="1" fill="#ff0000"/>
 </svg>

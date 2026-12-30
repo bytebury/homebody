@@ -13,6 +13,7 @@ use crate::domain::deployment::Deployment;
 use crate::domain::environment::Environment;
 use crate::domain::fleet::{
     FinishFleetJobInput, FleetDeployJob, FleetHeartbeatInput, FleetNode, ServiceFleetTarget,
+    SetFleetTunnelInput,
 };
 use crate::domain::load_balancer::{
     CreateLoadBalancerBackend, LoadBalancerBackend, LoadBalancerConfig,
@@ -22,6 +23,7 @@ use crate::domain::project::Project;
 use crate::domain::service::Service;
 use crate::domain::value_objects::orchestrator::{ServiceSourceKind, ServiceStatus};
 use crate::infra::cloudflare;
+use crate::infra::connect;
 use crate::infra::docker::{DeploySpec, DockerDriver};
 use crate::infra::encryption;
 use crate::prelude::*;
@@ -31,13 +33,40 @@ use rand::RngExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 const FLEET_AGENT_IMAGE: &str = "ghcr.io/bytebury/homebody:latest";
 const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 const EDGE_GEO_WORKER_TEMPLATE: &str = include_str!("../../cloudflare/edge-geo-router-worker.js");
+const TUNNEL_PROVISION_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
+const MAX_REPORTED_RUNNING_PORTS: usize = 64;
+
+/// Per-node async locks so concurrent polls/deploys can never race and create
+/// duplicate Cloudflare/Connect tunnels for the same fleet node.
+static FLEET_TUNNEL_LOCKS: LazyLock<Mutex<HashMap<PrimaryKey, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Per-node cooldown after a skipped/failed auto-provision attempt so 4-second
+/// agent polls never hammer the DB or external Cloudflare/Connect APIs.
+static FLEET_TUNNEL_RETRY_AFTER: LazyLock<Mutex<HashMap<PrimaryKey, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Last `running_ports` snapshot seen per fleet node (in-memory O(1) short
+/// circuit so 4-second polls do zero DB work unless a container port actually
+/// changed after a reboot or restart).
+static FLEET_LAST_REPORTED_PORTS: LazyLock<Mutex<HashMap<PrimaryKey, BTreeMap<String, u16>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn fleet_tunnel_lock(node_id: PrimaryKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = FLEET_TUNNEL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(node_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct CreatedFleetPairing {
@@ -79,6 +108,10 @@ pub struct AgentPollRequest {
     pub docker_version: String,
     #[serde(default)]
     pub public_url: String,
+    /// Map of running `hb-*` container names to their current loopback host
+    /// port, used to automatically re-sync tunnel ingress after host reboots.
+    #[serde(default)]
+    pub running_ports: BTreeMap<String, u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +130,8 @@ pub struct AgentCompleteRequest {
     pub runtime_ref: String,
     #[serde(default)]
     pub access_url: String,
+    #[serde(default)]
+    pub local_port: u16,
     #[serde(default)]
     pub error_message: String,
 }
@@ -131,6 +166,7 @@ pub async fn create_node_pairing(
     let token_prefix: String = token.chars().take(16).collect();
 
     let node = FleetNode::create(db, name, region, public_url, &token_hash, &token_prefix).await?;
+    let node = ensure_node_tunnel(db, &node, true).await;
 
     let clean_server = server_url.trim().trim_end_matches('/');
     let mut env_args = format!(
@@ -154,6 +190,371 @@ pub async fn create_node_pairing(
         token,
         install_command,
     })
+}
+
+/// Ensures `node` has an auto-provisioned Cloudflare or Homebody Connect tunnel
+/// so deployed regional services automatically get HTTPS URLs with zero manual
+/// DNS or URL entry. Serialized per-node (prevents duplicate tunnels) with a
+/// 5-minute cooldown when `force == false` so agent polling never hammers APIs.
+pub async fn ensure_node_tunnel(db: &PgPool, node: &FleetNode, force: bool) -> FleetNode {
+    if node.has_tunnel() {
+        return node.clone();
+    }
+
+    if !force {
+        let now = Instant::now();
+        let cooling_down = FLEET_TUNNEL_RETRY_AFTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&node.id)
+            .is_some_and(|until| now < *until);
+        if cooling_down {
+            return node.clone();
+        }
+    }
+
+    let lock = fleet_tunnel_lock(node.id);
+    let _guard = lock.lock().await;
+
+    // Re-check persisted state inside the lock so concurrent requests never
+    // create a duplicate Cloudflare/Connect tunnel.
+    let fresh = match FleetNode::find_by_id(db, node.id).await {
+        Ok(Some(n)) => n,
+        _ => return node.clone(),
+    };
+    if fresh.has_tunnel() {
+        return fresh;
+    }
+
+    // 1. Prefer BYO Cloudflare when connected so routes live on the user's own zone.
+    if let Ok(Some(cf)) = cloudflare::load_config(db).await
+        && !cf.default_zone_id.is_empty()
+        && !cf.default_zone_name.is_empty()
+    {
+        match cloudflare::create_fleet_tunnel(&cf, fresh.id, &fresh.region).await {
+            Ok((tunnel_id, run_token)) => {
+                if let Ok(token_enc) = encryption::encrypt(&run_token)
+                    && let Ok(updated) = FleetNode::set_tunnel(
+                        db,
+                        fresh.id,
+                        SetFleetTunnelInput {
+                            provider: "cloudflare",
+                            tunnel_id: &tunnel_id,
+                            tunnel_domain: &cf.default_zone_name,
+                            tunnel_zone_id: &cf.default_zone_id,
+                            tunnel_token_encrypted: &token_enc,
+                            tunnel_api_token_encrypted: "",
+                        },
+                    )
+                    .await
+                {
+                    FLEET_TUNNEL_RETRY_AFTER
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&fresh.id);
+                    return updated;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    fleet_node_id = fresh.id,
+                    error = %err,
+                    "could not auto-provision Cloudflare tunnel for fleet node"
+                );
+            }
+        }
+    }
+
+    // 2. Otherwise fall back to Homebody Connect (`*.homebody.nexus`) when paired.
+    if let Ok(Some(hc)) = connect::load_client(db).await {
+        match connect::register_fleet_tunnel(&hc.relay_url, &fresh.name, &fresh.region).await {
+            Ok(tunnel) => {
+                if let (Ok(tunnel_enc), Ok(api_enc)) = (
+                    encryption::encrypt(&tunnel.tunnel_token),
+                    encryption::encrypt(&tunnel.node_token),
+                ) && let Ok(updated) = FleetNode::set_tunnel(
+                    db,
+                    fresh.id,
+                    SetFleetTunnelInput {
+                        provider: "connect",
+                        tunnel_id: &tunnel.node_slug,
+                        tunnel_domain: &tunnel.domain,
+                        tunnel_zone_id: &hc.relay_url,
+                        tunnel_token_encrypted: &tunnel_enc,
+                        tunnel_api_token_encrypted: &api_enc,
+                    },
+                )
+                .await
+                {
+                    FLEET_TUNNEL_RETRY_AFTER
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&fresh.id);
+                    return updated;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    fleet_node_id = fresh.id,
+                    error = %err,
+                    "could not auto-provision Homebody Connect tunnel for fleet node"
+                );
+            }
+        }
+    }
+
+    FLEET_TUNNEL_RETRY_AFTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(fresh.id, Instant::now() + TUNNEL_PROVISION_RETRY_COOLDOWN);
+    fresh
+}
+
+/// Decrypts the fleet node's auto-provisioned `cloudflared` connector token so
+/// the authenticated `node-agent` can keep its tunnel container running.
+pub fn decrypt_node_tunnel_token(node: &FleetNode) -> Option<String> {
+    if !node.has_tunnel() {
+        return None;
+    }
+    encryption::decrypt(&node.tunnel_token_encrypted)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Builds a deterministic, collision-free single DNS subdomain label (`<= 63`
+/// chars) for a service deployed onto a specific fleet node.
+///
+/// On shared `*.homebody.nexus` (Homebody Connect), incorporates a deterministic
+/// 6-char hash of the globally unique relay `tunnel_id` so two independent
+/// Homebody users with `node.id == 1` never collide. On private BYO Cloudflare
+/// zones, uses a concise `-n{node_id}` suffix.
+pub fn fleet_service_subdomain(
+    service_slug: &str,
+    env_slug: &str,
+    region: &str,
+    node_id: PrimaryKey,
+    tunnel_provider: &str,
+    tunnel_id: &str,
+) -> String {
+    let sanitize = |raw: &str| -> String {
+        let mut out = String::new();
+        let mut last_dash = true;
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() {
+                out.push(ch.to_ascii_lowercase());
+                last_dash = false;
+            } else if !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        }
+        out.trim_matches('-').to_string()
+    };
+    let svc = sanitize(service_slug);
+    let env = sanitize(env_slug);
+    let reg = sanitize(region);
+    let suffix = if tunnel_provider == "connect" && !tunnel_id.trim().is_empty() {
+        let digest = sha256_hex(&format!("{}:{node_id}", tunnel_id.trim()));
+        format!("-{}", &digest[..6])
+    } else {
+        format!("-n{node_id}")
+    };
+    let mut base = if env.is_empty() || env == "production" {
+        format!("{svc}-{reg}")
+    } else {
+        format!("{svc}-{env}-{reg}")
+    };
+    base = base.trim_matches('-').to_string();
+    if base.is_empty() {
+        base = "app".to_string();
+    }
+    let max_base = 63usize.saturating_sub(suffix.len());
+    if base.len() > max_base {
+        base.truncate(max_base);
+        base = base.trim_end_matches('-').to_string();
+    }
+    format!("{base}{suffix}")
+}
+
+async fn publish_fleet_service_route(
+    db: &PgPool,
+    node: &FleetNode,
+    service: &Service,
+    env: &Environment,
+    local_port: u16,
+) -> Option<String> {
+    if local_port == 0 {
+        return None;
+    }
+    // Security: always force loopback target from the numeric port so a remote
+    // agent can never inject an external host or metadata IP into a tunnel rule.
+    let local_target = format!("http://127.0.0.1:{local_port}");
+    let node = ensure_node_tunnel(db, node, true).await;
+    if !node.has_tunnel() {
+        return None;
+    }
+    let subdomain = fleet_service_subdomain(
+        service.slug.as_str(),
+        env.slug.as_str(),
+        &node.region,
+        node.id,
+        &node.tunnel_provider,
+        &node.tunnel_id,
+    );
+
+    match node.tunnel_provider.as_str() {
+        "cloudflare" => {
+            let cf = cloudflare::load_config(db).await.ok().flatten()?;
+            let hostname = cloudflare::build_hostname(&subdomain, &node.tunnel_domain).ok()?;
+            match cloudflare::publish_hostname_on_tunnel(
+                &cf,
+                &node.tunnel_id,
+                &node.tunnel_zone_id,
+                &hostname,
+                &local_target,
+            )
+            .await
+            {
+                Ok(url) => Some(url),
+                Err(err) => {
+                    warn!(
+                        fleet_node_id = node.id,
+                        service_id = service.id,
+                        error = %err,
+                        "failed to publish Cloudflare fleet route"
+                    );
+                    None
+                }
+            }
+        }
+        "connect" => {
+            let node_token = encryption::decrypt(&node.tunnel_api_token_encrypted).ok()?;
+            match connect::publish_fleet_route(
+                &node.tunnel_zone_id,
+                &node_token,
+                &subdomain,
+                &local_target,
+            )
+            .await
+            {
+                Ok(url) => Some(url),
+                Err(err) => {
+                    warn!(
+                        fleet_node_id = node.id,
+                        service_id = service.id,
+                        error = %err,
+                        "failed to publish Homebody Connect fleet route"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Removes a published service route from a fleet node's auto-provisioned
+/// tunnel and cleans up any Load Balancer backend pointing at it.
+pub async fn cleanup_fleet_target_route(db: &PgPool, node: &FleetNode, public_url: &str) {
+    let clean = public_url.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return;
+    }
+    cleanup_removed_fleet_node_backends(db, clean).await;
+
+    let Some(hostname) = cloudflare::hostname_from_url(clean) else {
+        return;
+    };
+    let domain = node.tunnel_domain.trim().to_ascii_lowercase();
+    let belongs_to_tunnel = !domain.is_empty()
+        && (hostname.eq_ignore_ascii_case(&domain) || hostname.ends_with(&format!(".{domain}")));
+    if !belongs_to_tunnel {
+        return;
+    }
+    match node.tunnel_provider.as_str() {
+        "cloudflare" => {
+            if let Ok(Some(cf)) = cloudflare::load_config(db).await {
+                let _ =
+                    cloudflare::remove_hostname_on_tunnel(&cf, &node.tunnel_id, &hostname).await;
+            }
+        }
+        "connect" => {
+            if let Ok(node_token) = encryption::decrypt(&node.tunnel_api_token_encrypted) {
+                let _ =
+                    connect::remove_fleet_route(&node.tunnel_zone_id, &node_token, &hostname).await;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cleans up Load Balancer backends and fleet tunnel DNS/ingress routes for
+/// every fleet target assigned to a service before that service is deleted.
+pub async fn cleanup_service_fleet_routes(db: &PgPool, service_id: PrimaryKey) {
+    let targets = ServiceFleetTarget::list_for_service(db, service_id)
+        .await
+        .unwrap_or_default();
+    if targets.is_empty() {
+        return;
+    }
+    let nodes = FleetNode::list_all(db).await.unwrap_or_default();
+    for target in targets {
+        if target.public_url.is_empty() {
+            continue;
+        }
+        if let Some(node) = nodes.iter().find(|n| n.id == target.fleet_node_id) {
+            cleanup_fleet_target_route(db, node, &target.public_url).await;
+        } else {
+            cleanup_removed_fleet_node_backends(db, &target.public_url).await;
+        }
+    }
+}
+
+/// Cleans up Load Balancer backends, DNS routes, and the auto-provisioned
+/// tunnel belonging to a deleted Fleet node.
+pub async fn cleanup_deleted_fleet_node(
+    db: &PgPool,
+    node: &FleetNode,
+    target_public_urls: &[String],
+) {
+    FLEET_TUNNEL_RETRY_AFTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&node.id);
+    FLEET_LAST_REPORTED_PORTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&node.id);
+    FLEET_TUNNEL_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&node.id);
+
+    let mut urls: HashSet<String> = target_public_urls
+        .iter()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+    if !node.public_url.trim().is_empty() {
+        urls.insert(node.public_url.trim().trim_end_matches('/').to_string());
+    }
+    for url in &urls {
+        cleanup_fleet_target_route(db, node, url).await;
+    }
+    match node.tunnel_provider.as_str() {
+        "cloudflare" => {
+            if let Ok(Some(cf)) = cloudflare::load_config(db).await {
+                let _ = cloudflare::delete_fleet_tunnel(&cf, &node.tunnel_id).await;
+            }
+        }
+        "connect" => {
+            if let Ok(node_token) = encryption::decrypt(&node.tunnel_api_token_encrypted) {
+                let _ = connect::teardown_fleet_tunnel(&node.tunnel_zone_id, &node_token).await;
+            }
+        }
+        _ => {}
+    }
 }
 
 pub async fn authenticate_node_bearer(db: &PgPool, auth_header: &str) -> Result<FleetNode> {
@@ -204,6 +605,7 @@ echo "==> Starting ${{CONTAINER}} (zero open ports, outbound HTTPS polling)..."
 docker run -d \
   --name "${{CONTAINER}}" \
   --restart unless-stopped \
+  --oom-score-adj -500 \
   --security-opt no-new-privileges:true \
   ${{GROUP_FLAG}} \
   -v /var/run/docker.sock:/var/run/docker.sock \
@@ -212,6 +614,12 @@ docker run -d \
   -e HOMEBODY_NODE_PUBLIC_URL="${{HOMEBODY_NODE_PUBLIC_URL:-}}" \
   "${{IMAGE}}" \
   ./app node-agent
+
+if command -v systemctl >/dev/null 2>&1; then
+  if ! systemctl is-enabled --quiet docker 2>/dev/null; then
+    echo "Note: run 'sudo systemctl enable docker' so Docker and your Fleet containers auto-start after power loss."
+  fi
+fi
 
 echo "==> Homebody Fleet Node Agent is running! Check /node on your primary server."
 "#
@@ -303,14 +711,12 @@ pub async fn enqueue_service_stop(
     service: &Service,
     only_node_ids: Option<&[PrimaryKey]>,
 ) {
+    let existing_targets = ServiceFleetTarget::list_for_service(db, service.id)
+        .await
+        .unwrap_or_default();
     let node_ids: Vec<PrimaryKey> = match only_node_ids {
         Some(list) => list.to_vec(),
-        None => ServiceFleetTarget::list_for_service(db, service.id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| t.fleet_node_id)
-            .collect(),
+        None => existing_targets.iter().map(|t| t.fleet_node_id).collect(),
     };
     if node_ids.is_empty() {
         return;
@@ -343,6 +749,11 @@ pub async fn enqueue_service_stop(
         if only_node_ids.is_none() {
             let _ =
                 ServiceFleetTarget::mark_result(db, service.id, nid, "stopped", "", "", "").await;
+            if let Some(target) = existing_targets.iter().find(|t| t.fleet_node_id == nid)
+                && !target.public_url.is_empty()
+            {
+                cleanup_removed_fleet_node_backends(db, &target.public_url).await;
+            }
         }
     }
 }
@@ -360,7 +771,80 @@ pub async fn record_heartbeat(db: &PgPool, node: &FleetNode, req: &AgentPollRequ
             reported_public_url: None,
         },
     )
-    .await
+    .await?;
+
+    // Reconcile drifted ephemeral loopback ports after a remote host reboot or
+    // container restart without blocking the 4-second poll hot path.
+    if node.has_tunnel() && !req.running_ports.is_empty() {
+        let sanitized: BTreeMap<String, u16> = req
+            .running_ports
+            .iter()
+            .filter(|(k, v)| k.starts_with("hb-") && k.len() <= 128 && **v > 0)
+            .take(MAX_REPORTED_RUNNING_PORTS)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        if !sanitized.is_empty() {
+            let changed = {
+                let mut cache = FLEET_LAST_REPORTED_PORTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.get(&node.id) == Some(&sanitized) {
+                    false
+                } else {
+                    cache.insert(node.id, sanitized.clone());
+                    true
+                }
+            };
+            if changed {
+                let bg_db = db.clone();
+                let bg_node = node.clone();
+                tokio::spawn(async move {
+                    reconcile_reported_fleet_ports(&bg_db, &bg_node, &sanitized).await;
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Re-points a fleet node's tunnel ingress rules whenever Docker assigns new
+/// ephemeral loopback ports to `hb-*` containers after a host reboot/restart.
+async fn reconcile_reported_fleet_ports(
+    db: &PgPool,
+    node: &FleetNode,
+    running_ports: &BTreeMap<String, u16>,
+) {
+    let Ok(targets) = ServiceFleetTarget::list_for_node(db, node.id).await else {
+        return;
+    };
+    for target in targets {
+        if target.status != "running" || target.runtime_ref.is_empty() {
+            continue;
+        }
+        let Some(&port) = running_ports.get(target.runtime_ref.trim()) else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        if let Ok(svc) = Service::find_by_id(db, target.service_id).await
+            && let Ok(env) = Environment::find_by_id(db, svc.environment_id).await
+            && let Some(url) = publish_fleet_service_route(db, node, &svc, &env, port).await
+            && !url.eq_ignore_ascii_case(&target.public_url)
+        {
+            let _ = ServiceFleetTarget::mark_result(
+                db,
+                target.service_id,
+                node.id,
+                "running",
+                &target.runtime_ref,
+                &url,
+                "",
+            )
+            .await;
+            auto_sync_fleet_backend_into_load_balancer(db, target.service_id, node, &url).await;
+        }
+    }
 }
 
 pub async fn poll_next_job(
@@ -396,9 +880,10 @@ pub async fn complete_job(
     job_id: PrimaryKey,
     req: &AgentCompleteRequest,
 ) -> Result<()> {
-    // Security: NEVER trust an agent-reported URL to add or override LB
-    // backends. Only the admin-configured `node.public_url` is authoritative.
-    let admin_public_url = if !node.public_url.trim().is_empty() {
+    // Security: NEVER trust an agent-reported arbitrary URL to add or override
+    // LB backends. Only a server-provisioned tunnel route (from validated
+    // loopback `local_port`) or the admin-configured `node.public_url` is used.
+    let fallback_public_url = if !node.public_url.trim().is_empty() {
         validate_external_backend_url(node.public_url.trim()).unwrap_or_default()
     } else {
         String::new()
@@ -414,7 +899,7 @@ pub async fn complete_job(
             succeeded: req.succeeded,
             logs: &req.logs,
             runtime_ref: &clean_ref,
-            access_url: &admin_public_url,
+            access_url: &fallback_public_url,
             error_message: &clean_err,
         },
     )
@@ -424,6 +909,36 @@ pub async fn complete_job(
     };
 
     if job.action == "deploy" {
+        let prev_target_url = ServiceFleetTarget::find(db, job.service_id, node.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.public_url)
+            .unwrap_or_default();
+
+        let auto_route_url = if req.succeeded && req.local_port > 0 {
+            if let Ok(svc) = Service::find_by_id(db, job.service_id).await
+                && let Ok(env) = Environment::find_by_id(db, svc.environment_id).await
+            {
+                let published =
+                    publish_fleet_service_route(db, node, &svc, &env, req.local_port).await;
+                if published.is_some() && !clean_ref.is_empty() {
+                    FLEET_LAST_REPORTED_PORTS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(node.id)
+                        .or_default()
+                        .insert(clean_ref.clone(), req.local_port);
+                }
+                published
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let effective_url = auto_route_url.unwrap_or(fallback_public_url);
         let target_status = if req.succeeded { "running" } else { "failed" };
         let _ = ServiceFleetTarget::mark_result(
             db,
@@ -431,17 +946,24 @@ pub async fn complete_job(
             node.id,
             target_status,
             &clean_ref,
-            &admin_public_url,
+            &effective_url,
             &clean_err,
         )
         .await;
 
         if let Some(dep_id) = job.deployment_id {
             let line = if req.succeeded {
-                format!(
-                    "[fleet:{}:{}] deployed successfully ({})\n",
-                    node.region, node.name, clean_ref
-                )
+                if effective_url.is_empty() {
+                    format!(
+                        "[fleet:{}:{}] deployed successfully ({})\n",
+                        node.region, node.name, clean_ref
+                    )
+                } else {
+                    format!(
+                        "[fleet:{}:{}] deployed successfully ({}) -> {}\n",
+                        node.region, node.name, clean_ref, effective_url
+                    )
+                }
             } else {
                 format!(
                     "[fleet:{}:{}] deploy failed: {}\n",
@@ -451,11 +973,12 @@ pub async fn complete_job(
             let _ = Deployment::append_log(db, dep_id, &line).await;
         }
 
-        // Auto-register this regional fleet node's admin-configured HTTPS URL
-        // into any Load Balancer plugin routing `job.service_id`, inheriting
-        // that service's exact `path_prefix` and `weight`!
-        if req.succeeded && !admin_public_url.is_empty() {
-            auto_sync_fleet_backend_into_load_balancer(db, job.service_id, node, &admin_public_url)
+        if req.succeeded && !effective_url.is_empty() {
+            if !prev_target_url.is_empty() && !prev_target_url.eq_ignore_ascii_case(&effective_url)
+            {
+                cleanup_removed_fleet_node_backends(db, &prev_target_url).await;
+            }
+            auto_sync_fleet_backend_into_load_balancer(db, job.service_id, node, &effective_url)
                 .await;
         }
     }
@@ -910,8 +1433,19 @@ pub async fn run_node_agent_cli() -> Result<()> {
     let poll_url = format!("{server_url}/api/fleet/agent/poll");
     let heartbeat_url = format!("{server_url}/api/fleet/agent/heartbeat");
     let driver = DockerDriver;
+    let mut active_tunnel_hash = String::new();
+    let mut cached_running_ports = collect_agent_running_ports().await;
+    let mut poll_tick: u64 = 0;
 
     loop {
+        // Refresh container loopback ports right after boot (tick 0) and every
+        // ~32s (8 ticks) so any container restarted onto a new ephemeral port
+        // after a power loss or crash auto-heals its Cloudflare Tunnel ingress.
+        if poll_tick > 0 && poll_tick.is_multiple_of(8) {
+            cached_running_ports = collect_agent_running_ports().await;
+        }
+        poll_tick = poll_tick.wrapping_add(1);
+
         let payload = AgentPollRequest {
             hostname: hostname.clone(),
             arch: arch.clone(),
@@ -919,6 +1453,7 @@ pub async fn run_node_agent_cli() -> Result<()> {
             ram_mib,
             docker_version: docker_version.clone(),
             public_url: public_url.clone(),
+            running_ports: cached_running_ports.clone(),
         };
 
         match client
@@ -929,71 +1464,81 @@ pub async fn run_node_agent_cli() -> Result<()> {
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(val) = resp.json::<Value>().await
-                    && let Some(job_val) = val.get("job").filter(|j| !j.is_null())
-                    && let Ok(job) =
-                        serde_json::from_value::<ClaimedFleetJobPayload>(job_val.clone())
-                {
-                    println!(
-                        "==> Executing fleet job #{} ({}: {}/{}/{})",
-                        job.id,
-                        job.action,
-                        job.spec.project_slug,
-                        job.spec.env_slug,
-                        job.spec.service_slug
-                    );
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(tt) = val
+                        .get("tunnel_token")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        ensure_agent_cloudflared(tt, &mut active_tunnel_hash).await;
+                    }
+                    if let Some(job_val) = val.get("job").filter(|j| !j.is_null())
+                        && let Ok(job) =
+                            serde_json::from_value::<ClaimedFleetJobPayload>(job_val.clone())
+                    {
+                        println!(
+                            "==> Executing fleet job #{} ({}: {}/{}/{})",
+                            job.id,
+                            job.action,
+                            job.spec.project_slug,
+                            job.spec.env_slug,
+                            job.spec.service_slug
+                        );
 
-                    // Keep the node marked online during multi-minute Git builds.
-                    let hb_client = client.clone();
-                    let hb_url = heartbeat_url.clone();
-                    let hb_token = token.clone();
-                    let hb_payload = payload.clone();
-                    let hb_task = tokio::spawn(async move {
-                        let mut tick = tokio::time::interval(Duration::from_secs(20));
-                        tick.tick().await;
-                        loop {
+                        // Keep the node marked online during multi-minute Git builds.
+                        let hb_client = client.clone();
+                        let hb_url = heartbeat_url.clone();
+                        let hb_token = token.clone();
+                        let hb_payload = payload.clone();
+                        let hb_task = tokio::spawn(async move {
+                            let mut tick = tokio::time::interval(Duration::from_secs(20));
                             tick.tick().await;
-                            let _ = hb_client
-                                .post(&hb_url)
-                                .bearer_auth(&hb_token)
-                                .json(&hb_payload)
+                            loop {
+                                tick.tick().await;
+                                let _ = hb_client
+                                    .post(&hb_url)
+                                    .bearer_auth(&hb_token)
+                                    .json(&hb_payload)
+                                    .send()
+                                    .await;
+                            }
+                        });
+
+                        let result = execute_claimed_job(&driver, &job, &public_url).await;
+                        hb_task.abort();
+                        cached_running_ports = collect_agent_running_ports().await;
+
+                        let complete_url =
+                            format!("{server_url}/api/fleet/agent/jobs/{}/complete", job.id);
+                        for (attempt, delay_secs) in [0u64, 2, 5].into_iter().enumerate() {
+                            if delay_secs > 0 {
+                                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                            }
+                            match client
+                                .post(&complete_url)
+                                .bearer_auth(&token)
+                                .json(&result)
                                 .send()
-                                .await;
-                        }
-                    });
-
-                    let result = execute_claimed_job(&driver, &job, &public_url).await;
-                    hb_task.abort();
-
-                    let complete_url =
-                        format!("{server_url}/api/fleet/agent/jobs/{}/complete", job.id);
-                    for (attempt, delay_secs) in [0u64, 2, 5].into_iter().enumerate() {
-                        if delay_secs > 0 {
-                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-                        }
-                        match client
-                            .post(&complete_url)
-                            .bearer_auth(&token)
-                            .json(&result)
-                            .send()
-                            .await
-                        {
-                            Ok(r) if r.status().is_success() => break,
-                            Ok(r) if attempt == 2 => {
-                                eprintln!(
-                                    "Failed reporting fleet job #{} completion (HTTP {})",
-                                    job.id,
-                                    r.status()
-                                );
+                                .await
+                            {
+                                Ok(r) if r.status().is_success() => break,
+                                Ok(r) if attempt == 2 => {
+                                    eprintln!(
+                                        "Failed reporting fleet job #{} completion (HTTP {})",
+                                        job.id,
+                                        r.status()
+                                    );
+                                }
+                                Err(err) if attempt == 2 => {
+                                    eprintln!(
+                                        "Failed reporting fleet job #{} completion: {}",
+                                        job.id,
+                                        err.without_url()
+                                    );
+                                }
+                                _ => {}
                             }
-                            Err(err) if attempt == 2 => {
-                                eprintln!(
-                                    "Failed reporting fleet job #{} completion: {}",
-                                    job.id,
-                                    err.without_url()
-                                );
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -1017,6 +1562,125 @@ pub async fn run_node_agent_cli() -> Result<()> {
     }
 }
 
+async fn collect_agent_running_ports() -> BTreeMap<String, u16> {
+    let urls = crate::infra::docker::batch_inspect_live_loopback_urls().await;
+    urls.into_iter()
+        .filter(|(k, _)| k.starts_with("hb-") && k.len() <= 128)
+        .filter_map(|(k, url)| {
+            let port = parse_loopback_port(Some(&url));
+            (port > 0).then_some((k, port))
+        })
+        .take(MAX_REPORTED_RUNNING_PORTS)
+        .collect()
+}
+
+async fn ensure_agent_cloudflared(tunnel_token: &str, active_token_hash: &mut String) {
+    const CONTAINER: &str = "homebody-fleet-cloudflared";
+    let desired_hash: String = sha256_hex(tunnel_token).chars().take(16).collect();
+    let label_arg = format!("homebody.tunnel_hash={desired_hash}");
+
+    // Inspect existing container first so agent restarts / host reboots never
+    // disrupt an already-running tunnel that has the exact same token.
+    if let Ok(Ok(insp)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("docker")
+            .args([
+                "inspect",
+                "-f",
+                "{{.State.Running}}|{{index .Config.Labels \"homebody.tunnel_hash\"}}",
+                CONTAINER,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+        && insp.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&insp.stdout);
+        let mut parts = stdout.trim().splitn(2, '|');
+        let running = parts.next() == Some("true");
+        let existing_hash = parts.next().unwrap_or("");
+        if running && existing_hash == desired_hash {
+            *active_token_hash = desired_hash;
+            return;
+        }
+    }
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("docker")
+            .args(["rm", "-f", CONTAINER])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(90),
+        Command::new("docker")
+            .env("TUNNEL_TOKEN", tunnel_token)
+            .args([
+                "run",
+                "-d",
+                "--name",
+                CONTAINER,
+                "--restart",
+                "unless-stopped",
+                "--oom-score-adj",
+                "-500",
+                "--security-opt",
+                "no-new-privileges:true",
+                "--network",
+                "host",
+                "--label",
+                &label_arg,
+                "-e",
+                "TUNNEL_TOKEN",
+                "cloudflare/cloudflared:latest",
+                "tunnel",
+                "--no-autoupdate",
+                "--protocol",
+                "http2",
+                "run",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    match out {
+        Ok(Ok(res)) if res.status.success() => {
+            *active_token_hash = desired_hash;
+            println!("==> Started {CONTAINER} (zero-port auto HTTPS tunnel)");
+        }
+        Ok(Ok(res)) => {
+            let err = String::from_utf8_lossy(&res.stderr);
+            eprintln!("Failed to start {CONTAINER}: {}", err.trim());
+        }
+        Ok(Err(err)) => {
+            eprintln!("Failed to launch {CONTAINER}: {err}");
+        }
+        Err(_) => {
+            eprintln!("Timed out starting {CONTAINER}; will retry on next poll.");
+        }
+    }
+}
+
+fn parse_loopback_port(url: Option<&str>) -> u16 {
+    let Some(raw) = url else {
+        return 0;
+    };
+    let trimmed = raw.trim().trim_end_matches('/');
+    let Some(port_str) = trimmed.strip_prefix("http://127.0.0.1:") else {
+        return 0;
+    };
+    port_str
+        .split('/')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
 async fn execute_claimed_job(
     driver: &DockerDriver,
     job: &ClaimedFleetJobPayload,
@@ -1036,6 +1700,7 @@ async fn execute_claimed_job(
             logs: "[fleet-agent] stopped all local replica slots\n".to_string(),
             runtime_ref: String::new(),
             access_url: String::new(),
+            local_port: 0,
             error_message: String::new(),
         };
     }
@@ -1070,6 +1735,7 @@ async fn execute_claimed_job(
                     .retire_containers_parallel(outcome.retiring_runtime_ids)
                     .await;
             }
+            let local_port = parse_loopback_port(outcome.access_url.as_deref());
             let access_url = if !node_public_url.is_empty() {
                 node_public_url.to_string()
             } else {
@@ -1080,6 +1746,7 @@ async fn execute_claimed_job(
                 logs: outcome.logs,
                 runtime_ref: outcome.runtime_ref,
                 access_url,
+                local_port,
                 error_message: if outcome.succeeded {
                     String::new()
                 } else {
@@ -1092,6 +1759,7 @@ async fn execute_claimed_job(
             logs: format!("[fleet-agent] error: {err}\n"),
             runtime_ref: String::new(),
             access_url: String::new(),
+            local_port: 0,
             error_message: err.to_string(),
         },
     }
@@ -1169,5 +1837,421 @@ mod tests {
         assert!(sh.contains("--group-add"));
         assert!(sh.contains("no-new-privileges:true"));
         assert!(!sh.contains(" -p "));
+    }
+
+    #[test]
+    fn builds_valid_fleet_service_subdomains_and_parses_loopback_ports() {
+        let prod = fleet_service_subdomain("api", "production", "eu-west", 4, "cloudflare", "t-1");
+        assert_eq!(prod, "api-eu-west-n4");
+        assert!(cloudflare::is_valid_dns_name(&format!(
+            "{prod}.example.com"
+        )));
+
+        let staging =
+            fleet_service_subdomain("web-app", "staging", "us-east", 12, "cloudflare", "t-1");
+        assert_eq!(staging, "web-app-staging-us-east-n12");
+
+        // Shared `homebody.nexus` Connect tunnels produce globally distinct
+        // subdomains even when two different users both have `node_id == 1`.
+        let connect_a =
+            fleet_service_subdomain("api", "production", "eu-west", 1, "connect", "eu-a1b2");
+        let connect_b =
+            fleet_service_subdomain("api", "production", "eu-west", 1, "connect", "eu-z9y8");
+        assert_ne!(connect_a, connect_b);
+        assert!(cloudflare::is_valid_dns_name(&format!(
+            "{connect_a}.homebody.nexus"
+        )));
+
+        let long_slug = "a".repeat(80);
+        let truncated = fleet_service_subdomain(
+            &long_slug,
+            "staging",
+            "ap-southeast",
+            99,
+            "cloudflare",
+            "t-99",
+        );
+        assert!(truncated.len() <= 63);
+        assert!(truncated.ends_with("-n99"));
+        assert!(cloudflare::is_valid_dns_name(&format!(
+            "{truncated}.example.com"
+        )));
+
+        assert_eq!(parse_loopback_port(Some("http://127.0.0.1:32849")), 32849);
+        assert_eq!(parse_loopback_port(Some("http://127.0.0.1:8080/")), 8080);
+        assert_eq!(parse_loopback_port(Some("http://169.254.169.254:80")), 0);
+        assert_eq!(parse_loopback_port(Some("https://127.0.0.1:8080")), 0);
+        assert_eq!(parse_loopback_port(None), 0);
+    }
+
+    #[sqlx::test]
+    async fn end_to_end_fleet_auto_tunnel_lb_sync_reboot_reconcile_and_teardown(pool: PgPool) {
+        use axum::extract::State as AxumState;
+        use axum::routing::{delete, post, put};
+        use axum::{Json as AxumJson, Router};
+
+        #[derive(Default)]
+        struct RelayEvents {
+            registered: usize,
+            published: Vec<(String, String)>,
+            removed_routes: Vec<String>,
+            torn_down: usize,
+        }
+
+        let events = Arc::new(Mutex::new(RelayEvents::default()));
+        let app = Router::new()
+            .route(
+                "/api/connect/register",
+                post(
+                    |AxumState(ev): AxumState<Arc<Mutex<RelayEvents>>>| async move {
+                        ev.lock().unwrap().registered += 1;
+                        AxumJson(json!({
+                            "node_id": 77,
+                            "node_slug": "eu-west-vps-a7k2",
+                            "domain": "homebody.nexus",
+                            "dashboard_url": "https://eu-west-vps-a7k2.homebody.nexus",
+                            "node_token": "hb_conn_fleet_secret_token_1234567890",
+                            "tunnel_token": "eyJ_mock_cloudflared_tunnel_token_9876543210"
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/api/connect/node/routes",
+                put(
+                    |AxumState(ev): AxumState<Arc<Mutex<RelayEvents>>>,
+                     AxumJson(body): AxumJson<Value>| async move {
+                        let sub = body["subdomain"].as_str().unwrap_or_default().to_string();
+                        let target = body["local_target"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        ev.lock().unwrap().published.push((sub.clone(), target));
+                        AxumJson(json!({
+                            "url": format!("https://{sub}.homebody.nexus"),
+                            "hostname": format!("{sub}.homebody.nexus")
+                        }))
+                    },
+                )
+                .delete(
+                    |AxumState(ev): AxumState<Arc<Mutex<RelayEvents>>>,
+                     AxumJson(body): AxumJson<Value>| async move {
+                        let host = body["hostname"].as_str().unwrap_or_default().to_string();
+                        ev.lock().unwrap().removed_routes.push(host);
+                        AxumJson(json!({ "ok": true }))
+                    },
+                ),
+            )
+            .route(
+                "/api/connect/node",
+                delete(
+                    |AxumState(ev): AxumState<Arc<Mutex<RelayEvents>>>| async move {
+                        ev.lock().unwrap().torn_down += 1;
+                        AxumJson(json!({ "ok": true }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&events));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay_url = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Seed Homebody Connect client pointing at our mock relay.
+        let _ = crate::test_support::insert_user(
+            &pool,
+            "fleet-e2e@example.com",
+            crate::domain::user::Role::Admin,
+            "127.0.0.1",
+        )
+        .await;
+        let enc_node = encryption::encrypt("hb_conn_primary_token_1234567890").unwrap();
+        let enc_tunnel = encryption::encrypt("eyJ_primary_tunnel_token_1234567890").unwrap();
+        sqlx::query!(
+            r#"
+            INSERT INTO homebody_connect_client (
+                id, relay_url, domain, node_id, node_slug, dashboard_url,
+                node_token_encrypted, tunnel_token_encrypted, updated_at
+            )
+            VALUES (1, $1, 'homebody.nexus', 1, 'primary-node', 'https://primary-node.homebody.nexus', $2, $3, NOW())
+            ON CONFLICT (id) DO UPDATE SET relay_url = EXCLUDED.relay_url
+            "#,
+            relay_url,
+            enc_node,
+            enc_tunnel,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 1. Pair a Fleet node with NO manual public_url -> auto-provisions tunnel!
+        let pairing = create_node_pairing(
+            &pool,
+            "EU Frankfurt VPS",
+            "eu-west",
+            "",
+            "https://primary-node.homebody.nexus",
+        )
+        .await
+        .unwrap();
+        assert!(pairing.node.has_tunnel());
+        assert_eq!(pairing.node.tunnel_provider, "connect");
+        assert_eq!(pairing.node.tunnel_domain, "homebody.nexus");
+        assert!(pairing.node.tunnel_token_encrypted.starts_with("enc:v1:"));
+        assert!(
+            pairing
+                .node
+                .tunnel_api_token_encrypted
+                .starts_with("enc:v1:")
+        );
+        assert_eq!(
+            decrypt_node_tunnel_token(&pairing.node).as_deref(),
+            Some("eyJ_mock_cloudflared_tunnel_token_9876543210")
+        );
+        // Security: serialized FleetNode must never leak encrypted tokens.
+        let serialized = serde_json::to_string(&pairing.node).unwrap();
+        assert!(!serialized.contains("tunnel_token_encrypted"));
+        assert!(!serialized.contains("tunnel_api_token_encrypted"));
+        assert!(!serialized.contains("enc:v1:"));
+
+        // 2. Bearer auth accepts the issued token and rejects forged tokens.
+        let authed = authenticate_node_bearer(&pool, &format!("Bearer {}", pairing.token))
+            .await
+            .unwrap();
+        assert_eq!(authed.id, pairing.node.id);
+        assert!(
+            authenticate_node_bearer(&pool, "Bearer hb_node_invalid_forged_token_0000000000")
+                .await
+                .is_err()
+        );
+
+        // 3. Create project + environment + app service + Load Balancer targeting app.
+        let user_id: i32 = sqlx::query_scalar!("SELECT id FROM users LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let proj_id: i32 = sqlx::query_scalar!(
+            "INSERT INTO projects (user_id, name, slug, description, logo) VALUES ($1, 'Demo', 'demo', '', 'rocket') RETURNING id",
+            user_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let env_id: i32 = sqlx::query_scalar!(
+            "INSERT INTO environments (project_id, name, slug, is_production) VALUES ($1, 'Production', 'production', true) RETURNING id",
+            proj_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let svc_id: i32 = sqlx::query_scalar!(
+            r#"
+            INSERT INTO services (
+                project_id, environment_id, name, slug, source_kind, image, internal_port, status
+            )
+            VALUES ($1, $2, 'API', 'api', 'image', 'nginx:alpine', 8080, 'running')
+            RETURNING id
+            "#,
+            proj_id,
+            env_id,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let lb_svc_id: i32 = sqlx::query_scalar!(
+            r#"
+            INSERT INTO services (
+                project_id, environment_id, name, slug, source_kind, image, internal_port, status
+            )
+            VALUES ($1, $2, 'LB', 'lb', 'plugin', 'builtin:load-balancer', 8080, 'running')
+            RETURNING id
+            "#,
+            proj_id,
+            env_id,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let lb_cfg = LoadBalancerConfig::ensure_for_service(&pool, lb_svc_id, proj_id, env_id)
+            .await
+            .unwrap();
+        LoadBalancerBackend::create(
+            &pool,
+            CreateLoadBalancerBackend {
+                config_id: lb_cfg.id,
+                target_service_id: Some(svc_id),
+                external_url: "",
+                label: "API (local)",
+                region: "us-east",
+                path_prefix: "/api",
+                weight: 100,
+                is_backup: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        ServiceFleetTarget::replace_for_service(&pool, svc_id, &[pairing.node.id], 1)
+            .await
+            .unwrap();
+        let project = Project::find_by_id(&pool, proj_id).await.unwrap();
+        let env = Environment::find_by_id(&pool, env_id).await.unwrap();
+        let service = Service::find_by_id(&pool, svc_id).await.unwrap();
+
+        // 4. Enqueue deploy, poll it, and complete it with a spoofed access_url + real local_port.
+        let queued = enqueue_service_deploy(
+            &pool,
+            &project,
+            &env,
+            &service,
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .await;
+        assert_eq!(queued, 1);
+
+        let claimed = poll_next_job(
+            &pool,
+            &authed,
+            &AgentPollRequest {
+                hostname: "eu-box".into(),
+                arch: "x86_64".into(),
+                cpu_cores: 4,
+                ram_mib: 4096,
+                docker_version: "27.0.0".into(),
+                public_url: "https://spoofed-heartbeat.evil.example".into(),
+                running_ports: BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("should claim queued deploy job");
+        assert_eq!(claimed.action, "deploy");
+
+        complete_job(
+            &pool,
+            &authed,
+            claimed.id,
+            &AgentCompleteRequest {
+                succeeded: true,
+                logs: "deployed ok".into(),
+                runtime_ref: "hb-demo-production-api".into(),
+                access_url: "https://spoofed-complete.evil.example".into(),
+                local_port: 32849,
+                error_message: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let target = ServiceFleetTarget::find(&pool, svc_id, pairing.node.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.status, "running");
+        assert!(target.public_url.starts_with("https://api-eu-west-"));
+        assert!(target.public_url.ends_with(".homebody.nexus"));
+        assert!(!target.public_url.contains("evil.example"));
+
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.registered, 1);
+            assert_eq!(ev.published.len(), 1);
+            assert_eq!(ev.published[0].1, "http://127.0.0.1:32849");
+        }
+
+        // Verify Load Balancer auto-synced the regional backend with inherited path_prefix!
+        let backends = LoadBalancerBackend::list_for_config(&pool, lb_cfg.id)
+            .await
+            .unwrap();
+        assert!(backends.iter().any(|b| {
+            b.external_url == target.public_url && b.region == "eu-west" && b.path_prefix == "/api"
+        }));
+
+        // 5. Simulate power-loss reboot where Docker assigns a NEW ephemeral port (39102).
+        let mut reboot_ports = BTreeMap::new();
+        reboot_ports.insert("hb-demo-production-api".to_string(), 39102u16);
+        record_heartbeat(
+            &pool,
+            &authed,
+            &AgentPollRequest {
+                hostname: "eu-box".into(),
+                arch: "x86_64".into(),
+                cpu_cores: 4,
+                ram_mib: 4096,
+                docker_version: "27.0.0".into(),
+                public_url: String::new(),
+                running_ports: reboot_ports.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Wait briefly for the async reboot port-reconcile task to push the updated port.
+        let mut synced = false;
+        for _ in 0..20 {
+            if events.lock().unwrap().published.len() >= 2 {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            synced,
+            "reboot port drift should auto-resync tunnel ingress"
+        );
+        assert_eq!(
+            events.lock().unwrap().published[1].1,
+            "http://127.0.0.1:39102"
+        );
+
+        // Repeat identical heartbeat -> O(1) cache hit must NOT re-call the relay.
+        record_heartbeat(
+            &pool,
+            &authed,
+            &AgentPollRequest {
+                hostname: "eu-box".into(),
+                arch: "x86_64".into(),
+                cpu_cores: 4,
+                ram_mib: 4096,
+                docker_version: "27.0.0".into(),
+                public_url: String::new(),
+                running_ports: reboot_ports,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(events.lock().unwrap().published.len(), 2);
+
+        // 6. Stop service -> LB backend removed automatically.
+        enqueue_service_stop(&pool, &project, &env, &service, None).await;
+        let backends_after_stop = LoadBalancerBackend::list_for_config(&pool, lb_cfg.id)
+            .await
+            .unwrap();
+        assert!(
+            !backends_after_stop
+                .iter()
+                .any(|b| b.external_url == target.public_url)
+        );
+
+        // 7. Delete fleet node -> removes routes and tears down tunnel on relay.
+        let removed = FleetNode::delete_returning(&pool, pairing.node.id)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_deleted_fleet_node(&pool, &removed, std::slice::from_ref(&target.public_url)).await;
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.removed_routes.len(), 1);
+            assert_eq!(ev.torn_down, 1);
+        }
+
+        server_task.abort();
     }
 }

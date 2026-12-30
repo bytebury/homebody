@@ -3,6 +3,7 @@ pub mod api_token;
 pub mod avatar;
 pub mod city;
 pub mod country;
+pub mod cron_job;
 pub mod deployment;
 pub mod environment;
 pub mod feature_toggle;
@@ -28,6 +29,7 @@ pub mod user_activity;
 pub mod user_flag;
 pub mod user_note;
 pub mod value_objects;
+pub mod worm_audit;
 
 use crate::prelude::*;
 

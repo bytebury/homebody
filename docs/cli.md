@@ -44,6 +44,8 @@ Credentials are stored with `0600` permissions in `~/.config/homebody/credential
 | `homebody templates submit <FILE>` | Submit a `homebody-template.toml` file |
 | `homebody status-page show <SERVICE_ID>` | Inspect monitors, 30-day uptime, latency, and active incidents |
 | `homebody status-page incident <SERVICE_ID> --action ...` | Create, update, resolve, or delete a Status Page incident |
+| `homebody worm events <SERVICE_ID> [-q QUERY] [--source S] [--from UTC] [--to UTC]` | Search permanent WORM audit log entries |
+| `homebody worm verify <SERVICE_ID>` | Cryptographically verify the entire SHA-256 chain and HMAC seals (exits non-zero on tamper) |
 | `homebody logs <SERVICE_ID> [--build] [--limit N]` | Stream recent timestamped runtime logs or latest build logs |
 | `homebody env <SERVICE_ID> [--set K=V] [--unset K]` | View env keys or update/remove env vars (auto-redeploys if running) |
 | `homebody db query <SERVICE_ID> "<QUERY>"` | Run a SQL query or Redis command and print a formatted table |
@@ -66,6 +68,8 @@ homebody env 5 --set LOG_LEVEL=debug
 homebody db query 6 "SELECT count(*) FROM users;"
 homebody db dump 6 --gz -o prod-backup.sql.gz
 homebody backup 6
+homebody worm events 12 -q "invoice.paid" --source app
+homebody worm verify 12
 homebody docs creating-plugins --slug
 ```
 

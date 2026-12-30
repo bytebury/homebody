@@ -254,6 +254,11 @@ pub fn highlight_code_block(lang: &str, src: &str) -> String {
         "json" | "jsonc" => highlight_json_html(src),
         "bash" | "sh" | "shell" | "zsh" | "powershell" | "ps1" => highlight_shell_html(src),
         "sql" => highlight_sql_html(src),
+        "js" | "jsx" | "ts" | "tsx" | "javascript" | "typescript" => {
+            highlight_clike_html(src, CodeLang::JavaScript)
+        }
+        "py" | "python" => highlight_clike_html(src, CodeLang::Python),
+        "rs" | "rust" => highlight_clike_html(src, CodeLang::Rust),
         _ => escape_html(src),
     }
 }
@@ -507,9 +512,27 @@ fn highlight_json_html(src: &str) -> String {
 
 fn highlight_shell_html(src: &str) -> String {
     let mut out = String::with_capacity(src.len() * 2);
+    let mut in_single_quote = false;
     for (idx, line) in src.lines().enumerate() {
         if idx > 0 {
             out.push('\n');
+        }
+        if in_single_quote {
+            if let Some(end_idx) = line.find('\'') {
+                let inside = &line[..end_idx];
+                if !inside.is_empty() {
+                    out.push_str(&highlight_json_html(inside));
+                }
+                push_span("tok-string", "'", &mut out);
+                in_single_quote = false;
+                let rest = &line[end_idx + 1..];
+                if !rest.is_empty() {
+                    push_escaped(rest, &mut out);
+                }
+            } else {
+                out.push_str(&highlight_json_html(line));
+            }
+            continue;
         }
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
@@ -539,6 +562,7 @@ fn highlight_shell_html(src: &str) -> String {
                 let start = i;
                 i += 1;
                 let mut escaped = false;
+                let mut closed = false;
                 while i < bytes.len() {
                     let c = trimmed[i..].chars().next().unwrap();
                     i += c.len_utf8();
@@ -551,10 +575,20 @@ fn highlight_shell_html(src: &str) -> String {
                         continue;
                     }
                     if c == quote {
+                        closed = true;
                         break;
                     }
                 }
-                push_span("tok-string", &trimmed[start..i], &mut out);
+                if quote == '\'' && !closed {
+                    push_span("tok-string", "'", &mut out);
+                    let rest = &trimmed[start + 1..i];
+                    if !rest.is_empty() {
+                        out.push_str(&highlight_json_html(rest));
+                    }
+                    in_single_quote = true;
+                } else {
+                    push_span("tok-string", &trimmed[start..i], &mut out);
+                }
                 first_word = false;
                 continue;
             }
@@ -691,9 +725,230 @@ fn highlight_sql_html(src: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeLang {
+    JavaScript,
+    Python,
+    Rust,
+}
+
+fn highlight_clike_html(src: &str, lang: CodeLang) -> String {
+    const JS_KEYWORDS: &[&str] = &[
+        "async",
+        "await",
+        "const",
+        "let",
+        "var",
+        "function",
+        "return",
+        "export",
+        "import",
+        "from",
+        "if",
+        "else",
+        "for",
+        "of",
+        "in",
+        "while",
+        "try",
+        "catch",
+        "throw",
+        "new",
+        "typeof",
+        "interface",
+        "type",
+        "as",
+    ];
+    const JS_LITERALS: &[&str] = &["true", "false", "null", "undefined"];
+    const PY_KEYWORDS: &[&str] = &[
+        "import", "from", "def", "class", "return", "if", "elif", "else", "for", "in", "while",
+        "with", "as", "try", "except", "raise", "assert", "and", "or", "not", "is", "pass",
+        "async", "await", "lambda", "yield",
+    ];
+    const PY_LITERALS: &[&str] = &["True", "False", "None"];
+    const RS_KEYWORDS: &[&str] = &[
+        "let", "mut", "const", "fn", "pub", "async", "await", "use", "mod", "struct", "enum",
+        "impl", "trait", "match", "if", "else", "for", "in", "while", "loop", "return", "move",
+        "ref", "where", "as", "type",
+    ];
+    const RS_LITERALS: &[&str] = &["true", "false", "Some", "None", "Ok", "Err", "self", "Self"];
+
+    let (keywords, literals) = match lang {
+        CodeLang::JavaScript => (JS_KEYWORDS, JS_LITERALS),
+        CodeLang::Python => (PY_KEYWORDS, PY_LITERALS),
+        CodeLang::Rust => (RS_KEYWORDS, RS_LITERALS),
+    };
+
+    let mut out = String::with_capacity(src.len() * 2);
+    let bytes = src.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let ch = src[i..].chars().next().unwrap();
+
+        if lang == CodeLang::Python && ch == '#' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_span("tok-comment", &src[start..i], &mut out);
+            continue;
+        }
+        if lang != CodeLang::Python && src[i..].starts_with("//") {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_span("tok-comment", &src[start..i], &mut out);
+            continue;
+        }
+
+        // Python f-string / r-string / b-string prefix before quote.
+        if lang == CodeLang::Python
+            && matches!(ch, 'f' | 'r' | 'b' | 'F' | 'R' | 'B')
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'"' | b'\'')
+        {
+            let quote = bytes[i + 1] as char;
+            let start = i;
+            i += 2;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let c = src[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if c == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if c == quote || c == '\n' {
+                    break;
+                }
+            }
+            push_span("tok-string", &src[start..i], &mut out);
+            continue;
+        }
+
+        if ch == '"' || ch == '\'' || (lang == CodeLang::JavaScript && ch == '`') {
+            let quote = ch;
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let c = src[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if c == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if c == quote {
+                    break;
+                }
+                if quote != '`' && c == '\n' {
+                    break;
+                }
+            }
+            push_span("tok-string", &src[start..i], &mut out);
+            continue;
+        }
+
+        if ch.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_'))
+            {
+                i += 1;
+            }
+            push_span("tok-number", &src[start..i], &mut out);
+            continue;
+        }
+
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let mut end = i;
+            if lang == CodeLang::Rust && i < bytes.len() && bytes[i] == b'!' {
+                i += 1;
+                end = i;
+                push_span("tok-section", &src[start..end], &mut out);
+                continue;
+            }
+            let word = &src[start..end];
+            // Check if followed by `:` (JS object key / Rust struct field / Python kwarg-style).
+            let rest_trimmed = src[i..].trim_start_matches(' ');
+            let is_object_key = rest_trimmed.starts_with(':') && !rest_trimmed.starts_with("::");
+            let is_call = src[i..].starts_with('(');
+            if keywords.contains(&word) {
+                push_span("tok-section", word, &mut out);
+            } else if literals.contains(&word) {
+                push_span("tok-number", word, &mut out);
+            } else if is_object_key || is_call {
+                push_span("tok-key", word, &mut out);
+            } else {
+                push_escaped(word, &mut out);
+            }
+            continue;
+        }
+
+        if matches!(
+            ch,
+            '{' | '}' | '[' | ']' | '(' | ')' | ':' | ',' | ';' | '=' | '?' | '|' | '&' | '.'
+        ) {
+            let start = i;
+            i += ch.len_utf8();
+            push_span("tok-punct", &src[start..i], &mut out);
+            continue;
+        }
+
+        let start = i;
+        i += ch.len_utf8();
+        push_escaped(&src[start..i], &mut out);
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlights_js_python_rust_and_multiline_curl() {
+        let js = highlight_code_block("ts", "await fetch(url, { method: \"POST\" });");
+        assert!(js.contains("tok-section\">await</span>"));
+        assert!(js.contains("tok-key\">fetch</span>"));
+        assert!(js.contains("tok-string\">&quot;POST&quot;</span>"));
+
+        let py = highlight_code_block(
+            "python",
+            "import requests\nresp = requests.post(f\"Bearer {t}\")",
+        );
+        assert!(py.contains("tok-section\">import</span>"));
+        assert!(py.contains("tok-string\">f&quot;Bearer {t}&quot;</span>"));
+
+        let rs = highlight_code_block("rust", "let body = json!({ \"ok\": true });");
+        assert!(rs.contains("tok-section\">let</span>"));
+        assert!(rs.contains("tok-section\">json!</span>"));
+        assert!(rs.contains("tok-number\">true</span>"));
+
+        let sh = highlight_code_block(
+            "sh",
+            "curl -X POST \"https://example.com\" \\\n  -d '{\n    \"event\": \"invoice.paid\"\n  }'",
+        );
+        assert!(sh.contains("tok-section\">curl</span>"));
+        assert!(sh.contains("tok-key\">-X</span>"));
+        assert!(sh.contains("tok-key\">&quot;event&quot;</span>"));
+        assert!(sh.contains("tok-string\">&quot;invoice.paid&quot;</span>"));
+    }
 
     const ID: &str = "4821";
 

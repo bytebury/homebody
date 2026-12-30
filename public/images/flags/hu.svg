@@ -1,7 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" id="flag-icons-hu" viewBox="0 0 640 480">
-  <g fill-rule="evenodd">
-    <path fill="#fff" d="M640 480H0V0h640z"/>
-    <path fill="#388d00" d="M640 480H0V320h640z"/>
-    <path fill="#d43516" d="M640 160.1H0V.1h640z"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 12" shape-rendering="crispEdges">
+  <rect width="16" height="12" fill="#d43516"/>
+  <rect x="0" y="4" width="16" height="1" fill="#ffffff"/>
+  <rect x="0" y="5" width="16" height="1" fill="#ffffff"/>
+  <rect x="0" y="6" width="16" height="1" fill="#ffffff"/>
+  <rect x="0" y="7" width="16" height="1" fill="#ffffff"/>
+  <rect x="0" y="8" width="16" height="1" fill="#388d00"/>
+  <rect x="0" y="9" width="16" height="1" fill="#388d00"/>
+  <rect x="0" y="10" width="16" height="1" fill="#388d00"/>
+  <rect x="0" y="11" width="16" height="1" fill="#388d00"/>
 </svg>

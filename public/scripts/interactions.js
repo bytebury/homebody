@@ -792,9 +792,207 @@ initCooldowns();
         });
     }
 
+    function syncS3Settings(box, providerChanged) {
+        if (!box) return;
+        const checked = box.querySelector("input[data-s3-provider]:checked");
+        const provider = checked ? checked.value : "aws";
+
+        const r2Wrap = box.querySelector('[data-s3-field="r2_account"]');
+        const endpointWrap = box.querySelector('[data-s3-field="endpoint"]');
+        const regionWrap = box.querySelector('[data-s3-field="region"]');
+        const prefixWrap = box.querySelector('[data-s3-field="prefix"]');
+        const summary = box.querySelector("[data-s3-summary]");
+
+        const r2Input = box.querySelector("[data-r2-account-id]");
+        const endpointInput = box.querySelector('input[name="s3_endpoint"]');
+        const regionInput = box.querySelector('input[name="s3_region"]');
+        const prefixInput = box.querySelector('input[name="s3_prefix"]');
+        const keyInput = box.querySelector('input[name="s3_access_key_id"]');
+        const secretInput = box.querySelector('input[name="s3_secret_access_key"]');
+
+        const regionLabel = box.querySelector("[data-s3-region-label]");
+        const keyLabel = box.querySelector("[data-s3-key-label]");
+        const secretLabel = box.querySelector("[data-s3-secret-label]");
+
+        if (r2Wrap) r2Wrap.hidden = provider !== "r2";
+        if (endpointWrap) endpointWrap.hidden = provider !== "custom";
+        if (regionWrap) regionWrap.hidden = provider === "r2";
+        if (prefixWrap) prefixWrap.hidden = provider !== "custom";
+        if (summary) summary.hidden = provider === "custom";
+
+        const keepSavedSecret =
+            secretInput && secretInput.placeholder && secretInput.placeholder.indexOf("saved") !== -1;
+
+        if (provider === "aws") {
+            if (regionInput) {
+                const cur = regionInput.value.trim();
+                if (!cur || cur === "auto" || (providerChanged && /\d{3}$/.test(cur))) {
+                    regionInput.value = "us-east-1";
+                }
+                regionInput.setAttribute("list", "s3_aws_regions");
+                regionInput.placeholder = "us-east-1";
+            }
+            const region = regionInput ? regionInput.value.trim() : "us-east-1";
+            if (endpointInput) {
+                endpointInput.value = region
+                    ? "https://s3." + region + ".amazonaws.com"
+                    : "";
+            }
+            if (regionLabel) regionLabel.textContent = "AWS Region";
+            if (keyLabel) keyLabel.textContent = "Access Key ID";
+            if (keyInput) keyInput.placeholder = "AKIA...";
+            if (secretLabel) secretLabel.textContent = "Secret Access Key";
+            if (secretInput && !keepSavedSecret) secretInput.placeholder = "Secret Access Key";
+        } else if (provider === "r2") {
+            if (regionInput) {
+                regionInput.value = "auto";
+                regionInput.removeAttribute("list");
+            }
+            const raw = r2Input ? r2Input.value.trim() : "";
+            if (endpointInput) {
+                if (/^https?:\/\//i.test(raw)) {
+                    endpointInput.value = raw.replace(/\/+$/, "");
+                } else if (raw) {
+                    const cleanId = raw.replace(/\.r2\.cloudflarestorage\.com$/i, "");
+                    endpointInput.value = "https://" + cleanId + ".r2.cloudflarestorage.com";
+                } else if (providerChanged) {
+                    endpointInput.value = "";
+                }
+            }
+            if (keyLabel) keyLabel.textContent = "Access Key ID";
+            if (keyInput) keyInput.placeholder = "R2 Access Key ID";
+            if (secretLabel) secretLabel.textContent = "Secret Access Key";
+            if (secretInput && !keepSavedSecret) secretInput.placeholder = "R2 Secret Access Key";
+        } else if (provider === "b2") {
+            if (regionInput) {
+                const cur = regionInput.value.trim();
+                if (!cur || cur === "auto" || (providerChanged && !/\d{3}$/.test(cur))) {
+                    regionInput.value = "us-west-004";
+                }
+                regionInput.removeAttribute("list");
+                regionInput.placeholder = "us-west-004";
+            }
+            const region = regionInput ? regionInput.value.trim() : "us-west-004";
+            if (endpointInput) {
+                endpointInput.value = region
+                    ? "https://s3." + region + ".backblazeb2.com"
+                    : "";
+            }
+            if (regionLabel) regionLabel.textContent = "B2 Region";
+            if (keyLabel) keyLabel.textContent = "Key ID";
+            if (keyInput) keyInput.placeholder = "B2 Key ID";
+            if (secretLabel) secretLabel.textContent = "Application Key";
+            if (secretInput && !keepSavedSecret) secretInput.placeholder = "B2 Application Key";
+        } else {
+            if (regionInput) {
+                regionInput.removeAttribute("list");
+                regionInput.placeholder = "us-east-1 or auto";
+            }
+            if (regionLabel) regionLabel.textContent = "Region";
+            if (keyLabel) keyLabel.textContent = "Access Key ID";
+            if (keyInput) keyInput.placeholder = "Access Key ID";
+            if (secretLabel) secretLabel.textContent = "Secret Access Key";
+            if (secretInput && !keepSavedSecret) secretInput.placeholder = "Secret Access Key";
+        }
+
+        if (summary && provider !== "custom") {
+            const ep =
+                (endpointInput && endpointInput.value.trim()) ||
+                (provider === "r2"
+                    ? "https://<account-id>.r2.cloudflarestorage.com"
+                    : "enter region above");
+            const prefix = (prefixInput && prefixInput.value.trim()) || "homebody-backups";
+            const regionText =
+                provider === "r2" ? " · region: auto" : "";
+            summary.textContent =
+                "Auto-filled endpoint: " + ep + regionText + " · prefix: " + prefix;
+        }
+    }
+
+    function syncCronForm(form) {
+        if (!form) return;
+        const checked = form.querySelector("input[data-cron-kind]:checked");
+        const kind = checked ? checked.value : "service_command";
+        form.querySelectorAll('[data-cron-section="service_command"]').forEach(function (el) {
+            el.hidden = kind !== "service_command";
+        });
+        form.querySelectorAll('[data-cron-section="http_request"]').forEach(function (el) {
+            el.hidden = kind !== "http_request";
+        });
+        const httpTarget = form.querySelector("[data-cron-http-target]");
+        const httpUrl = form.querySelector("[data-cron-http-url]");
+        if (httpUrl && httpTarget) {
+            httpUrl.placeholder = httpTarget.value
+                ? "/internal/tick"
+                : "https://api.example.com/hook";
+        }
+    }
+
+    document.addEventListener("change", function (event) {
+        const cronKind = event.target.closest("input[data-cron-kind]");
+        if (cronKind) {
+            syncCronForm(cronKind.closest("[data-cron-form]"));
+            return;
+        }
+        const cronHttpTarget = event.target.closest("[data-cron-http-target]");
+        if (cronHttpTarget) {
+            syncCronForm(cronHttpTarget.closest("[data-cron-form]"));
+            return;
+        }
+        const backendSelect = event.target.closest("select[data-backup-backend]");
+        if (backendSelect && backendSelect.value === "s3") {
+            const form = backendSelect.closest("form");
+            const details = form && form.querySelector("details[data-s3-settings]");
+            if (details) details.open = true;
+            return;
+        }
+        const providerRadio = event.target.closest("input[data-s3-provider]");
+        if (providerRadio) {
+            syncS3Settings(providerRadio.closest("[data-s3-settings]"), true);
+        }
+    });
+
+    document.addEventListener("click", function (event) {
+        const cronPreset = event.target.closest("[data-cron-preset]");
+        if (cronPreset) {
+            const form = cronPreset.closest("[data-cron-form]");
+            const input = form && form.querySelector("[data-cron-schedule-input]");
+            if (input) {
+                input.value = cronPreset.getAttribute("data-cron-preset") || "";
+                input.focus();
+            }
+            return;
+        }
+        const option = event.target.closest("[data-region-option]");
+        if (!option) return;
+        const picker = option.closest("[data-region-picker]");
+        if (!picker) return;
+        const valueInput = picker.querySelector("[data-region-value]");
+        const labelEl = picker.querySelector("[data-region-label]");
+        const flagEl = picker.querySelector("[data-region-flag]");
+        const region = option.getAttribute("data-region-option") || "";
+        const flagSrc = option.getAttribute("data-region-flag-src") || "";
+        if (valueInput) valueInput.value = region;
+        if (labelEl) labelEl.textContent = region;
+        if (flagEl && flagSrc) flagEl.setAttribute("src", flagSrc);
+    });
+
+    document.addEventListener("input", function (event) {
+        if (
+            event.target.matches('[data-s3-settings] input[name="s3_region"]') ||
+            event.target.matches("[data-s3-settings] [data-r2-account-id]")
+        ) {
+            syncS3Settings(event.target.closest("[data-s3-settings]"), false);
+        }
+    });
+
     function scan(root) {
         if (!root || !root.querySelectorAll) return;
         root.querySelectorAll(".prose pre").forEach(enhancePre);
+        root.querySelectorAll("[data-s3-settings]").forEach(function (box) {
+            syncS3Settings(box, false);
+        });
+        root.querySelectorAll("[data-cron-form]").forEach(syncCronForm);
         enhanceExternalLinks(root);
     }
 

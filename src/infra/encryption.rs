@@ -169,6 +169,22 @@ impl KeyRing {
     pub(crate) fn push_endpoint_hash(&self, endpoint: &str) -> String {
         blind_index_with(&self.primary, "push_endpoint", endpoint.trim())
     }
+
+    pub(crate) fn worm_seal(&self, entry_hash: &str) -> String {
+        hmac_hex_with(&self.primary, "worm-seal-v1", entry_hash)
+    }
+
+    pub(crate) fn verify_worm_seal(&self, entry_hash: &str, seal: &str) -> bool {
+        let primary = hmac_hex_with(&self.primary, "worm-seal-v1", entry_hash);
+        if constant_time_eq_bytes(primary.as_bytes(), seal.as_bytes()) {
+            return true;
+        }
+        if let Some(prev) = &self.previous {
+            let previous = hmac_hex_with(prev, "worm-seal-v1", entry_hash);
+            return constant_time_eq_bytes(previous.as_bytes(), seal.as_bytes());
+        }
+        false
+    }
 }
 
 static KEYS: OnceLock<KeyRing> = OnceLock::new();
@@ -376,6 +392,44 @@ fn blind_index_with(keys: &DerivedKeys, domain: &str, value: &str) -> String {
     mac.update(&[0u8]);
     mac.update(value.as_bytes());
     URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+}
+
+fn hmac_hex_with(keys: &DerivedKeys, domain: &str, value: &str) -> String {
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(&keys.index_key).expect("HMAC accepts any key length");
+    mac.update(domain.as_bytes());
+    mac.update(&[0u8]);
+    mac.update(value.as_bytes());
+    let bytes = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Computes a server-keyed HMAC-SHA256 tamper-evident seal over a WORM audit
+/// event's `entry_hash`.
+pub fn worm_seal(entry_hash: &str) -> String {
+    key_ring().worm_seal(entry_hash)
+}
+
+/// Verifies a WORM audit event's server-keyed HMAC-SHA256 seal against the
+/// active `ENCRYPTION_KEY` (and `ENCRYPTION_KEY_PREVIOUS` during key rotation).
+pub fn verify_worm_seal(entry_hash: &str, seal: &str) -> bool {
+    key_ring().verify_worm_seal(entry_hash, seal)
 }
 
 pub fn email_hash(email: &str) -> String {

@@ -483,6 +483,99 @@ static SERVICE_NETWORKS: LazyLock<RwLock<HashMap<PrimaryKey, String>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 static PROXY_DB: OnceLock<PgPool> = OnceLock::new();
+static WORM_HTTP_CONFIGS: LazyLock<RwLock<Vec<crate::domain::worm_audit::ActiveHttpWormConfig>>> =
+    LazyLock::new(|| RwLock::new(Vec::new()));
+
+/// Refreshes the in-memory cache of active WORM vaults that have opt-in HTTP
+/// mutation capture enabled.
+pub async fn sync_worm_http_configs(db: &PgPool) {
+    if let Ok(configs) =
+        crate::domain::worm_audit::WormVault::list_active_http_capture_configs(db).await
+    {
+        *WORM_HTTP_CONFIGS.write().unwrap_or_else(|e| e.into_inner()) = configs;
+    }
+}
+
+struct WormHttpMutation<'a> {
+    environment_id: PrimaryKey,
+    service_id: PrimaryKey,
+    method: &'a str,
+    host: &'a str,
+    path: &'a str,
+    status_code: u16,
+    latency_ms: u64,
+    client_ip: Option<std::net::IpAddr>,
+}
+
+fn maybe_record_worm_http_mutation(req: WormHttpMutation<'_>) {
+    if !matches!(req.method, "POST" | "PUT" | "PATCH" | "DELETE") {
+        return;
+    }
+    let vault_ids: Vec<PrimaryKey> = {
+        let guard = WORM_HTTP_CONFIGS.read().unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        guard
+            .iter()
+            .filter(|cfg| {
+                cfg.environment_id == req.environment_id
+                    && cfg.matches_request(req.service_id, req.path)
+            })
+            .map(|cfg| cfg.vault_id)
+            .collect()
+    };
+    if vault_ids.is_empty() {
+        return;
+    }
+    let Some(db) = PROXY_DB.get().cloned() else {
+        return;
+    };
+    let service_id = req.service_id;
+    let status_code = req.status_code;
+    let latency_ms = req.latency_ms;
+    let method_owned = req.method.to_string();
+    let host_owned = req.host.to_string();
+    let path_owned = req.path.to_string();
+    let client_fingerprint = req
+        .client_ip
+        .map(|ip| {
+            crate::domain::worm_audit::sha256_hex(ip.to_string().as_bytes())[..16].to_string()
+        })
+        .unwrap_or_default();
+    tokio::spawn(async move {
+        let severity = if status_code >= 500 {
+            "warning"
+        } else {
+            "info"
+        };
+        let event_type = format!("http.{}", method_owned.to_ascii_lowercase());
+        for vault_id in vault_ids {
+            let _ = crate::domain::worm_audit::WormEvent::append(
+                &db,
+                vault_id,
+                crate::domain::worm_audit::AppendWormEvent {
+                    source: "http".to_string(),
+                    event_type: event_type.clone(),
+                    severity: severity.to_string(),
+                    actor: client_fingerprint.clone(),
+                    resource: path_owned.clone(),
+                    service_id: Some(service_id),
+                    service_name: host_owned.clone(),
+                    idempotency_key: None,
+                    payload: serde_json::json!({
+                        "method": method_owned,
+                        "host": host_owned,
+                        "path": path_owned,
+                        "status_code": status_code,
+                        "latency_ms": latency_ms,
+                    }),
+                },
+            )
+            .await;
+        }
+    });
+}
 
 /// Last inbound request / deploy / wake timestamp per service (used by the
 /// serverless idle reaper to put inactive containers to sleep).
@@ -1022,6 +1115,9 @@ pub async fn init_from_db(db: &PgPool) {
     // Hydrate all active native Load Balancer plugin routes after service
     // routes so multi-replica local targets and external HTTPS backends are live.
     crate::infra::load_balancer::sync_all_routes(db).await;
+
+    // Hydrate active WORM audit HTTP mutation capture configs.
+    sync_worm_http_configs(db).await;
 
     if !domains.is_empty() && !crate::infra::connect::is_relay_enabled() {
         let db = db.clone();
@@ -1707,6 +1803,20 @@ async fn forward_request(
             latency_ms,
         );
     }
+    maybe_record_worm_http_mutation(WormHttpMutation {
+        environment_id: target.environment_id,
+        service_id: if chosen_backend.service_id > 0 {
+            chosen_backend.service_id
+        } else {
+            target.service_id
+        },
+        method: req_method.as_str(),
+        host: &host,
+        path: req_path,
+        status_code: status_u16,
+        latency_ms,
+        client_ip,
+    });
 
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
     let cdn_caching = is_project_cdn_caching_enabled(target.project_id);

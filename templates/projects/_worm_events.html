@@ -1,0 +1,148 @@
+<div id="worm-events-list" class="space-y-2.5">
+  <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+    <div class="flex flex-wrap items-center gap-2 text-zinc-400">
+      <span>
+        Showing <strong class="text-zinc-100">{{ events.len() }}</strong> of <strong class="text-zinc-100">{{ total_count }}</strong> matching
+        {% if has_active_filters %}
+          <span class="badge-info ml-1 text-[10px]">filtered</span>
+        {% endif %}
+      </span>
+      {% if total_pages > 1 %}
+        <span class="text-zinc-500">Page {{ page }} / {{ total_pages }}</span>
+      {% endif %}
+    </div>
+    <div class="flex flex-wrap items-center gap-1.5">
+      <span class="text-[10px] uppercase tracking-wider text-zinc-500">Legal Export:</span>
+      <a
+        href="/projects/{{ project_id }}/services/{{ service_id }}/worm/export?format=jsonl{{ export_qs }}"
+        class="btn-secondary px-2 py-0.5 text-[10px]"
+        data-tooltip="Verifiable line-by-line JSONL with SHA-256 chain hashes"
+      >
+        JSONL
+      </a>
+      <a
+        href="/projects/{{ project_id }}/services/{{ service_id }}/worm/export?format=csv{{ export_qs }}"
+        class="btn-secondary px-2 py-0.5 text-[10px]"
+        data-tooltip="Spreadsheet-ready CSV with cryptographic digests"
+      >
+        CSV
+      </a>
+      <a
+        href="/projects/{{ project_id }}/services/{{ service_id }}/worm/export?format=bundle{{ export_qs }}"
+        class="btn-primary px-2 py-0.5 text-[10px]"
+        data-tooltip="Signed legal evidence bundle with verification certificate and hash spec"
+      >
+        Legal Bundle
+      </a>
+    </div>
+  </div>
+
+  {% if events.is_empty() %}
+    <div class="border border-dashed border-zinc-800 px-4 py-6 text-center font-mono text-xs text-zinc-500">
+      {% if has_active_filters %}
+        No audit records match your current search or date filters.
+      {% else %}
+        No audit records captured yet. Trigger a deploy or send a test event from the Setup &amp; Tutorial tab.
+      {% endif %}
+    </div>
+  {% else %}
+    <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#111116]">
+      {% for ev in &events %}
+        <details class="group">
+          <summary class="flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-zinc-900/60">
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <span class="font-mono text-[10px] text-zinc-500">#{{ ev.sequence_no }}</span>
+              <span class="{{ ev.source_badge_class() }} text-[10px]">{{ ev.source }}</span>
+              {% if ev.severity != "info" %}
+                <span class="{{ ev.severity_badge_class() }} text-[10px]">{{ ev.severity }}</span>
+              {% endif %}
+              <span class="truncate font-mono font-medium text-zinc-100">{{ ev.event_type }}</span>
+              {% if !ev.actor.is_empty() %}
+                <span class="truncate font-mono text-[10px] text-zinc-400">by {{ ev.actor }}</span>
+              {% endif %}
+              {% if !ev.resource.is_empty() %}
+                <span class="truncate font-mono text-[10px] text-zinc-500">on {{ ev.resource }}</span>
+              {% endif %}
+            </div>
+            <div class="flex shrink-0 items-center gap-2 font-mono text-[10px] text-zinc-500">
+              <span class="text-emerald-400/90" data-tooltip="SHA-256 entry hash">{{ ev.short_hash() }}</span>
+              <time data-utc="{{ ev.occurred_iso() }}"></time>
+            </div>
+          </summary>
+          <div class="space-y-2 border-t border-zinc-800/70 bg-[#0a0a0d] px-3 py-2.5 font-mono text-[11px]">
+            <div class="grid gap-1.5 sm:grid-cols-2 text-[10px]">
+              <div class="flex items-center justify-between gap-2 border border-zinc-800/80 px-2 py-1">
+                <span class="text-zinc-500">Entry Hash</span>
+                <div class="flex min-w-0 items-center gap-1.5">
+                  <code class="truncate text-emerald-300">{{ ev.entry_hash }}</code>
+                  <button type="button" data-copy-text="{{ ev.entry_hash }}" class="btn-ghost shrink-0 px-1.5 py-0.5 text-[10px]">Copy</button>
+                </div>
+              </div>
+              <div class="flex items-center justify-between gap-2 border border-zinc-800/80 px-2 py-1">
+                <span class="text-zinc-500">Prev Hash</span>
+                <div class="flex min-w-0 items-center gap-1.5">
+                  <code class="truncate text-zinc-400">{{ ev.prev_hash }}</code>
+                  <button type="button" data-copy-text="{{ ev.prev_hash }}" class="btn-ghost shrink-0 px-1.5 py-0.5 text-[10px]">Copy</button>
+                </div>
+              </div>
+              <div class="flex items-center justify-between gap-2 border border-zinc-800/80 px-2 py-1">
+                <span class="text-zinc-500">Payload SHA-256</span>
+                <code class="truncate text-zinc-300">{{ ev.payload_hash }}</code>
+              </div>
+              <div class="flex items-center justify-between gap-2 border border-zinc-800/80 px-2 py-1">
+                <span class="text-zinc-500">UTC Timestamp</span>
+                <code class="truncate text-zinc-300">{{ ev.occurred_iso() }}</code>
+              </div>
+            </div>
+            {% if !ev.service_name.is_empty() || ev.idempotency_key.is_some() %}
+              <div class="flex flex-wrap gap-3 text-[10px] text-zinc-400">
+                {% if !ev.service_name.is_empty() %}
+                  <span>Service: <strong class="text-zinc-200">{{ ev.service_name }}</strong></span>
+                {% endif %}
+                {% if let Some(idem) = &ev.idempotency_key %}
+                  <span>Idempotency Key: <code class="text-zinc-200">{{ idem }}</code></span>
+                {% endif %}
+              </div>
+            {% endif %}
+            <div class="space-y-1">
+              <div class="flex items-center justify-between">
+                <span class="text-[10px] uppercase tracking-wider text-zinc-500">Canonical JSON Payload</span>
+                <button type="button" data-copy-text="{{ ev.payload_json }}" class="btn-ghost px-1.5 py-0.5 text-[10px]">Copy JSON</button>
+              </div>
+              <pre class="terminal-box max-h-48 overflow-auto p-2 text-[11px] leading-relaxed text-zinc-200"><code>{{ ev.highlighted_pretty_payload()|safe }}</code></pre>
+            </div>
+          </div>
+        </details>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  {% if total_pages > 1 %}
+    <div class="flex items-center justify-between pt-1">
+      {% if page > 1 %}
+        <button
+          type="button"
+          hx-get="/projects/{{ project_id }}/services/{{ service_id }}/worm/events?page={{ page - 1 }}{{ export_qs }}"
+          hx-target="#worm-events-list"
+          hx-swap="outerHTML"
+          class="btn-secondary px-2.5 py-1 text-[11px]"
+        >
+          &larr; Newer
+        </button>
+      {% else %}
+        <span></span>
+      {% endif %}
+      {% if page < total_pages %}
+        <button
+          type="button"
+          hx-get="/projects/{{ project_id }}/services/{{ service_id }}/worm/events?page={{ page + 1 }}{{ export_qs }}"
+          hx-target="#worm-events-list"
+          hx-swap="outerHTML"
+          class="btn-secondary px-2.5 py-1 text-[11px]"
+        >
+          Older &rarr;
+        </button>
+      {% endif %}
+    </div>
+  {% endif %}
+</div>

@@ -60,6 +60,29 @@ pub struct UpdateLoadBalancerBackendInput<'a> {
     pub is_backup: bool,
 }
 
+pub struct CreateCronJobRequest<'a> {
+    pub name: &'a str,
+    pub schedule: &'a str,
+    pub job_kind: &'a str,
+    pub target_service_id: Option<PrimaryKey>,
+    pub command_override: &'a str,
+    pub http_method: &'a str,
+    pub http_url: &'a str,
+    pub http_headers: &'a str,
+    pub http_body: &'a str,
+    pub timeout_secs: i32,
+}
+
+pub fn validate_start_command(raw: &str) -> Result<&str> {
+    let cleaned = raw.trim();
+    if cleaned.len() > 1024 || cleaned.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(AppError::BadRequest(
+            "Start command must be a single line under 1024 characters.".into(),
+        ));
+    }
+    Ok(cleaned)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PluginSyncReport {
     pub plugins_checked: usize,
@@ -424,6 +447,7 @@ impl OrchestratorUseCases {
                     svc,
                 )
                 .await;
+                crate::infra::fleet::cleanup_service_fleet_routes(self.db.as_ref(), svc.id).await;
                 crate::infra::fleet::enqueue_service_stop(
                     self.db.as_ref(),
                     project,
@@ -630,7 +654,9 @@ impl OrchestratorUseCases {
         // Pass 2: clone native built-in plugins with remapped `attached_service_ids`.
         for src in src_services.iter().filter(|s| s.is_native_builtin_plugin()) {
             if opts.skip_ephemeral_plugins
-                && (src.is_status_page_plugin() || src.is_backups_plugin())
+                && (src.is_status_page_plugin()
+                    || src.is_backups_plugin()
+                    || src.is_worm_audit_plugin())
             {
                 continue;
             }
@@ -642,6 +668,10 @@ impl OrchestratorUseCases {
                 src.backups_attached_ids()
             } else if src.is_load_balancer_plugin() {
                 src.load_balancer_attached_ids()
+            } else if src.is_cron_plugin() {
+                Vec::new()
+            } else if src.is_worm_audit_plugin() {
+                src.worm_audit_attached_ids()
             } else {
                 src.status_page_attached_ids()
             }
@@ -681,6 +711,10 @@ impl OrchestratorUseCases {
                 "builtin:backups"
             } else if src.is_load_balancer_plugin() {
                 "builtin:load-balancer"
+            } else if src.is_cron_plugin() {
+                "builtin:cron"
+            } else if src.is_worm_audit_plugin() {
+                "builtin:worm-audit"
             } else {
                 "builtin:status-page"
             };
@@ -698,6 +732,15 @@ impl OrchestratorUseCases {
                     target_env.id,
                 )
                 .await;
+            } else if src.is_worm_audit_plugin() {
+                let _ = crate::domain::worm_audit::WormVault::ensure_for_service(
+                    self.db.as_ref(),
+                    &created,
+                    project,
+                    target_env,
+                )
+                .await;
+                crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
             } else if src.is_load_balancer_plugin() {
                 if let Ok(new_cfg) =
                     crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
@@ -966,6 +1009,8 @@ impl OrchestratorUseCases {
                     | "homebody-backups"
                     | "status-page"
                     | "load-balancer"
+                    | "cron-runner"
+                    | "worm-audit"
             )
         };
 
@@ -1179,6 +1224,8 @@ impl OrchestratorUseCases {
                             target_env.id,
                         )
                         .await;
+                    } else if svc.is_worm_audit_plugin() {
+                        crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
                     }
                 }
             }
@@ -1428,6 +1475,7 @@ impl OrchestratorUseCases {
         }
 
         let slug = Slug::from_name(name)?;
+        let clean_start_command = validate_start_command(start_command)?;
         let env_vars = Service::parse_env_text(raw_env)?;
         let service = Service::create(
             self.db.as_ref(),
@@ -1443,7 +1491,7 @@ impl OrchestratorUseCases {
                 image: image.to_string(),
                 git_repo: git_repo.to_string(),
                 git_branch: clean_branch.to_string(),
-                start_command: start_command.trim().to_string(),
+                start_command: clean_start_command.to_string(),
                 internal_port,
                 public_domain: public_domain.trim().to_string(),
                 env_vars,
@@ -1550,7 +1598,7 @@ impl OrchestratorUseCases {
         };
 
         let config_json = if plugin.slug.as_str() == "telemetry" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 Service::encode_telemetry_attached_ids(&[target.id])
             } else {
                 let existing =
@@ -1565,7 +1613,7 @@ impl OrchestratorUseCases {
                 Service::encode_telemetry_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "homebody-builds" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 Service::encode_builds_attached_ids(&[target.id])
             } else {
                 let existing =
@@ -1578,7 +1626,7 @@ impl OrchestratorUseCases {
                 Service::encode_builds_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "homebody-backups" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 Service::encode_backups_attached_ids(&[target.id])
             } else {
                 let existing =
@@ -1594,7 +1642,7 @@ impl OrchestratorUseCases {
                 Service::encode_backups_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "status-page" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 if !target.is_status_page_eligible() {
                     return Err(AppError::BadRequest(
                         "Only application services are eligible for Status Page monitoring."
@@ -1613,7 +1661,7 @@ impl OrchestratorUseCases {
                 Service::encode_status_page_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "load-balancer" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 if !target.is_status_page_eligible() {
                     return Err(AppError::BadRequest(
                         "Only application services can be added as Load Balancer backends."
@@ -1630,6 +1678,21 @@ impl OrchestratorUseCases {
                     .map(|s| s.id)
                     .collect();
                 Service::encode_attached_service_ids(&initial_ids)
+            }
+        } else if plugin.slug.as_str() == "cron-runner" {
+            "{}".to_string()
+        } else if plugin.slug.as_str() == "worm-audit" {
+            if let Some(ref target) = validated_attach_target {
+                Service::encode_worm_audit_attached_ids(&[target.id])
+            } else {
+                let existing =
+                    Service::list_for_environment(self.db.as_ref(), target_env.id).await?;
+                let initial_ids: Vec<PrimaryKey> = existing
+                    .into_iter()
+                    .filter(|s| !s.is_native_builtin_plugin())
+                    .map(|s| s.id)
+                    .collect();
+                Service::encode_worm_audit_attached_ids(&initial_ids)
             }
         } else {
             serde_json::to_string(config_overrides).unwrap_or_else(|_| "{}".into())
@@ -1722,6 +1785,40 @@ impl OrchestratorUseCases {
                 let _ =
                     crate::infra::status_monitor::probe_status_page_now(db_bg.as_ref(), sid).await;
             });
+        } else if plugin.slug.as_str() == "cron-runner" {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:cron",
+                true,
+            )
+            .await?;
+            // If dropped onto a specific service on the canvas, pre-seed a daily
+            // one-shot job for that service so it's immediately ready to tweak or test!
+            if let Some(target) = validated_attach_target
+                && !target.is_native_builtin_plugin()
+            {
+                let _ = crate::domain::cron_job::CronJob::create(
+                    self.db.as_ref(),
+                    crate::domain::cron_job::CreateCronJobInput {
+                        cron_service_id: service.id,
+                        project_id: project.id,
+                        environment_id: target_env.id,
+                        name: &format!("Run {}", target.name),
+                        schedule: "0 0 * * *",
+                        job_kind: "service_command",
+                        target_service_id: Some(target.id),
+                        command_override: "",
+                        http_method: "POST",
+                        http_url: "",
+                        http_headers: "",
+                        http_body: "",
+                        timeout_secs: 300,
+                    },
+                )
+                .await;
+            }
         } else if plugin.slug.as_str() == "load-balancer" {
             Service::update_runtime_state(
                 self.db.as_ref(),
@@ -1763,6 +1860,23 @@ impl OrchestratorUseCases {
             }
             crate::infra::load_balancer::sync_environment_routes(self.db.as_ref(), target_env.id)
                 .await;
+        } else if plugin.slug.as_str() == "worm-audit" {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:worm-audit",
+                true,
+            )
+            .await?;
+            let _ = crate::domain::worm_audit::WormVault::ensure_for_service(
+                self.db.as_ref(),
+                &service,
+                &project,
+                &target_env,
+            )
+            .await?;
+            crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
         }
 
         let provision_logs = self
@@ -1978,6 +2092,39 @@ impl OrchestratorUseCases {
             .await;
         }
 
+        // Built-in Cron Scheduler plugin runs natively inside Homebody (zero container).
+        if service.is_cron_plugin() {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:cron",
+                true,
+            )
+            .await?;
+            let jobs = crate::domain::cron_job::CronJob::list_for_cron_service(
+                self.db.as_ref(),
+                service.id,
+            )
+            .await
+            .unwrap_or_default();
+            let active_count = jobs.iter().filter(|j| j.enabled).count();
+            let log_line = format!(
+                "[homebody:cron] native zero-container Cron Scheduler active ({active_count}/{} job(s) enabled)\n",
+                jobs.len()
+            );
+            return Deployment::create(
+                self.db.as_ref(),
+                service.id,
+                Some(user.id),
+                DeploymentStatus::Succeeded,
+                "Cron Scheduler active",
+                &log_line,
+                "builtin:cron",
+            )
+            .await;
+        }
+
         // Built-in Load Balancer plugin runs natively inside Homebody's proxy.
         if service.is_load_balancer_plugin() {
             Service::update_runtime_state(
@@ -2049,6 +2196,43 @@ impl OrchestratorUseCases {
                 "Load Balancer active",
                 &log_line,
                 "builtin:load-balancer",
+            )
+            .await;
+        }
+
+        // Built-in WORM Audit Log plugin runs natively inside Homebody.
+        if service.is_worm_audit_plugin() {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:worm-audit",
+                true,
+            )
+            .await?;
+            let vault = crate::domain::worm_audit::WormVault::ensure_for_service(
+                self.db.as_ref(),
+                &service,
+                &project,
+                &env,
+            )
+            .await?;
+            crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
+            let log_line = format!(
+                "[homebody:worm-audit] permanent WORM audit vault active (vault_slug={}, entries={}, platform_capture={}, http_capture={})\n",
+                vault.vault_slug,
+                vault.last_sequence,
+                vault.capture_platform_events,
+                vault.capture_http_mutations,
+            );
+            return Deployment::create(
+                self.db.as_ref(),
+                service.id,
+                Some(user.id),
+                DeploymentStatus::Succeeded,
+                "Audit Log (WORM) active",
+                &log_line,
+                "builtin:worm-audit",
             )
             .await;
         }
@@ -2538,6 +2722,35 @@ impl OrchestratorUseCases {
             );
 
             let deep_link = format!("/projects/{}?env={}", project.id, env.id);
+            crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+                db.clone(),
+                env.id,
+                crate::domain::worm_audit::AppendWormEvent {
+                    source: "platform".to_string(),
+                    event_type: if succeeded {
+                        "deploy.succeeded".to_string()
+                    } else {
+                        "deploy.failed".to_string()
+                    },
+                    severity: if succeeded {
+                        "info".to_string()
+                    } else {
+                        "warning".to_string()
+                    },
+                    actor: format!("user:{user_id}"),
+                    resource: format!("service:{}", service.slug),
+                    service_id: Some(service.id),
+                    service_name: service.name.clone(),
+                    idempotency_key: Some(format!("deploy-{deployment_id}")),
+                    payload: serde_json::json!({
+                        "deployment_id": deployment_id,
+                        "succeeded": succeeded,
+                        "summary": summary,
+                        "project_id": project.id,
+                        "environment_id": env.id,
+                    }),
+                },
+            );
             if succeeded {
                 crate::infra::alerts::emit_for_user(
                     db,
@@ -2595,8 +2808,15 @@ impl OrchestratorUseCases {
         let is_backups = service.is_backups_plugin();
         let is_status_page = service.is_status_page_plugin();
         let is_load_balancer = service.is_load_balancer_plugin();
-        let is_native =
-            is_telemetry || is_builds || is_backups || is_status_page || is_load_balancer;
+        let is_cron = service.is_cron_plugin();
+        let is_worm_audit = service.is_worm_audit_plugin();
+        let is_native = is_telemetry
+            || is_builds
+            || is_backups
+            || is_status_page
+            || is_load_balancer
+            || is_cron
+            || is_worm_audit;
         if !is_native {
             if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
             {
@@ -2636,6 +2856,10 @@ impl OrchestratorUseCases {
                 "builtin:status-page"
             } else if is_load_balancer {
                 "builtin:load-balancer"
+            } else if is_cron {
+                "builtin:cron"
+            } else if is_worm_audit {
+                "builtin:worm-audit"
             } else {
                 ""
             },
@@ -2658,6 +2882,8 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+        } else if is_worm_audit {
+            crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
         } else if !is_builds && !is_backups {
             crate::infra::app_proxy::remove_route(&service.public_domain);
             if let Ok(extra_domains) = Service::list_domains(self.db.as_ref(), service.id).await {
@@ -2670,6 +2896,26 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+        }
+        if !is_worm_audit {
+            crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+                self.db.clone(),
+                service.environment_id,
+                crate::domain::worm_audit::AppendWormEvent {
+                    source: "platform".to_string(),
+                    event_type: "service.stopped".to_string(),
+                    severity: "notice".to_string(),
+                    actor: format!("user:{}", user.id),
+                    resource: format!("service:{}", service.slug),
+                    service_id: Some(service.id),
+                    service_name: service.name.clone(),
+                    idempotency_key: None,
+                    payload: serde_json::json!({
+                        "project_id": project.id,
+                        "environment_id": service.environment_id,
+                    }),
+                },
+            );
         }
         Ok(())
     }
@@ -2689,7 +2935,39 @@ impl OrchestratorUseCases {
         if parsed == service.env_vars {
             return Ok(false);
         }
+        let added_keys: Vec<&String> = parsed
+            .keys()
+            .filter(|k| !service.env_vars.contains_key(*k))
+            .collect();
+        let removed_keys: Vec<&String> = service
+            .env_vars
+            .keys()
+            .filter(|k| !parsed.contains_key(*k))
+            .collect();
+        let updated_keys: Vec<&String> = parsed
+            .iter()
+            .filter_map(|(k, v)| service.env_vars.get(k).filter(|old| *old != v).map(|_| k))
+            .collect();
         Service::update_env_vars(self.db.as_ref(), service.id, &parsed).await?;
+        crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+            self.db.clone(),
+            service.environment_id,
+            crate::domain::worm_audit::AppendWormEvent {
+                source: "platform".to_string(),
+                event_type: "env.updated".to_string(),
+                severity: "notice".to_string(),
+                actor: format!("user:{}", user.id),
+                resource: format!("service:{}", service.slug),
+                service_id: Some(service.id),
+                service_name: service.name.clone(),
+                idempotency_key: None,
+                payload: serde_json::json!({
+                    "added_keys": added_keys,
+                    "updated_keys": updated_keys,
+                    "removed_keys": removed_keys,
+                }),
+            },
+        );
 
         let should_redeploy = !service.status.is_in_progress()
             && (service.last_deployed_at.is_some()
@@ -2832,6 +3110,43 @@ impl OrchestratorUseCases {
                 .map_err(AppError::BadRequest)?;
         }
         Service::update_source(self.db.as_ref(), service.id, image, git_repo, branch, port).await
+    }
+
+    pub async fn update_service_start_command(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        start_command: &str,
+    ) -> Result<()> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        if service.is_native_builtin_plugin() {
+            return Err(AppError::BadRequest(
+                "Built-in zero-container plugins do not support a container start command.".into(),
+            ));
+        }
+        let cleaned = validate_start_command(start_command)?;
+        Service::update_start_command(self.db.as_ref(), service.id, cleaned).await?;
+        crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+            self.db.clone(),
+            service.environment_id,
+            crate::domain::worm_audit::AppendWormEvent {
+                source: "platform".to_string(),
+                event_type: "service.start_command_updated".to_string(),
+                severity: "notice".to_string(),
+                actor: format!("user:{}", user.id),
+                resource: format!("service:{}", service.slug),
+                service_id: Some(service.id),
+                service_name: service.name.clone(),
+                idempotency_key: None,
+                payload: serde_json::json!({
+                    "service_id": service.id,
+                    "custom": !cleaned.is_empty(),
+                }),
+            },
+        );
+        Ok(())
     }
 
     /// Links a single variable from a sibling service in the same environment
@@ -3058,6 +3373,27 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+        } else if service.is_worm_audit_plugin() {
+            crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
+        }
+        if !service.is_worm_audit_plugin() {
+            crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+                self.db.clone(),
+                service.environment_id,
+                crate::domain::worm_audit::AppendWormEvent {
+                    source: "platform".to_string(),
+                    event_type: "service.scheduled_delete".to_string(),
+                    severity: "warning".to_string(),
+                    actor: format!("user:{}", user.id),
+                    resource: format!("service:{}", service.slug),
+                    service_id: Some(service.id),
+                    service_name: service.name.clone(),
+                    idempotency_key: None,
+                    payload: serde_json::json!({
+                        "due_at": due_at.to_rfc3339(),
+                    }),
+                },
+            );
         }
         info!(
             project_id = project.id,
@@ -3108,6 +3444,27 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+        } else if service.is_worm_audit_plugin() {
+            crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
+        }
+        if !service.is_worm_audit_plugin() {
+            crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+                self.db.clone(),
+                service.environment_id,
+                crate::domain::worm_audit::AppendWormEvent {
+                    source: "platform".to_string(),
+                    event_type: "service.restored".to_string(),
+                    severity: "notice".to_string(),
+                    actor: format!("user:{}", user.id),
+                    resource: format!("service:{}", service.slug),
+                    service_id: Some(service.id),
+                    service_name: service.name.clone(),
+                    idempotency_key: None,
+                    payload: serde_json::json!({
+                        "project_id": project.id,
+                    }),
+                },
+            );
         }
         info!(
             project_id = project.id,
@@ -3166,6 +3523,8 @@ impl OrchestratorUseCases {
         let was_backups = service.is_backups_plugin();
         let was_status_page = service.is_status_page_plugin();
         let was_load_balancer = service.is_load_balancer_plugin();
+        let was_cron = service.is_cron_plugin();
+        let was_worm_audit = service.is_worm_audit_plugin();
         if was_load_balancer {
             let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), service).await;
             if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
@@ -3176,6 +3535,8 @@ impl OrchestratorUseCases {
             && !was_builds
             && !was_backups
             && !was_status_page
+            && !was_cron
+            && !was_worm_audit
             && let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
         {
             crate::infra::backups::maybe_run_pre_delete_snapshot(
@@ -3185,6 +3546,7 @@ impl OrchestratorUseCases {
                 service,
             )
             .await;
+            crate::infra::fleet::cleanup_service_fleet_routes(self.db.as_ref(), service.id).await;
             crate::infra::fleet::enqueue_service_stop(
                 self.db.as_ref(),
                 project,
@@ -3210,6 +3572,8 @@ impl OrchestratorUseCases {
                 service.environment_id,
             )
             .await;
+        } else if was_worm_audit {
+            crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
         } else if !was_builds
             && !was_backups
             && !was_status_page
@@ -3320,6 +3684,214 @@ impl OrchestratorUseCases {
         Ok(())
     }
 
+    /// Attaches or detaches a sibling service to/from a WORM Audit Log plugin
+    /// (controls HTTP mutation capture scope and canvas arrows).
+    pub async fn set_worm_audit_attachment(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        worm_service_id: PrimaryKey,
+        target_service_id: PrimaryKey,
+        attach: bool,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let worm_svc = Service::find_by_id(self.db.as_ref(), worm_service_id).await?;
+        if worm_svc.project_id != project.id || !worm_svc.is_worm_audit_plugin() {
+            return Err(AppError::NotFound(
+                "WORM Audit Log plugin not found.".into(),
+            ));
+        }
+        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
+        if target.project_id != project.id || target.environment_id != worm_svc.environment_id {
+            return Err(AppError::NotFound("Target service not found.".into()));
+        }
+        if attach && target.is_native_builtin_plugin() {
+            return Err(AppError::BadRequest(
+                "Cannot attach a native plugin to Audit Log (WORM).".into(),
+            ));
+        }
+
+        let env = Environment::find_by_id(self.db.as_ref(), worm_svc.environment_id).await?;
+        let _ = crate::domain::worm_audit::WormVault::ensure_for_service(
+            self.db.as_ref(),
+            &worm_svc,
+            &project,
+            &env,
+        )
+        .await?;
+
+        let mut ids = worm_svc.worm_audit_attached_ids();
+        if attach {
+            if !ids.contains(&target.id) {
+                ids.push(target.id);
+            }
+            if worm_svc.status != ServiceStatus::Running {
+                Service::update_runtime_state(
+                    self.db.as_ref(),
+                    worm_svc.id,
+                    ServiceStatus::Running,
+                    "builtin:worm-audit",
+                    true,
+                )
+                .await?;
+            }
+        } else {
+            ids.retain(|&id| id != target.id);
+        }
+        let encoded = Service::encode_worm_audit_attached_ids(&ids);
+        Service::update_plugin_config_json(self.db.as_ref(), worm_svc.id, &encoded).await?;
+        crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
+        Ok(())
+    }
+
+    /// Wires `WORM_INGEST_URL` and `WORM_WRITE_TOKEN` into an attached sibling
+    /// service's encrypted env vars in one click (and redeploys if running).
+    pub async fn inject_worm_env_into_service(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        worm_service_id: PrimaryKey,
+        target_service_id: PrimaryKey,
+        base_origin: &str,
+    ) -> Result<bool> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let worm_svc = Service::find_by_id(self.db.as_ref(), worm_service_id).await?;
+        if worm_svc.project_id != project.id || !worm_svc.is_worm_audit_plugin() {
+            return Err(AppError::NotFound(
+                "WORM Audit Log plugin not found.".into(),
+            ));
+        }
+        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
+        if target.project_id != project.id || target.environment_id != worm_svc.environment_id {
+            return Err(AppError::NotFound("Target service not found.".into()));
+        }
+        if target.is_native_builtin_plugin() {
+            return Err(AppError::BadRequest(
+                "Cannot inject WORM environment variables into a native plugin.".into(),
+            ));
+        }
+
+        let env = Environment::find_by_id(self.db.as_ref(), worm_svc.environment_id).await?;
+        let vault = crate::domain::worm_audit::WormVault::ensure_for_service(
+            self.db.as_ref(),
+            &worm_svc,
+            &project,
+            &env,
+        )
+        .await?;
+        let write_token = vault.decrypted_write_token()?;
+        if write_token.is_empty() {
+            return Err(AppError::BadRequest(
+                "Rotate the write token first to generate a new ingest credential.".into(),
+            ));
+        }
+
+        let mut env_vars = target.env_vars.clone();
+        env_vars.insert("WORM_INGEST_URL".to_string(), vault.ingest_url(base_origin));
+        env_vars.insert("WORM_WRITE_TOKEN".to_string(), write_token);
+        Service::update_env_vars(self.db.as_ref(), target.id, &env_vars).await?;
+
+        let _ = crate::domain::worm_audit::WormEvent::append(
+            self.db.as_ref(),
+            vault.id,
+            crate::domain::worm_audit::AppendWormEvent {
+                source: "vault".to_string(),
+                event_type: "vault.credentials_wired".to_string(),
+                severity: "notice".to_string(),
+                actor: format!("user:{}", user.id),
+                resource: format!("service:{}", target.slug),
+                service_id: Some(target.id),
+                service_name: target.name.clone(),
+                idempotency_key: None,
+                payload: serde_json::json!({
+                    "injected_keys": ["WORM_INGEST_URL", "WORM_WRITE_TOKEN"],
+                }),
+            },
+        )
+        .await;
+
+        let should_redeploy = !target.status.is_in_progress()
+            && (target.last_deployed_at.is_some()
+                || target.status == ServiceStatus::Running
+                || !target.runtime_id.is_empty());
+        if should_redeploy {
+            self.deploy_service_with_options(user, target.id, true)
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub async fn update_worm_capture_settings(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        worm_service_id: PrimaryKey,
+        capture_platform_events: bool,
+        capture_http_mutations: bool,
+        http_path_prefixes: &str,
+    ) -> Result<crate::domain::worm_audit::WormVault> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let worm_svc = Service::find_by_id(self.db.as_ref(), worm_service_id).await?;
+        if worm_svc.project_id != project.id || !worm_svc.is_worm_audit_plugin() {
+            return Err(AppError::NotFound(
+                "WORM Audit Log plugin not found.".into(),
+            ));
+        }
+        let env = Environment::find_by_id(self.db.as_ref(), worm_svc.environment_id).await?;
+        let vault = crate::domain::worm_audit::WormVault::ensure_for_service(
+            self.db.as_ref(),
+            &worm_svc,
+            &project,
+            &env,
+        )
+        .await?;
+        let updated = crate::domain::worm_audit::WormVault::update_capture_settings(
+            self.db.as_ref(),
+            vault.id,
+            capture_platform_events,
+            capture_http_mutations,
+            http_path_prefixes,
+            &format!("user:{}", user.id),
+        )
+        .await?;
+        crate::infra::app_proxy::sync_worm_http_configs(self.db.as_ref()).await;
+        Ok(updated)
+    }
+
+    pub async fn rotate_worm_write_token(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        worm_service_id: PrimaryKey,
+    ) -> Result<(crate::domain::worm_audit::WormVault, String)> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let worm_svc = Service::find_by_id(self.db.as_ref(), worm_service_id).await?;
+        if worm_svc.project_id != project.id || !worm_svc.is_worm_audit_plugin() {
+            return Err(AppError::NotFound(
+                "WORM Audit Log plugin not found.".into(),
+            ));
+        }
+        let env = Environment::find_by_id(self.db.as_ref(), worm_svc.environment_id).await?;
+        let vault = crate::domain::worm_audit::WormVault::ensure_for_service(
+            self.db.as_ref(),
+            &worm_svc,
+            &project,
+            &env,
+        )
+        .await?;
+        crate::domain::worm_audit::WormVault::rotate_write_token(
+            self.db.as_ref(),
+            vault.id,
+            &format!("user:{}", user.id),
+        )
+        .await
+    }
+
     /// Updates the replica count (`1..=8`) for a stateless application service
     /// and triggers a fast cached-image blue/green rollout if it is currently running.
     pub async fn scale_service_replicas(
@@ -3343,6 +3915,26 @@ impl OrchestratorUseCases {
         let clamped = replicas.clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
         let changed = service.replicas != clamped || (clamped > 1 && service.serverless);
         Service::update_replicas(self.db.as_ref(), service.id, clamped).await?;
+        if changed {
+            crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+                self.db.clone(),
+                service.environment_id,
+                crate::domain::worm_audit::AppendWormEvent {
+                    source: "platform".to_string(),
+                    event_type: "service.scaled".to_string(),
+                    severity: "notice".to_string(),
+                    actor: format!("user:{}", user.id),
+                    resource: format!("service:{}", service.slug),
+                    service_id: Some(service.id),
+                    service_name: service.name.clone(),
+                    idempotency_key: None,
+                    payload: serde_json::json!({
+                        "previous_replicas": service.replicas,
+                        "new_replicas": clamped,
+                    }),
+                },
+            );
+        }
         let _ = crate::domain::fleet::ServiceFleetTarget::update_replicas_for_service(
             self.db.as_ref(),
             service.id,
@@ -3608,6 +4200,12 @@ impl OrchestratorUseCases {
         let replicas = replicas_per_region
             .unwrap_or(service.effective_replicas())
             .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS);
+        let prev_targets = crate::domain::fleet::ServiceFleetTarget::list_for_service(
+            self.db.as_ref(),
+            service.id,
+        )
+        .await
+        .unwrap_or_default();
         let removed_ids = crate::domain::fleet::ServiceFleetTarget::replace_for_service(
             self.db.as_ref(),
             service.id,
@@ -3626,15 +4224,21 @@ impl OrchestratorUseCases {
                 Some(&removed_ids),
             )
             .await;
-            for node in valid_nodes
-                .iter()
-                .filter(|n| removed_ids.contains(&n.id) && !n.public_url.is_empty())
-            {
-                crate::infra::fleet::cleanup_removed_fleet_node_backends(
-                    self.db.as_ref(),
-                    &node.public_url,
-                )
-                .await;
+            for node in valid_nodes.iter().filter(|n| removed_ids.contains(&n.id)) {
+                let target_url = prev_targets
+                    .iter()
+                    .find(|t| t.fleet_node_id == node.id)
+                    .map(|t| t.public_url.as_str())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(node.public_url.as_str());
+                if !target_url.is_empty() {
+                    crate::infra::fleet::cleanup_fleet_target_route(
+                        self.db.as_ref(),
+                        node,
+                        target_url,
+                    )
+                    .await;
+                }
             }
         }
 
@@ -3694,6 +4298,164 @@ impl OrchestratorUseCases {
             crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &lb_svc).await?;
             Ok(None)
         }
+    }
+
+    pub async fn create_cron_job(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        cron_service_id: PrimaryKey,
+        req: CreateCronJobRequest<'_>,
+    ) -> Result<crate::domain::cron_job::CronJob> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let cron_svc = Service::find_by_id(self.db.as_ref(), cron_service_id).await?;
+        if cron_svc.project_id != project.id || !cron_svc.is_cron_plugin() {
+            return Err(AppError::NotFound(
+                "Cron Scheduler plugin not found.".into(),
+            ));
+        }
+
+        let mut resolved_target_name = String::new();
+        if let Some(tid) = req.target_service_id {
+            let target = Service::find_by_id(self.db.as_ref(), tid).await?;
+            if target.project_id != project.id || target.environment_id != cron_svc.environment_id {
+                return Err(AppError::BadRequest(
+                    "Target service must belong to the same project and environment.".into(),
+                ));
+            }
+            if target.is_native_builtin_plugin() {
+                return Err(AppError::BadRequest(
+                    "Select an application, database, or container service as the cron target."
+                        .into(),
+                ));
+            }
+            resolved_target_name = target.name;
+        }
+
+        let auto_name = if !req.name.trim().is_empty() {
+            req.name.trim().to_string()
+        } else if crate::domain::cron_job::normalize_job_kind(req.job_kind) == "service_command" {
+            if resolved_target_name.is_empty() {
+                "Run Service".to_string()
+            } else {
+                format!("Run {resolved_target_name}")
+            }
+        } else {
+            let method = crate::domain::cron_job::normalize_http_method(req.http_method);
+            if !resolved_target_name.is_empty() {
+                let path = if req.http_url.trim().is_empty() {
+                    "/"
+                } else {
+                    req.http_url.trim()
+                };
+                format!("{method} {resolved_target_name}{path}")
+            } else if let Ok(parsed) = url::Url::parse(req.http_url.trim()) {
+                let host = parsed.host_str().unwrap_or("endpoint");
+                let path = parsed.path();
+                if path == "/" {
+                    format!("{method} {host}")
+                } else {
+                    format!("{method} {host}{path}")
+                }
+            } else {
+                format!("{method} HTTP Job")
+            }
+        };
+
+        crate::domain::cron_job::CronJob::create(
+            self.db.as_ref(),
+            crate::domain::cron_job::CreateCronJobInput {
+                cron_service_id: cron_svc.id,
+                project_id: project.id,
+                environment_id: cron_svc.environment_id,
+                name: &auto_name,
+                schedule: req.schedule,
+                job_kind: req.job_kind,
+                target_service_id: req.target_service_id,
+                command_override: req.command_override,
+                http_method: req.http_method,
+                http_url: req.http_url,
+                http_headers: req.http_headers,
+                http_body: req.http_body,
+                timeout_secs: req.timeout_secs,
+            },
+        )
+        .await
+    }
+
+    pub async fn toggle_cron_job(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        cron_service_id: PrimaryKey,
+        job_id: PrimaryKey,
+    ) -> Result<bool> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let cron_svc = Service::find_by_id(self.db.as_ref(), cron_service_id).await?;
+        if cron_svc.project_id != project.id || !cron_svc.is_cron_plugin() {
+            return Err(AppError::NotFound(
+                "Cron Scheduler plugin not found.".into(),
+            ));
+        }
+        let job = crate::domain::cron_job::CronJob::find_by_id(self.db.as_ref(), job_id)
+            .await?
+            .filter(|j| j.cron_service_id == cron_svc.id)
+            .ok_or_else(|| AppError::NotFound("Cron job not found.".into()))?;
+        let next = !job.enabled;
+        crate::domain::cron_job::CronJob::set_enabled(self.db.as_ref(), job.id, cron_svc.id, next)
+            .await?;
+        Ok(next)
+    }
+
+    pub async fn delete_cron_job(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        cron_service_id: PrimaryKey,
+        job_id: PrimaryKey,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let cron_svc = Service::find_by_id(self.db.as_ref(), cron_service_id).await?;
+        if cron_svc.project_id != project.id || !cron_svc.is_cron_plugin() {
+            return Err(AppError::NotFound(
+                "Cron Scheduler plugin not found.".into(),
+            ));
+        }
+        if !crate::domain::cron_job::CronJob::delete_for_service(
+            self.db.as_ref(),
+            job_id,
+            cron_svc.id,
+        )
+        .await?
+        {
+            return Err(AppError::NotFound("Cron job not found.".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn run_cron_job_now(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        cron_service_id: PrimaryKey,
+        job_id: PrimaryKey,
+    ) -> Result<crate::domain::cron_job::CronRun> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let cron_svc = Service::find_by_id(self.db.as_ref(), cron_service_id).await?;
+        if cron_svc.project_id != project.id || !cron_svc.is_cron_plugin() {
+            return Err(AppError::NotFound(
+                "Cron Scheduler plugin not found.".into(),
+            ));
+        }
+        let job = crate::domain::cron_job::CronJob::find_by_id(self.db.as_ref(), job_id)
+            .await?
+            .filter(|j| j.cron_service_id == cron_svc.id)
+            .ok_or_else(|| AppError::NotFound("Cron job not found.".into()))?;
+        crate::infra::cron_runner::execute_job(self.db.as_ref(), &job, "manual").await
     }
 
     async fn set_native_plugin_attachment(
@@ -3871,14 +4633,35 @@ impl OrchestratorUseCases {
             return Err(AppError::NotFound("Service not found.".into()));
         }
         let env = Environment::find_by_id(self.db.as_ref(), target.environment_id).await?;
-        crate::infra::backups::run_service_backup(
+        let backup = crate::infra::backups::run_service_backup(
             self.db.as_ref(),
             &project,
             &env,
             &target,
             "manual",
         )
-        .await
+        .await?;
+        crate::domain::worm_audit::WormEvent::record_platform_event_bg(
+            self.db.clone(),
+            env.id,
+            crate::domain::worm_audit::AppendWormEvent {
+                source: "platform".to_string(),
+                event_type: "backup.created".to_string(),
+                severity: "info".to_string(),
+                actor: format!("user:{}", user.id),
+                resource: format!("backup:{}", backup.id),
+                service_id: Some(target.id),
+                service_name: target.name.clone(),
+                idempotency_key: Some(format!("backup-created-{}", backup.id)),
+                payload: serde_json::json!({
+                    "backup_id": backup.id,
+                    "engine": backup.engine,
+                    "size_bytes": backup.size_bytes,
+                    "storage_backend": backup.storage_backend,
+                }),
+            },
+        );
+        Ok(backup)
     }
 
     async fn load_verified_backup_for_service(
@@ -5609,5 +6392,83 @@ plugin = "does-not-exist-plugin"
             .await,
             Err(AppError::Forbidden(_))
         ));
+    }
+
+    #[sqlx::test]
+    async fn update_service_start_command_validation_and_idor(pool: sqlx::PgPool) {
+        let owner = insert_user(&pool, "cmd-owner@example.com", Role::Free, "127.0.0.1").await;
+        let intruder =
+            insert_user(&pool, "cmd-intruder@example.com", Role::Free, "127.0.0.2").await;
+        let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
+
+        let project = uc.create_project(&owner, "Worker Stack", "").await.unwrap();
+        let env_id = Environment::list_for_project(&pool, project.id)
+            .await
+            .unwrap()[0]
+            .id;
+
+        let svc = uc
+            .create_service(
+                &owner,
+                project.id,
+                env_id,
+                "Database Refresh",
+                ServiceSourceKind::Image,
+                "alpine:3.20",
+                "",
+                "main",
+                "npm run refresh",
+                8080,
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+        assert_eq!(svc.start_command, "npm run refresh");
+
+        // Intruder cannot modify another user's start command.
+        assert!(matches!(
+            uc.update_service_start_command(&intruder, svc.id, "id")
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Multiline start commands are rejected at both creation and update time.
+        assert!(matches!(
+            uc.create_service(
+                &owner,
+                project.id,
+                env_id,
+                "Bad Worker",
+                ServiceSourceKind::Image,
+                "alpine:3.20",
+                "",
+                "main",
+                "echo hi\nid",
+                8080,
+                "",
+                "",
+            )
+            .await,
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            uc.update_service_start_command(&owner, svc.id, "echo hi\nrm -rf /")
+                .await,
+            Err(AppError::BadRequest(_))
+        ));
+
+        // Owner can update and later clear back to image default.
+        uc.update_service_start_command(&owner, svc.id, "  node scripts/refresh.js --force  ")
+            .await
+            .unwrap();
+        let updated = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert_eq!(updated.start_command, "node scripts/refresh.js --force");
+
+        uc.update_service_start_command(&owner, svc.id, "   ")
+            .await
+            .unwrap();
+        let cleared = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert_eq!(cleared.start_command, "");
     }
 }

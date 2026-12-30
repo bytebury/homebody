@@ -886,6 +886,37 @@ fn tool_definitions() -> Value {
             "annotations": { "readOnlyHint": false }
         },
         {
+            "name": "list_worm_events",
+            "description": "Search and read permanent Write-Once Read-Many (WORM) audit log entries for a worm-audit plugin service (supports full-text query, source, severity, actor, and UTC date range).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "query": { "type": "string" },
+                    "source": { "type": "string", "enum": ["platform", "app", "http", "webhook", "vault"] },
+                    "severity": { "type": "string", "enum": ["info", "notice", "warning", "critical"] },
+                    "actor": { "type": "string" },
+                    "from": { "type": "string", "description": "UTC RFC3339 timestamp or YYYY-MM-DD" },
+                    "to": { "type": "string", "description": "UTC RFC3339 timestamp or YYYY-MM-DD" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "verify_worm_chain",
+            "description": "Cryptographically verify the entire SHA-256 hash chain and HMAC server seals for a WORM Audit Log plugin service.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "service_id": { "type": "integer" } },
+                "required": ["service_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
             "name": "list_fleet_nodes",
             "description": "List paired regional Fleet Servers (multi-server deploy targets) with region, online status, specs, and public HTTPS URL.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
@@ -1053,6 +1084,8 @@ async fn dispatch_tool(
             | "scale_service_replicas"
             | "get_load_balancer"
             | "configure_load_balancer"
+            | "list_worm_events"
+            | "verify_worm_chain"
             | "list_fleet_nodes"
             | "set_service_fleet_targets"
             | "create_project_from_template"
@@ -1107,6 +1140,8 @@ async fn dispatch_tool(
         "scale_service_replicas" => tool_scale_service_replicas(state, token, user, args).await,
         "get_load_balancer" => tool_get_load_balancer(state, user, args).await,
         "configure_load_balancer" => tool_configure_load_balancer(state, token, user, args).await,
+        "list_worm_events" => tool_list_worm_events(state, user, args).await,
+        "verify_worm_chain" => tool_verify_worm_chain(state, user, args).await,
         "list_fleet_nodes" => tool_list_fleet_nodes(state, user).await,
         "set_service_fleet_targets" => {
             tool_set_service_fleet_targets(state, token, user, args).await
@@ -3687,6 +3722,170 @@ fn tool_search_docs(args: &Value) -> Value {
     tool_ok(json!({ "results": results, "count": results.len() }))
 }
 
+fn parse_mcp_utc_bound(raw: Option<&str>, end_of_day: bool) -> Option<DateTime<Utc>> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let naive = if end_of_day {
+            date.and_hms_micro_opt(23, 59, 59, 999_999)?
+        } else {
+            date.and_hms_opt(0, 0, 0)?
+        };
+        return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
+    }
+    None
+}
+
+async fn tool_list_worm_events(state: &SharedState, user: &User, args: &Value) -> Value {
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+    if !service.is_worm_audit_plugin() {
+        return tool_err("Service is not a WORM Audit Log plugin.");
+    }
+    let env = match Environment::find_by_id(state.db.as_ref(), service.environment_id).await {
+        Ok(e) => e,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let vault = match crate::domain::worm_audit::WormVault::ensure_for_service(
+        state.db.as_ref(),
+        &service,
+        &project,
+        &env,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return tool_err(e.to_string()),
+    };
+
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let filter = crate::domain::worm_audit::WormSearchFilter {
+        query: args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        source: args
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        severity: args
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        actor: args
+            .get("actor")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        from: parse_mcp_utc_bound(args.get("from").and_then(Value::as_str), false),
+        to: parse_mcp_utc_bound(args.get("to").and_then(Value::as_str), true),
+        limit,
+        offset: 0,
+    };
+
+    match crate::domain::worm_audit::WormEvent::search(state.db.as_ref(), vault.id, &filter).await {
+        Ok((events, total)) => {
+            let items: Vec<Value> = events
+                .into_iter()
+                .map(|ev| {
+                    let payload: Value =
+                        serde_json::from_str(&ev.payload_json).unwrap_or_else(|_| json!({}));
+                    json!({
+                        "sequence_no": ev.sequence_no,
+                        "occurred_at": ev.occurred_iso(),
+                        "source": ev.source,
+                        "event_type": ev.event_type,
+                        "severity": ev.severity,
+                        "actor": ev.actor,
+                        "resource": ev.resource,
+                        "service_name": ev.service_name,
+                        "payload": payload,
+                        "entry_hash": ev.entry_hash,
+                    })
+                })
+                .collect();
+            tool_ok(json!({
+                "vault_slug": vault.vault_slug,
+                "retention": "permanent",
+                "total_matching": total,
+                "total_vault_entries": vault.last_sequence,
+                "events": items,
+            }))
+        }
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
+async fn tool_verify_worm_chain(state: &SharedState, user: &User, args: &Value) -> Value {
+    let service_id = match arg_i32(args, "service_id") {
+        Ok(id) => id,
+        Err(e) => return tool_err(e),
+    };
+    let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
+        Ok(s) => s,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
+        return tool_err(e.to_string());
+    }
+    if !service.is_worm_audit_plugin() {
+        return tool_err("Service is not a WORM Audit Log plugin.");
+    }
+    let env = match Environment::find_by_id(state.db.as_ref(), service.environment_id).await {
+        Ok(e) => e,
+        Err(e) => return tool_err(e.to_string()),
+    };
+    let vault = match crate::domain::worm_audit::WormVault::ensure_for_service(
+        state.db.as_ref(),
+        &service,
+        &project,
+        &env,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return tool_err(e.to_string()),
+    };
+
+    match crate::domain::worm_audit::WormEvent::verify_chain(state.db.as_ref(), &vault).await {
+        Ok(report) => tool_ok(json!(report)),
+        Err(e) => tool_err(e.to_string()),
+    }
+}
+
 /// Conservative read-only query classifier for Read-only Personal Access Tokens.
 pub fn is_read_only_db_query(kind: db_viewer::DatabaseKind, raw: &str) -> bool {
     db_viewer::is_safe_read_only_query(kind, raw)
@@ -3775,13 +3974,15 @@ mod tests {
     fn mcp_tool_catalog_has_expected_tools_and_resources() {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
-        assert_eq!(arr.len(), 45);
+        assert_eq!(arr.len(), 47);
         assert!(arr.iter().any(|t| t["name"] == "list_self_hosts"));
         assert!(arr.iter().any(|t| t["name"] == "get_status_page"));
         assert!(arr.iter().any(|t| t["name"] == "manage_status_incident"));
         assert!(arr.iter().any(|t| t["name"] == "scale_service_replicas"));
         assert!(arr.iter().any(|t| t["name"] == "get_load_balancer"));
         assert!(arr.iter().any(|t| t["name"] == "configure_load_balancer"));
+        assert!(arr.iter().any(|t| t["name"] == "list_worm_events"));
+        assert!(arr.iter().any(|t| t["name"] == "verify_worm_chain"));
         assert!(arr.iter().any(|t| t["name"] == "list_fleet_nodes"));
         assert!(arr.iter().any(|t| t["name"] == "set_service_fleet_targets"));
         assert!(arr.iter().any(|t| t["name"] == "draft_release_from_github"));

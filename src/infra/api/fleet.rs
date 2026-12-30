@@ -92,12 +92,15 @@ async fn agent_poll(
     Json(payload): Json<AgentPollRequest>,
 ) -> Result<impl IntoResponse> {
     let node = authenticate_agent(&state, &client_ip, &headers).await?;
+    let node = fleet::ensure_node_tunnel(state.db.as_ref(), &node, false).await;
     let job = fleet::poll_next_job(state.db.as_ref(), &node, &payload).await?;
+    let tunnel_token = fleet::decrypt_node_tunnel_token(&node);
     Ok((
         StatusCode::OK,
         Json(json!({
             "node_id": node.id,
             "region": node.region,
+            "tunnel_token": tunnel_token,
             "job": job,
         })),
     ))

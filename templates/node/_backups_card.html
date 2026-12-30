@@ -51,9 +51,9 @@
       <div class="grid gap-3 sm:grid-cols-3">
         <label class="block">
           <span class="label">Storage Destination</span>
-          <select name="backend" class="input mt-1 font-mono text-xs">
-            <option value="local" {% if bk.config.backend.as_str() == "local" %}selected{% endif %}>Local Encrypted Disk ($0)</option>
-            <option value="s3" {% if bk.config.backend.as_str() == "s3" %}selected{% endif %}>Cloudflare R2 / S3 / Backblaze B2</option>
+          <select name="backend" data-backup-backend class="input mt-1 font-mono text-xs">
+            <option value="local" {% if bk.config.backend.as_str() == "local" %}selected{% endif %}>Local Encrypted Disk</option>
+            <option value="s3" {% if bk.config.backend.as_str() == "s3" %}selected{% endif %}>AWS S3 / Cloudflare R2 / Backblaze B2</option>
           </select>
         </label>
 
@@ -96,7 +96,8 @@
         />
       </label>
 
-      <details class="border border-zinc-800 bg-[#0d0d11]" {% if bk.config.backend.as_str() == "s3" %}open{% endif %}>
+      {% let s3_provider = bk.config.s3_provider() %}
+      <details data-s3-settings class="border border-zinc-800 bg-[#0d0d11]" {% if bk.config.backend.as_str() == "s3" %}open{% endif %}>
         <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 font-mono text-xs text-zinc-300 hover:bg-zinc-900/40 [&::-webkit-details-marker]:hidden">
           <span>Off-site S3 / Cloudflare R2 / Backblaze B2 Bucket Settings</span>
           <span class="text-[10px] text-zinc-500">
@@ -104,14 +105,111 @@
           </span>
         </summary>
         <div class="space-y-3 border-t border-zinc-800/80 p-3.5">
+          <div class="space-y-2">
+            <div class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+              Storage Provider
+            </div>
+            <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4" role="radiogroup" aria-label="Off-site storage provider">
+              {# AWS S3 Radio Tile #}
+              <label class="radio-tile gap-2 p-3">
+                <input type="radio" name="s3_provider_preset" value="aws" data-s3-provider class="sr-only" {% if s3_provider == "aws" %}checked{% endif %} />
+                <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+                  <svg width="22" height="22" viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+                    {# AWS pixel bucket & orange smile arrow #}
+                    <rect x="4" y="2" width="8" height="2" fill="#fdba74" />
+                    <rect x="3" y="4" width="10" height="5" fill="#f97316" />
+                    <rect x="4" y="5" width="8" height="3" fill="#ea580c" />
+                    <rect x="5" y="4" width="6" height="1" fill="#fed7aa" />
+                    <rect x="4" y="9" width="8" height="1" fill="#c2410c" />
+                    {# Signature AWS smile arrow #}
+                    <rect x="2" y="11" width="2" height="1" fill="#ff9900" />
+                    <rect x="4" y="12" width="7" height="1" fill="#ff9900" />
+                    <rect x="11" y="11" width="2" height="1" fill="#ff9900" />
+                    <rect x="12" y="10" width="2" height="1" fill="#ff9900" />
+                    <rect x="13" y="11" width="1" height="2" fill="#ff9900" />
+                  </svg>
+                </div>
+                <div>
+                  <div class="radio-tile-label font-mono text-xs font-semibold text-zinc-100">AWS S3</div>
+                  <div class="font-mono text-[10px] text-zinc-400">Auto-fills endpoint</div>
+                </div>
+              </label>
+
+              {# Cloudflare R2 Radio Tile #}
+              <label class="radio-tile gap-2 p-3">
+                <input type="radio" name="s3_provider_preset" value="r2" data-s3-provider class="sr-only" {% if s3_provider == "r2" %}checked{% endif %} />
+                <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+                  <svg width="22" height="22" viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+                    {# Cloudflare pixel cloud #}
+                    <rect x="6" y="4" width="5" height="2" fill="#fb923c" />
+                    <rect x="4" y="6" width="9" height="2" fill="#f97316" />
+                    <rect x="2" y="8" width="12" height="3" fill="#ea580c" />
+                    <rect x="3" y="11" width="10" height="1" fill="#fbbf24" />
+                    <rect x="7" y="5" width="3" height="1" fill="#fed7aa" />
+                  </svg>
+                </div>
+                <div>
+                  <div class="radio-tile-label font-mono text-xs font-semibold text-zinc-100">Cloudflare R2</div>
+                  <div class="font-mono text-[10px] text-zinc-400">Region auto</div>
+                </div>
+              </label>
+
+              {# Backblaze B2 Radio Tile #}
+              <label class="radio-tile gap-2 p-3">
+                <input type="radio" name="s3_provider_preset" value="b2" data-s3-provider class="sr-only" {% if s3_provider == "b2" %}checked{% endif %} />
+                <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+                  <svg width="22" height="22" viewBox="0 0 16 16" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
+                    {# Backblaze pixel flame #}
+                    <rect x="7" y="2" width="2" height="2" fill="#ef4444" />
+                    <rect x="6" y="4" width="4" height="2" fill="#dc2626" />
+                    <rect x="4" y="6" width="8" height="3" fill="#dc2626" />
+                    <rect x="3" y="8" width="10" height="3" fill="#b91c1c" />
+                    <rect x="4" y="11" width="8" height="2" fill="#991b1b" />
+                    <rect x="6" y="13" width="4" height="1" fill="#7f1d1d" />
+                    <rect x="7" y="7" width="2" height="2" fill="#fbbf24" />
+                    <rect x="6" y="9" width="4" height="2" fill="#f97316" />
+                    <rect x="7" y="11" width="2" height="1" fill="#fef08a" />
+                  </svg>
+                </div>
+                <div>
+                  <div class="radio-tile-label font-mono text-xs font-semibold text-zinc-100">Backblaze B2</div>
+                  <div class="font-mono text-[10px] text-zinc-400">Auto-fills endpoint</div>
+                </div>
+              </label>
+
+              {# Custom / MinIO Radio Tile #}
+              <label class="radio-tile gap-2 p-3">
+                <input type="radio" name="s3_provider_preset" value="custom" data-s3-provider class="sr-only" {% if s3_provider == "custom" %}checked{% endif %} />
+                <div class="flex h-9 w-9 items-center justify-center border border-zinc-800 bg-[#0a0a0d]">
+                  {% call logos::plugin_logo("minio", "storage", "h-5 w-5") %}{% endcall %}
+                </div>
+                <div>
+                  <div class="radio-tile-label font-mono text-xs font-semibold text-zinc-100">Custom / MinIO</div>
+                  <div class="font-mono text-[10px] text-zinc-400">Any S3 endpoint</div>
+                </div>
+              </label>
+            </div>
+          </div>
+
           <div class="grid gap-3 sm:grid-cols-2">
-            <label class="block">
+            <label class="block" data-s3-field="r2_account" {% if s3_provider != "r2" %}hidden{% endif %}>
+              <span class="label">Cloudflare Account ID</span>
+              <input
+                type="text"
+                data-r2-account-id
+                value="{{ bk.config.r2_account_id() }}"
+                autocomplete="off"
+                placeholder="32-char Cloudflare Account ID"
+                class="input mt-1 font-mono text-xs"
+              />
+            </label>
+            <label class="block" data-s3-field="endpoint" {% if s3_provider != "custom" %}hidden{% endif %}>
               <span class="label">Endpoint URL</span>
               <input
                 type="url"
                 name="s3_endpoint"
-                value="{{ bk.config.s3_endpoint }}"
-                placeholder="https://<account>.r2.cloudflarestorage.com"
+                value="{% if bk.config.s3_endpoint.is_empty() && s3_provider == "aws" %}https://s3.us-east-1.amazonaws.com{% else %}{{ bk.config.s3_endpoint }}{% endif %}"
+                placeholder="https://s3.us-east-1.amazonaws.com"
                 class="input mt-1 font-mono text-xs"
               />
             </label>
@@ -125,17 +223,18 @@
                 class="input mt-1 font-mono text-xs"
               />
             </label>
-            <label class="block">
-              <span class="label">Region</span>
+            <label class="block" data-s3-field="region" {% if s3_provider == "r2" %}hidden{% endif %}>
+              <span class="label" data-s3-region-label>{% if s3_provider == "aws" %}AWS Region{% else if s3_provider == "b2" %}B2 Region{% else %}Region{% endif %}</span>
               <input
                 type="text"
                 name="s3_region"
-                value="{{ bk.config.s3_region }}"
-                placeholder="auto (R2) or us-east-1"
+                {% if s3_provider == "aws" %}list="s3_aws_regions"{% endif %}
+                value="{% if s3_provider == "aws" && (bk.config.s3_region.is_empty() || bk.config.s3_region == "auto") %}us-east-1{% else %}{{ bk.config.s3_region }}{% endif %}"
+                placeholder="us-east-1"
                 class="input mt-1 font-mono text-xs"
               />
             </label>
-            <label class="block">
+            <label class="block" data-s3-field="prefix" {% if s3_provider != "custom" %}hidden{% endif %}>
               <span class="label">Key Prefix</span>
               <input
                 type="text"
@@ -146,30 +245,46 @@
               />
             </label>
             <label class="block">
-              <span class="label">Access Key ID</span>
+              <span class="label" data-s3-key-label>{% if s3_provider == "b2" %}Key ID{% else %}Access Key ID{% endif %}</span>
               <input
                 type="text"
                 name="s3_access_key_id"
                 value="{{ bk.config.s3_access_key_id }}"
                 autocomplete="off"
-                placeholder="R2 / S3 Access Key ID"
+                placeholder="{% if s3_provider == "aws" %}AKIA...{% else if s3_provider == "b2" %}B2 Key ID{% else %}Access Key ID{% endif %}"
                 class="input mt-1 font-mono text-xs"
               />
             </label>
             <label class="block">
-              <span class="label">Secret Access Key</span>
+              <span class="label" data-s3-secret-label>{% if s3_provider == "b2" %}Application Key{% else %}Secret Access Key{% endif %}</span>
               <input
                 type="password"
                 name="s3_secret_access_key"
                 value=""
                 autocomplete="off"
-                placeholder="{% if bk.config.s3_configured() %}•••••••• (saved, leave blank to keep){% else %}R2 / S3 Secret Access Key{% endif %}"
+                placeholder="{% if bk.config.s3_configured() %}•••••••• (saved, leave blank to keep){% else if s3_provider == "b2" %}B2 Application Key{% else %}Secret Access Key{% endif %}"
                 class="input mt-1 font-mono text-xs"
               />
             </label>
           </div>
+          <datalist id="s3_aws_regions">
+            <option value="us-east-1"></option>
+            <option value="us-east-2"></option>
+            <option value="us-west-1"></option>
+            <option value="us-west-2"></option>
+            <option value="ca-central-1"></option>
+            <option value="eu-west-1"></option>
+            <option value="eu-west-2"></option>
+            <option value="eu-central-1"></option>
+            <option value="ap-northeast-1"></option>
+            <option value="ap-southeast-1"></option>
+            <option value="sa-east-1"></option>
+          </datalist>
+          <p class="font-mono text-[10px] text-zinc-400" data-s3-summary {% if s3_provider == "custom" %}hidden{% endif %}>
+            Auto-filled endpoint: {% if bk.config.s3_endpoint.is_empty() && s3_provider == "aws" %}https://s3.us-east-1.amazonaws.com{% else %}{{ bk.config.s3_endpoint }}{% endif %} &middot; prefix: {{ bk.config.s3_prefix }}
+          </p>
           <p class="font-mono text-[10px] text-zinc-500">
-            All snapshots are encrypted with AES-256-GCM before leaving this server. Cloudflare R2 gives 10 GB/mo free with $0 egress.
+            All snapshots are encrypted with AES-256-GCM before leaving this server.
           </p>
         </div>
       </details>

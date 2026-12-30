@@ -477,6 +477,92 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
+    // 19. fleet_nodes (tunnel_token_encrypted, tunnel_api_token_encrypted)
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, tunnel_token_encrypted, tunnel_api_token_encrypted
+              FROM fleet_nodes
+             WHERE (tunnel_token_encrypted <> '' AND ($1 OR tunnel_token_encrypted NOT LIKE 'enc:v1:%'))
+                OR (tunnel_api_token_encrypted <> '' AND ($1 OR tunnel_api_token_encrypted NOT LIKE 'enc:v1:%'))
+            "#,
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            let t_enc = rotate_non_empty(ring, &row.tunnel_token_encrypted)?;
+            let api_enc = rotate_non_empty(ring, &row.tunnel_api_token_encrypted)?;
+            if t_enc.is_some() || api_enc.is_some() {
+                let next_t = t_enc.unwrap_or(row.tunnel_token_encrypted);
+                let next_api = api_enc.unwrap_or(row.tunnel_api_token_encrypted);
+                sqlx::query!(
+                    "UPDATE fleet_nodes SET tunnel_token_encrypted = $1, tunnel_api_token_encrypted = $2 WHERE id = $3",
+                    next_t,
+                    next_api,
+                    row.id
+                )
+                .execute(&mut *tx)
+                .await?;
+                updated += 1;
+            }
+        }
+    }
+
+    // 20. cron_jobs (http_headers_encrypted)
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, http_headers_encrypted
+              FROM cron_jobs
+             WHERE http_headers_encrypted <> ''
+               AND ($1 OR http_headers_encrypted NOT LIKE 'enc:v1:%')
+            "#,
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            if let Some(enc) = rotate_non_empty(ring, &row.http_headers_encrypted)? {
+                sqlx::query!(
+                    "UPDATE cron_jobs SET http_headers_encrypted = $1 WHERE id = $2",
+                    enc,
+                    row.id
+                )
+                .execute(&mut *tx)
+                .await?;
+                updated += 1;
+            }
+        }
+    }
+
+    // 21. worm_vaults (write_token_encrypted)
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, write_token_encrypted
+              FROM worm_vaults
+             WHERE write_token_encrypted <> ''
+               AND ($1 OR write_token_encrypted NOT LIKE 'enc:v1:%')
+            "#,
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            if let Some(enc) = rotate_non_empty(ring, &row.write_token_encrypted)? {
+                sqlx::query!(
+                    "UPDATE worm_vaults SET write_token_encrypted = $1 WHERE id = $2",
+                    enc,
+                    row.id
+                )
+                .execute(&mut *tx)
+                .await?;
+                updated += 1;
+            }
+        }
+    }
+
     tx.commit().await?;
 
     if rotating {
