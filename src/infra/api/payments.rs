@@ -1,4 +1,5 @@
 use crate::SharedState;
+use crate::domain::billing::{BillingPricingConfig, UserBillingAccount, format_cents};
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::seo::PageMeta;
@@ -24,13 +25,16 @@ pub fn routes() -> Router<SharedState> {
 #[template(path = "payments/upgrade.html")]
 struct UpgradeTemplate {
     shared: SharedContext,
+    cloud_compute_enabled: bool,
+    pricing: BillingPricingConfig,
+    user_credit_display: String,
 }
 
 #[derive(Template, WebTemplate)]
 #[template(path = "payments/subscription_success.html")]
 struct SubscriptionSuccessTemplate {
     shared: SharedContext,
-    features: Vec<(&'static str, &'static str)>,
+    features: Vec<(String, String)>,
 }
 
 fn can_upgrade(user: &crate::domain::user::User) -> bool {
@@ -47,12 +51,40 @@ async fn upgrade_page(
     if !can_upgrade(&user) {
         return Ok(redirect!("/", &headers).into_response());
     }
-    let shared = SharedContext::new(&state)
-        .await
+    let caps = crate::infra::capabilities::current();
+    let cloud_compute_enabled = caps.cloud_compute_enabled;
+    let user_id = user.id;
+
+    let (shared, pricing_res, account_res) = tokio::join!(
+        SharedContext::new(&state),
+        BillingPricingConfig::load(state.db.as_ref()),
+        async {
+            if cloud_compute_enabled {
+                UserBillingAccount::find_for_user(state.db.as_ref(), user_id).await
+            } else {
+                Ok(None)
+            }
+        }
+    );
+
+    let pricing = pricing_res.unwrap_or_default();
+    let credit_cents = account_res
+        .ok()
+        .flatten()
+        .map(|a| a.credit_balance_cents)
+        .unwrap_or(pricing.free_trial_credit_cents);
+
+    let shared = shared
         .with_user(Some(user))
         .with_canonical_path("/upgrade")
         .with_meta(PageMeta::private("Upgrade"));
-    Ok(UpgradeTemplate { shared }.into_response())
+    Ok(UpgradeTemplate {
+        shared,
+        cloud_compute_enabled,
+        pricing,
+        user_credit_display: format_cents(credit_cents),
+    }
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -95,22 +127,39 @@ async fn checkout_success(
     if user.is_free() {
         return Ok(redirect!("/upgrade", &headers).into_response());
     }
-    let features = vec![
-        (
-            "20 Homebody Connect servers",
-            "Connect up to 20 self-hosted servers over zero-open-port *.homebody.nexus HTTPS tunnels.",
-        ),
-        (
-            "Teams & shared access",
-            "Create Teams and collaborate on projects and connected servers with role-based permissions.",
-        ),
-        (
-            "Supporting Homebody",
-            "Thank you for funding ongoing Homebody development.",
-        ),
-    ];
-    let shared = SharedContext::new(&state)
-        .await
+    let caps = crate::infra::capabilities::current();
+    let (shared, pricing_res) = tokio::join!(
+        SharedContext::new(&state),
+        BillingPricingConfig::load(state.db.as_ref()),
+    );
+    let pricing = pricing_res.unwrap_or_default();
+
+    let mut features = Vec::new();
+    if caps.cloud_compute_enabled {
+        features.push((
+            "Cloud Compute unlocked".to_string(),
+            format!(
+                "Run up to {} active cloud services (up to 4 replicas each) and {} cloud builds/hr with pay-as-you-go billing and custom spend caps.",
+                pricing.max_cloud_services_pro, pricing.max_builds_per_hour_pro
+            ),
+        ));
+    }
+    features.push((
+        "20 Homebody Connect servers".to_string(),
+        "Connect up to 20 self-hosted servers over zero-open-port *.homebody.nexus HTTPS tunnels."
+            .to_string(),
+    ));
+    features.push((
+        "Teams & shared access".to_string(),
+        "Create Teams and collaborate on projects and connected servers with role-based permissions and per-team usage tracking."
+            .to_string(),
+    ));
+    features.push((
+        "Supporting Homebody".to_string(),
+        "Thank you for funding ongoing Homebody development.".to_string(),
+    ));
+
+    let shared = shared
         .with_user(Some(user))
         .with_canonical_path("/checkout/success")
         .with_meta(PageMeta::private("Welcome"));

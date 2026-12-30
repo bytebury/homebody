@@ -119,6 +119,20 @@ pub fn format_cents(cents: i64) -> String {
     }
 }
 
+pub fn format_whole_or_cents(cents: i64) -> String {
+    if cents % 100 == 0 {
+        let neg = cents < 0;
+        let dollars = cents.unsigned_abs() / 100;
+        if neg {
+            format!("-${dollars}")
+        } else {
+            format!("${dollars}")
+        }
+    } else {
+        format_cents(cents)
+    }
+}
+
 pub fn format_microdollars(micro: i64) -> String {
     let cents = (micro.max(0) + 5_000) / 10_000;
     if micro > 0 && cents == 0 {
@@ -204,6 +218,18 @@ impl BillingPricingConfig {
             "{:.4}",
             self.build_microdollars_per_min as f64 / 1_000_000.0
         )
+    }
+
+    pub fn free_trial_credit_display(&self) -> String {
+        format_whole_or_cents(self.free_trial_credit_cents)
+    }
+
+    pub fn default_soft_limit_display(&self) -> String {
+        format_whole_or_cents(self.default_soft_limit_cents)
+    }
+
+    pub fn default_hard_limit_display(&self) -> String {
+        format_whole_or_cents(self.default_hard_limit_cents)
     }
 
     pub async fn load<'e, E>(exec: E) -> Result<Self>
@@ -1998,5 +2024,19 @@ mod tests {
         .unwrap()
         .unwrap_or(0);
         assert_eq!(unbilled_left, 0);
+    }
+
+    #[test]
+    fn pricing_display_helpers_format_whole_and_fractional_amounts() {
+        assert_eq!(format_whole_or_cents(500), "$5");
+        assert_eq!(format_whole_or_cents(2_500), "$25");
+        assert_eq!(format_whole_or_cents(550), "$5.50");
+        assert_eq!(format_whole_or_cents(-100), "-$1");
+        assert_eq!(format_whole_or_cents(-125), "-$1.25");
+
+        let cfg = BillingPricingConfig::default();
+        assert_eq!(cfg.free_trial_credit_display(), "$5");
+        assert_eq!(cfg.default_soft_limit_display(), "$25");
+        assert_eq!(cfg.default_hard_limit_display(), "$50");
     }
 }
