@@ -10,6 +10,7 @@ pub mod bytebury;
 pub mod channel_oauth;
 pub mod cloudflare;
 pub mod connect;
+pub mod cron_runner;
 pub mod csrf;
 pub mod db;
 pub mod db_viewer;

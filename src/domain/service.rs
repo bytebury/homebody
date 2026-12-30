@@ -295,12 +295,22 @@ impl Service {
                 && self.slug.as_str().contains("load-balancer"))
     }
 
+    pub fn is_cron_plugin(&self) -> bool {
+        self.runtime_id == "builtin:cron"
+            || self.image.contains("crazymax/yacron")
+            || (self.source_kind == ServiceSourceKind::Plugin
+                && self.image.trim().is_empty()
+                && (self.slug.as_str().contains("cron-runner")
+                    || self.slug.as_str().contains("cron-scheduler")))
+    }
+
     pub fn is_native_builtin_plugin(&self) -> bool {
         self.is_telemetry_plugin()
             || self.is_builds_plugin()
             || self.is_backups_plugin()
             || self.is_status_page_plugin()
             || self.is_load_balancer_plugin()
+            || self.is_cron_plugin()
     }
 
     pub fn is_database_service(&self) -> bool {
@@ -432,6 +442,11 @@ impl Service {
             "status-page"
         } else if slug.contains("load-balancer") || self.runtime_id == "builtin:load-balancer" {
             "load-balancer"
+        } else if slug.contains("cron-runner")
+            || slug.contains("cron-scheduler")
+            || self.runtime_id == "builtin:cron"
+        {
+            "cron-runner"
         } else {
             ""
         }

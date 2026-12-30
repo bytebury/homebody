@@ -3,6 +3,7 @@ pub mod api_token;
 pub mod avatar;
 pub mod city;
 pub mod country;
+pub mod cron_job;
 pub mod deployment;
 pub mod environment;
 pub mod feature_toggle;

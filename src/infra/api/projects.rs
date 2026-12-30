@@ -246,6 +246,22 @@ pub fn routes() -> Router<SharedState> {
             post(update_load_balancer_backend_handler).delete(delete_load_balancer_backend_handler),
         )
         .route(
+            "/projects/{id}/services/{service_id}/cron/jobs",
+            post(add_cron_job_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/cron/jobs/{job_id}/toggle",
+            post(toggle_cron_job_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/cron/jobs/{job_id}/run",
+            post(run_cron_job_now_handler),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/cron/jobs/{job_id}",
+            axum::routing::delete(delete_cron_job_handler),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/rename",
             post(rename_service),
         )
@@ -1120,6 +1136,39 @@ async fn show_project(
         }
     }
 
+    let raw_service_ids: Vec<PrimaryKey> = raw_services.iter().map(|s| s.id).collect();
+    let (fleet_targets_all, lb_configs_env, cron_jobs_env) = if active_tab == "canvas" {
+        let (ft, lb, cj) = tokio::join!(
+            crate::domain::fleet::ServiceFleetTarget::list_for_services(db, &raw_service_ids),
+            crate::domain::load_balancer::LoadBalancerConfig::list_for_environment(
+                db,
+                active_env.id
+            ),
+            crate::domain::cron_job::CronJob::list_for_environment(db, active_env.id),
+        );
+        (
+            ft.unwrap_or_default(),
+            lb.unwrap_or_default(),
+            cj.unwrap_or_default(),
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    let mut cron_targets_by_service: std::collections::HashMap<
+        PrimaryKey,
+        std::collections::HashSet<PrimaryKey>,
+    > = std::collections::HashMap::new();
+    for j in &cron_jobs_env {
+        if j.enabled
+            && let Some(tid) = j.target_service_id
+        {
+            cron_targets_by_service
+                .entry(j.cron_service_id)
+                .or_default()
+                .insert(tid);
+        }
+    }
+
     let active_native_links: Vec<(
         PrimaryKey,
         String,
@@ -1129,41 +1178,39 @@ async fn show_project(
         .iter()
         .filter(|s| s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running)
         .filter_map(|s| {
-            let label = if s.is_telemetry_plugin() {
-                "HTTP telemetry"
+            let (label, targets) = if s.is_telemetry_plugin() {
+                (
+                    "HTTP telemetry",
+                    s.attached_service_ids().into_iter().collect(),
+                )
             } else if s.is_builds_plugin() {
-                "serverless build"
+                (
+                    "serverless build",
+                    s.attached_service_ids().into_iter().collect(),
+                )
             } else if s.is_backups_plugin() {
-                "backup"
+                ("backup", s.attached_service_ids().into_iter().collect())
             } else if s.is_status_page_plugin() {
-                "status monitor"
+                (
+                    "status monitor",
+                    s.attached_service_ids().into_iter().collect(),
+                )
             } else if s.is_load_balancer_plugin() {
-                "load balancer"
+                (
+                    "load balancer",
+                    s.attached_service_ids().into_iter().collect(),
+                )
+            } else if s.is_cron_plugin() {
+                (
+                    "cron schedule",
+                    cron_targets_by_service.remove(&s.id).unwrap_or_default(),
+                )
             } else {
                 return None;
             };
-            Some((
-                s.id,
-                s.slug.to_string(),
-                label,
-                s.attached_service_ids().into_iter().collect(),
-            ))
+            Some((s.id, s.slug.to_string(), label, targets))
         })
         .collect();
-
-    let raw_service_ids: Vec<PrimaryKey> = raw_services.iter().map(|s| s.id).collect();
-    let (fleet_targets_all, lb_configs_env) = if active_tab == "canvas" {
-        let (ft, lb) = tokio::join!(
-            crate::domain::fleet::ServiceFleetTarget::list_for_services(db, &raw_service_ids),
-            crate::domain::load_balancer::LoadBalancerConfig::list_for_environment(
-                db,
-                active_env.id
-            ),
-        );
-        (ft.unwrap_or_default(), lb.unwrap_or_default())
-    } else {
-        (Vec::new(), Vec::new())
-    };
     let mut fleet_counts_by_service: std::collections::HashMap<PrimaryKey, usize> =
         std::collections::HashMap::new();
     for t in fleet_targets_all {
@@ -2103,6 +2150,16 @@ struct LbBackendView {
     live: crate::infra::load_balancer::BackendLiveStatus,
 }
 
+struct CronJobView {
+    job: crate::domain::cron_job::CronJob,
+    target_summary: String,
+}
+
+struct CronRunView {
+    run: crate::domain::cron_job::CronRun,
+    job_name: String,
+}
+
 struct FleetTargetChoice {
     node: crate::domain::fleet::FleetNode,
     assigned: bool,
@@ -2153,6 +2210,11 @@ struct InspectServiceModal {
     lb_algorithms: &'static [crate::domain::load_balancer::LbAlgorithm],
     lb_notice: Option<String>,
     lb_error: Option<String>,
+    cron_jobs: Vec<CronJobView>,
+    cron_runs: Vec<CronRunView>,
+    cron_eligible_services: Vec<Service>,
+    cron_notice: Option<String>,
+    cron_error: Option<String>,
     fleet_choices: Vec<FleetTargetChoice>,
     fleet_notice: Option<String>,
     fleet_error: Option<String>,
@@ -2694,6 +2756,81 @@ async fn load_inspect_modal_ext(
     } else {
         (None, Vec::new(), Vec::new())
     };
+    let (cron_jobs, cron_runs, cron_eligible_services) = if service.is_cron_plugin() {
+        let eligible: Vec<Service> = siblings
+            .iter()
+            .filter(|s| s.id != service.id && !s.is_native_builtin_plugin())
+            .cloned()
+            .collect();
+        let (jobs_res, runs_res) = tokio::join!(
+            crate::domain::cron_job::CronJob::list_for_cron_service(state.db.as_ref(), service.id),
+            crate::domain::cron_job::CronRun::list_recent_for_cron_service(
+                state.db.as_ref(),
+                service.id,
+                15,
+            ),
+        );
+        let jobs = jobs_res.unwrap_or_default();
+        let runs = runs_res.unwrap_or_default();
+        let svc_map: std::collections::HashMap<PrimaryKey, &Service> =
+            siblings.iter().map(|s| (s.id, s)).collect();
+        let job_name_map: std::collections::HashMap<PrimaryKey, String> =
+            jobs.iter().map(|j| (j.id, j.name.clone())).collect();
+
+        let job_views: Vec<CronJobView> = jobs
+            .into_iter()
+            .map(|job| {
+                let target_summary = if job.is_service_command() {
+                    let svc_name = job
+                        .target_service_id
+                        .and_then(|tid| svc_map.get(&tid))
+                        .map(|s| s.name.as_str())
+                        .unwrap_or("deleted service");
+                    let cmd = if !job.command_override.is_empty() {
+                        job.command_override.as_str()
+                    } else {
+                        job.target_service_id
+                            .and_then(|tid| svc_map.get(&tid))
+                            .map(|s| s.start_command.as_str())
+                            .unwrap_or("")
+                    };
+                    if cmd.is_empty() {
+                        format!("run {svc_name} (default command)")
+                    } else {
+                        format!("run {svc_name}: {cmd}")
+                    }
+                } else if let Some(tid) = job.target_service_id {
+                    let svc_slug = svc_map
+                        .get(&tid)
+                        .map(|s| s.slug.as_str())
+                        .unwrap_or("service");
+                    format!("{} {svc_slug}{}", job.http_method, job.http_url)
+                } else {
+                    format!("{} {}", job.http_method, job.http_url)
+                };
+                CronJobView {
+                    job,
+                    target_summary,
+                }
+            })
+            .collect();
+
+        let run_views: Vec<CronRunView> = runs
+            .into_iter()
+            .map(|run| {
+                let job_name = job_name_map
+                    .get(&run.job_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Job #{}", run.job_id));
+                CronRunView { run, job_name }
+            })
+            .collect();
+
+        (job_views, run_views, eligible)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+
     let fleet_choices: Vec<FleetTargetChoice> = if service.supports_replicas() {
         let (all_nodes, assigned_targets) = tokio::join!(
             crate::domain::fleet::FleetNode::list_all(state.db.as_ref()),
@@ -2768,6 +2905,11 @@ async fn load_inspect_modal_ext(
         lb_algorithms: crate::domain::load_balancer::LbAlgorithm::ALL,
         lb_notice: None,
         lb_error: None,
+        cron_jobs,
+        cron_runs,
+        cron_eligible_services,
+        cron_notice: None,
+        cron_error: None,
         fleet_choices,
         fleet_notice: None,
         fleet_error: None,
@@ -4103,6 +4245,163 @@ async fn add_load_balancer_backend_handler(
     match res {
         Ok(_) => modal.lb_notice = Some("Backend added and live routes updated.".to_string()),
         Err(err) => modal.lb_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct AddCronJobForm {
+    #[serde(default)]
+    name: String,
+    schedule: String,
+    #[serde(default)]
+    job_kind: String,
+    #[serde(default)]
+    target_service_id: String,
+    #[serde(default)]
+    http_target_service_id: String,
+    #[serde(default)]
+    command_override: String,
+    #[serde(default)]
+    http_method: String,
+    #[serde(default)]
+    http_url: String,
+    #[serde(default)]
+    http_headers: String,
+    #[serde(default)]
+    http_body: String,
+    #[serde(default = "default_cron_timeout")]
+    timeout_secs: i32,
+}
+
+fn default_cron_timeout() -> i32 {
+    300
+}
+
+async fn add_cron_job_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<AddCronJobForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let kind = crate::domain::cron_job::normalize_job_kind(&form.job_kind);
+    let raw_target = if kind == "http_request" {
+        form.http_target_service_id.trim()
+    } else {
+        form.target_service_id.trim()
+    };
+    let target_service_id = raw_target.parse::<PrimaryKey>().ok().filter(|&id| id > 0);
+    let res = state
+        .orchestrator
+        .create_cron_job(
+            &user,
+            project.id,
+            service_id,
+            crate::use_cases::orchestrator::CreateCronJobRequest {
+                name: &form.name,
+                schedule: &form.schedule,
+                job_kind: kind,
+                target_service_id,
+                command_override: &form.command_override,
+                http_method: &form.http_method,
+                http_url: &form.http_url,
+                http_headers: &form.http_headers,
+                http_body: &form.http_body,
+                timeout_secs: form.timeout_secs,
+            },
+        )
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(job) => {
+            modal.cron_notice = Some(format!("Scheduled '{}' ({}).", job.name, job.schedule))
+        }
+        Err(err) => modal.cron_error = Some(err.to_string()),
+    }
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+async fn toggle_cron_job_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, job_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .toggle_cron_job(&user, project.id, service_id, job_id)
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(true) => modal.cron_notice = Some("Cron job resumed.".to_string()),
+        Ok(false) => modal.cron_notice = Some("Cron job paused.".to_string()),
+        Err(err) => modal.cron_error = Some(err.to_string()),
+    }
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+async fn run_cron_job_now_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, job_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .run_cron_job_now(&user, project.id, service_id, job_id)
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(run) if run.status == "succeeded" => {
+            modal.cron_notice = Some(format!("Job ran successfully in {}.", run.duration_label()));
+        }
+        Ok(run) => {
+            modal.cron_error = Some(format!(
+                "Job finished with status '{}' ({}). See Run History below for logs.",
+                run.status,
+                run.duration_label()
+            ));
+        }
+        Err(err) => modal.cron_error = Some(err.to_string()),
+    }
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+async fn delete_cron_job_handler(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, job_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let res = state
+        .orchestrator
+        .delete_cron_job(&user, project.id, service_id, job_id)
+        .await;
+    let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
+    match res {
+        Ok(()) => modal.cron_notice = Some("Cron job deleted.".to_string()),
+        Err(err) => modal.cron_error = Some(err.to_string()),
     }
     Ok((
         [

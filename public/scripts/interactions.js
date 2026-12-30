@@ -909,7 +909,36 @@ initCooldowns();
         }
     }
 
+    function syncCronForm(form) {
+        if (!form) return;
+        const checked = form.querySelector("input[data-cron-kind]:checked");
+        const kind = checked ? checked.value : "service_command";
+        form.querySelectorAll('[data-cron-section="service_command"]').forEach(function (el) {
+            el.hidden = kind !== "service_command";
+        });
+        form.querySelectorAll('[data-cron-section="http_request"]').forEach(function (el) {
+            el.hidden = kind !== "http_request";
+        });
+        const httpTarget = form.querySelector("[data-cron-http-target]");
+        const httpUrl = form.querySelector("[data-cron-http-url]");
+        if (httpUrl && httpTarget) {
+            httpUrl.placeholder = httpTarget.value
+                ? "/internal/tick"
+                : "https://api.example.com/hook";
+        }
+    }
+
     document.addEventListener("change", function (event) {
+        const cronKind = event.target.closest("input[data-cron-kind]");
+        if (cronKind) {
+            syncCronForm(cronKind.closest("[data-cron-form]"));
+            return;
+        }
+        const cronHttpTarget = event.target.closest("[data-cron-http-target]");
+        if (cronHttpTarget) {
+            syncCronForm(cronHttpTarget.closest("[data-cron-form]"));
+            return;
+        }
         const backendSelect = event.target.closest("select[data-backup-backend]");
         if (backendSelect && backendSelect.value === "s3") {
             const form = backendSelect.closest("form");
@@ -924,6 +953,16 @@ initCooldowns();
     });
 
     document.addEventListener("click", function (event) {
+        const cronPreset = event.target.closest("[data-cron-preset]");
+        if (cronPreset) {
+            const form = cronPreset.closest("[data-cron-form]");
+            const input = form && form.querySelector("[data-cron-schedule-input]");
+            if (input) {
+                input.value = cronPreset.getAttribute("data-cron-preset") || "";
+                input.focus();
+            }
+            return;
+        }
         const option = event.target.closest("[data-region-option]");
         if (!option) return;
         const picker = option.closest("[data-region-picker]");
@@ -953,6 +992,7 @@ initCooldowns();
         root.querySelectorAll("[data-s3-settings]").forEach(function (box) {
             syncS3Settings(box, false);
         });
+        root.querySelectorAll("[data-cron-form]").forEach(syncCronForm);
         enhanceExternalLinks(root);
     }
 

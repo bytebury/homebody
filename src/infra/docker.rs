@@ -109,7 +109,296 @@ fn emit(logs: &mut String, log_tx: &Option<LogSender>, line: &str) {
     }
 }
 
+fn is_host_sensitive_env_key(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    u.starts_with("DOCKER_")
+        || u.starts_with("BUILDX_")
+        || u.starts_with("LD_")
+        || u.starts_with("XDG_")
+        || u.starts_with("SSL_")
+        || u.starts_with("OPENSSL_")
+        || u.starts_with("SSH_")
+        || u.starts_with("CURL_")
+        || u.starts_with("GIT_")
+        || u.starts_with("MALLOC_")
+        || u.starts_with("PYTHON")
+        || u.starts_with("PERL")
+        || u.starts_with("RUBY")
+        || u.starts_with("GO")
+        || matches!(
+            u.as_str(),
+            "PATH"
+                | "HOME"
+                | "TMPDIR"
+                | "USER"
+                | "SHELL"
+                | "ENV"
+                | "BASH_ENV"
+                | "IFS"
+                | "CDPATH"
+                | "NODE_OPTIONS"
+                | "GCONV_PATH"
+                | "GLIBC_TUNABLES"
+                | "HOSTALIASES"
+                | "LOCPATH"
+                | "NLSPATH"
+                | "RES_OPTIONS"
+                | "TZDIR"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "NO_PROXY"
+                | "ALL_PROXY"
+        )
+}
+
+#[derive(Debug, Clone)]
+pub struct OneshotJobSpec {
+    pub container_name: String,
+    pub service_id: PrimaryKey,
+    pub project_slug: String,
+    pub environment_slug: String,
+    pub service_slug: String,
+    pub is_git_source: bool,
+    pub image: String,
+    pub command: String,
+    pub env_vars: BTreeMap<String, String>,
+    pub volumes: Vec<String>,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct OneshotJobOutcome {
+    pub succeeded: bool,
+    pub timed_out: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
 impl DockerDriver {
+    /// Runs a one-shot ephemeral container (`docker run --rm`) on the service's
+    /// environment bridge network, capturing stdout/stderr and enforcing a strict
+    /// timeout with forced container removal on expiry.
+    pub async fn run_oneshot_job(&self, spec: &OneshotJobSpec) -> OneshotJobOutcome {
+        let network = format!("homebody-{}-{}", spec.project_slug, spec.environment_slug);
+        let _ = Self::command()
+            .args(["network", "create", "--driver", "bridge", &network])
+            .output()
+            .await;
+
+        let image_to_run = if spec.is_git_source {
+            let built_tag = format!(
+                "hb-build/{}-{}-{}:latest",
+                spec.project_slug, spec.environment_slug, spec.service_slug
+            );
+            if !Self::image_exists_locally(&built_tag).await {
+                return OneshotJobOutcome {
+                    succeeded: false,
+                    timed_out: false,
+                    exit_code: None,
+                    output: format!(
+                        "Image '{built_tag}' is not built yet. Deploy '{}' once so Homebody builds its image, then Cron can run it on schedule.",
+                        spec.service_slug
+                    ),
+                };
+            }
+            built_tag
+        } else {
+            let img = spec.image.trim();
+            if let Err(err) = validate_container_image(img) {
+                return OneshotJobOutcome {
+                    succeeded: false,
+                    timed_out: false,
+                    exit_code: None,
+                    output: format!("Invalid container image: {err}"),
+                };
+            }
+            if !Self::image_exists_locally(img).await {
+                let pull = tokio::time::timeout(
+                    Duration::from_secs(120),
+                    Self::command()
+                        .args(["pull", "--", img])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                match pull {
+                    Ok(Ok(out)) if out.status.success() => {}
+                    Ok(Ok(out)) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        return OneshotJobOutcome {
+                            succeeded: false,
+                            timed_out: false,
+                            exit_code: out.status.code(),
+                            output: format!("Failed to pull '{img}': {}", stderr.trim()),
+                        };
+                    }
+                    Ok(Err(err)) => {
+                        return OneshotJobOutcome {
+                            succeeded: false,
+                            timed_out: false,
+                            exit_code: None,
+                            output: format!("Docker pull error for '{img}': {err}"),
+                        };
+                    }
+                    Err(_) => {
+                        return OneshotJobOutcome {
+                            succeeded: false,
+                            timed_out: true,
+                            exit_code: None,
+                            output: format!("Timed out pulling image '{img}'."),
+                        };
+                    }
+                }
+            }
+            img.to_string()
+        };
+
+        struct TempJobEnvFile(std::path::PathBuf);
+        impl Drop for TempJobEnvFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let mut env_file_guard: Option<TempJobEnvFile> = None;
+        let mut multiline_envs: Vec<(&str, &str)> = Vec::new();
+        if !spec.env_vars.is_empty() {
+            let env_path =
+                std::env::temp_dir().join(format!("hb-cron-env-{}.env", uuid::Uuid::new_v4()));
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let Ok(mut file) = open_opts.open(&env_path) else {
+                return OneshotJobOutcome {
+                    succeeded: false,
+                    timed_out: false,
+                    exit_code: None,
+                    output: "Failed to create temporary env file for cron job.".to_string(),
+                };
+            };
+            let guard = TempJobEnvFile(env_path);
+            let mut wrote_any = false;
+            for (k, v) in &spec.env_vars {
+                if !is_valid_env_key(k) || v.contains('\0') {
+                    continue;
+                }
+                if !v.contains(['\n', '\r']) {
+                    use std::io::Write;
+                    let _ = writeln!(file, "{k}={v}");
+                    wrote_any = true;
+                } else if !is_host_sensitive_env_key(k) {
+                    multiline_envs.push((k.as_str(), v.as_str()));
+                }
+            }
+            drop(file);
+            if wrote_any {
+                env_file_guard = Some(guard);
+            }
+        }
+
+        let mut run = Self::command();
+        run.args([
+            "run",
+            "--rm",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--name",
+            &spec.container_name,
+            "--network",
+            &network,
+            "--label",
+            "managed-by=homebody",
+            "--label",
+            "homebody.cron=true",
+            "--label",
+            &format!("homebody.project={}", spec.project_slug),
+            "--label",
+            &format!("homebody.environment={}", spec.environment_slug),
+            "--label",
+            &format!("homebody.service={}", spec.service_slug),
+        ]);
+
+        for (idx, mount) in spec.volumes.iter().enumerate() {
+            let m = mount.trim();
+            if m.starts_with('/')
+                && !m.trim_matches('/').is_empty()
+                && !m.contains("..")
+                && !m.contains(':')
+                && !m.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                run.arg("-v")
+                    .arg(format!("hb-vol-s{}-{idx}:{m}", spec.service_id));
+            }
+        }
+
+        if let Some(ref guard) = env_file_guard {
+            run.arg("--env-file").arg(&guard.0);
+        }
+        for (k, v) in &multiline_envs {
+            run.arg("-e").arg(k).env(k, v);
+        }
+
+        run.arg("--").arg(&image_to_run);
+        if !spec.command.trim().is_empty() {
+            for part in split_command_args(&spec.command) {
+                run.arg(part);
+            }
+        }
+
+        let timeout = Duration::from_secs(spec.timeout_secs.clamp(5, 1800));
+        match tokio::time::timeout(timeout, run.kill_on_drop(true).output()).await {
+            Ok(Ok(out)) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let mut combined = String::new();
+                if !stdout.is_empty() {
+                    combined.push_str(&stdout);
+                }
+                if !stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                OneshotJobOutcome {
+                    succeeded: out.status.success(),
+                    timed_out: false,
+                    exit_code: out.status.code(),
+                    output: combined,
+                }
+            }
+            Ok(Err(err)) => OneshotJobOutcome {
+                succeeded: false,
+                timed_out: false,
+                exit_code: None,
+                output: format!("Failed to launch cron container: {err}"),
+            },
+            Err(_) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    Self::command()
+                        .args(["rm", "-f", &spec.container_name])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                OneshotJobOutcome {
+                    succeeded: false,
+                    timed_out: true,
+                    exit_code: None,
+                    output: format!(
+                        "Cron job exceeded timeout ({}s) and container '{}' was terminated.",
+                        spec.timeout_secs, spec.container_name
+                    ),
+                }
+            }
+        }
+    }
+
     fn command() -> Command {
         Command::new("docker")
     }
@@ -1047,47 +1336,6 @@ impl DockerDriver {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
             }
-        }
-        fn is_host_sensitive_env_key(key: &str) -> bool {
-            let u = key.to_ascii_uppercase();
-            u.starts_with("DOCKER_")
-                || u.starts_with("BUILDX_")
-                || u.starts_with("LD_")
-                || u.starts_with("XDG_")
-                || u.starts_with("SSL_")
-                || u.starts_with("OPENSSL_")
-                || u.starts_with("SSH_")
-                || u.starts_with("CURL_")
-                || u.starts_with("GIT_")
-                || u.starts_with("MALLOC_")
-                || u.starts_with("PYTHON")
-                || u.starts_with("PERL")
-                || u.starts_with("RUBY")
-                || u.starts_with("GO")
-                || matches!(
-                    u.as_str(),
-                    "PATH"
-                        | "HOME"
-                        | "TMPDIR"
-                        | "USER"
-                        | "SHELL"
-                        | "ENV"
-                        | "BASH_ENV"
-                        | "IFS"
-                        | "CDPATH"
-                        | "NODE_OPTIONS"
-                        | "GCONV_PATH"
-                        | "GLIBC_TUNABLES"
-                        | "HOSTALIASES"
-                        | "LOCPATH"
-                        | "NLSPATH"
-                        | "RES_OPTIONS"
-                        | "TZDIR"
-                        | "HTTP_PROXY"
-                        | "HTTPS_PROXY"
-                        | "NO_PROXY"
-                        | "ALL_PROXY"
-                )
         }
 
         let mut env_file_guard: Option<TempEnvFile> = None;

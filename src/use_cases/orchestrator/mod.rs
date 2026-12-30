@@ -60,6 +60,19 @@ pub struct UpdateLoadBalancerBackendInput<'a> {
     pub is_backup: bool,
 }
 
+pub struct CreateCronJobRequest<'a> {
+    pub name: &'a str,
+    pub schedule: &'a str,
+    pub job_kind: &'a str,
+    pub target_service_id: Option<PrimaryKey>,
+    pub command_override: &'a str,
+    pub http_method: &'a str,
+    pub http_url: &'a str,
+    pub http_headers: &'a str,
+    pub http_body: &'a str,
+    pub timeout_secs: i32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PluginSyncReport {
     pub plugins_checked: usize,
@@ -643,6 +656,8 @@ impl OrchestratorUseCases {
                 src.backups_attached_ids()
             } else if src.is_load_balancer_plugin() {
                 src.load_balancer_attached_ids()
+            } else if src.is_cron_plugin() {
+                Vec::new()
             } else {
                 src.status_page_attached_ids()
             }
@@ -682,6 +697,8 @@ impl OrchestratorUseCases {
                 "builtin:backups"
             } else if src.is_load_balancer_plugin() {
                 "builtin:load-balancer"
+            } else if src.is_cron_plugin() {
+                "builtin:cron"
             } else {
                 "builtin:status-page"
             };
@@ -967,6 +984,7 @@ impl OrchestratorUseCases {
                     | "homebody-backups"
                     | "status-page"
                     | "load-balancer"
+                    | "cron-runner"
             )
         };
 
@@ -1551,7 +1569,7 @@ impl OrchestratorUseCases {
         };
 
         let config_json = if plugin.slug.as_str() == "telemetry" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 Service::encode_telemetry_attached_ids(&[target.id])
             } else {
                 let existing =
@@ -1566,7 +1584,7 @@ impl OrchestratorUseCases {
                 Service::encode_telemetry_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "homebody-builds" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 Service::encode_builds_attached_ids(&[target.id])
             } else {
                 let existing =
@@ -1579,7 +1597,7 @@ impl OrchestratorUseCases {
                 Service::encode_builds_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "homebody-backups" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 Service::encode_backups_attached_ids(&[target.id])
             } else {
                 let existing =
@@ -1595,7 +1613,7 @@ impl OrchestratorUseCases {
                 Service::encode_backups_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "status-page" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 if !target.is_status_page_eligible() {
                     return Err(AppError::BadRequest(
                         "Only application services are eligible for Status Page monitoring."
@@ -1614,7 +1632,7 @@ impl OrchestratorUseCases {
                 Service::encode_status_page_attached_ids(&initial_ids)
             }
         } else if plugin.slug.as_str() == "load-balancer" {
-            if let Some(target) = validated_attach_target {
+            if let Some(ref target) = validated_attach_target {
                 if !target.is_status_page_eligible() {
                     return Err(AppError::BadRequest(
                         "Only application services can be added as Load Balancer backends."
@@ -1632,6 +1650,8 @@ impl OrchestratorUseCases {
                     .collect();
                 Service::encode_attached_service_ids(&initial_ids)
             }
+        } else if plugin.slug.as_str() == "cron-runner" {
+            "{}".to_string()
         } else {
             serde_json::to_string(config_overrides).unwrap_or_else(|_| "{}".into())
         };
@@ -1723,6 +1743,40 @@ impl OrchestratorUseCases {
                 let _ =
                     crate::infra::status_monitor::probe_status_page_now(db_bg.as_ref(), sid).await;
             });
+        } else if plugin.slug.as_str() == "cron-runner" {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:cron",
+                true,
+            )
+            .await?;
+            // If dropped onto a specific service on the canvas, pre-seed a daily
+            // one-shot job for that service so it's immediately ready to tweak or test!
+            if let Some(target) = validated_attach_target
+                && !target.is_native_builtin_plugin()
+            {
+                let _ = crate::domain::cron_job::CronJob::create(
+                    self.db.as_ref(),
+                    crate::domain::cron_job::CreateCronJobInput {
+                        cron_service_id: service.id,
+                        project_id: project.id,
+                        environment_id: target_env.id,
+                        name: &format!("Run {}", target.name),
+                        schedule: "0 0 * * *",
+                        job_kind: "service_command",
+                        target_service_id: Some(target.id),
+                        command_override: "",
+                        http_method: "POST",
+                        http_url: "",
+                        http_headers: "",
+                        http_body: "",
+                        timeout_secs: 300,
+                    },
+                )
+                .await;
+            }
         } else if plugin.slug.as_str() == "load-balancer" {
             Service::update_runtime_state(
                 self.db.as_ref(),
@@ -1975,6 +2029,39 @@ impl OrchestratorUseCases {
                 "Status Page active",
                 &log_line,
                 "builtin:status-page",
+            )
+            .await;
+        }
+
+        // Built-in Cron Scheduler plugin runs natively inside Homebody (zero container).
+        if service.is_cron_plugin() {
+            Service::update_runtime_state(
+                self.db.as_ref(),
+                service.id,
+                ServiceStatus::Running,
+                "builtin:cron",
+                true,
+            )
+            .await?;
+            let jobs = crate::domain::cron_job::CronJob::list_for_cron_service(
+                self.db.as_ref(),
+                service.id,
+            )
+            .await
+            .unwrap_or_default();
+            let active_count = jobs.iter().filter(|j| j.enabled).count();
+            let log_line = format!(
+                "[homebody:cron] native zero-container Cron Scheduler active ({active_count}/{} job(s) enabled)\n",
+                jobs.len()
+            );
+            return Deployment::create(
+                self.db.as_ref(),
+                service.id,
+                Some(user.id),
+                DeploymentStatus::Succeeded,
+                "Cron Scheduler active",
+                &log_line,
+                "builtin:cron",
             )
             .await;
         }
@@ -2596,8 +2683,13 @@ impl OrchestratorUseCases {
         let is_backups = service.is_backups_plugin();
         let is_status_page = service.is_status_page_plugin();
         let is_load_balancer = service.is_load_balancer_plugin();
-        let is_native =
-            is_telemetry || is_builds || is_backups || is_status_page || is_load_balancer;
+        let is_cron = service.is_cron_plugin();
+        let is_native = is_telemetry
+            || is_builds
+            || is_backups
+            || is_status_page
+            || is_load_balancer
+            || is_cron;
         if !is_native {
             if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
             {
@@ -2637,6 +2729,8 @@ impl OrchestratorUseCases {
                 "builtin:status-page"
             } else if is_load_balancer {
                 "builtin:load-balancer"
+            } else if is_cron {
+                "builtin:cron"
             } else {
                 ""
             },
@@ -3167,6 +3261,7 @@ impl OrchestratorUseCases {
         let was_backups = service.is_backups_plugin();
         let was_status_page = service.is_status_page_plugin();
         let was_load_balancer = service.is_load_balancer_plugin();
+        let was_cron = service.is_cron_plugin();
         if was_load_balancer {
             let _ = crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), service).await;
             if let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
@@ -3177,6 +3272,7 @@ impl OrchestratorUseCases {
             && !was_builds
             && !was_backups
             && !was_status_page
+            && !was_cron
             && let Ok(env) = Environment::find_by_id(self.db.as_ref(), service.environment_id).await
         {
             crate::infra::backups::maybe_run_pre_delete_snapshot(
@@ -3708,6 +3804,164 @@ impl OrchestratorUseCases {
             crate::infra::fleet::disable_edge_geo_router(self.db.as_ref(), &lb_svc).await?;
             Ok(None)
         }
+    }
+
+    pub async fn create_cron_job(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        cron_service_id: PrimaryKey,
+        req: CreateCronJobRequest<'_>,
+    ) -> Result<crate::domain::cron_job::CronJob> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let cron_svc = Service::find_by_id(self.db.as_ref(), cron_service_id).await?;
+        if cron_svc.project_id != project.id || !cron_svc.is_cron_plugin() {
+            return Err(AppError::NotFound(
+                "Cron Scheduler plugin not found.".into(),
+            ));
+        }
+
+        let mut resolved_target_name = String::new();
+        if let Some(tid) = req.target_service_id {
+            let target = Service::find_by_id(self.db.as_ref(), tid).await?;
+            if target.project_id != project.id || target.environment_id != cron_svc.environment_id {
+                return Err(AppError::BadRequest(
+                    "Target service must belong to the same project and environment.".into(),
+                ));
+            }
+            if target.is_native_builtin_plugin() {
+                return Err(AppError::BadRequest(
+                    "Select an application, database, or container service as the cron target."
+                        .into(),
+                ));
+            }
+            resolved_target_name = target.name;
+        }
+
+        let auto_name = if !req.name.trim().is_empty() {
+            req.name.trim().to_string()
+        } else if crate::domain::cron_job::normalize_job_kind(req.job_kind) == "service_command" {
+            if resolved_target_name.is_empty() {
+                "Run Service".to_string()
+            } else {
+                format!("Run {resolved_target_name}")
+            }
+        } else {
+            let method = crate::domain::cron_job::normalize_http_method(req.http_method);
+            if !resolved_target_name.is_empty() {
+                let path = if req.http_url.trim().is_empty() {
+                    "/"
+                } else {
+                    req.http_url.trim()
+                };
+                format!("{method} {resolved_target_name}{path}")
+            } else if let Ok(parsed) = url::Url::parse(req.http_url.trim()) {
+                let host = parsed.host_str().unwrap_or("endpoint");
+                let path = parsed.path();
+                if path == "/" {
+                    format!("{method} {host}")
+                } else {
+                    format!("{method} {host}{path}")
+                }
+            } else {
+                format!("{method} HTTP Job")
+            }
+        };
+
+        crate::domain::cron_job::CronJob::create(
+            self.db.as_ref(),
+            crate::domain::cron_job::CreateCronJobInput {
+                cron_service_id: cron_svc.id,
+                project_id: project.id,
+                environment_id: cron_svc.environment_id,
+                name: &auto_name,
+                schedule: req.schedule,
+                job_kind: req.job_kind,
+                target_service_id: req.target_service_id,
+                command_override: req.command_override,
+                http_method: req.http_method,
+                http_url: req.http_url,
+                http_headers: req.http_headers,
+                http_body: req.http_body,
+                timeout_secs: req.timeout_secs,
+            },
+        )
+        .await
+    }
+
+    pub async fn toggle_cron_job(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        cron_service_id: PrimaryKey,
+        job_id: PrimaryKey,
+    ) -> Result<bool> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let cron_svc = Service::find_by_id(self.db.as_ref(), cron_service_id).await?;
+        if cron_svc.project_id != project.id || !cron_svc.is_cron_plugin() {
+            return Err(AppError::NotFound(
+                "Cron Scheduler plugin not found.".into(),
+            ));
+        }
+        let job = crate::domain::cron_job::CronJob::find_by_id(self.db.as_ref(), job_id)
+            .await?
+            .filter(|j| j.cron_service_id == cron_svc.id)
+            .ok_or_else(|| AppError::NotFound("Cron job not found.".into()))?;
+        let next = !job.enabled;
+        crate::domain::cron_job::CronJob::set_enabled(self.db.as_ref(), job.id, cron_svc.id, next)
+            .await?;
+        Ok(next)
+    }
+
+    pub async fn delete_cron_job(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        cron_service_id: PrimaryKey,
+        job_id: PrimaryKey,
+    ) -> Result<()> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let cron_svc = Service::find_by_id(self.db.as_ref(), cron_service_id).await?;
+        if cron_svc.project_id != project.id || !cron_svc.is_cron_plugin() {
+            return Err(AppError::NotFound(
+                "Cron Scheduler plugin not found.".into(),
+            ));
+        }
+        if !crate::domain::cron_job::CronJob::delete_for_service(
+            self.db.as_ref(),
+            job_id,
+            cron_svc.id,
+        )
+        .await?
+        {
+            return Err(AppError::NotFound("Cron job not found.".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn run_cron_job_now(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        cron_service_id: PrimaryKey,
+        job_id: PrimaryKey,
+    ) -> Result<crate::domain::cron_job::CronRun> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let cron_svc = Service::find_by_id(self.db.as_ref(), cron_service_id).await?;
+        if cron_svc.project_id != project.id || !cron_svc.is_cron_plugin() {
+            return Err(AppError::NotFound(
+                "Cron Scheduler plugin not found.".into(),
+            ));
+        }
+        let job = crate::domain::cron_job::CronJob::find_by_id(self.db.as_ref(), job_id)
+            .await?
+            .filter(|j| j.cron_service_id == cron_svc.id)
+            .ok_or_else(|| AppError::NotFound("Cron job not found.".into()))?;
+        crate::infra::cron_runner::execute_job(self.db.as_ref(), &job, "manual").await
     }
 
     async fn set_native_plugin_attachment(
