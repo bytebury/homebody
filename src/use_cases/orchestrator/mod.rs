@@ -644,7 +644,9 @@ impl OrchestratorUseCases {
                 )
                 .await;
             }
-            if !src.serverless && src.replicas > 1 {
+            if src.build_only {
+                let _ = Service::update_build_only(self.db.as_ref(), created.id, true).await;
+            } else if !src.serverless && src.replicas > 1 {
                 let _ = Service::update_replicas(self.db.as_ref(), created.id, src.replicas).await;
             }
             id_map.insert(src.id, created.id);
@@ -1103,6 +1105,9 @@ impl OrchestratorUseCases {
                 .await?;
                 if spec.serverless {
                     let _ = Service::update_serverless(self.db.as_ref(), svc.id, true, 15).await;
+                }
+                if spec.build_only {
+                    let _ = Service::update_build_only(self.db.as_ref(), svc.id, true).await;
                 }
                 svc
             };
@@ -2263,7 +2268,13 @@ impl OrchestratorUseCases {
             ));
         }
 
-        let initial_summary = if prebuilt_image_override.is_some() {
+        let initial_summary = if service.build_only {
+            if prebuilt_image_override.is_some() {
+                "Pulling prebuilt job image from Homebody Builds..."
+            } else {
+                "Building job image..."
+            }
+        } else if prebuilt_image_override.is_some() {
             "Pulling prebuilt image from Homebody Builds..."
         } else if reuse_cached_image {
             "Restarting with updated env vars..."
@@ -2327,6 +2338,7 @@ impl OrchestratorUseCases {
             public_domain: service.public_domain.clone(),
             expose_loopback,
             reuse_cached_image,
+            build_only: service.build_only,
             cdn_caching: project.cdn_caching,
             replicas: service.replicas,
             env_vars: resolved_env.resolved,
@@ -2571,7 +2583,17 @@ impl OrchestratorUseCases {
             // If a blue/green rollout failed its health check and rolled back
             // automatically, keep the previous container's Running status and
             // runtime_ref untouched so the live app stays green.
-            if succeeded {
+            if succeeded && service.build_only {
+                let _ = Service::update_runtime_state(
+                    db.as_ref(),
+                    service.id,
+                    ServiceStatus::Stopped,
+                    &runtime_ref,
+                    true,
+                )
+                .await;
+                let _ = Service::update_local_url(db.as_ref(), service.id, "").await;
+            } else if succeeded {
                 let _ = Service::update_runtime_state(
                     db.as_ref(),
                     service.id,
@@ -2600,7 +2622,7 @@ impl OrchestratorUseCases {
                 .await;
             }
 
-            if succeeded {
+            if succeeded && !service.build_only {
                 crate::infra::app_proxy::record_service_activity(service.id);
             }
             if succeeded && let Some(ref url) = access_url {
@@ -2680,7 +2702,7 @@ impl OrchestratorUseCases {
 
             // Fan out encrypted multi-region fleet deploy jobs to any paired
             // regional servers assigned to this service.
-            if succeeded {
+            if succeeded && !service.build_only {
                 let needs_gh_token = (service.source_kind == ServiceSourceKind::Git
                     && service.git_repo.starts_with("https://github.com/"))
                     || service.image.trim().starts_with("ghcr.io/");
@@ -2752,12 +2774,23 @@ impl OrchestratorUseCases {
                 },
             );
             if succeeded {
+                let (alert_title, alert_body) = if service.build_only {
+                    (
+                        format!("Built {}", service.name),
+                        format!("{} ({}) image is ready", project.name, env.name),
+                    )
+                } else {
+                    (
+                        format!("Deployed {}", service.name),
+                        format!("{} ({}) is up", project.name, env.name),
+                    )
+                };
                 crate::infra::alerts::emit_for_user(
                     db,
                     user_id,
                     crate::domain::notification_event::AlertEvent::DeploySucceeded,
-                    format!("Deployed {}", service.name),
-                    format!("{} ({}) is up", project.name, env.name),
+                    alert_title,
+                    alert_body,
                     deep_link,
                     format!("deploy-{}", service.id),
                 );
@@ -2969,7 +3002,8 @@ impl OrchestratorUseCases {
             },
         );
 
-        let should_redeploy = !service.status.is_in_progress()
+        let should_redeploy = !service.build_only
+            && !service.status.is_in_progress()
             && (service.last_deployed_at.is_some()
                 || service.status == ServiceStatus::Running
                 || !service.runtime_id.is_empty());

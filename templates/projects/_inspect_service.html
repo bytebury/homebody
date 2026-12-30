@@ -12,12 +12,15 @@
       {% endif %}
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="led led-{{ service.status }}" data-service-led aria-hidden="true"></span>
+          <span class="led {{ service.display_led_class() }}" data-service-led aria-hidden="true"></span>
           <h2 class="truncate text-base font-semibold text-zinc-100">{{ service.name }}</h2>
-          <span class="{{ service.status.badge_class() }}" data-service-badge>{{ service.status }}</span>
+          <span class="{{ service.display_status_badge_class() }}" data-service-badge>{{ service.display_status_label() }}</span>
+          {% if service.build_only %}
+            <span class="badge-info text-[10px]">build-only</span>
+          {% endif %}
         </div>
         <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
-          {{ service.internal_hostname() }}:{{ service.internal_port }} &middot; {{ service.source_summary() }}
+          {% if service.build_only %}one-shot job{% else %}{{ service.internal_hostname() }}:{{ service.internal_port }}{% endif %} &middot; {{ service.source_summary() }}
         </div>
       </div>
     </div>
@@ -28,11 +31,13 @@
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-wrap items-center gap-2">
       {% if service.status.is_in_progress() %}
-        <button type="button" class="btn-mint py-1 px-3 text-xs opacity-60" disabled>Deploying...</button>
+        <button type="button" class="btn-mint py-1 px-3 text-xs opacity-60" disabled>{% if service.build_only %}Building...{% else %}Deploying...{% endif %}</button>
       {% else if !(service.is_native_builtin_plugin() && service.status.as_str() == "running") %}
         {% let deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
         {% if service.is_native_builtin_plugin() %}
           {% call ui::spinner_button("post", deploy_url.as_str(), "Enable", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+        {% else if service.build_only %}
+          {% call ui::spinner_button("post", deploy_url.as_str(), "Build Image", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
         {% else %}
           {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy Now", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
         {% endif %}
@@ -2090,7 +2095,7 @@
       <div class="flex items-center justify-between">
         <label for="service-env-vars" class="label">Environment Variables (AES-256-GCM encrypted)</label>
         <button type="submit" class="btn-primary py-1 px-3 text-xs">
-          {% if service.last_deployed_at.is_some() %}Save &amp; Redeploy{% else %}Save Env{% endif %}
+          {% if service.last_deployed_at.is_some() && !service.build_only %}Save &amp; Redeploy{% else %}Save Env{% endif %}
         </button>
       </div>
       <textarea
@@ -2376,6 +2381,44 @@
             class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
           />
           <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Save</button>
+        </div>
+      </form>
+    {% endif %}
+
+    {% if service.supports_build_only() %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/build-only"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button"
+        class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-zinc-100">One-Shot / Cron Job (Build Only)</div>
+            <p class="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+              Builds or pulls the image on deploy without starting a long-running container or running HTTP port readiness checks. Use with Cron Scheduler to run commands on a schedule.
+            </p>
+          </div>
+          {% if service.build_only %}
+            <span class="badge-info shrink-0 text-[10px]">build-only</span>
+          {% else %}
+            <span class="badge-neutral shrink-0 text-[10px]">web / daemon</span>
+          {% endif %}
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
+          <label class="flex cursor-pointer items-center gap-2.5 text-xs text-zinc-200">
+            <input
+              type="checkbox"
+              name="build_only"
+              value="1"
+              class="toggle"
+              {% if service.build_only %}checked{% endif %}
+            />
+            <span>Build image only (do not run a container or check port {{ service.internal_port }})</span>
+          </label>
+          <button type="submit" class="btn-secondary shrink-0 px-3 py-1 text-xs">Save</button>
         </div>
       </form>
     {% endif %}

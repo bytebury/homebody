@@ -430,6 +430,7 @@ fn tool_definitions() -> Value {
                     "git_repo": { "type": "string" },
                     "git_branch": { "type": "string" },
                     "internal_port": { "type": "integer" },
+                    "build_only": { "type": "boolean", "description": "Build image only without running a long-running container or port check (for Cron / one-shot jobs)." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } }
                 },
                 "required": ["project_id", "environment_id", "name"],
@@ -720,10 +721,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_releases",
-            "description": "List recent Homebody release notes.",
+            "description": "List Homebody release notes (paginated, 10 per page by default).",
             "inputSchema": {
                 "type": "object",
-                "properties": { "limit": { "type": "integer" } },
+                "properties": {
+                    "page": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true }
@@ -1231,6 +1235,7 @@ async fn tool_get_project(state: &SharedState, user: &User, args: &Value) -> Val
                     "internal_host": format!("{}:{}", s.internal_hostname(), s.internal_port),
                     "public_domain": s.public_domain,
                     "serverless": s.serverless,
+                    "build_only": s.build_only,
                     "db": db_kind,
                 })
             })
@@ -1826,6 +1831,7 @@ async fn tool_get_service(state: &SharedState, user: &User, args: &Value) -> Val
         "fleet_targets": fleet_targets,
         "serverless": service.serverless,
         "idle_timeout_minutes": service.idle_timeout_minutes,
+        "build_only": service.build_only,
         "db": db_viewer::DatabaseKind::detect(&service).map(|k| k.as_str()),
         "env_var_keys": env_keys,
         "last_deployed_at": service.last_deployed_at,
@@ -1878,6 +1884,10 @@ async fn tool_create_service(
         .and_then(Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
         .unwrap_or(8080);
+    let build_only = args
+        .get("build_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut env_lines = Vec::new();
     if let Some(obj) = args.get("env").and_then(Value::as_object) {
@@ -1907,14 +1917,20 @@ async fn tool_create_service(
         )
         .await
     {
-        Ok(svc) => tool_ok(json!({
-            "id": svc.id,
-            "project_id": svc.project_id,
-            "environment_id": svc.environment_id,
-            "name": svc.name,
-            "slug": svc.slug.as_str(),
-            "status": svc.status.as_str(),
-        })),
+        Ok(svc) => {
+            if build_only && svc.supports_build_only() {
+                let _ = Service::update_build_only(state.db.as_ref(), svc.id, true).await;
+            }
+            tool_ok(json!({
+                "id": svc.id,
+                "project_id": svc.project_id,
+                "environment_id": svc.environment_id,
+                "name": svc.name,
+                "slug": svc.slug.as_str(),
+                "status": svc.status.as_str(),
+                "build_only": build_only && svc.supports_build_only(),
+            }))
+        }
         Err(e) => tool_err(e.to_string()),
     }
 }
@@ -2688,17 +2704,23 @@ async fn tool_draft_release_from_github(state: &SharedState, user: &User, args: 
 }
 
 async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
-    let limit = args
+    let page = args.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let page_size = args
         .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(15)
-        .clamp(1, 50) as usize;
+        .and_then(Value::as_i64)
+        .unwrap_or(10)
+        .clamp(1, 50);
+    let paging = crate::infra::pagination::PagingInfo {
+        page: Some(page),
+        page_size: Some(page_size),
+    };
     if !crate::infra::connect::is_relay_enabled() {
         let synced = crate::infra::releases_sync::synced_releases().await;
         if !synced.is_empty() {
-            let items: Vec<Value> = synced
+            let paged = crate::infra::releases_sync::paginate_slice(&synced, &paging);
+            let items: Vec<Value> = paged
+                .data
                 .iter()
-                .take(limit)
                 .map(|b| {
                     let contribs = b.contributors();
                     json!({
@@ -2713,21 +2735,28 @@ async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
                     })
                 })
                 .collect();
-            return tool_ok(json!({ "releases": items, "count": items.len() }));
+            return tool_ok(json!({
+                "releases": items,
+                "count": items.len(),
+                "page": paged.page,
+                "page_size": paged.page_size,
+                "total": paged.total,
+                "total_pages": paged.total_pages(),
+                "has_next_page": paged.has_next_page,
+                "has_previous_page": paged.has_previous_page,
+            }));
         }
     }
-    let summaries = match ReleaseNote::list_recent_summaries(state.db.as_ref(), limit as i64).await
-    {
+    let paged = match ReleaseNote::paginate_summaries(&state.db, &paging).await {
         Ok(r) => r,
         Err(e) => return tool_err(e.to_string()),
     };
-    let items: Vec<Value> = summaries
-        .into_iter()
+    let items: Vec<Value> = paged
+        .data
+        .iter()
         .map(|b| {
             let contribs = b.contributors();
-            let slug = crate::domain::value_objects::slug::Slug::from_name(&b.title)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|_| b.id.to_string());
+            let slug = b.slug();
             json!({
                 "id": b.id,
                 "title": b.title,
@@ -2740,7 +2769,16 @@ async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
             })
         })
         .collect();
-    tool_ok(json!({ "releases": items, "count": items.len() }))
+    tool_ok(json!({
+        "releases": items,
+        "count": items.len(),
+        "page": paged.page,
+        "page_size": paged.page_size,
+        "total": paged.total,
+        "total_pages": paged.total_pages(),
+        "has_next_page": paged.has_next_page,
+        "has_previous_page": paged.has_previous_page,
+    }))
 }
 
 async fn tool_get_release(state: &SharedState, args: &Value) -> Value {

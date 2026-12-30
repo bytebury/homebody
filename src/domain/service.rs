@@ -38,6 +38,7 @@ pub struct Service {
     pub scheduled_delete_at: Option<DateTime<Utc>>,
     pub serverless: bool,
     pub idle_timeout_minutes: i32,
+    pub build_only: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -55,6 +56,7 @@ pub struct ServiceMcpSummary {
     pub internal_port: i32,
     pub public_domain: String,
     pub serverless: bool,
+    pub build_only: bool,
 }
 
 impl ServiceMcpSummary {
@@ -91,6 +93,7 @@ struct ServiceRow {
     scheduled_delete_at: Option<DateTime<Utc>>,
     serverless: bool,
     idle_timeout_minutes: i32,
+    build_only: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -131,6 +134,7 @@ impl ServiceRow {
             scheduled_delete_at: self.scheduled_delete_at,
             serverless: self.serverless,
             idle_timeout_minutes: self.idle_timeout_minutes,
+            build_only: self.build_only,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -226,7 +230,51 @@ impl Service {
     }
 
     pub fn supports_serverless(&self) -> bool {
-        !self.is_native_builtin_plugin()
+        !self.is_native_builtin_plugin() && !self.build_only
+    }
+
+    /// True if this service can run in build-only (one-shot / Cron job) mode,
+    /// where deploying builds/pulls the image without starting a long-running
+    /// container or waiting on an HTTP port readiness check.
+    pub fn supports_build_only(&self) -> bool {
+        !self.is_native_builtin_plugin() && self.source_kind != ServiceSourceKind::Plugin
+    }
+
+    /// True when a build-only job service has a built image ready for Cron or
+    /// one-shot execution.
+    pub fn is_build_only_ready(&self) -> bool {
+        self.build_only && self.status == ServiceStatus::Stopped && self.last_deployed_at.is_some()
+    }
+
+    pub fn display_status_label(&self) -> &'static str {
+        if self.is_build_only_ready() {
+            "ready"
+        } else {
+            self.status.as_str()
+        }
+    }
+
+    pub fn display_status_badge_class(&self) -> &'static str {
+        if self.is_build_only_ready() {
+            "badge-success"
+        } else {
+            self.status.badge_class()
+        }
+    }
+
+    pub fn display_led_class(&self) -> &'static str {
+        if self.is_build_only_ready() {
+            "led-running"
+        } else {
+            match self.status {
+                ServiceStatus::Running => "led-running",
+                ServiceStatus::Sleeping => "led-sleeping",
+                ServiceStatus::Building => "led-building",
+                ServiceStatus::Deploying => "led-deploying",
+                ServiceStatus::Failed => "led-failed",
+                ServiceStatus::Stopped => "led-stopped",
+            }
+        }
     }
 
     pub fn is_sleeping(&self) -> bool {
@@ -331,6 +379,7 @@ impl Service {
     pub fn supports_replicas(&self) -> bool {
         !self.is_native_builtin_plugin()
             && !self.is_database_service()
+            && !self.build_only
             && self.source_kind != ServiceSourceKind::Plugin
     }
 
@@ -347,6 +396,7 @@ impl Service {
     pub fn is_status_page_eligible(&self) -> bool {
         !self.is_native_builtin_plugin()
             && !self.is_database_service()
+            && !self.build_only
             && self.source_kind != ServiceSourceKind::Plugin
     }
 
@@ -574,7 +624,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
-                   serverless, idle_timeout_minutes,
+                   serverless, idle_timeout_minutes, build_only,
                    created_at, updated_at
               FROM services
              WHERE id = $1
@@ -606,7 +656,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
-                   serverless, idle_timeout_minutes,
+                   serverless, idle_timeout_minutes, build_only,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -634,7 +684,7 @@ impl Service {
             r#"
             SELECT id, environment_id, name, slug as "slug: Slug",
                    status as "status: ServiceStatus",
-                   image, internal_port, public_domain, serverless
+                   image, internal_port, public_domain, serverless, build_only
               FROM services
              WHERE project_id = $1
                AND scheduled_delete_at IS NULL
@@ -710,7 +760,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
-                   serverless, idle_timeout_minutes,
+                   serverless, idle_timeout_minutes, build_only,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -745,7 +795,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
-                   serverless, idle_timeout_minutes,
+                   serverless, idle_timeout_minutes, build_only,
                    created_at, updated_at
               FROM services
              WHERE environment_id = $1
@@ -778,7 +828,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
-                   serverless, idle_timeout_minutes,
+                   serverless, idle_timeout_minutes, build_only,
                    created_at, updated_at
               FROM services
              WHERE scheduled_delete_at IS NOT NULL
@@ -839,6 +889,28 @@ impl Service {
         Ok(())
     }
 
+    pub async fn update_build_only<'e, E>(exec: E, id: PrimaryKey, build_only: bool) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        // Build-only job services do not run containers, so disable scale-to-zero
+        // and reset replicas to 1 when enabling build-only mode.
+        sqlx::query!(
+            r#"
+            UPDATE services
+               SET build_only = $2,
+                   serverless = CASE WHEN $2 THEN FALSE ELSE serverless END,
+                   replicas = CASE WHEN $2 THEN 1 ELSE replicas END
+             WHERE id = $1
+            "#,
+            id,
+            build_only,
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
     pub async fn update_replicas<'e, E>(exec: E, id: PrimaryKey, replicas: i32) -> Result<()>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
@@ -892,7 +964,7 @@ impl Service {
                    status as "status: ServiceStatus",
                    runtime_id, env_vars_encrypted, plugin_config_json,
                    canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
-                   serverless, idle_timeout_minutes,
+                   serverless, idle_timeout_minutes, build_only,
                    created_at, updated_at
               FROM services
              WHERE plugin_id IS NOT NULL
@@ -927,7 +999,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
-                   s.serverless, s.idle_timeout_minutes,
+                   s.serverless, s.idle_timeout_minutes, s.build_only,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -966,7 +1038,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
-                   s.serverless, s.idle_timeout_minutes,
+                   s.serverless, s.idle_timeout_minutes, s.build_only,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1021,7 +1093,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
-                   s.serverless, s.idle_timeout_minutes,
+                   s.serverless, s.idle_timeout_minutes, s.build_only,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1060,7 +1132,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
-                   s.serverless, s.idle_timeout_minutes,
+                   s.serverless, s.idle_timeout_minutes, s.build_only,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1115,7 +1187,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
-                   s.serverless, s.idle_timeout_minutes,
+                   s.serverless, s.idle_timeout_minutes, s.build_only,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1154,7 +1226,7 @@ impl Service {
                    s.status as "status: ServiceStatus",
                    s.runtime_id, s.env_vars_encrypted, s.plugin_config_json,
                    s.canvas_x, s.canvas_y, s.last_deployed_at, s.scheduled_delete_at,
-                   s.serverless, s.idle_timeout_minutes,
+                   s.serverless, s.idle_timeout_minutes, s.build_only,
                    s.created_at, s.updated_at
               FROM services s
               JOIN plugins p ON p.id = s.plugin_id
@@ -1316,7 +1388,7 @@ impl Service {
                       status as "status: ServiceStatus",
                       runtime_id, env_vars_encrypted, plugin_config_json,
                       canvas_x, canvas_y, last_deployed_at, scheduled_delete_at,
-                      serverless, idle_timeout_minutes,
+                      serverless, idle_timeout_minutes, build_only,
                       created_at, updated_at
             "#,
             req.project_id,
@@ -2129,6 +2201,7 @@ mod tests {
             scheduled_delete_at: None,
             serverless: false,
             idle_timeout_minutes: 15,
+            build_only: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -2205,5 +2278,37 @@ mod tests {
             app.linked_service_slugs(),
             vec!["deleted-redis".to_string(), "postgres".to_string()]
         );
+    }
+
+    #[test]
+    fn build_only_job_service_displays_ready_once_built_and_disables_http_scaling() {
+        let mut job = fake_service(10, "database-refresh", &[]);
+        job.source_kind = ServiceSourceKind::Git;
+        job.build_only = true;
+
+        assert!(job.supports_build_only());
+        assert!(!job.supports_serverless());
+        assert!(!job.supports_replicas());
+        assert!(!job.is_status_page_eligible());
+
+        // Before first build, still shows stopped.
+        assert!(!job.is_build_only_ready());
+        assert_eq!(job.display_status_label(), "stopped");
+        assert_eq!(job.display_status_badge_class(), "badge-neutral");
+        assert_eq!(job.display_led_class(), "led-stopped");
+
+        // Once built cleanly, shows ready with green LED + badge.
+        job.last_deployed_at = Some(Utc::now());
+        assert!(job.is_build_only_ready());
+        assert_eq!(job.display_status_label(), "ready");
+        assert_eq!(job.display_status_badge_class(), "badge-success");
+        assert_eq!(job.display_led_class(), "led-running");
+
+        // A failed build still surfaces as failed.
+        job.status = ServiceStatus::Failed;
+        assert!(!job.is_build_only_ready());
+        assert_eq!(job.display_status_label(), "failed");
+        assert_eq!(job.display_status_badge_class(), "badge-danger");
+        assert_eq!(job.display_led_class(), "led-failed");
     }
 }

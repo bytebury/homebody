@@ -129,7 +129,7 @@ pub trait Paginate:
         let table = Self::table_name();
 
         let count_sql = format!("SELECT COUNT(*) FROM {table} {}", without_order_by(clause));
-        let mut count = sqlx::query_as(AssertSqlSafe(count_sql));
+        let mut count = sqlx::query_as::<_, (i64,)>(AssertSqlSafe(count_sql));
         for arg in &args {
             count = count.bind(arg);
         }
@@ -139,7 +139,7 @@ pub trait Paginate:
             args.len() + 1,
             args.len() + 2
         );
-        let mut rows = sqlx::query_as::<_, Self>(AssertSqlSafe(page_sql));
+        let mut rows = sqlx::query_as::<_, Self>(AssertSqlSafe(page_sql.clone()));
         for arg in &args {
             rows = rows.bind(arg);
         }
@@ -147,6 +147,22 @@ pub trait Paginate:
 
         let ((total,), rows) =
             tokio::try_join!(count.fetch_one(db.as_ref()), rows.fetch_all(db.as_ref()))?;
+
+        // Past the end (e.g. a stale link or deleted rows) lands on the last page.
+        if rows.is_empty() && total > 0 && page > 1 {
+            let last_page = ((total + page_size - 1) / page_size).max(1);
+            let mut last_rows = sqlx::query_as::<_, Self>(AssertSqlSafe(page_sql));
+            for arg in &args {
+                last_rows = last_rows.bind(arg);
+            }
+            let rows = last_rows
+                .bind(page_size)
+                .bind((last_page - 1) * page_size)
+                .fetch_all(db.as_ref())
+                .await?;
+            return Ok(Paginated::new(rows, total, last_page, page_size));
+        }
+
         Ok(Paginated::new(rows, total, page, page_size))
     }
 }

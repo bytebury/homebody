@@ -1719,6 +1719,7 @@ async fn execute_claimed_job(
         public_domain: String::new(),
         expose_loopback: true,
         reuse_cached_image: false,
+        build_only: false,
         cdn_caching: true,
         replicas: job
             .spec
