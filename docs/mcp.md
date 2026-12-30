@@ -140,6 +140,8 @@ When `submit_plugin` runs:
 | `list_self_hosts` | Read | List linked self-hosted Homebody servers (Connect nodes), dashboard URLs, MCP endpoints, and app routes |
 | `get_status_page` | Read | Inspect a Status Page plugin service's public URL, 30-day uptime, monitor statuses, latency, and incidents |
 | `manage_status_incident` | Write | Create, update, resolve, or delete an incident on a Status Page plugin service |
+| `list_worm_events` | Read | Search permanent Write-Once Read-Many (WORM) audit log entries by query, source, severity, actor, and UTC date range |
+| `verify_worm_chain` | Read | Cryptographically verify the entire SHA-256 hash chain and HMAC server seals for a WORM vault |
 | `get_node_status` | Admin | Inspect host CPU, RAM, disk, Docker health, Connect, and Backups status |
 | `search_docs` | Read | Search Homebody documentation and return matching Markdown sections |
 
