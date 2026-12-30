@@ -165,6 +165,7 @@ struct FleetCardTemplate {
     fleet_online_count: usize,
     fleet_regions: &'static [(&'static str, &'static str)],
     fleet_error: Option<String>,
+    connect_relay_enabled: bool,
     is_admin: bool,
 }
 
@@ -750,6 +751,7 @@ async fn pair_fleet_node(
                     fleet_online_count,
                     fleet_regions: crate::domain::fleet::COMMON_REGIONS,
                     fleet_error: Some(err.to_string()),
+                    connect_relay_enabled: connect::is_relay_enabled(),
                     is_admin: true,
                 },
             )
@@ -783,6 +785,7 @@ async fn poll_fleet_node(
         fleet_online_count,
         fleet_regions: crate::domain::fleet::COMMON_REGIONS,
         fleet_error: None,
+        connect_relay_enabled: connect::is_relay_enabled(),
         is_admin: true,
     }
     .into_response())
@@ -819,6 +822,7 @@ async fn toggle_fleet_node_drain(
         fleet_online_count,
         fleet_regions: crate::domain::fleet::COMMON_REGIONS,
         fleet_error: None,
+        connect_relay_enabled: connect::is_relay_enabled(),
         is_admin: true,
     })
 }
@@ -856,6 +860,7 @@ async fn delete_fleet_node(
         fleet_online_count,
         fleet_regions: crate::domain::fleet::COMMON_REGIONS,
         fleet_error: None,
+        connect_relay_enabled: connect::is_relay_enabled(),
         is_admin: true,
     })
 }
