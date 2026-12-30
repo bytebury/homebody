@@ -1580,7 +1580,8 @@ pub async fn complete_job(
     // Direct registry-push jobs (Cloud Compute / BYO GHCR / ECR) bypass local
     // tarball reassembly and `docker load` entirely.
     if job.push_to_registry {
-        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        let verified_job_dir = artifact_job_dir(job.id);
+        let _ = tokio::fs::remove_dir_all(&verified_job_dir).await;
         let note = format!(
             "[homebody:builds] ✓ pushed image '{}' to registry\n",
             job.image_tag
