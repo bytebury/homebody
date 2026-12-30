@@ -1,13 +1,11 @@
 use crate::domain::avatar;
-use crate::domain::feature_toggle::{Feature, FeatureToggle};
 use crate::domain::user::User;
 use crate::infra::db::SharedDatabase;
 use crate::infra::images::Images;
 use crate::prelude::*;
 
-/// Uploads or removes an email account's own profile photo, while the
-/// "Profile photo uploads" toggle is on. Google accounts always show their
-/// Google photo, so they are refused.
+/// Uploads or removes an email account's own profile photo. OAuth accounts
+/// (Google, GitHub) always show their provider photo, so they are refused.
 pub struct ChangeProfilePhotoUseCase {
     db: SharedDatabase,
     images: Images,
@@ -30,11 +28,6 @@ impl ChangeProfilePhotoUseCase {
             return Err(AppError::Forbidden(format!(
                 "Your photo comes from your {provider} account."
             )));
-        }
-        if !FeatureToggle::is_on(self.db.as_ref(), Feature::ProfilePhotoUploads).await? {
-            return Err(AppError::Forbidden(
-                "Photo uploads are switched off.".into(),
-            ));
         }
 
         let new_photo = match photo {
@@ -73,15 +66,6 @@ mod db_tests {
     use sqlx::PgPool;
     use std::sync::Arc;
 
-    async fn switch(db: &PgPool, on: bool) {
-        sqlx::query("UPDATE feature_toggles SET enabled = $1 WHERE key = $2")
-            .bind(on)
-            .bind(Feature::ProfilePhotoUploads.key())
-            .execute(db)
-            .await
-            .unwrap();
-    }
-
     fn use_case(db: &PgPool) -> ChangeProfilePhotoUseCase {
         ChangeProfilePhotoUseCase::new(Arc::new(db.clone()), FakeBytebury::get().images(db))
     }
@@ -93,7 +77,6 @@ mod db_tests {
     #[sqlx::test]
     async fn an_email_account_uploads_replaces_and_removes_its_photo(db: PgPool) {
         let bytebury = FakeBytebury::get();
-        switch(&db, true).await;
         let user = insert_user(&db, "a@example.com", Role::Free, "10.0.0.1").await;
         let first = b"image for photo (first)".to_vec();
         let second = b"image for photo (second)".to_vec();
@@ -123,18 +106,12 @@ mod db_tests {
     }
 
     #[sqlx::test]
-    async fn google_accounts_and_a_switched_off_toggle_are_refused(db: PgPool) {
+    async fn google_accounts_are_refused(db: PgPool) {
         let bytebury = FakeBytebury::get();
         let bytes = b"image for photo refused".to_vec();
         let user = insert_user(&db, "a@example.com", Role::Free, "10.0.0.1").await;
         let refused = |r: Result<()>| matches!(r, Err(AppError::Forbidden(_)));
 
-        // Ships off.
-        assert!(refused(
-            use_case(&db).execute(&user, Some(bytes.clone())).await
-        ));
-
-        switch(&db, true).await;
         let google = User {
             auth_provider: AuthProvider::Google,
             ..user.clone()
@@ -150,7 +127,6 @@ mod db_tests {
     #[sqlx::test]
     async fn signing_in_with_google_replaces_and_deletes_an_uploaded_photo(db: PgPool) {
         let bytebury = FakeBytebury::get();
-        switch(&db, true).await;
         let bytes = b"image for photo replaced by google".to_vec();
         let user = insert_user(&db, "a@example.com", Role::Free, "10.0.0.1").await;
         use_case(&db)
