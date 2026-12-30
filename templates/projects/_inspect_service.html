@@ -2402,8 +2402,8 @@
 
         <div class="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-3">
           <div class="flex items-center gap-2">
-            <label for="service-replicas" class="font-mono text-[11px] text-zinc-400">Instances</label>
-            <select id="service-replicas" name="replicas" class="input py-1 font-mono text-xs">
+            <label for="service-replicas" class="shrink-0 whitespace-nowrap font-mono text-[11px] text-zinc-400">Instances</label>
+            <select id="service-replicas" name="replicas" class="input w-auto py-1 font-mono text-xs">
               <option value="1" {% if service.effective_replicas() == 1 %}selected{% endif %}>1 (single instance)</option>
               <option value="2" {% if service.effective_replicas() == 2 %}selected{% endif %}>2 replicas</option>
               <option value="3" {% if service.effective_replicas() == 3 %}selected{% endif %}>3 replicas</option>
@@ -2546,8 +2546,8 @@
           </label>
 
           <div class="flex items-center gap-2">
-            <label for="service-idle-timeout" class="font-mono text-[11px] text-zinc-400">Sleep after</label>
-            <select id="service-idle-timeout" name="idle_timeout_minutes" class="input py-1 font-mono text-xs">
+            <label for="service-idle-timeout" class="shrink-0 whitespace-nowrap font-mono text-[11px] text-zinc-400">Sleep after</label>
+            <select id="service-idle-timeout" name="idle_timeout_minutes" class="input w-auto py-1 font-mono text-xs">
               <option value="5" {% if service.idle_timeout_minutes == 5 %}selected{% endif %}>5 min</option>
               <option value="15" {% if service.idle_timeout_minutes == 15 %}selected{% endif %}>15 min</option>
               <option value="30" {% if service.idle_timeout_minutes == 30 %}selected{% endif %}>30 min</option>
@@ -2555,7 +2555,7 @@
               <option value="120" {% if service.idle_timeout_minutes == 120 %}selected{% endif %}>2 hours</option>
               <option value="360" {% if service.idle_timeout_minutes == 360 %}selected{% endif %}>6 hours</option>
             </select>
-            <button type="submit" class="btn-secondary px-3 py-1 text-xs">Save</button>
+            <button type="submit" class="btn-secondary shrink-0 px-3 py-1 text-xs">Save</button>
           </div>
         </div>
 

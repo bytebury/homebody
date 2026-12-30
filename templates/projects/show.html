@@ -426,35 +426,43 @@
           {% for opt in plugins %}
             {% let plugin = opt.plugin %}
             <div
-              class="flex min-w-0 items-center justify-between gap-3 rounded-xs border border-zinc-800 bg-zinc-950/60 p-3"
+              class="flex min-w-0 flex-col justify-between gap-3 rounded-xs border border-zinc-800 bg-zinc-950/60 p-3.5"
               data-plugin-search="{{ plugin.name }} {{ plugin.slug }} {{ plugin.category.as_str() }} {{ plugin.runtime_image() }} {{ plugin.description }}"
             >
-              <div class="flex min-w-0 items-center gap-2.5">
-                <div class="flex h-8 w-8 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
-                  {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-5 w-5") %}{% endcall %}
+              <div class="flex min-w-0 items-start gap-3">
+                <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+                  {% if plugin.has_custom_pixel_logo() %}
+                    <span class="block h-5 w-5">{{ plugin.pixel_logo_svg|safe }}</span>
+                  {% else %}
+                    {% call logos::plugin_logo(plugin.slug.as_str(), plugin.category.as_str(), "h-5 w-5") %}{% endcall %}
+                  {% endif %}
                 </div>
-                <div class="min-w-0">
-                  <div class="flex items-center gap-1.5">
-                    <a href="/plugins/{{ plugin.slug }}" class="truncate text-xs font-medium text-zinc-100 hover:underline">{{ plugin.name }}</a>
-                    {% if plugin.is_deprecated() %}
-                      <span class="badge-warning shrink-0 text-[10px]">deprecated</span>
-                    {% else %}
-                      <span class="badge-neutral shrink-0 text-[10px]">{{ plugin.category.as_str() }}</span>
-                    {% endif %}
-                    {% if opt.installed_count > 0 %}
-                      <span class="badge-success shrink-0 text-[10px]">&times;{{ opt.installed_count }}</span>
-                    {% endif %}
-                  </div>
+                <div class="min-w-0 flex-1">
+                  <a href="/plugins/{{ plugin.slug }}" class="block text-sm font-medium leading-snug text-zinc-100 hover:underline">
+                    {{ plugin.name }}
+                  </a>
                   <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">{{ plugin.runtime_image() }}</div>
                 </div>
               </div>
-              <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="shrink-0">
-                <input type="hidden" name="project_id" value="{{ project.id }}" />
-                <input type="hidden" name="environment_id" value="{{ active_env.id }}" />
-                <button type="submit" class="btn-secondary px-2.5 py-1 font-mono text-xs">
-                  {% if opt.installed_count > 0 %}+ add another{% else %}+ add{% endif %}
-                </button>
-              </form>
+              <div class="flex items-center justify-between gap-2 border-t border-zinc-800/70 pt-2.5">
+                <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+                  {% if plugin.is_deprecated() %}
+                    <span class="badge-warning shrink-0 text-[10px]">deprecated</span>
+                  {% else %}
+                    <span class="badge-neutral shrink-0 text-[10px]">{{ plugin.category.as_str() }}</span>
+                  {% endif %}
+                  {% if opt.installed_count > 0 %}
+                    <span class="badge-success shrink-0 text-[10px]">&times;{{ opt.installed_count }}</span>
+                  {% endif %}
+                </div>
+                <form hx-post="/plugins/{{ plugin.slug }}/install" hx-swap="none" class="shrink-0">
+                  <input type="hidden" name="project_id" value="{{ project.id }}" />
+                  <input type="hidden" name="environment_id" value="{{ active_env.id }}" />
+                  <button type="submit" class="btn-secondary px-2.5 py-1 font-mono text-xs">
+                    {% if opt.installed_count > 0 %}+ add another{% else %}+ add{% endif %}
+                  </button>
+                </form>
+              </div>
             </div>
           {% endfor %}
         </div>
