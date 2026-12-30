@@ -3,7 +3,6 @@ use crate::domain::user::{CreateUser, SignUp, SignUpForm, User};
 use crate::domain::value_objects::email::Email;
 use crate::infra::api::SharedContext;
 use crate::infra::api::auth_test;
-#[cfg(debug_assertions)]
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
 use crate::infra::api::extract::real_ip::RealIp;

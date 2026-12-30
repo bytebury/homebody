@@ -18,7 +18,7 @@
         </p>
       </div>
     </div>
-    {% if is_admin %}
+    {% if is_admin && connect_relay_enabled %}
       <a href="/admin/cloud" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">
         AWS Auto-Scaling Setup
       </a>

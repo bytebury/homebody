@@ -333,15 +333,6 @@
                   <span>Announcements</span>
                 </a>
                 <div class="my-1 border-t border-zinc-800"></div>
-              {% else if shared.is_admin() %}
-                <div class="px-2.5 pt-2 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Admin</div>
-                <a href="/admin/cloud" class="navbar-link flex items-center gap-2">
-                  <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-                    <path fill="currentColor" d="M4 2h4v1h1v1h2v5H1V5h2V3h1V2zm0 2v1H3v2h6V5H8V4H4z" />
-                  </svg>
-                  <span>Cloud Provider</span>
-                </a>
-                <div class="my-1 border-t border-zinc-800"></div>
               {% endif %}
 
               {% if shared.can_use_projects() %}
