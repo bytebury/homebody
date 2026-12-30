@@ -2430,10 +2430,33 @@ impl OrchestratorUseCases {
             let builds_cfg = crate::infra::builds::load_config(self.db.as_ref())
                 .await
                 .unwrap_or_default();
+            let (has_user_builder, has_platform_builder) = if service.source_kind
+                == ServiceSourceKind::Git
+                && !service.git_repo.trim().is_empty()
+            {
+                let (ub, pb) = tokio::join!(
+                    crate::infra::build_worker::has_online_worker_for_user(
+                        self.db.as_ref(),
+                        project.user_id,
+                    ),
+                    async {
+                        if builds_cfg.remote_registry_prefix.trim().is_empty() {
+                            false
+                        } else {
+                            crate::infra::build_worker::has_online_worker(self.db.as_ref()).await
+                        }
+                    }
+                );
+                (ub, pb)
+            } else {
+                (false, false)
+            };
             if service.source_kind == ServiceSourceKind::Git
                 && !service.git_repo.trim().is_empty()
-                && builds_cfg.backend == crate::infra::builds::BuildsBackend::AwsCodeBuild
-                && builds_cfg.is_aws_configured()
+                && (has_user_builder
+                    || has_platform_builder
+                    || (builds_cfg.backend == crate::infra::builds::BuildsBackend::AwsCodeBuild
+                        && builds_cfg.is_aws_configured()))
             {
                 let bg_db = self.db.clone();
                 let bg_project = project.clone();
@@ -2480,12 +2503,17 @@ impl OrchestratorUseCases {
                         &builds_cfg,
                         &bg_service,
                         &build_spec,
+                        bg_project.user_id,
                         &Some(log_tx),
                     )
                     .await;
                     let _ = flusher.await;
                     let elapsed = build_started.elapsed().as_secs() as i64;
-                    if elapsed > 0 {
+                    let used_personal_builder = res
+                        .as_ref()
+                        .map(|o| o.used_personal_builder)
+                        .unwrap_or(false);
+                    if elapsed > 0 && !used_personal_builder {
                         let _ = crate::domain::usage::UsageBucket::record_build_seconds(
                             bg_db.as_ref(),
                             &bg_project,
@@ -2495,9 +2523,9 @@ impl OrchestratorUseCases {
                         .await;
                     }
                     match res {
-                        Ok((built_image, _)) => {
+                        Ok(outcome) => {
                             bg_service.source_kind = ServiceSourceKind::Image;
-                            bg_service.image = built_image;
+                            bg_service.image = outcome.image;
                             let queued = crate::infra::fleet::enqueue_service_deploy(
                                 bg_db.as_ref(),
                                 &bg_project,
@@ -2509,7 +2537,7 @@ impl OrchestratorUseCases {
                             )
                             .await;
                             if queued == 0 {
-                                let msg = "Built image in AWS CodeBuild, but failed to enqueue on Fleet compute nodes.";
+                                let msg = "Built image cleanly, but failed to enqueue on Fleet compute nodes.";
                                 let _ = Deployment::finish(
                                     bg_db.as_ref(),
                                     dep_id,
@@ -2709,6 +2737,7 @@ impl OrchestratorUseCases {
                 if crate::infra::builds::should_offload_build(
                     db.as_ref(),
                     &service,
+                    project.user_id,
                     plugin_attached,
                     &builds_cfg,
                 )
@@ -2719,13 +2748,14 @@ impl OrchestratorUseCases {
                         &builds_cfg,
                         &service,
                         &spec,
+                        project.user_id,
                         &Some(log_tx.clone()),
                     )
                     .await
                     {
-                        Ok((built_image, build_logs)) => {
-                            full_logs.push_str(&build_logs);
-                            spec.image = built_image;
+                        Ok(outcome) => {
+                            full_logs.push_str(&outcome.logs);
+                            spec.image = outcome.image;
                         }
                         Err(err_summary) => {
                             full_logs.push_str(&format!("[homebody:builds] {err_summary}\n"));

@@ -41,7 +41,7 @@ pub async fn session_user(parts: &mut Parts, state: &SharedState) -> Result<Opti
         return Ok(None);
     };
     let RealIp(ip) = RealIp::from_request_parts(parts, state).await?;
-    let Ok(user) = User::audit_and_find_by_email(
+    let Ok(mut user) = User::audit_and_find_by_email(
         state.db.as_ref(),
         &data.claims.sub,
         &ip,
@@ -54,6 +54,10 @@ pub async fn session_user(parts: &mut Parts, state: &SharedState) -> Result<Opti
         return Ok(None);
     };
     let signed_in = !user.locked && user.verified && data.claims.is_current_for(&user);
+    if signed_in && !user.can_create_teams() {
+        user.has_team_membership =
+            crate::domain::team::Team::user_has_any(state.db.as_ref(), &user).await;
+    }
     let result = signed_in.then_some(user);
     parts.extensions.insert(CachedSessionUser(result.clone()));
     Ok(result)

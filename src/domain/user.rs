@@ -112,6 +112,7 @@ impl UserRow {
             created_at: self.created_at,
             updated_at: self.updated_at,
             session_version: self.session_version,
+            has_team_membership: false,
         })
     }
 }
@@ -150,6 +151,10 @@ pub struct User {
     /// Sessions minted at an older version are signed out; see
     /// `end_all_sessions`.
     pub session_version: i32,
+    /// Request-scoped flag populated for Free users who belong to at least one
+    /// team so the Teams nav link can be hidden when unused.
+    #[serde(default)]
+    pub has_team_membership: bool,
 }
 
 impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for User {

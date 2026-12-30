@@ -12,6 +12,7 @@ use crate::infra::api::auth::clear_auth_cookie;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::image_upload::AvatarUpload;
 use crate::infra::auth::local_auth;
+use crate::infra::build_worker::{self, BuildWorkerInfo, CreatedWorkerPairing};
 use crate::infra::channel_oauth;
 use crate::infra::connect;
 use crate::infra::images::MAX_IMAGE_BYTES;
@@ -97,6 +98,12 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/settings/tokens", post(create_api_token))
         .route("/settings/tokens/{id}", delete(revoke_api_token))
+        .route("/settings/builders", post(create_personal_builder))
+        .route(
+            "/settings/builders/{id}/concurrency",
+            post(update_personal_builder_concurrency),
+        )
+        .route("/settings/builders/{id}", delete(delete_personal_builder))
 }
 
 #[derive(Deserialize, Default)]
@@ -138,6 +145,11 @@ struct SettingsTemplate {
     mcp_snippet: String,
     token_notice: Option<String>,
     token_error: Option<String>,
+    personal_builders: Vec<BuildWorkerInfo>,
+    newly_created_builder: Option<CreatedWorkerPairing>,
+    builder_notice: Option<String>,
+    builder_error: Option<String>,
+    cloud_compute_enabled: bool,
     pixel_avatars: &'static [AvatarChoice],
 }
 
@@ -148,7 +160,16 @@ async fn settings_page(
     Query(query): Query<SettingsQuery>,
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
-    let (push_res, prefs_res, notification_channels, recent_alerts, api_tokens, shared_base) = tokio::join!(
+    let cloud_compute_enabled = crate::infra::capabilities::current().cloud_compute_enabled;
+    let (
+        push_res,
+        prefs_res,
+        notification_channels,
+        recent_alerts,
+        api_tokens,
+        personal_builders,
+        shared_base,
+    ) = tokio::join!(
         PushSubscription::list_for_user(db, user.id),
         notification_event::list_preferences_grouped(db, user.id),
         async {
@@ -166,6 +187,7 @@ async fn settings_page(
                 .await
                 .unwrap_or_default()
         },
+        build_worker::list_workers_for_user(db, user.id),
         SharedContext::new(&state),
     );
     let push_subscriptions = push_res?;
@@ -184,6 +206,7 @@ async fn settings_page(
         "history" | "alerts" => "history",
         "api" | "mcp" | "tokens" => "api",
         "github" | "integrations" if shared.can_use_projects() => "github",
+        "builders" | "builds" if shared.can_use_projects() => "builders",
         _ => "profile",
     };
     let channel_notice = match query.connected.trim().to_ascii_lowercase().as_str() {
@@ -239,6 +262,11 @@ async fn settings_page(
         mcp_snippet: String::new(),
         token_notice: None,
         token_error: None,
+        personal_builders,
+        newly_created_builder: None,
+        builder_notice: None,
+        builder_error: None,
+        cloud_compute_enabled,
         pixel_avatars: &PIXEL_AVATARS,
     })
 }
@@ -952,5 +980,125 @@ async fn revoke_api_token(
         mcp_snippet: String::new(),
         token_notice,
         token_error,
+    })
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "settings/_builders_card.html")]
+struct BuildersCardTemplate {
+    personal_builders: Vec<BuildWorkerInfo>,
+    newly_created_builder: Option<CreatedWorkerPairing>,
+    builder_notice: Option<String>,
+    builder_error: Option<String>,
+    cloud_compute_enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct CreatePersonalBuilderForm {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    max_concurrent_builds: Option<i32>,
+}
+
+async fn create_personal_builder(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    Form(form): Form<CreatePersonalBuilderForm>,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_projects_access(&user)?;
+    let server_url = if let Some(hc) = connect::load_client(state.db.as_ref()).await.ok().flatten()
+    {
+        hc.dashboard_url
+    } else {
+        origin::resolve(Some(&headers))
+    };
+    let (newly_created_builder, builder_notice, builder_error) =
+        match build_worker::create_worker_pairing_for_owner(
+            state.db.as_ref(),
+            &form.name,
+            form.max_concurrent_builds,
+            &server_url,
+            Some(user.id),
+        )
+        .await
+        {
+            Ok(pairing) => {
+                let name = pairing.name.clone();
+                (
+                    Some(pairing),
+                    Some(format!(
+                        "Created personal Build Machine \"{name}\". Run the command below to connect it."
+                    )),
+                    None,
+                )
+            }
+            Err(err) => (None, None, Some(err.to_string())),
+        };
+    let personal_builders = build_worker::list_workers_for_user(state.db.as_ref(), user.id).await;
+    Ok(BuildersCardTemplate {
+        personal_builders,
+        newly_created_builder,
+        builder_notice,
+        builder_error,
+        cloud_compute_enabled: crate::infra::capabilities::current().cloud_compute_enabled,
+    })
+}
+
+#[derive(Deserialize)]
+struct UpdateBuilderConcurrencyForm {
+    max_concurrent_builds: i32,
+}
+
+async fn update_personal_builder_concurrency(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<PrimaryKey>,
+    Form(form): Form<UpdateBuilderConcurrencyForm>,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_projects_access(&user)?;
+    let (builder_notice, builder_error) = match build_worker::update_worker_concurrency_for_user(
+        state.db.as_ref(),
+        id,
+        user.id,
+        form.max_concurrent_builds,
+    )
+    .await
+    {
+        Ok(()) => (Some("Updated Build Machine concurrency.".to_string()), None),
+        Err(err) => (None, Some(err.to_string())),
+    };
+    let personal_builders = build_worker::list_workers_for_user(state.db.as_ref(), user.id).await;
+    Ok(BuildersCardTemplate {
+        personal_builders,
+        newly_created_builder: None,
+        builder_notice,
+        builder_error,
+        cloud_compute_enabled: crate::infra::capabilities::current().cloud_compute_enabled,
+    })
+}
+
+async fn delete_personal_builder(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_projects_access(&user)?;
+    let (builder_notice, builder_error) =
+        match build_worker::delete_worker_for_user(state.db.as_ref(), id, user.id).await {
+            Ok(()) => (
+                Some("Removed Build Machine and revoked its token.".to_string()),
+                None,
+            ),
+            Err(err) => (None, Some(err.to_string())),
+        };
+    let personal_builders = build_worker::list_workers_for_user(state.db.as_ref(), user.id).await;
+    Ok(BuildersCardTemplate {
+        personal_builders,
+        newly_created_builder: None,
+        builder_notice,
+        builder_error,
+        cloud_compute_enabled: crate::infra::capabilities::current().cloud_compute_enabled,
     })
 }

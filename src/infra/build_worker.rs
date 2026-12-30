@@ -164,6 +164,14 @@ pub struct ClaimOutcome {
     pub max_concurrent_builds: i32,
 }
 
+#[derive(Debug, Clone)]
+pub struct RegistryPushConfig {
+    pub image_tag: String,
+    pub server: String,
+    pub username: String,
+    pub password: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimedBuildJob {
     pub id: PrimaryKey,
@@ -173,6 +181,14 @@ pub struct ClaimedBuildJob {
     pub image_tag: String,
     #[serde(default)]
     pub github_token: Option<String>,
+    #[serde(default)]
+    pub push_to_registry: bool,
+    #[serde(default)]
+    pub registry_server: Option<String>,
+    #[serde(default)]
+    pub registry_username: Option<String>,
+    #[serde(default)]
+    pub registry_password: Option<String>,
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -243,6 +259,8 @@ pub fn build_install_command(server_url: &str, token: &str) -> String {
     )
 }
 
+pub const MAX_PERSONAL_WORKERS_PER_USER: i64 = 5;
+
 /// Generates a new paired build machine token (stored SHA-256 hashed) and
 /// returns the copy-paste 1-line Docker installer command.
 pub async fn create_worker_pairing(
@@ -251,6 +269,30 @@ pub async fn create_worker_pairing(
     max_concurrent_builds: Option<i32>,
     server_url: &str,
 ) -> Result<CreatedWorkerPairing> {
+    create_worker_pairing_for_owner(db, raw_name, max_concurrent_builds, server_url, None).await
+}
+
+pub async fn create_worker_pairing_for_owner(
+    db: &PgPool,
+    raw_name: &str,
+    max_concurrent_builds: Option<i32>,
+    server_url: &str,
+    owner_user_id: Option<PrimaryKey>,
+) -> Result<CreatedWorkerPairing> {
+    if let Some(uid) = owner_user_id {
+        let count = sqlx::query_scalar!(
+            r#"SELECT COUNT(*) AS "count!" FROM homebody_build_workers WHERE owner_user_id = $1"#,
+            uid
+        )
+        .fetch_one(db)
+        .await?;
+        if count >= MAX_PERSONAL_WORKERS_PER_USER {
+            return Err(AppError::BadRequest(format!(
+                "You can pair up to {MAX_PERSONAL_WORKERS_PER_USER} personal Build Machines. Remove an unused one first."
+            )));
+        }
+    }
+
     let clean_name = raw_name.trim();
     let name = if clean_name.is_empty() {
         "Build Machine".to_string()
@@ -266,14 +308,15 @@ pub async fn create_worker_pairing(
 
     let row = sqlx::query!(
         r#"
-        INSERT INTO homebody_build_workers (name, token_hash, token_prefix, max_concurrent_builds)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO homebody_build_workers (name, token_hash, token_prefix, max_concurrent_builds, owner_user_id)
+        VALUES ($1, $2, $3, $4, $5)
         RETURNING id
         "#,
         name,
         token_hash,
         token_prefix,
         concurrency,
+        owner_user_id,
     )
     .fetch_one(db)
     .await?;
@@ -293,7 +336,7 @@ pub async fn update_worker_concurrency(
 ) -> Result<()> {
     let concurrency = clamp_concurrency(max_concurrent_builds);
     let updated = sqlx::query!(
-        "UPDATE homebody_build_workers SET max_concurrent_builds = $2 WHERE id = $1",
+        "UPDATE homebody_build_workers SET max_concurrent_builds = $2 WHERE id = $1 AND owner_user_id IS NULL",
         worker_id,
         concurrency,
     )
@@ -305,7 +348,31 @@ pub async fn update_worker_concurrency(
     Ok(())
 }
 
-pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
+pub async fn update_worker_concurrency_for_user(
+    db: &PgPool,
+    worker_id: PrimaryKey,
+    owner_user_id: PrimaryKey,
+    max_concurrent_builds: i32,
+) -> Result<()> {
+    let concurrency = clamp_concurrency(max_concurrent_builds);
+    let updated = sqlx::query!(
+        "UPDATE homebody_build_workers SET max_concurrent_builds = $3 WHERE id = $1 AND owner_user_id = $2",
+        worker_id,
+        owner_user_id,
+        concurrency,
+    )
+    .execute(db)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(AppError::NotFound("Build Machine not found.".into()));
+    }
+    Ok(())
+}
+
+async fn list_workers_by_owner(
+    db: &PgPool,
+    owner_user_id: Option<PrimaryKey>,
+) -> Vec<BuildWorkerInfo> {
     let Ok(rows) = sqlx::query!(
         r#"
         SELECT w.id, w.name, w.token_prefix, w.hostname, w.arch, w.cpu_cores, w.ram_mib,
@@ -318,8 +385,10 @@ pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
                       AND j.updated_at > NOW() - INTERVAL '120 seconds'
                ) AS "active_builds!"
           FROM homebody_build_workers w
+         WHERE w.owner_user_id IS NOT DISTINCT FROM $1
          ORDER BY w.last_seen_at DESC NULLS LAST, w.id DESC
-        "#
+        "#,
+        owner_user_id,
     )
     .fetch_all(db)
     .await
@@ -354,8 +423,23 @@ pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
         .collect()
 }
 
+pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
+    list_workers_by_owner(db, None).await
+}
+
+pub async fn list_workers_for_user(db: &PgPool, owner_user_id: PrimaryKey) -> Vec<BuildWorkerInfo> {
+    list_workers_by_owner(db, Some(owner_user_id)).await
+}
+
 pub async fn has_online_worker(db: &PgPool) -> bool {
     list_workers(db).await.iter().any(|w| w.is_online)
+}
+
+pub async fn has_online_worker_for_user(db: &PgPool, owner_user_id: PrimaryKey) -> bool {
+    list_workers_for_user(db, owner_user_id)
+        .await
+        .iter()
+        .any(|w| w.is_online)
 }
 
 /// True when at least one online paired Build Machine currently has a free
@@ -369,11 +453,29 @@ pub async fn has_available_worker_slot(db: &PgPool) -> bool {
 
 pub async fn delete_worker(db: &PgPool, worker_id: PrimaryKey) -> Result<()> {
     sqlx::query!(
-        "DELETE FROM homebody_build_workers WHERE id = $1",
+        "DELETE FROM homebody_build_workers WHERE id = $1 AND owner_user_id IS NULL",
         worker_id
     )
     .execute(db)
     .await?;
+    Ok(())
+}
+
+pub async fn delete_worker_for_user(
+    db: &PgPool,
+    worker_id: PrimaryKey,
+    owner_user_id: PrimaryKey,
+) -> Result<()> {
+    let res = sqlx::query!(
+        "DELETE FROM homebody_build_workers WHERE id = $1 AND owner_user_id = $2",
+        worker_id,
+        owner_user_id,
+    )
+    .execute(db)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Build Machine not found.".into()));
+    }
     Ok(())
 }
 
@@ -416,7 +518,7 @@ pub async fn heartbeat_and_claim_job(
                max_concurrent_builds = COALESCE($7, max_concurrent_builds),
                last_seen_at = NOW()
          WHERE id = $1
-        RETURNING max_concurrent_builds, last_dispatched_seq
+        RETURNING max_concurrent_builds, last_dispatched_seq, owner_user_id
         "#,
         worker_id,
         hostname,
@@ -458,10 +560,9 @@ pub async fn heartbeat_and_claim_job(
         });
     }
 
-    // Prefer jobs explicitly assigned to this worker via round-robin dispatch.
-    // Otherwise allow claiming unassigned jobs (when no earlier-in-turn online
-    // worker has free capacity, or after the 10s grace window) and failover jobs
-    // whose preferred worker went offline or failed to claim within 10s.
+    // Strict tenant isolation: a personal BYO builder (`owner_user_id = Some(uid)`)
+    // may ONLY claim jobs enqueued for `uid`, and platform builders (`owner_user_id IS NULL`)
+    // only claim platform jobs (`j.owner_user_id IS NULL`).
     let claimed = sqlx::query!(
         r#"
         UPDATE homebody_build_jobs
@@ -472,6 +573,7 @@ pub async fn heartbeat_and_claim_job(
              SELECT j.id
                FROM homebody_build_jobs j
               WHERE j.status = 'queued'
+                AND j.owner_user_id IS NOT DISTINCT FROM $3
                 AND (
                     j.preferred_worker_id = $1
                     OR (
@@ -482,6 +584,7 @@ pub async fn heartbeat_and_claim_job(
                                 SELECT 1
                                   FROM homebody_build_workers ow
                                  WHERE ow.id <> $1
+                                   AND ow.owner_user_id IS NOT DISTINCT FROM $3
                                    AND (
                                        ow.last_seen_at > NOW() - INTERVAL '45 seconds'
                                        OR EXISTS (
@@ -518,6 +621,7 @@ pub async fn heartbeat_and_claim_job(
                                 SELECT 1
                                   FROM homebody_build_workers pw
                                  WHERE pw.id = j.preferred_worker_id
+                                   AND pw.owner_user_id IS NOT DISTINCT FROM $3
                                    AND pw.last_seen_at > NOW() - INTERVAL '45 seconds'
                             )
                         )
@@ -529,10 +633,13 @@ pub async fn heartbeat_and_claim_job(
               LIMIT 1
                 FOR UPDATE SKIP LOCKED
          )
-        RETURNING id, git_repo, git_branch, target_platform, image_tag, github_token_encrypted, preferred_worker_id
+        RETURNING id, git_repo, git_branch, target_platform, image_tag, github_token_encrypted,
+                  preferred_worker_id, push_to_registry, registry_server, registry_username,
+                  registry_password_encrypted
         "#,
         worker_id,
         worker.last_dispatched_seq,
+        worker.owner_user_id,
     )
     .fetch_optional(db)
     .await?;
@@ -561,6 +668,11 @@ pub async fn heartbeat_and_claim_job(
     } else {
         encryption::decrypt(&row.github_token_encrypted).ok()
     };
+    let registry_password = if row.registry_password_encrypted.is_empty() {
+        None
+    } else {
+        encryption::decrypt(&row.registry_password_encrypted).ok()
+    };
 
     Ok(ClaimOutcome {
         job: Some(ClaimedBuildJob {
@@ -570,6 +682,10 @@ pub async fn heartbeat_and_claim_job(
             target_platform: row.target_platform,
             image_tag: row.image_tag,
             github_token,
+            push_to_registry: row.push_to_registry,
+            registry_server: (!row.registry_server.is_empty()).then_some(row.registry_server),
+            registry_username: (!row.registry_username.is_empty()).then_some(row.registry_username),
+            registry_password,
         }),
         max_concurrent_builds,
     })
@@ -764,6 +880,7 @@ async fn mark_job_failed(
            SET status = 'failed',
                error_message = $3,
                github_token_encrypted = '',
+               registry_password_encrypted = '',
                updated_at = NOW()
          WHERE id = $1 AND worker_id = $2
         "#,
@@ -1419,6 +1536,7 @@ pub async fn complete_job(
                SET status = 'failed',
                    error_message = $3,
                    github_token_encrypted = '',
+                   registry_password_encrypted = '',
                    updated_at = NOW()
              WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')
             RETURNING id
@@ -1446,7 +1564,7 @@ pub async fn complete_job(
            SET status = 'loading',
                updated_at = NOW()
          WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')
-        RETURNING id, image_tag
+        RETURNING id, image_tag, push_to_registry
         "#,
         job_id,
         worker_id
@@ -1458,6 +1576,35 @@ pub async fn complete_job(
             "Build job not found or not owned by this worker.".into(),
         ));
     };
+
+    // Direct registry-push jobs (Cloud Compute / BYO GHCR / ECR) bypass local
+    // tarball reassembly and `docker load` entirely.
+    if job.push_to_registry {
+        let verified_job_dir = artifact_job_dir(job.id);
+        let _ = tokio::fs::remove_dir_all(&verified_job_dir).await;
+        let note = format!(
+            "[homebody:builds] ✓ pushed image '{}' to registry\n",
+            job.image_tag
+        );
+        sqlx::query!(
+            r#"
+            UPDATE homebody_build_jobs
+               SET status = 'succeeded',
+                   logs = RIGHT(logs || $3, $4),
+                   github_token_encrypted = '',
+                   registry_password_encrypted = '',
+                   updated_at = NOW()
+             WHERE id = $1 AND worker_id = $2
+            "#,
+            job_id,
+            worker_id,
+            note,
+            MAX_JOB_LOGS_BYTES as i32,
+        )
+        .execute(db)
+        .await?;
+        return Ok(());
+    }
 
     // Reassemble chunks in deterministic numeric part order inside the private 0700 dir.
     let artifact_path = job_dir.join("image.tar.gz");
@@ -1579,6 +1726,7 @@ pub async fn complete_job(
                        SET status = 'failed',
                            error_message = $3,
                            github_token_encrypted = '',
+                           registry_password_encrypted = '',
                            updated_at = NOW()
                      WHERE id = $1 AND worker_id = $2
                     "#,
@@ -1600,6 +1748,7 @@ pub async fn complete_job(
                    SET status = 'succeeded',
                        logs = RIGHT(logs || $3, $4),
                        github_token_encrypted = '',
+                       registry_password_encrypted = '',
                        updated_at = NOW()
                  WHERE id = $1 AND worker_id = $2
                 "#,
@@ -1625,6 +1774,7 @@ pub async fn complete_job(
                    SET status = 'failed',
                        error_message = $3,
                        github_token_encrypted = '',
+                       registry_password_encrypted = '',
                        updated_at = NOW()
                  WHERE id = $1 AND worker_id = $2
                 "#,
@@ -1644,6 +1794,7 @@ pub async fn complete_job(
                    SET status = 'failed',
                        error_message = $3,
                        github_token_encrypted = '',
+                       registry_password_encrypted = '',
                        updated_at = NOW()
                  WHERE id = $1 AND worker_id = $2
                 "#,
@@ -1658,6 +1809,20 @@ pub async fn complete_job(
     }
 }
 
+pub struct EnqueueBuildJobParams<'a> {
+    pub service_id: PrimaryKey,
+    pub git_repo: &'a str,
+    pub git_branch: &'a str,
+    pub target_platform: &'a str,
+    pub image_tag: &'a str,
+    pub github_token_encrypted: &'a str,
+    pub owner_user_id: Option<PrimaryKey>,
+    pub push_to_registry: bool,
+    pub registry_server: &'a str,
+    pub registry_username: &'a str,
+    pub registry_password_encrypted: &'a str,
+}
+
 /// Atomically selects the next eligible Build Machine in round-robin order
 /// (skipping workers currently at their concurrency limit) and inserts the
 /// queued build job inside a single serialized dispatch transaction.
@@ -1669,6 +1834,29 @@ pub async fn enqueue_build_job(
     target_platform: &str,
     image_tag: &str,
     github_token_encrypted: &str,
+) -> Result<(PrimaryKey, Option<(PrimaryKey, String)>)> {
+    enqueue_build_job_with_options(
+        db,
+        EnqueueBuildJobParams {
+            service_id,
+            git_repo,
+            git_branch,
+            target_platform,
+            image_tag,
+            github_token_encrypted,
+            owner_user_id: None,
+            push_to_registry: false,
+            registry_server: "",
+            registry_username: "",
+            registry_password_encrypted: "",
+        },
+    )
+    .await
+}
+
+pub async fn enqueue_build_job_with_options(
+    db: &PgPool,
+    params: EnqueueBuildJobParams<'_>,
 ) -> Result<(PrimaryKey, Option<(PrimaryKey, String)>)> {
     let mut tx = db.begin().await?;
 
@@ -1685,7 +1873,8 @@ pub async fn enqueue_build_job(
          WHERE id = (
              SELECT w.id
                FROM homebody_build_workers w
-              WHERE (
+              WHERE w.owner_user_id IS NOT DISTINCT FROM $1
+                AND (
                   w.last_seen_at > NOW() - INTERVAL '45 seconds'
                   OR EXISTS (
                       SELECT 1
@@ -1712,7 +1901,8 @@ pub async fn enqueue_build_job(
               LIMIT 1
          )
         RETURNING id, name
-        "#
+        "#,
+        params.owner_user_id,
     )
     .fetch_optional(&mut *tx)
     .await?;
@@ -1724,18 +1914,24 @@ pub async fn enqueue_build_job(
         r#"
         INSERT INTO homebody_build_jobs (
             service_id, git_repo, git_branch, target_platform, image_tag,
-            github_token_encrypted, preferred_worker_id
+            github_token_encrypted, preferred_worker_id, owner_user_id,
+            push_to_registry, registry_server, registry_username, registry_password_encrypted
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         RETURNING id
         "#,
-        service_id,
-        git_repo,
-        git_branch,
-        target_platform,
-        image_tag,
-        github_token_encrypted,
+        params.service_id,
+        params.git_repo,
+        params.git_branch,
+        params.target_platform,
+        params.image_tag,
+        params.github_token_encrypted,
         preferred_worker_id,
+        params.owner_user_id,
+        params.push_to_registry,
+        params.registry_server,
+        params.registry_username,
+        params.registry_password_encrypted,
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -1744,8 +1940,14 @@ pub async fn enqueue_build_job(
     Ok((job_id, preferred_worker))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PairedBuildOptions {
+    pub owner_user_id: Option<PrimaryKey>,
+    pub registry_push: Option<RegistryPushConfig>,
+}
+
 /// Enqueues a build job for an online paired Build Machine, streams its live
-/// output back into `log_tx`, and returns the loaded local `hb-remote/...` tag.
+/// output back into `log_tx`, and returns the built image reference.
 pub async fn run_paired_worker_build(
     db: &PgPool,
     service: &Service,
@@ -1754,6 +1956,31 @@ pub async fn run_paired_worker_build(
     full_logs: &mut String,
     log_tx: &Option<LogSender>,
 ) -> std::result::Result<String, String> {
+    run_paired_worker_build_with_options(
+        db,
+        service,
+        spec,
+        platform,
+        PairedBuildOptions::default(),
+        full_logs,
+        log_tx,
+    )
+    .await
+}
+
+pub async fn run_paired_worker_build_with_options(
+    db: &PgPool,
+    service: &Service,
+    spec: &DeploySpec,
+    platform: &str,
+    options: PairedBuildOptions,
+    full_logs: &mut String,
+    log_tx: &Option<LogSender>,
+) -> std::result::Result<String, String> {
+    let PairedBuildOptions {
+        owner_user_id,
+        registry_push,
+    } = options;
     let emit = |buf: &mut String, line: &str| {
         buf.push_str(line);
         if !line.ends_with('\n') {
@@ -1773,23 +2000,53 @@ pub async fn run_paired_worker_build(
     } else {
         spec.git_branch.trim()
     };
-    let tag_suffix: u16 = rand::rng().random();
-    let image_tag = format!(
-        "hb-remote/{}-{}-{}:hb-{}-{tag_suffix:04x}",
-        spec.project_slug,
-        spec.environment_slug,
-        spec.service_slug,
-        Utc::now().timestamp()
-    );
+    let (push_to_registry, image_tag, registry_server, registry_username, registry_password_enc) =
+        match registry_push {
+            Some(push) => {
+                let enc = if push.password.trim().is_empty() {
+                    String::new()
+                } else {
+                    encryption::encrypt(&push.password).map_err(|e| {
+                        format!("Failed to encrypt registry credentials for build job: {e}")
+                    })?
+                };
+                (true, push.image_tag, push.server, push.username, enc)
+            }
+            None => {
+                let tag_suffix: u16 = rand::rng().random();
+                let tag = format!(
+                    "hb-remote/{}-{}-{}:hb-{}-{tag_suffix:04x}",
+                    spec.project_slug,
+                    spec.environment_slug,
+                    spec.service_slug,
+                    Utc::now().timestamp()
+                );
+                (false, tag, String::new(), String::new(), String::new())
+            }
+        };
 
-    let token_opt = spec
-        .env_vars
-        .get("GITHUB_TOKEN")
-        .or_else(|| spec.env_vars.get("GH_TOKEN"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(source_picker::cached_github_token)
-        .or(source_picker::resolve_github_token(db).await);
+    // Never leak host/admin GitHub credentials to a user's personal builder or
+    // in multi-tenant Cloud Compute mode.
+    let cloud_compute = crate::infra::capabilities::current().cloud_compute_enabled;
+    let mut token_opt = spec
+        .git_auth_token
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            spec.env_vars
+                .get("GITHUB_TOKEN")
+                .or_else(|| spec.env_vars.get("GH_TOKEN"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if token_opt.is_none() {
+        if let Some(uid) = owner_user_id {
+            token_opt = source_picker::resolve_github_token_for_user(db, uid, false).await;
+        } else if !cloud_compute {
+            token_opt = source_picker::cached_github_token()
+                .or(source_picker::resolve_github_token(db).await);
+        }
+    }
 
     let token_encrypted = match token_opt {
         Some(t) => encryption::encrypt(&t)
@@ -1797,14 +2054,21 @@ pub async fn run_paired_worker_build(
         None => String::new(),
     };
 
-    let (job_id, preferred_worker) = enqueue_build_job(
+    let (job_id, preferred_worker) = enqueue_build_job_with_options(
         db,
-        service.id,
-        spec.git_repo.trim(),
-        branch,
-        platform,
-        &image_tag,
-        &token_encrypted,
+        EnqueueBuildJobParams {
+            service_id: service.id,
+            git_repo: spec.git_repo.trim(),
+            git_branch: branch,
+            target_platform: platform,
+            image_tag: &image_tag,
+            github_token_encrypted: &token_encrypted,
+            owner_user_id,
+            push_to_registry,
+            registry_server: &registry_server,
+            registry_username: &registry_username,
+            registry_password_encrypted: &registry_password_enc,
+        },
     )
     .await
     .map_err(|e| format!("Failed to enqueue paired build job: {e}"))?;
@@ -1899,7 +2163,10 @@ pub async fn run_paired_worker_build(
             "queued" => {
                 // If Build Machines are actively compiling other jobs, wait patiently
                 // in the queue instead of failing after 60s.
-                let any_busy = list_workers(db).await.iter().any(|w| w.is_busy);
+                let any_busy = list_workers_by_owner(db, owner_user_id)
+                    .await
+                    .iter()
+                    .any(|w| w.is_busy);
                 if any_busy {
                     queued_without_busy_since = None;
                     if !logged_waiting_for_busy {
@@ -1914,13 +2181,13 @@ pub async fn run_paired_worker_build(
                         *queued_without_busy_since.get_or_insert_with(tokio::time::Instant::now);
                     if idle_since.elapsed() > WORKER_CLAIM_WAIT {
                         let _ = sqlx::query!(
-                            "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'No online Build Machine picked up the job within 60s', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
+                            "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'No online Build Machine picked up the job within 60s', github_token_encrypted = '', registry_password_encrypted = '', updated_at = NOW() WHERE id = $1",
                             job_id
                         )
                         .execute(db)
                         .await;
                         return Err(
-                            "Paired Build Machine did not respond within 60s. Check that it is powered on and still pointed at this server's URL (re-pair on /node if you renamed your subdomain)."
+                            "Paired Build Machine did not respond within 60s. Check that it is powered on and still pointed at this server's URL."
                                 .to_string(),
                         );
                     }
@@ -1928,7 +2195,7 @@ pub async fn run_paired_worker_build(
                 if started.elapsed() > WORKER_BUILD_MAX_WAIT {
                     let _ = tokio::fs::remove_dir_all(artifact_job_dir(job_id)).await;
                     let _ = sqlx::query!(
-                        "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
+                        "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', registry_password_encrypted = '', updated_at = NOW() WHERE id = $1",
                         job_id
                     )
                     .execute(db)
@@ -1941,7 +2208,7 @@ pub async fn run_paired_worker_build(
             {
                 let _ = tokio::fs::remove_dir_all(artifact_job_dir(job_id)).await;
                 let _ = sqlx::query!(
-                    "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Lost connection to Build Machine mid-build', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
+                    "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Lost connection to Build Machine mid-build', github_token_encrypted = '', registry_password_encrypted = '', updated_at = NOW() WHERE id = $1",
                     job_id
                 )
                 .execute(db)
@@ -1954,7 +2221,7 @@ pub async fn run_paired_worker_build(
             _ if started.elapsed() > WORKER_BUILD_MAX_WAIT => {
                 let _ = tokio::fs::remove_dir_all(artifact_job_dir(job_id)).await;
                 let _ = sqlx::query!(
-                    "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', updated_at = NOW() WHERE id = $1",
+                    "UPDATE homebody_build_jobs SET status = 'failed', error_message = 'Build timed out after 25m', github_token_encrypted = '', registry_password_encrypted = '', updated_at = NOW() WHERE id = $1",
                     job_id
                 )
                 .execute(db)
@@ -2736,23 +3003,21 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
         return Err("Git clone failed on Build Machine".to_string());
     }
 
-    // Auto-generate a lightweight static Dockerfile if the repo has index.html without one.
-    if !repo_dir.join("Dockerfile").is_file() && repo_dir.join("index.html").is_file() {
-        let _ = tokio::fs::write(
-            repo_dir.join("Dockerfile"),
-            "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nEXPOSE 80\n",
-        )
-        .await;
-        emit("[worker] generated static nginx:alpine Dockerfile");
-    }
+    // Use repository Dockerfile, or auto-generate a BuildKit-cached multi-stage
+    // Dockerfile for Rust (cargo-chef), Node/Bun/Next.js/Vite, Go, Python (uv), or Static sites.
+    let (dockerfile_path, build_strategy) =
+        crate::infra::docker::detect_or_generate_dockerfile(&repo_dir, work_dir, 8080, true)?;
+    emit(&format!("[worker] {build_strategy}"));
 
     emit(&format!(
         "[worker] building {} for {}...",
         job.image_tag, job.target_platform
     ));
 
+    let dockerfile_str = dockerfile_path.to_string_lossy().to_string();
     let mut build = Command::new("docker");
     build
+        .env("DOCKER_BUILDKIT", "1")
         .args([
             "buildx",
             "build",
@@ -2760,6 +3025,10 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
             &job.target_platform,
             "--load",
             "--progress=plain",
+            "--build-arg",
+            "BUILDKIT_INLINE_CACHE=1",
+            "-f",
+            &dockerfile_str,
             "-t",
             &job.image_tag,
             ".",
@@ -2805,6 +3074,94 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
     .map_err(|e| format!("docker buildx wait error: {e}"))?;
     if !status.success() {
         return Err("Docker build failed on Build Machine (see logs)".to_string());
+    }
+
+    if job.push_to_registry {
+        let docker_cfg = work_dir.join("docker-cfg");
+        ensure_private_dir(&docker_cfg)
+            .map_err(|e| format!("Failed creating temp docker config dir: {e}"))?;
+
+        if let (Some(server), Some(username), Some(password)) = (
+            job.registry_server.as_deref().filter(|s| !s.is_empty()),
+            job.registry_username.as_deref().filter(|s| !s.is_empty()),
+            job.registry_password.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            emit(&format!(
+                "[worker] signing into container registry {server}..."
+            ));
+            let mut login = Command::new("docker")
+                .args(["login", server, "--username", username, "--password-stdin"])
+                .env("DOCKER_CONFIG", &docker_cfg)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("Failed to start docker login: {e}"))?;
+            if let Some(mut stdin) = login.stdin.take() {
+                let _ = stdin.write_all(password.as_bytes()).await;
+            }
+            let login_out = tokio::time::timeout(Duration::from_secs(30), login.wait_with_output())
+                .await
+                .map_err(|_| "docker login timed out on Build Machine".to_string())?
+                .map_err(|e| format!("docker login error: {e}"))?;
+            if !login_out.status.success() {
+                let stderr = String::from_utf8_lossy(&login_out.stderr)
+                    .trim()
+                    .to_string();
+                return Err(format!("Registry login failed on Build Machine: {stderr}"));
+            }
+        }
+
+        emit(&format!(
+            "[worker] pushing {} to registry...",
+            job.image_tag
+        ));
+        let mut push_child = Command::new("docker")
+            .args(["push", "--", &job.image_tag])
+            .env("DOCKER_CONFIG", &docker_cfg)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("Failed to start docker push: {e}"))?;
+
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        if let Some(out) = push_child.stdout.take() {
+            let tx = ptx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    let _ = tx.send(l);
+                }
+            });
+        }
+        if let Some(err) = push_child.stderr.take() {
+            let tx = ptx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(err).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    let _ = tx.send(l);
+                }
+            });
+        }
+        drop(ptx);
+
+        let push_status = tokio::time::timeout(Duration::from_secs(600), async {
+            while let Some(line) = prx.recv().await {
+                emit(&line);
+            }
+            push_child.wait().await
+        })
+        .await
+        .map_err(|_| "docker push timed out on Build Machine after 10 minutes".to_string())?
+        .map_err(|e| format!("docker push wait error: {e}"))?;
+
+        if !push_status.success() {
+            return Err("docker push failed on Build Machine (see logs)".to_string());
+        }
+        emit(&format!("[worker] ✓ pushed {}", job.image_tag));
+        return Ok(());
     }
 
     // Export and gzip-compress the built runtime image, verifying BOTH exit statuses.
@@ -3609,5 +3966,164 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[sqlx::test]
+    async fn personal_builders_enforce_strict_tenant_isolation_and_registry_push_wipes_secrets(
+        pool: PgPool,
+    ) {
+        let service_id = insert_test_service(&pool, "byo").await;
+        let alice = crate::test_support::insert_user(
+            &pool,
+            "alice-byo@example.com",
+            crate::domain::user::Role::Free,
+            "127.0.0.1",
+        )
+        .await;
+        let bob = crate::test_support::insert_user(
+            &pool,
+            "bob-byo@example.com",
+            crate::domain::user::Role::Free,
+            "127.0.0.1",
+        )
+        .await;
+
+        let alice_w = create_worker_pairing_for_owner(
+            &pool,
+            "Alice Mac",
+            Some(2),
+            "https://homebody.cloud",
+            Some(alice.id),
+        )
+        .await
+        .unwrap();
+        let bob_w = create_worker_pairing_for_owner(
+            &pool,
+            "Bob VPS",
+            Some(2),
+            "https://homebody.cloud",
+            Some(bob.id),
+        )
+        .await
+        .unwrap();
+        let platform_w =
+            create_worker_pairing(&pool, "Platform Farm", Some(2), "https://homebody.cloud")
+                .await
+                .unwrap();
+
+        // Listing isolation: personal vs platform lists never bleed across tenants.
+        assert_eq!(
+            list_workers_for_user(&pool, alice.id)
+                .await
+                .iter()
+                .map(|w| w.id)
+                .collect::<Vec<_>>(),
+            vec![alice_w.worker_id]
+        );
+        assert_eq!(
+            list_workers(&pool)
+                .await
+                .iter()
+                .map(|w| w.id)
+                .collect::<Vec<_>>(),
+            vec![platform_w.worker_id]
+        );
+
+        // IDOR check: Bob cannot mutate or delete Alice's personal builder.
+        assert!(
+            update_worker_concurrency_for_user(&pool, alice_w.worker_id, bob.id, 4)
+                .await
+                .is_err()
+        );
+        assert!(
+            delete_worker_for_user(&pool, alice_w.worker_id, bob.id)
+                .await
+                .is_err()
+        );
+
+        // Bring all 3 workers online.
+        for wid in [alice_w.worker_id, bob_w.worker_id, platform_w.worker_id] {
+            heartbeat_and_claim_job(&pool, wid, &test_heartbeat(Some(2), None))
+                .await
+                .unwrap();
+        }
+
+        let gh_enc = crate::infra::encryption::encrypt("gho_alice_secret").unwrap();
+        let reg_enc = crate::infra::encryption::encrypt("ghcr_alice_pass").unwrap();
+        let (job_id, pref) = enqueue_build_job_with_options(
+            &pool,
+            EnqueueBuildJobParams {
+                service_id,
+                git_repo: "https://github.com/alice/app",
+                git_branch: "main",
+                target_platform: "linux/amd64",
+                image_tag: "ghcr.io/alice/app:web-hb-1",
+                github_token_encrypted: &gh_enc,
+                owner_user_id: Some(alice.id),
+                push_to_registry: true,
+                registry_server: "ghcr.io",
+                registry_username: "x-access-token",
+                registry_password_encrypted: &reg_enc,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pref.map(|(id, _)| id), Some(alice_w.worker_id));
+
+        // Even if the job ages past 10s, Bob's worker and the platform worker MUST NEVER claim it!
+        sqlx::query!(
+            "UPDATE homebody_build_jobs SET created_at = NOW() - INTERVAL '30 seconds' WHERE id = $1",
+            job_id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            heartbeat_and_claim_job(&pool, bob_w.worker_id, &test_heartbeat(Some(2), None))
+                .await
+                .unwrap()
+                .job
+                .is_none()
+        );
+        assert!(
+            heartbeat_and_claim_job(&pool, platform_w.worker_id, &test_heartbeat(Some(2), None))
+                .await
+                .unwrap()
+                .job
+                .is_none()
+        );
+
+        // Alice's own worker claims it and receives decrypted registry push credentials.
+        let claimed =
+            heartbeat_and_claim_job(&pool, alice_w.worker_id, &test_heartbeat(Some(2), None))
+                .await
+                .unwrap()
+                .job
+                .expect("Alice's worker should claim Alice's job");
+        assert_eq!(claimed.id, job_id);
+        assert!(claimed.push_to_registry);
+        assert_eq!(claimed.registry_server.as_deref(), Some("ghcr.io"));
+        assert_eq!(claimed.registry_username.as_deref(), Some("x-access-token"));
+        assert_eq!(
+            claimed.registry_password.as_deref(),
+            Some("ghcr_alice_pass")
+        );
+        assert_eq!(claimed.github_token.as_deref(), Some("gho_alice_secret"));
+
+        // Registry-push completion succeeds with no local tarball and wipes BOTH encrypted secrets.
+        complete_job(&pool, alice_w.worker_id, job_id, true, "")
+            .await
+            .unwrap();
+        let row = sqlx::query!(
+            "SELECT status, github_token_encrypted, registry_password_encrypted FROM homebody_build_jobs WHERE id = $1",
+            job_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.status, "succeeded");
+        assert!(row.github_token_encrypted.is_empty());
+        assert!(row.registry_password_encrypted.is_empty());
     }
 }

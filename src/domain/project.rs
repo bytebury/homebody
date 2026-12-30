@@ -296,14 +296,9 @@ impl Project {
         Ok(rows)
     }
 
-    /// Lists all projects visible to `user`:
-    /// - Local/site admins see all projects on the node.
-    /// - Other users see their own projects plus projects assigned to any team
-    ///   they belong to.
-    pub async fn list_visible(db: &PgPool, user: &User) -> Result<Vec<Self>> {
-        if user.is_admin() {
-            return Self::list_all(db).await;
-        }
+    /// Lists projects owned directly by `user` or assigned to any team `user`
+    /// belongs to. Never includes other users' projects, even for admins.
+    pub async fn list_for_member(db: &PgPool, user: &User) -> Result<Vec<Self>> {
         let email_hash = encryption::email_hash(&user.email);
         let rows = sqlx::query_as!(
             Project,
@@ -328,6 +323,18 @@ impl Project {
         .fetch_all(db)
         .await?;
         Ok(rows)
+    }
+
+    /// Lists all projects visible to `user`:
+    /// - On single-tenant self-hosted nodes (`!cloud_compute_enabled`), admins
+    ///   see all projects on the node.
+    /// - On multi-tenant Cloud Compute (`cloud_compute_enabled`) and for all
+    ///   non-admins, only returns projects owned by `user` or their teams.
+    pub async fn list_visible(db: &PgPool, user: &User) -> Result<Vec<Self>> {
+        if user.is_admin() && !crate::infra::capabilities::current().cloud_compute_enabled {
+            return Self::list_all(db).await;
+        }
+        Self::list_for_member(db, user).await
     }
 
     /// Grants read access to the project owner, site admins, and members of
@@ -639,5 +646,62 @@ mod tests {
         ));
         assert!(!Project::verify_github_signature("", payload, &header));
         assert!(!Project::verify_github_signature(secret, payload, "bad"));
+    }
+
+    #[sqlx::test]
+    async fn list_for_member_excludes_other_users_projects_for_admins(pool: PgPool) {
+        let admin = crate::test_support::insert_user(
+            &pool,
+            "admin-dash@example.com",
+            crate::domain::user::Role::Admin,
+            "127.0.0.1",
+        )
+        .await;
+        let customer = crate::test_support::insert_user(
+            &pool,
+            "customer-dash@example.com",
+            crate::domain::user::Role::Free,
+            "127.0.0.1",
+        )
+        .await;
+
+        let admin_proj = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: admin.id,
+                name: "Admin App".into(),
+                slug: Slug::parse("admin-app").unwrap(),
+                description: String::new(),
+                logo: String::new(),
+                team_id: None,
+                auto_deploy: true,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let _customer_proj = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: customer.id,
+                name: "Customer Secret App".into(),
+                slug: Slug::parse("customer-secret-app").unwrap(),
+                description: String::new(),
+                logo: String::new(),
+                team_id: None,
+                auto_deploy: true,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let admin_home = Project::list_for_member(&pool, &admin).await.unwrap();
+        assert_eq!(
+            admin_home.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![admin_proj.id]
+        );
     }
 }

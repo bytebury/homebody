@@ -265,7 +265,7 @@
           <h2 class="card-title">Install Into Project</h2>
         </div>
         <div class="card-body space-y-4">
-          {% if shared.can_manage_local_host() %}
+          {% if shared.can_use_projects() %}
             {% if !plugin.is_approved() %}
               <p class="text-xs text-amber-400">This plugin must be approved by an administrator before it can be installed.</p>
             {% else if projects.is_empty() %}

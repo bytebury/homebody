@@ -512,6 +512,9 @@ async fn show_template(
     let is_local_admin = user
         .as_ref()
         .is_some_and(|u| crate::infra::api::ensure_local_host_admin(u).is_ok());
+    let can_deploy = user
+        .as_ref()
+        .is_some_and(|u| crate::infra::api::ensure_projects_access(u).is_ok());
     let is_submitter = user
         .as_ref()
         .is_some_and(|u| template.submitted_by_user_id == Some(u.id));
@@ -528,13 +531,13 @@ async fn show_template(
     let (teams, target_envs, audit_warnings, shared_base) = tokio::join!(
         async {
             match &user {
-                Some(u) if is_local_admin => Team::list_for_user(db, u).await.unwrap_or_default(),
+                Some(u) if can_deploy => Team::list_for_user(db, u).await.unwrap_or_default(),
                 _ => Vec::new(),
             }
         },
         async {
             if let Some(u) = &user
-                && is_local_admin
+                && can_deploy
             {
                 let projects = Project::list_visible(db, u).await.unwrap_or_default();
                 let project_ids: Vec<PrimaryKey> = projects.iter().map(|p| p.id).collect();
@@ -641,7 +644,7 @@ async fn use_template(
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse> {
-    crate::infra::api::ensure_local_host_admin(&user)?;
+    crate::infra::api::ensure_projects_access(&user)?;
     let field = |name: &str| -> String {
         pairs
             .iter()
@@ -705,7 +708,7 @@ async fn apply_template(
     headers: HeaderMap,
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse> {
-    crate::infra::api::ensure_local_host_admin(&user)?;
+    crate::infra::api::ensure_projects_access(&user)?;
     let target = pairs
         .iter()
         .find(|(k, _)| k == "target_project_env")

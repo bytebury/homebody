@@ -71,13 +71,16 @@ struct HomepageTemplate {
 struct DashboardTemplate {
     shared: SharedContext,
     projects: Vec<crate::infra::api::projects::ProjectCard>,
+    usage: crate::domain::usage::AccountUsageSummary,
+    period_cost: crate::domain::billing::UsageCostBreakdown,
+    remaining_credit: Option<String>,
     nodes: Vec<crate::infra::connect::ConnectNodeSummary>,
     max_nodes: i64,
     domain: String,
     relay_enabled: bool,
     cloud_compute_enabled: bool,
     can_use_projects: bool,
-    github_account: Option<String>,
+    github_connected: bool,
 }
 
 async fn homepage(
@@ -90,12 +93,14 @@ async fn homepage(
         let relay_enabled = crate::infra::connect::is_relay_enabled();
         let can_use_projects =
             caps.projects_enabled() && (caps.cloud_compute_enabled || user.is_admin());
+        let allow_host_github = !caps.cloud_compute_enabled && user.is_admin();
 
-        let (shared, projects_res, nodes_res, github_account) = tokio::join!(
+        let (shared, projects_res, nodes_res, github_connected, pricing_res) = tokio::join!(
             SharedContext::new(&state),
             async {
                 if can_use_projects {
-                    crate::infra::api::projects::load_project_cards_for_user(db, &user).await
+                    crate::infra::api::projects::load_personal_project_cards_for_user(db, &user)
+                        .await
                 } else {
                     Ok(Vec::new())
                 }
@@ -109,11 +114,67 @@ async fn homepage(
             },
             async {
                 if can_use_projects {
-                    crate::infra::source_picker::user_github_account(db, user.id).await
+                    crate::infra::source_picker::is_github_connected_for_user(
+                        db,
+                        user.id,
+                        allow_host_github,
+                    )
+                    .await
                 } else {
-                    None
+                    false
                 }
             },
+            async {
+                if can_use_projects {
+                    crate::domain::billing::BillingPricingConfig::load(db)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    crate::domain::billing::BillingPricingConfig::default()
+                }
+            },
+        );
+        let projects = projects_res?;
+        let (usage, remaining_credit) = if can_use_projects {
+            let (since, until, period_label) =
+                crate::domain::usage::current_month_window(Utc::now());
+            let project_models: Vec<crate::domain::project::Project> =
+                projects.iter().map(|c| c.project.clone()).collect();
+            let (usage_res, credit) = tokio::join!(
+                crate::domain::usage::UsageBucket::summarize_for_projects(
+                    db,
+                    &project_models,
+                    since,
+                    until,
+                    "this-month",
+                    period_label,
+                ),
+                async {
+                    if caps.cloud_compute_enabled {
+                        crate::domain::billing::load_account_billing_overview(
+                            db,
+                            user.id,
+                            &pricing_res,
+                            true,
+                        )
+                        .await
+                        .ok()
+                        .map(|b| b.remaining_credit_display())
+                    } else {
+                        None
+                    }
+                },
+            );
+            (usage_res?, credit)
+        } else {
+            (crate::domain::usage::AccountUsageSummary::default(), None)
+        };
+        let period_cost = pricing_res.estimate_cost(
+            usage.vcpu_millis_seconds,
+            usage.memory_mib_seconds,
+            usage.disk_mib_seconds,
+            usage.egress_bytes,
+            usage.build_seconds,
         );
         let max_nodes = crate::infra::connect::max_nodes_for_user(&user);
         return Ok(DashboardTemplate {
@@ -121,14 +182,17 @@ async fn homepage(
                 .with_user(Some(user))
                 .with_canonical_path("/")
                 .with_meta(PageMeta::private("Dashboard")),
-            projects: projects_res?,
+            projects,
+            usage,
+            period_cost,
+            remaining_credit,
             nodes: nodes_res?,
             max_nodes,
             domain: crate::infra::connect::relay_domain(),
             relay_enabled,
             cloud_compute_enabled: caps.cloud_compute_enabled,
             can_use_projects,
-            github_account,
+            github_connected,
         }
         .into_response());
     }

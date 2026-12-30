@@ -307,6 +307,31 @@ impl Team {
         Ok(())
     }
 
+    /// Lightweight existence check for whether `user` owns or belongs to at
+    /// least one team (used to decide whether to show the Teams nav link to
+    /// Free accounts).
+    pub async fn user_has_any(db: &PgPool, user: &User) -> bool {
+        let email_hash = crate::infra::encryption::email_hash(&user.email);
+        sqlx::query_scalar!(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                  FROM teams t
+                 WHERE t.cloud_team_id IS NULL AND t.owner_user_id = $1
+                UNION ALL
+                SELECT 1
+                  FROM team_members m
+                 WHERE m.user_id = $1 OR m.email_hash = $2
+            ) AS "exists!"
+            "#,
+            user.id,
+            email_hash,
+        )
+        .fetch_one(db)
+        .await
+        .unwrap_or(false)
+    }
+
     /// Binds any pending email invitations matching `user.email` to `user.id`,
     /// then lists every team `user` owns or belongs to.
     pub async fn list_for_user(db: &PgPool, user: &User) -> Result<Vec<Self>> {

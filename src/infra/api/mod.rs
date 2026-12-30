@@ -388,6 +388,14 @@ impl SharedContext {
         }
     }
 
+    /// Whether to show the Teams link in the navbar/menu: true for Pro/Admin
+    /// users (who can create teams) or any Free user who belongs to a team.
+    pub fn show_teams_nav(&self) -> bool {
+        self.user
+            .as_ref()
+            .is_some_and(|u| u.can_create_teams() || u.has_team_membership)
+    }
+
     /// True when a newer Homebody image is published and ready to install on
     /// this self-hosted node (in-memory cached, zero latency per request).
     pub fn homebody_update_available(&self) -> bool {

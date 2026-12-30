@@ -431,7 +431,7 @@ fn format_resource_hours(hours: f64, unit: &str) -> String {
 
 fn format_build_duration(seconds: i64) -> String {
     if seconds <= 0 {
-        return "0m".to_string();
+        return "0s".to_string();
     }
     if seconds < 60 {
         return format!("{seconds}s");
@@ -441,13 +441,7 @@ fn format_build_duration(seconds: i64) -> String {
     if mins >= 60 {
         let hrs = mins / 60;
         let rem_m = mins % 60;
-        if rem_m == 0 {
-            format!("{hrs}h")
-        } else {
-            format!("{hrs}h {rem_m}m")
-        }
-    } else if rem_s == 0 {
-        format!("{mins}m")
+        format!("{hrs}h {rem_m}m {rem_s}s")
     } else {
         format!("{mins}m {rem_s}s")
     }
@@ -1405,8 +1399,20 @@ mod tests {
         assert_eq!(s.ingress_human(), "2 KiB");
         assert_eq!(s.build_minutes_display(), "2m 15s");
 
+        s.build_seconds = 0;
+        assert_eq!(s.build_minutes_display(), "0s");
+
+        s.build_seconds = 45;
+        assert_eq!(s.build_minutes_display(), "45s");
+
+        s.build_seconds = 120;
+        assert_eq!(s.build_minutes_display(), "2m 0s");
+
         s.build_seconds = 3660;
-        assert_eq!(s.build_minutes_display(), "1h 1m");
+        assert_eq!(s.build_minutes_display(), "1h 1m 0s");
+
+        s.build_seconds = 3665;
+        assert_eq!(s.build_minutes_display(), "1h 1m 5s");
 
         // Verify year rollover for last-month in January
         let jan = Utc.with_ymd_and_hms(2027, 1, 15, 12, 0, 0).unwrap();

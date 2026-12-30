@@ -17,12 +17,14 @@
               </svg>
               <span>Projects</span>
             </a>
-            <a href="/teams" class="navbar-link hidden items-center gap-1.5 lg:inline-flex">
-              <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-                <path fill="currentColor" d="M3 2h2v2H3V2zm4 1h2v2H7V3zM1 6h6v4H1V6zm1 1v2h4V7H2zm6 0h3v3H8V7z" />
-              </svg>
-              <span>Teams</span>
-            </a>
+            {% if shared.show_teams_nav() %}
+              <a href="/teams" class="navbar-link hidden items-center gap-1.5 lg:inline-flex">
+                <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                  <path fill="currentColor" d="M3 2h2v2H3V2zm4 1h2v2H7V3zM1 6h6v4H1V6zm1 1v2h4V7H2zm6 0h3v3H8V7z" />
+                </svg>
+                <span>Teams</span>
+              </a>
+            {% endif %}
             <a href="/usage" class="navbar-link hidden items-center gap-1.5 lg:inline-flex">
               <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
                 <path fill="currentColor" d="M1 7h2v4H1V7zm4-3h2v7H5V4zm4-3h2v10H9V1z" />
@@ -68,12 +70,14 @@
                 <span>Usage</span>
               </a>
             {% endif %}
-            <a href="/teams" class="navbar-link hidden items-center gap-1.5 lg:inline-flex">
-              <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-                <path fill="currentColor" d="M3 2h2v2H3V2zm4 1h2v2H7V3zM1 6h6v4H1V6zm1 1v2h4V7H2zm6 0h3v3H8V7z" />
-              </svg>
-              <span>Teams</span>
-            </a>
+            {% if shared.show_teams_nav() %}
+              <a href="/teams" class="navbar-link hidden items-center gap-1.5 lg:inline-flex">
+                <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                  <path fill="currentColor" d="M3 2h2v2H3V2zm4 1h2v2H7V3zM1 6h6v4H1V6zm1 1v2h4V7H2zm6 0h3v3H8V7z" />
+                </svg>
+                <span>Teams</span>
+              </a>
+            {% endif %}
             <a href="/plugins" class="navbar-link hidden items-center gap-1.5 lg:inline-flex">
               <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
                 <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
@@ -92,12 +96,6 @@
               <path fill="currentColor" d="M2 1h8v1H2V1zM1 2h1v8H1V2zm2 0h1v6H3V2zm7 0h1v6h-1V2zM5 3h4v1H5V3zm0 2h3v1H5V5zM1 8h10v1H1V8zm8 1h1v1H9V9zm-7 1h8v1H2v-1z" />
             </svg>
             <span>Docs</span>
-          </a>
-          <a href="/releases" class="navbar-link hidden items-center gap-1.5 lg:inline-flex">
-            <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-              <path fill="currentColor" d="M2 1h8v10H2V1zm1 1v8h6V2H3zm1 1h4v1H4V3zm0 2h4v1H4V5zm0 2h3v1H4V7z" />
-            </svg>
-            <span>Releases</span>
           </a>
           {% if shared.payments_enabled() && user.is_free() %}
             <a href="/upgrade" class="navbar-link hidden items-center gap-1.5 lg:inline-flex">
@@ -222,12 +220,14 @@
                     </svg>
                     <span>Projects</span>
                   </a>
-                  <a href="/teams" class="navbar-link flex items-center gap-2">
-                    <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-                      <path fill="currentColor" d="M3 2h2v2H3V2zm4 1h2v2H7V3zM1 6h6v4H1V6zm1 1v2h4V7H2zm6 0h3v3H8V7z" />
-                    </svg>
-                    <span>Teams</span>
-                  </a>
+                  {% if shared.show_teams_nav() %}
+                    <a href="/teams" class="navbar-link flex items-center gap-2">
+                      <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                        <path fill="currentColor" d="M3 2h2v2H3V2zm4 1h2v2H7V3zM1 6h6v4H1V6zm1 1v2h4V7H2zm6 0h3v3H8V7z" />
+                      </svg>
+                      <span>Teams</span>
+                    </a>
+                  {% endif %}
                   <a href="/plugins" class="navbar-link flex items-center gap-2">
                     <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
                       <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
@@ -261,12 +261,14 @@
                       <span>Projects</span>
                     </a>
                   {% endif %}
-                  <a href="/teams" class="navbar-link flex items-center gap-2">
-                    <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-                      <path fill="currentColor" d="M3 2h2v2H3V2zm4 1h2v2H7V3zM1 6h6v4H1V6zm1 1v2h4V7H2zm6 0h3v3H8V7z" />
-                    </svg>
-                    <span>Teams</span>
-                  </a>
+                  {% if shared.show_teams_nav() %}
+                    <a href="/teams" class="navbar-link flex items-center gap-2">
+                      <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                        <path fill="currentColor" d="M3 2h2v2H3V2zm4 1h2v2H7V3zM1 6h6v4H1V6zm1 1v2h4V7H2zm6 0h3v3H8V7z" />
+                      </svg>
+                      <span>Teams</span>
+                    </a>
+                  {% endif %}
                   <a href="/plugins" class="navbar-link flex items-center gap-2">
                     <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
                       <path fill="currentColor" d="M4 1h4v2h3v4H9v2H7v2H5V9H3V7H1V3h3V1zm1 2v2H3v2h2v2h2V7h2V5H7V3H5z" />
@@ -285,12 +287,6 @@
                     <path fill="currentColor" d="M2 1h8v1H2V1zM1 2h1v8H1V2zm2 0h1v6H3V2zm7 0h1v6h-1V2zM5 3h4v1H5V3zm0 2h3v1H5V5zM1 8h10v1H1V8zm8 1h1v1H9V9zm-7 1h8v1H2v-1z" />
                   </svg>
                   <span>Docs</span>
-                </a>
-                <a href="/releases" class="navbar-link flex items-center gap-2">
-                  <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-                    <path fill="currentColor" d="M2 1h8v10H2V1zm1 1v8h6V2H3zm1 1h4v1H4V3zm0 2h4v1H4V5zm0 2h3v1H4V7z" />
-                  </svg>
-                  <span>Releases</span>
                 </a>
               </div>
 
@@ -336,7 +332,7 @@
               {% endif %}
 
               {% if shared.can_use_projects() %}
-                <a href="/usage" class="navbar-link flex items-center gap-2">
+                <a href="/usage" class="navbar-link flex items-center gap-2 lg:hidden">
                   <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
                     <path fill="currentColor" d="M1 7h2v4H1V7zm4-3h2v7H5V4zm4-3h2v10H9V1z" />
                   </svg>
@@ -398,12 +394,6 @@
               <path fill="currentColor" d="M2 1h8v1H2V1zM1 2h1v8H1V2zm2 0h1v6H3V2zm7 0h1v6h-1V2zM5 3h4v1H5V3zm0 2h3v1H5V5zM1 8h10v1H1V8zm8 1h1v1H9V9zm-7 1h8v1H2v-1z" />
             </svg>
             <span>Docs</span>
-          </a>
-          <a href="/releases" class="navbar-link hidden items-center gap-1.5 lg:inline-flex">
-            <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-              <path fill="currentColor" d="M2 1h8v10H2V1zm1 1v8h6V2H3zm1 1h4v1H4V3zm0 2h4v1H4V5zm0 2h3v1H4V7z" />
-            </svg>
-            <span>Releases</span>
           </a>
           <button
             type="button"

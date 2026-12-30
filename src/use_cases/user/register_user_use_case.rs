@@ -228,6 +228,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             session_version: 0,
+            has_team_membership: false,
         }
     }
 

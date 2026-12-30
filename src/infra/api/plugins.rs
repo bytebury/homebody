@@ -433,7 +433,7 @@ async fn show_plugin(
     let (projects_res, shared) = tokio::join!(
         async {
             match &user {
-                Some(u) if crate::infra::api::ensure_local_host_admin(u).is_ok() => {
+                Some(u) if crate::infra::api::ensure_projects_access(u).is_ok() => {
                     Project::list_visible(state.db.as_ref(), u).await
                 }
                 _ => Ok(Vec::new()),
@@ -486,7 +486,7 @@ async fn install_plugin(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<InstallPluginForm>,
 ) -> Result<impl IntoResponse> {
-    crate::infra::api::ensure_local_host_admin(&user)?;
+    crate::infra::api::ensure_projects_access(&user)?;
     let env_id = form.environment_id.trim().parse::<PrimaryKey>().ok();
     let svc = state
         .orchestrator

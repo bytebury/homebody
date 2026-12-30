@@ -1,0 +1,150 @@
+<section id="personal_builders_card" class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Personal Build Machines (BYO)</h2>
+      <p class="card-subtitle">
+        Pair your own laptop, home server, or VPS to compile Docker images for your projects with $0 cloud build fees.
+      </p>
+    </div>
+    <span class="badge-neutral text-[10px]">
+      {% if personal_builders.is_empty() %}0 paired{% else %}{{ personal_builders.len() }} paired{% endif %}
+    </span>
+  </div>
+
+  <div class="card-body space-y-4">
+    {% if let Some(notice) = builder_notice %}
+      <div role="status" class="border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 font-mono text-xs text-emerald-300">
+        {{ notice }}
+      </div>
+    {% endif %}
+    {% if let Some(err) = builder_error %}
+      <div role="alert" class="border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200">
+        {{ err }}
+      </div>
+    {% endif %}
+
+    {% if let Some(pairing) = newly_created_builder %}
+      <div class="space-y-2.5 rounded-md border border-emerald-500/40 bg-emerald-500/5 p-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-mono text-xs font-semibold text-emerald-300">
+            Pair "{{ pairing.name }}" (run once on your Linux/macOS machine with Docker)
+          </span>
+          <button
+            type="button"
+            data-copy-text="{{ pairing.install_command }}"
+            class="btn-secondary px-2.5 py-1 text-[11px]"
+          >
+            Copy Command
+          </button>
+        </div>
+        <pre class="terminal-box overflow-x-auto p-3 font-mono text-[11px] leading-relaxed"><code>{{ pairing.install_command }}</code></pre>
+        <p class="font-mono text-[11px] cozy-muted">
+          Save this command now: the bearer token is shown once and stored SHA-256 hashed. Your builder only ever compiles your own projects.
+        </p>
+      </div>
+    {% endif %}
+
+    {% if cloud_compute_enabled %}
+      <div class="rounded-md border border-zinc-800/80 bg-zinc-950/60 px-3.5 py-2.5 text-xs cozy-muted">
+        <strong class="text-zinc-200">How BYO works on Homebody Cloud:</strong> Connect your GitHub account in
+        <a href="/settings?tab=github" class="cozy-accent underline underline-offset-2">Settings &rarr; GitHub</a>.
+        Your Build Machine compiles your repo locally and pushes straight to your own <code class="font-mono text-[11px]">ghcr.io</code> repo (zero platform credentials shared, $0 cloud build fees).
+      </div>
+    {% endif %}
+
+    {% if personal_builders.is_empty() %}
+      <div class="terminal-box px-4 py-5 text-center font-mono text-xs text-zinc-500">
+        No personal Build Machines paired yet. Pair any machine with Docker below to build your projects on your own hardware.
+      </div>
+    {% else %}
+      <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+        {% for w in &personal_builders %}
+          <div class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3">
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="led {% if w.is_online %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+                <span class="truncate text-xs font-medium text-zinc-100">{{ w.name }}</span>
+                {% if w.is_busy %}
+                  <span class="badge-warning text-[10px]">building ({{ w.active_builds }}/{{ w.max_concurrent_builds }})</span>
+                {% else if w.is_online %}
+                  <span class="badge-success text-[10px]">online</span>
+                {% else %}
+                  <span class="badge-neutral text-[10px]">offline</span>
+                {% endif %}
+                <span class="font-mono text-[10px] text-zinc-500">{{ w.token_prefix }}...</span>
+              </div>
+              <div class="font-mono text-[11px] text-zinc-400">
+                {{ w.specs_summary() }}
+                {% if let Some(seen) = w.last_seen_at %}
+                  &middot; seen <time data-utc="{{ seen }}" data-format="relative"></time>
+                {% endif %}
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <form
+                hx-post="/settings/builders/{{ w.id }}/concurrency"
+                hx-target="#personal_builders_card"
+                hx-swap="outerHTML"
+                class="flex items-center gap-1.5"
+              >
+                <label class="flex items-center gap-1.5 font-mono text-[11px] text-zinc-400">
+                  <span>Slots</span>
+                  <select name="max_concurrent_builds" class="input w-16 py-1 font-mono text-xs" aria-label="Max concurrent builds for {{ w.name }}">
+                    <option value="1" {% if w.max_concurrent_builds == 1 %}selected{% endif %}>1</option>
+                    <option value="2" {% if w.max_concurrent_builds == 2 %}selected{% endif %}>2</option>
+                    <option value="4" {% if w.max_concurrent_builds == 4 %}selected{% endif %}>4</option>
+                    <option value="8" {% if w.max_concurrent_builds == 8 %}selected{% endif %}>8</option>
+                  </select>
+                </label>
+                <button type="submit" class="btn-secondary px-2 py-1 text-[11px]">Save</button>
+              </form>
+              <button
+                type="button"
+                hx-delete="/settings/builders/{{ w.id }}"
+                hx-target="#personal_builders_card"
+                hx-swap="outerHTML"
+                hx-confirm="Remove personal Build Machine '{{ w.name }}'? Its token will be revoked immediately."
+                class="btn-danger px-2.5 py-1 text-[11px]"
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+
+    <form
+      hx-post="/settings/builders"
+      hx-target="#personal_builders_card"
+      hx-swap="outerHTML"
+      hx-disabled-elt="find button"
+      class="grid gap-3 border-t border-zinc-800/80 pt-4 sm:grid-cols-12"
+    >
+      <label class="block sm:col-span-6">
+        <span class="label">Builder Name</span>
+        <input
+          name="name"
+          type="text"
+          maxlength="60"
+          placeholder="My Home Desktop / Hetzner Box"
+          class="input mt-1 text-xs"
+          required
+        />
+      </label>
+      <label class="block sm:col-span-3">
+        <span class="label">Concurrent Builds</span>
+        <select name="max_concurrent_builds" class="input mt-1 font-mono text-xs">
+          <option value="1">1 slot</option>
+          <option value="2" selected>2 slots</option>
+          <option value="4">4 slots</option>
+          <option value="8">8 slots</option>
+        </select>
+      </label>
+      <div class="flex items-end sm:col-span-3">
+        <button type="submit" class="btn-primary w-full text-xs">Pair Builder</button>
+      </div>
+    </form>
+  </div>
+</section>

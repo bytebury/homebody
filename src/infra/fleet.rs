@@ -1031,8 +1031,22 @@ pub async fn enqueue_service_deploy(
 
     let caps = crate::infra::capabilities::current();
     let effective_limits = caps.effective_limits(service.resource_limits());
-    let registry_auth =
+    let mut registry_auth =
         crate::infra::aws::resolve_ecr_pull_auth_for_image(db, &service.image).await;
+    if registry_auth.is_none()
+        && service
+            .image
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("ghcr.io/")
+        && let Some(token) = github_token.as_ref().filter(|t| !t.trim().is_empty())
+    {
+        registry_auth = Some(crate::infra::docker::RegistryPullAuth {
+            host: "ghcr.io".to_string(),
+            username: "x-access-token".to_string(),
+            password: token.clone(),
+        });
+    }
 
     let (fleet_project_slug, fleet_env_slug, fleet_service_slug) = if caps.cloud_compute_enabled {
         (
