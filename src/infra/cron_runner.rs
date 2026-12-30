@@ -20,7 +20,7 @@ use crate::infra::docker::{DockerDriver, OneshotJobSpec};
 use crate::infra::encryption;
 use crate::prelude::*;
 use sqlx::PgPool;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -28,14 +28,33 @@ use tokio::sync::Semaphore;
 
 const MAX_CONCURRENT_CRON_JOBS: usize = 8;
 
-/// Prevents a slow job from overlapping itself on subsequent minute ticks or
-/// concurrent manual "Run Now" clicks.
-static RUNNING_CRON_JOBS: LazyLock<Mutex<HashSet<PrimaryKey>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Tracks every in-flight cron job (`job_id -> Option<run_id>`) so a slow job
+/// cannot overlap itself and the periodic reaper never touches live runs.
+static RUNNING_CRON_JOBS: LazyLock<Mutex<HashMap<PrimaryKey, Option<PrimaryKey>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Caps simultaneous cron container/HTTP runs so small home servers / Pis stay snappy.
 static CRON_CONCURRENCY: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_CRON_JOBS)));
+
+fn active_job_and_run_ids() -> (Vec<PrimaryKey>, Vec<PrimaryKey>) {
+    let guard = RUNNING_CRON_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let job_ids: Vec<PrimaryKey> = guard.keys().copied().collect();
+    let run_ids: Vec<PrimaryKey> = guard.values().flatten().copied().collect();
+    (job_ids, run_ids)
+}
+
+async fn cleanup_orphan_cron_container(job_id: PrimaryKey, run_id: PrimaryKey) {
+    let cname = format!("hb-cron-j{job_id}-r{run_id}");
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("docker")
+            .args(["rm", "-f", "--", &cname])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+}
 
 /// Starts the background UTC cron scheduler loop on self-hosted installations.
 pub fn start_scheduler(db: Arc<PgPool>) {
@@ -43,16 +62,28 @@ pub fn start_scheduler(db: Arc<PgPool>) {
         return;
     }
     tokio::spawn(async move {
-        CronJob::recover_interrupted_runs(&db).await;
-        // Poll every 15s and deduplicate per UTC minute bucket so every job
-        // fires promptly within the matching minute and at most once per minute.
+        let recovered = CronJob::recover_interrupted_runs(&db).await;
+        for (job_id, run_id) in recovered {
+            cleanup_orphan_cron_container(job_id, run_id).await;
+        }
+        // Poll every 15s to reap any orphaned runs and deduplicate scheduled
+        // dispatches per UTC minute bucket.
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
+            reap_orphaned_runs(&db).await;
             dispatch_due_jobs(&db, Utc::now()).await;
         }
     });
+}
+
+async fn reap_orphaned_runs(db: &PgPool) {
+    let (active_job_ids, active_run_ids) = active_job_and_run_ids();
+    let reaped = CronJob::reap_orphaned_runs(db, &active_run_ids, &active_job_ids).await;
+    for (job_id, run_id) in reaped {
+        cleanup_orphan_cron_container(job_id, run_id).await;
+    }
 }
 
 async fn dispatch_due_jobs(db: &Arc<PgPool>, now: DateTime<Utc>) {
@@ -92,40 +123,62 @@ impl Drop for RunningJobGuard {
     }
 }
 
-/// Runs a single cron job immediately (`trigger`: `"manual"` or `"schedule"`).
-/// Returns an error if the job is already in flight.
-pub async fn execute_job(db: &PgPool, job: &CronJob, trigger: &str) -> Result<CronRun> {
+async fn begin_job_run(
+    db: &PgPool,
+    job: &CronJob,
+    trigger: &str,
+) -> Result<(RunningJobGuard, CronRun, DateTime<Utc>, Instant)> {
     {
         let mut running = RUNNING_CRON_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        if !running.insert(job.id) {
+        if running.contains_key(&job.id) {
             return Err(AppError::Conflict(
                 "This cron job is already running. Wait for the current run to finish.".into(),
             ));
         }
+        running.insert(job.id, None);
     }
-    let _running_guard = RunningJobGuard(job.id);
-    let _permit = CRON_CONCURRENCY
-        .acquire()
-        .await
-        .map_err(|_| AppError::Internal("Cron scheduler concurrency semaphore closed.".into()))?;
-
+    let guard = RunningJobGuard(job.id);
     let started_at = Utc::now();
     let timer = Instant::now();
     CronJob::mark_running(db, job.id, started_at).await?;
     let run = CronRun::create(db, job.id, trigger, started_at).await?;
+    {
+        let mut running = RUNNING_CRON_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        running.insert(job.id, Some(run.id));
+    }
+    Ok((guard, run, started_at, timer))
+}
 
-    let (status, exit_code, output) = if job.is_service_command() {
-        run_service_command_job(db, job, run.id).await
-    } else {
-        run_http_request_job(db, job).await
+async fn finish_job_run(
+    db: &PgPool,
+    job: &CronJob,
+    run_id: PrimaryKey,
+    trigger: &str,
+    started_at: DateTime<Utc>,
+    timer: Instant,
+) -> CronRun {
+    let permit = CRON_CONCURRENCY.acquire().await;
+    let (status, exit_code, output) = match permit {
+        Ok(_permit) => {
+            if job.is_service_command() {
+                run_service_command_job(db, job, run_id).await
+            } else {
+                run_http_request_job(db, job).await
+            }
+        }
+        Err(_) => (
+            "failed",
+            None,
+            "Cron scheduler concurrency semaphore closed.".to_string(),
+        ),
     };
 
     let duration_ms = timer.elapsed().as_millis().min(i32::MAX as u128) as i32;
-    let _ = CronRun::finish(db, run.id, job.id, status, exit_code, duration_ms, &output).await;
+    let _ = CronRun::finish(db, run_id, job.id, status, exit_code, duration_ms, &output).await;
     let _ = CronJob::mark_finished(db, job.id, status, duration_ms, exit_code).await;
 
-    Ok(CronRun {
-        id: run.id,
+    CronRun {
+        id: run_id,
         job_id: job.id,
         trigger: trigger.to_string(),
         status: status.to_string(),
@@ -134,7 +187,32 @@ pub async fn execute_job(db: &PgPool, job: &CronJob, trigger: &str) -> Result<Cr
         output,
         started_at,
         finished_at: Some(Utc::now()),
-    })
+    }
+}
+
+/// Starts a cron job immediately in a detached background task and returns the
+/// initial `running` `CronRun` row so client disconnects or HTTP timeouts can
+/// never cancel or orphan the execution.
+pub async fn trigger_job_background(
+    db: Arc<PgPool>,
+    job: CronJob,
+    trigger: &str,
+) -> Result<CronRun> {
+    let (guard, run, started_at, timer) = begin_job_run(db.as_ref(), &job, trigger).await?;
+    let run_id = run.id;
+    let trigger_owned = trigger.to_string();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let _ = finish_job_run(db.as_ref(), &job, run_id, &trigger_owned, started_at, timer).await;
+    });
+    Ok(run)
+}
+
+/// Runs a single cron job to completion (`trigger`: `"manual"` or `"schedule"`).
+/// Returns an error if the job is already in flight.
+pub async fn execute_job(db: &PgPool, job: &CronJob, trigger: &str) -> Result<CronRun> {
+    let (_guard, run, started_at, timer) = begin_job_run(db, job, trigger).await?;
+    Ok(finish_job_run(db, job, run.id, trigger, started_at, timer).await)
 }
 
 async fn run_service_command_job(
@@ -766,6 +844,196 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        server_task.abort();
+    }
+
+    #[sqlx::test]
+    async fn background_trigger_prevents_overlap_and_reaper_cleans_orphaned_runs(pool: PgPool) {
+        use axum::routing::get;
+
+        let app = Router::new().route(
+            "/slow-tick",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                "bg-done"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let owner = insert_user(&pool, "cron-bg@example.com", Role::Admin, "127.0.0.1").await;
+        let orch = OrchestratorUseCases::new(Arc::new(pool.clone()));
+        let proj_id: i32 = sqlx::query_scalar!(
+            "INSERT INTO projects (user_id, name, slug, description, logo) VALUES ($1, 'CronBG', 'cronbg', '', 'clock') RETURNING id",
+            owner.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let env_id: i32 = sqlx::query_scalar!(
+            "INSERT INTO environments (project_id, name, slug, is_production) VALUES ($1, 'Production', 'production', true) RETURNING id",
+            proj_id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let cron_svc_id: i32 = sqlx::query_scalar!(
+            r#"
+            INSERT INTO services (
+                project_id, environment_id, name, slug, source_kind, image, runtime_id, status
+            )
+            VALUES ($1, $2, 'Cron Scheduler', 'cron-runner', 'plugin', '', 'builtin:cron', 'running')
+            RETURNING id
+            "#,
+            proj_id,
+            env_id,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let api_svc_id: i32 = sqlx::query_scalar!(
+            r#"
+            INSERT INTO services (
+                project_id, environment_id, name, slug, source_kind, image, local_url, status
+            )
+            VALUES ($1, $2, 'API', 'api', 'image', 'nginx:alpine', $3, 'running')
+            RETURNING id
+            "#,
+            proj_id,
+            env_id,
+            format!("http://127.0.0.1:{}", addr.port()),
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let job_bg = orch
+            .create_cron_job(
+                &owner,
+                proj_id,
+                cron_svc_id,
+                CreateCronJobRequest {
+                    name: "Slow Background Job",
+                    schedule: "0 0 * * *",
+                    job_kind: "http_request",
+                    target_service_id: Some(api_svc_id),
+                    command_override: "",
+                    http_method: "GET",
+                    http_url: "/slow-tick",
+                    http_headers: "",
+                    http_body: "",
+                    timeout_secs: 30,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 1. Background trigger returns immediately with `running`, and rejects a duplicate trigger.
+        let (name, initial_run) = orch
+            .start_cron_job_now(&owner, proj_id, cron_svc_id, job_bg.id)
+            .await
+            .unwrap();
+        assert_eq!(name, "Slow Background Job");
+        assert_eq!(initial_run.status, "running");
+
+        let dup = orch
+            .start_cron_job_now(&owner, proj_id, cron_svc_id, job_bg.id)
+            .await;
+        assert!(matches!(dup, Err(AppError::Conflict(_))));
+
+        // Wait for the detached background task to finish.
+        let mut finished = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let runs = CronRun::list_recent_for_cron_service(&pool, cron_svc_id, 5)
+                .await
+                .unwrap();
+            if let Some(r) = runs.into_iter().find(|r| r.id == initial_run.id)
+                && r.status != "running"
+            {
+                finished = Some(r);
+                break;
+            }
+        }
+        let finished = finished.expect("background cron run should finish");
+        assert_eq!(finished.status, "succeeded");
+        assert!(finished.output.contains("bg-done"));
+
+        // 2. Orphan reaper cleans stale untracked running runs while preserving live tracked ones.
+        let job_orphan = orch
+            .create_cron_job(
+                &owner,
+                proj_id,
+                cron_svc_id,
+                CreateCronJobRequest {
+                    name: "Orphaned Job",
+                    schedule: "0 0 * * *",
+                    job_kind: "http_request",
+                    target_service_id: Some(api_svc_id),
+                    command_override: "",
+                    http_method: "GET",
+                    http_url: "/slow-tick",
+                    http_headers: "",
+                    http_body: "",
+                    timeout_secs: 30,
+                },
+            )
+            .await
+            .unwrap();
+
+        let old_ts = Utc::now() - chrono::Duration::seconds(60);
+        CronJob::mark_running(&pool, job_bg.id, old_ts)
+            .await
+            .unwrap();
+        CronJob::mark_running(&pool, job_orphan.id, old_ts)
+            .await
+            .unwrap();
+        let active_run = CronRun::create(&pool, job_bg.id, "manual", old_ts)
+            .await
+            .unwrap();
+        let orphan_run = CronRun::create(&pool, job_orphan.id, "manual", old_ts)
+            .await
+            .unwrap();
+        sqlx::query!(
+            "UPDATE cron_jobs SET updated_at = $1 WHERE id IN ($2, $3)",
+            old_ts,
+            job_bg.id,
+            job_orphan.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let reaped = CronJob::reap_orphaned_runs(&pool, &[active_run.id], &[job_bg.id]).await;
+        assert_eq!(reaped, vec![(job_orphan.id, orphan_run.id)]);
+
+        let runs = CronRun::list_recent_for_cron_service(&pool, cron_svc_id, 10)
+            .await
+            .unwrap();
+        let active_after = runs.iter().find(|r| r.id == active_run.id).unwrap();
+        let orphan_after = runs.iter().find(|r| r.id == orphan_run.id).unwrap();
+        assert_eq!(active_after.status, "running");
+        assert_eq!(orphan_after.status, "failed");
+        assert!(
+            orphan_after
+                .output
+                .contains("interrupted before completion")
+        );
+
+        let job_bg_after = CronJob::find_by_id(&pool, job_bg.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let job_orphan_after = CronJob::find_by_id(&pool, job_orphan.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job_bg_after.last_status, "running");
+        assert_eq!(job_orphan_after.last_status, "failed");
 
         server_task.abort();
     }
