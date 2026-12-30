@@ -1457,6 +1457,24 @@ impl Service {
         Ok(())
     }
 
+    pub async fn update_start_command<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        start_command: &str,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query!(
+            "UPDATE services SET start_command = $1 WHERE id = $2",
+            start_command,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
     pub async fn update_public_domain<'e, E>(
         exec: E,
         id: PrimaryKey,

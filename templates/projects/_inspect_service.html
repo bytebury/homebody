@@ -2344,6 +2344,42 @@
       <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Rename</button>
     </form>
 
+    {% if !service.is_native_builtin_plugin() %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/start-command"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button"
+        class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <label for="service-start-command-input" class="text-xs font-medium text-zinc-100">Start Command</label>
+            <p class="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+              Overrides the container's default command on deploy and in Cron Scheduler runs. Leave blank to use the image default.
+            </p>
+          </div>
+          {% if !service.start_command.is_empty() %}
+            <span class="badge-info shrink-0 text-[10px]">custom</span>
+          {% else %}
+            <span class="badge-neutral shrink-0 text-[10px]">default</span>
+          {% endif %}
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            id="service-start-command-input"
+            type="text"
+            name="start_command"
+            maxlength="1024"
+            value="{{ service.start_command }}"
+            placeholder="e.g. ./server --port 8080 or npm run sync"
+            class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
+          />
+          <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Save</button>
+        </div>
+      </form>
+    {% endif %}
+
     {% if service.supports_replicas() %}
       <form
         hx-post="/projects/{{ project.id }}/services/{{ service.id }}/replicas"

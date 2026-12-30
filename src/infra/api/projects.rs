@@ -298,6 +298,10 @@ pub fn routes() -> Router<SharedState> {
             post(rename_service),
         )
         .route(
+            "/projects/{id}/services/{service_id}/start-command",
+            post(update_service_start_command),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/source",
             post(update_service_source),
         )
@@ -4794,6 +4798,47 @@ async fn rename_service(
             ("HX-Reswap", "innerHTML"),
             ("HX-Trigger", "canvasUpdated"),
         ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateStartCommandForm {
+    #[serde(default)]
+    start_command: String,
+}
+
+impl Validate for UpdateStartCommandForm {
+    fn validate(&self) -> Result<()> {
+        let cleaned = self.start_command.trim();
+        if cleaned.len() > 1024 || cleaned.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(AppError::BadRequest(
+                "Start command must be a single line under 1024 characters.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn update_service_start_command(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<UpdateStartCommandForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    state
+        .orchestrator
+        .update_service_start_command(&user, service.id, &form.start_command)
+        .await?;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
     ))
 }

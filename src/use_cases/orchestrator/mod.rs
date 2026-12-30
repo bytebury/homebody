@@ -3101,6 +3101,29 @@ impl OrchestratorUseCases {
         Service::update_source(self.db.as_ref(), service.id, image, git_repo, branch, port).await
     }
 
+    pub async fn update_service_start_command(
+        &self,
+        user: &User,
+        service_id: PrimaryKey,
+        start_command: &str,
+    ) -> Result<()> {
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        let project = Project::find_by_id(self.db.as_ref(), service.project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        if service.is_native_builtin_plugin() {
+            return Err(AppError::BadRequest(
+                "Built-in zero-container plugins do not support a container start command.".into(),
+            ));
+        }
+        let cleaned = start_command.trim();
+        if cleaned.len() > 1024 || cleaned.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(AppError::BadRequest(
+                "Start command must be a single line under 1024 characters.".into(),
+            ));
+        }
+        Service::update_start_command(self.db.as_ref(), service.id, cleaned).await
+    }
+
     /// Links a single variable from a sibling service in the same environment
     /// using a live `${{source_slug.SOURCE_KEY}}` reference.
     pub async fn link_service_env(
@@ -6344,5 +6367,65 @@ plugin = "does-not-exist-plugin"
             .await,
             Err(AppError::Forbidden(_))
         ));
+    }
+
+    #[sqlx::test]
+    async fn update_service_start_command_validation_and_idor(pool: sqlx::PgPool) {
+        let owner = insert_user(&pool, "cmd-owner@example.com", Role::Free, "127.0.0.1").await;
+        let intruder =
+            insert_user(&pool, "cmd-intruder@example.com", Role::Free, "127.0.0.2").await;
+        let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
+
+        let project = uc.create_project(&owner, "Worker Stack", "").await.unwrap();
+        let env_id = Environment::list_for_project(&pool, project.id)
+            .await
+            .unwrap()[0]
+            .id;
+
+        let svc = uc
+            .create_service(
+                &owner,
+                project.id,
+                env_id,
+                "Database Refresh",
+                ServiceSourceKind::Image,
+                "alpine:3.20",
+                "",
+                "main",
+                "npm run refresh",
+                8080,
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+        assert_eq!(svc.start_command, "npm run refresh");
+
+        // Intruder cannot modify another user's start command.
+        assert!(matches!(
+            uc.update_service_start_command(&intruder, svc.id, "id")
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // Multiline commands are rejected.
+        assert!(matches!(
+            uc.update_service_start_command(&owner, svc.id, "echo hi\nrm -rf /")
+                .await,
+            Err(AppError::BadRequest(_))
+        ));
+
+        // Owner can update and later clear back to image default.
+        uc.update_service_start_command(&owner, svc.id, "  node scripts/refresh.js --force  ")
+            .await
+            .unwrap();
+        let updated = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert_eq!(updated.start_command, "node scripts/refresh.js --force");
+
+        uc.update_service_start_command(&owner, svc.id, "   ")
+            .await
+            .unwrap();
+        let cleared = Service::find_by_id(&pool, svc.id).await.unwrap();
+        assert_eq!(cleared.start_command, "");
     }
 }
