@@ -1,4 +1,10 @@
+pub mod cloud;
+pub mod node;
+pub mod notifications;
 pub mod orchestrator;
 pub mod payments;
+pub mod plugin;
 pub mod release_note;
+pub mod team;
+pub mod template;
 pub mod user;

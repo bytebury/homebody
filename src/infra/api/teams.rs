@@ -162,6 +162,13 @@ async fn create_team(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse> {
+    if !user.can_create_teams() {
+        return Err(AppError::Forbidden(
+            "Teams are available on the Pro plan. Upgrade your account to create a team."
+                .to_string(),
+        ));
+    }
+
     let mut name = String::new();
     let mut logo = String::new();
     let mut logo_bytes: Option<Vec<u8>> = None;
@@ -178,16 +185,6 @@ async fn create_team(
                 .await
                 .map_err(|e| AppError::BadRequest(format!("Failed reading logo upload: {e}")))?;
             if !bytes.is_empty() {
-                if bytes.len() > crate::domain::project::MAX_PROJECT_LOGO_BYTES {
-                    return Err(AppError::BadRequest(
-                        "Team logo must be 2 MiB or smaller.".into(),
-                    ));
-                }
-                if crate::domain::project::detect_raster_image_mime(&bytes).is_none() {
-                    return Err(AppError::BadRequest(
-                        "Unsupported image format. Upload a PNG, JPEG, WebP, or GIF image.".into(),
-                    ));
-                }
                 logo_bytes = Some(bytes.to_vec());
             }
         } else {
@@ -200,14 +197,18 @@ async fn create_team(
         }
     }
 
-    if name.trim().is_empty() {
-        return Err(AppError::BadRequest("Team name is required.".to_string()));
-    }
-
-    let team = Team::create(state.db.as_ref(), &user, &name, &logo).await?;
-    if let Some(bytes) = logo_bytes {
-        Team::save_custom_logo(state.db.as_ref(), team.id, &bytes).await?;
-    }
+    let team = state
+        .team_use_cases
+        .create
+        .execute(
+            &user,
+            crate::use_cases::team::create_team_use_case::CreateTeamInput {
+                name: &name,
+                logo: &logo,
+                logo_bytes: logo_bytes.as_deref(),
+            },
+        )
+        .await?;
     let url = format!("/teams/{}", team.id);
     Ok(redirect!(&url, &headers))
 }
@@ -250,13 +251,6 @@ async fn upload_team_logo(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let team = Team::find_by_id(db, id).await?;
-    if !Team::can_manage(db, &team, &user).await? {
-        return Err(AppError::Forbidden(
-            "Only team owners and admins can edit team settings.".to_string(),
-        ));
-    }
     let mut uploaded: Option<Vec<u8>> = None;
     while let Some(field) = multipart
         .next_field()
@@ -279,7 +273,11 @@ async fn upload_team_logo(
             "Choose a PNG, JPEG, WebP, or GIF image to upload.".into(),
         ));
     };
-    Team::save_custom_logo(db, team.id, &bytes).await?;
+    state
+        .team_use_cases
+        .update
+        .upload_logo(&user, id, &bytes)
+        .await?;
     Ok(refresh!(&headers))
 }
 
@@ -289,14 +287,7 @@ async fn delete_team_logo(
     Path(id): Path<PrimaryKey>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let team = Team::find_by_id(db, id).await?;
-    if !Team::can_manage(db, &team, &user).await? {
-        return Err(AppError::Forbidden(
-            "Only team owners and admins can edit team settings.".to_string(),
-        ));
-    }
-    Team::clear_custom_logo(db, team.id).await?;
+    state.team_use_cases.update.delete_logo(&user, id).await?;
     Ok(refresh!(&headers))
 }
 
@@ -338,6 +329,11 @@ async fn show_team(
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
     let team = Team::find_by_id(db, id).await?;
+    if !user.is_admin() && !Team::is_member(db, team.id, &user).await? {
+        return Err(AppError::Forbidden(
+            "You do not belong to this team.".to_string(),
+        ));
+    }
     let (members_res, projects_res, pricing_res, shared) = tokio::join!(
         Team::list_members(db, team.id),
         Project::list_for_team(db, team.id),
@@ -354,11 +350,6 @@ async fn show_team(
             .find(|m| m.is_user(&user.id, &user.email))
             .map(|m| m.role.as_str())
     };
-    if member_role.is_none() && !user.is_admin() {
-        return Err(AppError::Forbidden(
-            "You do not belong to this team.".to_string(),
-        ));
-    }
 
     let projects = projects_res?;
     let pricing = pricing_res.unwrap_or_default();
@@ -431,14 +422,11 @@ async fn update_team(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<TeamForm>,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let team = Team::find_by_id(db, id).await?;
-    if !Team::can_manage(db, &team, &user).await? {
-        return Err(AppError::Forbidden(
-            "Only team owners and admins can edit team settings.".to_string(),
-        ));
-    }
-    Team::update(db, team.id, &form.name, &form.logo).await?;
+    state
+        .team_use_cases
+        .update
+        .execute(&user, id, &form.name, &form.logo)
+        .await?;
     Ok(refresh!(&headers))
 }
 
@@ -448,14 +436,7 @@ async fn delete_team(
     Path(id): Path<PrimaryKey>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let team = Team::find_by_id(db, id).await?;
-    if !Team::is_owner(db, &team, &user).await? {
-        return Err(AppError::Forbidden(
-            "Only the team owner can delete this team.".to_string(),
-        ));
-    }
-    Team::delete(db, team.id).await?;
+    state.team_use_cases.delete.execute(&user, id).await?;
     Ok(redirect!("/teams", &headers))
 }
 
@@ -484,14 +465,11 @@ async fn add_team_member(
     headers: HeaderMap,
     ValidatedForm(form): ValidatedForm<AddMemberForm>,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let team = Team::find_by_id(db, id).await?;
-    if !Team::can_manage(db, &team, &user).await? {
-        return Err(AppError::Forbidden(
-            "Only team owners and admins can invite members.".to_string(),
-        ));
-    }
-    Team::add_member(db, team.id, &form.email, &form.role).await?;
+    state
+        .team_use_cases
+        .members
+        .add_member(&user, id, &form.email, &form.role)
+        .await?;
     Ok(refresh!(&headers))
 }
 
@@ -507,14 +485,11 @@ async fn update_team_member_role(
     headers: HeaderMap,
     axum::Form(form): axum::Form<UpdateMemberRoleForm>,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let team = Team::find_by_id(db, id).await?;
-    if !Team::can_manage(db, &team, &user).await? {
-        return Err(AppError::Forbidden(
-            "Only team owners and admins can update member roles.".to_string(),
-        ));
-    }
-    Team::update_member_role(db, team.id, member_id, &form.role).await?;
+    state
+        .team_use_cases
+        .members
+        .update_member_role(&user, id, member_id, &form.role)
+        .await?;
     Ok(refresh!(&headers))
 }
 
@@ -524,23 +499,11 @@ async fn remove_team_member(
     Path((id, member_id)): Path<(PrimaryKey, PrimaryKey)>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let team = Team::find_by_id(db, id).await?;
-    let members = Team::list_members(db, team.id).await?;
-    let target = members
-        .iter()
-        .find(|m| m.id == member_id)
-        .ok_or_else(|| AppError::NotFound("Team member not found.".to_string()))?;
-
-    let is_self =
-        target.user_id == Some(user.id) || target.email.eq_ignore_ascii_case(user.email.trim());
-    if !is_self && !Team::can_manage(db, &team, &user).await? {
-        return Err(AppError::Forbidden(
-            "Only team owners and admins can remove other members.".to_string(),
-        ));
-    }
-
-    Team::remove_member(db, team.id, member_id).await?;
+    let is_self = state
+        .team_use_cases
+        .members
+        .remove_member(&user, id, member_id)
+        .await?;
     if is_self {
         Ok(redirect!("/teams", &headers))
     } else {

@@ -2175,9 +2175,10 @@ async fn browse_dir_partial(
     CurrentUser(user): CurrentUser,
     Query(query): Query<BrowseDirQuery>,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
+    if !user.is_admin() || !crate::infra::capabilities::current().local_docker_workloads_enabled() {
         return Err(AppError::Forbidden(
-            "Admin privileges are required to browse host folders.".to_string(),
+            "Local host folder browsing is only available to self-hosted administrators."
+                .to_string(),
         ));
     }
     let path = query.path;
@@ -2197,9 +2198,10 @@ async fn pick_local_folder(
     CurrentUser(user): CurrentUser,
     Query(query): Query<PickFolderQuery>,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
+    if !user.is_admin() || !crate::infra::capabilities::current().local_docker_workloads_enabled() {
         return Err(AppError::Forbidden(
-            "Admin privileges are required to open the host file explorer.".to_string(),
+            "Local host folder picking is only available to self-hosted administrators."
+                .to_string(),
         ));
     }
     let outcome = source_picker::pick_native_folder(query.start.as_deref()).await;
@@ -3799,37 +3801,17 @@ async fn update_service_build_runner(
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
     ValidatedForm(form): ValidatedForm<UpdateServiceBuildRunnerForm>,
 ) -> Result<impl IntoResponse> {
-    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
-    let inspected_service = Service::find_by_id(state.db.as_ref(), service_id).await?;
-    if inspected_service.project_id != project.id {
-        return Err(AppError::NotFound("Service not found.".into()));
-    }
-
-    let target_id = if form.target_service_id > 0 {
-        form.target_service_id
-    } else {
-        service_id
-    };
-    let target_service = Service::find_by_id(state.db.as_ref(), target_id).await?;
-    if target_service.project_id != project.id
-        || target_service.environment_id != inspected_service.environment_id
-    {
-        return Err(AppError::NotFound("Target service not found.".into()));
-    }
-
-    let parsed = crate::infra::builds::AwsBuildComputeType::parse(&form.build_compute_type)?;
-    if parsed.is_high_tier()
-        && crate::infra::capabilities::current().cloud_compute_enabled
-        && !user.is_admin()
-    {
-        return Err(AppError::Forbidden(
-            "XL and 2XL build runners require administrator approval on Cloud Compute.".into(),
-        ));
-    }
-
-    Service::update_build_compute_type(state.db.as_ref(), target_service.id, parsed.as_str())
+    state
+        .orchestrator
+        .update_service_build_runner(
+            &user,
+            project_id,
+            service_id,
+            (form.target_service_id > 0).then_some(form.target_service_id),
+            &form.build_compute_type,
+        )
         .await?;
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     let tab = if form.return_tab.trim() == "settings" {
         "settings"
     } else {
@@ -4676,44 +4658,18 @@ async fn update_service_serverless(
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
     axum::Form(form): axum::Form<UpdateServerlessForm>,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let project = Project::find_by_id(db, project_id).await?;
-    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
-    let service = Service::find_by_id(db, service_id).await?;
-    if service.project_id != project.id {
-        return Err(AppError::NotFound("Service not found.".into()));
-    }
-    if !service.supports_serverless() {
-        return Err(AppError::BadRequest(
-            "Built-in native plugins do not run a separate container.".into(),
-        ));
-    }
-
-    let enabled = form.serverless.is_some();
-    let timeout = form
-        .idle_timeout_minutes
-        .unwrap_or(service.idle_timeout_minutes)
-        .clamp(1, 1440);
-    let had_multiple_replicas = service.replicas > 1;
-    Service::update_serverless(db, service.id, enabled, timeout).await?;
-
-    if enabled {
-        crate::infra::app_proxy::record_service_activity(service.id);
-        // Enabling serverless resets replicas to 1 in Postgres; roll out cleanly
-        // so extra replica containers (`-r2..r8`) don't stay running forever.
-        if had_multiple_replicas
-            && service.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
-        {
-            let _ = state
-                .orchestrator
-                .deploy_service_with_options(&user, service.id, true)
-                .await;
-        }
-    } else if service.is_sleeping() {
-        let _ = crate::infra::app_proxy::wake_service(db, service.id).await;
-    }
-
-    let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
+    state
+        .orchestrator
+        .update_service_serverless(
+            &user,
+            project_id,
+            service_id,
+            form.serverless.is_some(),
+            form.idle_timeout_minutes,
+        )
+        .await?;
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service_id, "settings", None).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),
@@ -4736,32 +4692,12 @@ async fn update_service_build_only(
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
     axum::Form(form): axum::Form<UpdateBuildOnlyForm>,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let project = Project::find_by_id(db, project_id).await?;
-    Project::ensure_user_can_write(db, &user, &project).await?;
-    let service = Service::find_by_id(db, service_id).await?;
-    if service.project_id != project.id {
-        return Err(AppError::NotFound("Service not found.".into()));
-    }
-    if !service.supports_build_only() {
-        return Err(AppError::BadRequest(
-            "Build-only job mode is only available for Git and Docker image services.".into(),
-        ));
-    }
-
-    let enabled = form.build_only.is_some();
-    Service::update_build_only(db, service.id, enabled).await?;
-
-    // If switching a running or sleeping container to build-only mode, stop its
-    // long-running container slots so it no longer consumes resources.
-    if enabled
-        && (service.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
-            || service.is_sleeping())
-    {
-        let _ = state.orchestrator.stop_service(&user, service.id).await;
-    }
-
-    let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
+    state
+        .orchestrator
+        .update_service_build_only(&user, project_id, service_id, form.build_only.is_some())
+        .await?;
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    let modal = load_inspect_modal(&state, &user, project, service_id, "settings", None).await?;
     Ok((
         [
             ("HX-Retarget", "#modal"),
@@ -5275,8 +5211,8 @@ async fn update_service_fleet_targets(
     let mut modal =
         load_inspect_modal(&state, &user, project, service_id, "settings", None).await?;
     match res {
-        Ok(0) => modal.fleet_notice = Some("Regional fleet placement saved.".to_string()),
-        Ok(n) => {
+        Ok((_, 0)) => modal.fleet_notice = Some("Regional fleet placement saved.".to_string()),
+        Ok((_, n)) => {
             modal.fleet_notice = Some(format!(
                 "Regional placement saved and rollout queued to {n} fleet server(s)."
             ))
@@ -5337,28 +5273,18 @@ async fn wake_service_handler(
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let db = state.db.as_ref();
-    let project = Project::find_by_id(db, project_id).await?;
-    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
-    let service = Service::find_by_id(db, service_id).await?;
-    if service.project_id != project.id {
-        return Err(AppError::NotFound("Service not found.".into()));
-    }
-    crate::domain::billing::check_cloud_compute_deploy_allowed(
-        db,
-        &user,
-        project.user_id,
-        &service,
-    )
-    .await?;
-    crate::infra::app_proxy::wake_service(db, service.id).await?;
+    state
+        .orchestrator
+        .wake_service(&user, project_id, service_id)
+        .await?;
 
     if headers
         .get("HX-Target")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|t| t == "modal" || t == "#modal")
     {
-        let modal = load_inspect_modal(&state, &user, project, service.id, "logs", None).await?;
+        let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+        let modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
         return Ok((
             [
                 ("HX-Retarget", "#modal"),
@@ -6108,13 +6034,24 @@ async fn remove_service_domain(
             err = Some(e.to_string());
         }
         if err.is_none() {
-            if service.is_load_balancer_plugin() {
-                let _ =
-                    crate::infra::fleet::disable_edge_geo_router(state.db.as_ref(), &service).await;
-            }
             let full_url = format!("https://{hostname}");
             crate::infra::app_proxy::remove_route(&full_url);
             Service::remove_domain(state.db.as_ref(), service.id, &hostname).await?;
+            if service.is_load_balancer_plugin() {
+                let remaining = Service::list_domains(state.db.as_ref(), service.id)
+                    .await
+                    .unwrap_or_default();
+                if remaining.is_empty() {
+                    let _ =
+                        crate::infra::fleet::disable_edge_geo_router(state.db.as_ref(), &service)
+                            .await;
+                }
+                crate::infra::load_balancer::sync_environment_routes(
+                    state.db.as_ref(),
+                    service.environment_id,
+                )
+                .await;
+            }
         }
     }
 

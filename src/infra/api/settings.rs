@@ -1,12 +1,11 @@
 use crate::domain::api_token::ApiToken;
-use crate::domain::avatar::{self, AvatarChoice, PIXEL_AVATARS};
+use crate::domain::avatar::{AvatarChoice, PIXEL_AVATARS};
 use crate::domain::notification_event::{
     self, ALERT_EVENT_SPECS, ChannelKind, NotificationCategoryGroup, NotificationChannelView,
     NotificationEvent,
 };
 use crate::domain::push_subscription::PushSubscription;
 use crate::domain::user::{NameForm, NameUpdate, User};
-use crate::infra::alerts;
 use crate::infra::api::SharedContext;
 use crate::infra::api::auth::clear_auth_cookie;
 use crate::infra::api::extract::current_user::CurrentUser;
@@ -17,7 +16,7 @@ use crate::infra::channel_oauth;
 use crate::infra::connect;
 use crate::infra::images::MAX_IMAGE_BYTES;
 use crate::infra::origin;
-use crate::infra::push::{self, PushMessage};
+use crate::infra::push;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -311,17 +310,11 @@ async fn choose_pixel_avatar(
     headers: HeaderMap,
     Form(form): Form<PixelAvatarForm>,
 ) -> Result<impl IntoResponse> {
-    if !connect::is_relay_enabled() || !user.signs_in_with_email() {
-        return Err(AppError::Forbidden(
-            "Profile avatars are managed through your homebody.cloud / Google account.".into(),
-        ));
-    }
-    let url = avatar::preset_url(&form.slug)
-        .ok_or_else(|| AppError::BadRequest("Unknown pixel avatar.".into()))?;
-    let previous_url = User::set_image_url(state.db.as_ref(), user.id, &url).await?;
-    if let Some(old) = avatar::uploaded_id(&previous_url) {
-        state.images.delete_or_log(old).await;
-    }
+    state
+        .user_use_cases
+        .update_profile
+        .choose_pixel_avatar(&user, &form.slug)
+        .await?;
     Ok(refresh!(&headers))
 }
 
@@ -331,13 +324,12 @@ async fn update_name(
     headers: HeaderMap,
     Form(form): Form<NameForm>,
 ) -> Result<impl IntoResponse> {
-    if !connect::is_relay_enabled() || !user.signs_in_with_email() {
-        return Err(AppError::Forbidden(
-            "Profile names are managed through your homebody.cloud / Google account.".into(),
-        ));
-    }
     let update = NameUpdate::try_from(form)?;
-    User::update_name(state.db.as_ref(), user.id, &update).await?;
+    state
+        .user_use_cases
+        .update_profile
+        .update_name(&user, &update)
+        .await?;
     Ok(refresh!(&headers))
 }
 
@@ -362,6 +354,11 @@ async fn upload_photo(
     headers: HeaderMap,
     AvatarUpload(bytes): AvatarUpload,
 ) -> Result<impl IntoResponse> {
+    if !connect::is_relay_enabled() {
+        return Err(AppError::Forbidden(
+            "Profile photos are managed through your homebody.cloud account.".into(),
+        ));
+    }
     state
         .user_use_cases
         .change_profile_photo
@@ -376,6 +373,11 @@ async fn remove_photo(
     CurrentUser(user): CurrentUser,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
+    if !connect::is_relay_enabled() {
+        return Err(AppError::Forbidden(
+            "Profile photos are managed through your homebody.cloud account.".into(),
+        ));
+    }
     state
         .user_use_cases
         .change_profile_photo
@@ -398,15 +400,17 @@ async fn subscribe_push(
     CurrentUser(user): CurrentUser,
     Json(payload): Json<PushSubscribePayload>,
 ) -> Result<impl IntoResponse> {
-    let sub = PushSubscription::upsert(
-        state.db.as_ref(),
-        user.id,
-        &payload.endpoint,
-        &payload.p256dh,
-        &payload.auth,
-        &payload.device_label,
-    )
-    .await?;
+    let sub = state
+        .notification_use_cases
+        .push
+        .subscribe(
+            &user,
+            &payload.endpoint,
+            &payload.p256dh,
+            &payload.auth,
+            &payload.device_label,
+        )
+        .await?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "id": sub.id,
@@ -423,7 +427,11 @@ async fn unsubscribe_push(
     CurrentUser(user): CurrentUser,
     Json(payload): Json<PushUnsubscribePayload>,
 ) -> Result<impl IntoResponse> {
-    PushSubscription::delete_by_endpoint(state.db.as_ref(), user.id, &payload.endpoint).await?;
+    state
+        .notification_use_cases
+        .push
+        .unsubscribe(&user, &payload.endpoint)
+        .await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -433,9 +441,11 @@ async fn delete_push_device(
     Path(id): Path<PrimaryKey>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    let sub = PushSubscription::find_by_id(state.db.as_ref(), id).await?;
-    user.ensure_can_write(&sub)?;
-    PushSubscription::delete_by_id(state.db.as_ref(), sub.id).await?;
+    state
+        .notification_use_cases
+        .push
+        .delete_device(&user, id)
+        .await?;
     Ok(refresh!(&headers))
 }
 
@@ -443,17 +453,7 @@ async fn send_test_push(
     State(state): State<SharedState>,
     CurrentUser(user): CurrentUser,
 ) -> Result<impl IntoResponse> {
-    let report = push::send_to_user(
-        state.db.as_ref(),
-        user.id,
-        &PushMessage::info(
-            "Homebody Server Buddy",
-            "Push alerts are live! You'll get notified when deploys finish or services fail.",
-            "/projects",
-            "homebody-test",
-        ),
-    )
-    .await?;
+    let report = state.notification_use_cases.push.send_test(&user).await?;
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -470,17 +470,11 @@ async fn save_notification_preferences(
     headers: HeaderMap,
     Form(fields): Form<std::collections::HashMap<String, String>>,
 ) -> Result<impl IntoResponse> {
-    let mut updates = Vec::with_capacity(ALERT_EVENT_SPECS.len());
-    for spec in &ALERT_EVENT_SPECS {
-        let enabled_key = format!("ev_{}", spec.key);
-        let threshold_key = format!("thr_{}", spec.key);
-        let enabled = fields.contains_key(&enabled_key);
-        let threshold = fields
-            .get(&threshold_key)
-            .and_then(|v| v.trim().parse::<i32>().ok());
-        updates.push((spec.event, enabled, threshold));
-    }
-    notification_event::save_preferences(state.db.as_ref(), user.id, &updates).await?;
+    state
+        .notification_use_cases
+        .preferences
+        .execute(&user, &fields)
+        .await?;
     Ok(refresh!(&headers))
 }
 
@@ -788,15 +782,11 @@ async fn create_notification_channel(
 ) -> Result<impl IntoResponse> {
     let outcome = match ChannelKind::parse(&form.kind) {
         Ok(kind) => {
-            notification_event::create_channel(
-                state.db.as_ref(),
-                user.id,
-                kind,
-                &form.name,
-                &form.url,
-                &form.secret,
-            )
-            .await
+            state
+                .notification_use_cases
+                .channels
+                .create(&user, kind, &form.name, &form.url, &form.secret)
+                .await
         }
         Err(e) => Err(e),
     };
@@ -825,7 +815,12 @@ async fn toggle_notification_channel(
     CurrentUser(user): CurrentUser,
     Path(id): Path<PrimaryKey>,
 ) -> Result<impl IntoResponse> {
-    match notification_event::toggle_channel(state.db.as_ref(), user.id, id).await {
+    match state
+        .notification_use_cases
+        .channels
+        .toggle(&user, id)
+        .await
+    {
         Ok(enabled) => {
             let msg = if enabled {
                 "Channel enabled."
@@ -845,7 +840,12 @@ async fn test_notification_channel(
     CurrentUser(user): CurrentUser,
     Path(id): Path<PrimaryKey>,
 ) -> Result<impl IntoResponse> {
-    match alerts::send_test_to_channel(state.db.as_ref(), user.id, id).await {
+    match state
+        .notification_use_cases
+        .channels
+        .send_test(&user, id)
+        .await
+    {
         Ok((true, msg)) => {
             render_channels_card(
                 state.db.as_ref(),
@@ -1007,35 +1007,30 @@ async fn create_personal_builder(
     headers: HeaderMap,
     Form(form): Form<CreatePersonalBuilderForm>,
 ) -> Result<impl IntoResponse> {
-    crate::infra::api::ensure_projects_access(&user)?;
-    let server_url = if let Some(hc) = connect::load_client(state.db.as_ref()).await.ok().flatten()
-    {
-        hc.dashboard_url
-    } else {
-        origin::resolve(Some(&headers))
-    };
-    let (newly_created_builder, builder_notice, builder_error) =
-        match build_worker::create_worker_pairing_for_owner(
-            state.db.as_ref(),
+    let fallback_origin = origin::resolve(Some(&headers));
+    let (newly_created_builder, builder_notice, builder_error) = match state
+        .node_use_cases
+        .pair_build_worker
+        .pair_personal_worker(
+            &user,
             &form.name,
             form.max_concurrent_builds,
-            &server_url,
-            Some(user.id),
+            &fallback_origin,
         )
         .await
-        {
-            Ok(pairing) => {
-                let name = pairing.name.clone();
-                (
-                    Some(pairing),
-                    Some(format!(
-                        "Created personal Build Machine \"{name}\". Run the command below to connect it."
-                    )),
-                    None,
-                )
-            }
-            Err(err) => (None, None, Some(err.to_string())),
-        };
+    {
+        Ok(pairing) => {
+            let name = pairing.name.clone();
+            (
+                Some(pairing),
+                Some(format!(
+                    "Created personal Build Machine \"{name}\". Run the command below to connect it."
+                )),
+                None,
+            )
+        }
+        Err(err) => (None, None, Some(err.to_string())),
+    };
     let personal_builders = build_worker::list_workers_for_user(state.db.as_ref(), user.id).await;
     Ok(BuildersCardTemplate {
         personal_builders,

@@ -84,12 +84,10 @@ async fn ingest_worm_event(
         )
             .into_response();
     }
-    if crate::infra::connect::is_relay_enabled() {
+    if !crate::infra::capabilities::current().projects_enabled() {
         return (
             StatusCode::FORBIDDEN,
-            Json(
-                json!({ "error": "WORM ingest is only available on self-hosted Homebody nodes." }),
-            ),
+            Json(json!({ "error": "WORM ingest is only available when projects are enabled." })),
         )
             .into_response();
     }

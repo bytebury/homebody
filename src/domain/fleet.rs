@@ -671,6 +671,14 @@ impl FleetNode {
         .take(64)
         .collect();
 
+        // Serialize auto-enrollment against concurrent ASG boot storms so
+        // `max_nodes` is enforced atomically, and preserve `accepts_workloads`
+        // when an already-drained node re-enrolls.
+        let mut tx = db.begin().await?;
+        sqlx::query!("SELECT pg_advisory_xact_lock(7421903)")
+            .execute(&mut *tx)
+            .await?;
+
         if !clean_instance.is_empty()
             && let Some(existing) = sqlx::query_as!(
                 FleetNode,
@@ -683,7 +691,6 @@ impl FleetNode {
                        availability_zone = CASE WHEN $6 <> '' THEN $6 ELSE availability_zone END,
                        hostname = CASE WHEN $7 <> '' THEN $7 ELSE hostname END,
                        strict_isolation = $8,
-                       accepts_workloads = TRUE,
                        last_seen_at = NOW()
                  WHERE external_instance_id = $1
                 RETURNING id, name, region, token_prefix, public_url,
@@ -704,15 +711,16 @@ impl FleetNode {
                 clean_host,
                 input.strict_isolation,
             )
-            .fetch_optional(db)
+            .fetch_optional(&mut *tx)
             .await?
         {
+            tx.commit().await?;
             return Ok(existing);
         }
 
         let cap = input.max_nodes.clamp(1, MAX_FLEET_NODES);
         let count: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM fleet_nodes")
-            .fetch_one(db)
+            .fetch_one(&mut *tx)
             .await?
             .unwrap_or(0);
         if count as usize >= cap {
@@ -749,8 +757,9 @@ impl FleetNode {
             input.strict_isolation,
             clean_instance,
         )
-        .fetch_one(db)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row)
     }
 
