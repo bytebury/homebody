@@ -853,7 +853,7 @@ async fn github_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if connect::is_relay_enabled() {
+    if !crate::infra::capabilities::current().projects_enabled() {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Webhooks are handled by self-hosted Homebody nodes." })),
@@ -4195,7 +4195,7 @@ async fn homebody_builds_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if connect::is_relay_enabled() {
+    if !crate::infra::capabilities::current().projects_enabled() {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Homebody Builds webhooks are handled by self-hosted nodes." })),
