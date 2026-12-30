@@ -538,6 +538,10 @@ impl WormEvent {
             .unwrap_or_else(|_| self.payload_json.clone())
     }
 
+    pub fn highlighted_pretty_payload(&self) -> String {
+        crate::infra::markdown::highlight_code_block("json", &self.pretty_payload())
+    }
+
     /// Atomically appends a permanent, hash-chained WORM event under a row lock
     /// on `worm_vaults` so concurrent writers always produce a gapless sequence.
     ///

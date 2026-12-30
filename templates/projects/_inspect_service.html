@@ -1438,7 +1438,7 @@
             <span class="font-mono text-[10px] text-zinc-500">pass Idempotency-Key to deduplicate retries</span>
           </div>
 
-          <details open class="border border-zinc-800 bg-[#111116]">
+          <details class="border border-zinc-800 bg-[#111116]">
             <summary class="cursor-pointer px-3 py-2 font-mono text-xs font-medium text-zinc-200">
               1. Quick Test with curl
             </summary>
@@ -1446,7 +1446,7 @@
               <div class="flex justify-end">
                 <button type="button" data-copy-text="{{ worm_curl_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
               </div>
-              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_curl_snippet }}</code></pre>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] leading-relaxed text-zinc-200"><code>{{ worm_curl_html|safe }}</code></pre>
             </div>
           </details>
 
@@ -1458,7 +1458,7 @@
               <div class="flex justify-end">
                 <button type="button" data-copy-text="{{ worm_js_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
               </div>
-              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_js_snippet }}</code></pre>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] leading-relaxed text-zinc-200"><code>{{ worm_js_html|safe }}</code></pre>
             </div>
           </details>
 
@@ -1470,7 +1470,7 @@
               <div class="flex justify-end">
                 <button type="button" data-copy-text="{{ worm_python_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
               </div>
-              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_python_snippet }}</code></pre>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] leading-relaxed text-zinc-200"><code>{{ worm_python_html|safe }}</code></pre>
             </div>
           </details>
 
@@ -1482,7 +1482,7 @@
               <div class="flex justify-end">
                 <button type="button" data-copy-text="{{ worm_rust_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
               </div>
-              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_rust_snippet }}</code></pre>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] leading-relaxed text-zinc-200"><code>{{ worm_rust_html|safe }}</code></pre>
             </div>
           </details>
 
@@ -1497,7 +1497,7 @@
               <div class="flex justify-end">
                 <button type="button" data-copy-text="{{ worm_webhook_snippet }}" class="btn-ghost px-2 py-0.5 text-[10px]">Copy</button>
               </div>
-              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] text-zinc-200"><code>{{ worm_webhook_snippet }}</code></pre>
+              <pre class="terminal-box overflow-x-auto p-2.5 text-[11px] leading-relaxed text-zinc-200"><code>{{ worm_webhook_html|safe }}</code></pre>
             </div>
           </details>
         </div>

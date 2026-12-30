@@ -109,7 +109,7 @@
                 <span class="text-[10px] uppercase tracking-wider text-zinc-500">Canonical JSON Payload</span>
                 <button type="button" data-copy-text="{{ ev.payload_json }}" class="btn-ghost px-1.5 py-0.5 text-[10px]">Copy JSON</button>
               </div>
-              <pre class="terminal-box max-h-48 overflow-auto p-2 text-[11px] text-zinc-200"><code>{{ ev.pretty_payload() }}</code></pre>
+              <pre class="terminal-box max-h-48 overflow-auto p-2 text-[11px] leading-relaxed text-zinc-200"><code>{{ ev.highlighted_pretty_payload()|safe }}</code></pre>
             </div>
           </div>
         </details>

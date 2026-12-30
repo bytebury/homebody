@@ -4,33 +4,35 @@ Homebody's **Plugin Hub** (`/plugins`) ships 1-click official services and host-
 
 Want to build and share your own? Read the full [Building Community Plugins](/docs/creating-plugins) guide.
 
-## Built-In Official Plugins
+## Zero-Container Native Plugins
+
+These official plugins run natively inside the Homebody binary with zero extra Docker containers:
+
+| Slug | Plugin | Guide |
+| --- | --- | --- |
+| `worm-audit` | Audit Log (WORM) | Permanent Write-Once Read-Many legal audit ledger with SHA-256 chaining, search, and exports ([Guide](/docs/worm-audit)) |
+| `load-balancer` | Load Balancer | Native L7 traffic routing, weighted/canary splits, path rules, and health checks ([Guide](/docs/load-balancer)) |
+| `status-page` | Status Page & Uptime | Uptime monitoring, 30-day bars, incidents, and dark/light SVG badges ([Guide](/docs/status-page)) |
+| `telemetry` | Traffic & Latency Telemetry | Real-user HTTP latency (avg/p95), RPS, and 2xx/4xx/5xx tracking ([Guide](/docs/telemetry)) |
+| `homebody-builds` | Homebody Builds | Remote Docker build offloading for Raspberry Pis and small VPSes ([Guide](/docs/homebody-builds)) |
+| `homebody-backups` | Homebody Backups | Automated AES-256-GCM encrypted snapshots and 1-click restores ([Guide](/docs/databases-and-backups)) |
+
+## Built-In Container Plugins
 
 | Slug | Name | Description |
 | --- | --- | --- |
 | `postgres-18` | PostgreSQL 18 | Latest PostgreSQL 18 (`postgres:18-alpine`) with persistent `/var/lib/postgresql` volume |
 | `postgres` | PostgreSQL 17 (Deprecated) | Legacy PostgreSQL 17 (`postgres:17-alpine`); new projects should use `postgres-18` |
-| `redis` | Redis | In-memory cache and queue (`redis:7-alpine`) with AOF persistence |
-| `sqlite` | SQLite | Lightweight embedded SQL database container with persistent `/data` volume |
-| `minio` | MinIO | S3-compatible object storage on your own hardware |
-| `cron` | Cron Job | Scheduled container tasks; install multiple cron services per project |
-| `homebody-telemetry` | Homebody Telemetry | Built-in zero-container HTTP latency, status code, and RPS collector |
-| `homebody-builds` | Homebody Builds | Remote build offloading to a paired builder worker or registry |
-| `homebody-backups` | Homebody Backups | Built-in zero-container AES-256-GCM backup and restore engine |
-| `status-page` | Status Page & Uptime | Built-in zero-container uptime monitor and Hearth/Daylight public or private status page with SVG badges |
-| `load-balancer` | Load Balancer | Built-in zero-container native L7 load balancer with weighted/canary splits and active health checks |
-| `worm-audit` | Audit Log (WORM) | Built-in zero-container permanent Write-Once Read-Many legal audit ledger with SHA-256 hash chaining, search, and legal exports ([Guide](/docs/worm-audit)) |
+| `redis` | Redis 7 | In-memory cache and queue (`redis:7-alpine`) with AOF persistence |
+| `sqlite` | SQLite | Lightweight embedded SQL database volume with WAL mode and optional Litestream backups |
+| `minio` | MinIO Object Storage | S3-compatible object storage on your own hardware |
+| `oci-registry` | Private OCI Registry | Local Docker/OCI container image registry |
+| `cron-runner` | Cron Scheduler | Scheduled container tasks; install multiple cron services per project |
+| `tailscale` | Tailscale Private Mesh | Private WireGuard MagicDNS remote access |
+| `wireguard` | WireGuard VPN (QR) | Self-hosted WireGuard VPN with QR code pairing |
+| `cloudflare-tunnel` | Cloudflare Tunnel | Outbound HTTPS tunnel behind any router or CGNAT |
 
 You can install multiple instances of the same plugin in a single project (for example two separate Cron jobs or two PostgreSQL databases).
-
-## Status Page & Uptime (`status-page`)
-
-Drop **Status Page & Uptime** onto any project canvas for zero-container uptime monitoring:
-
-- **Application services only**: Automatically filters out databases and backing plugins so only eligible app services are monitored.
-- **Multi-path & custom URL checks**: Configure multiple health paths per service (for example `/`, `/api/health`, `/readyz`) plus external HTTPS endpoints (strictly SSRF-guarded).
-- **Sleep-safe & blip-resistant**: Serverless sleeping apps are reported as `Sleeping` without waking them up. Isolated single-check network blips are absorbed, requiring consecutive failures before marking a monitor down or sending `ServiceDown` alerts.
-- **Embeddable SVG badges**: Copy live Dark (Hearth) or Light (Daylight) SVG badges from `/status/{slug}/badge.svg` for READMEs and sites, and publish or resolve incidents from the inspector, MCP (`manage_status_incident`), or CLI (`homebody status-page`).
 
 ## Installing & Syncing Plugins
 
