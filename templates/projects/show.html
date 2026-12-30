@@ -215,11 +215,11 @@
                       {% endif %}
                       <div class="min-w-0">
                         <div class="flex items-center gap-2">
-                          <span class="led led-{{ svc.status }}" data-service-led aria-hidden="true"></span>
+                          <span class="led {{ svc.display_led_class() }}" data-service-led aria-hidden="true"></span>
                           <h2 class="truncate text-sm font-medium text-zinc-100">{{ svc.name }}</h2>
                         </div>
                         <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
-                          {{ svc.internal_hostname() }}:{{ svc.internal_port }}
+                          {% if svc.build_only %}one-shot job{% else %}{{ svc.internal_hostname() }}:{{ svc.internal_port }}{% endif %}
                         </div>
                       </div>
                     </div>
@@ -234,9 +234,11 @@
                         {% if card.edge_geo_enabled %}
                           <span class="badge-success text-[10px]" data-tooltip="Cloudflare Edge Geo-Routing active">edge-geo</span>
                         {% endif %}
-                        <span class="{{ svc.status.badge_class() }}" data-service-badge>{{ svc.status }}</span>
+                        <span class="{{ svc.display_status_badge_class() }}" data-service-badge>{{ svc.display_status_label() }}</span>
                       </div>
-                      {% if svc.serverless %}
+                      {% if svc.build_only %}
+                        <span class="font-mono text-[9px] uppercase tracking-wider text-amber-300/90">build-only</span>
+                      {% else if svc.serverless %}
                         <span class="font-mono text-[9px] uppercase tracking-wider text-indigo-300/90">serverless &middot; {{ svc.idle_timeout_label() }}</span>
                       {% endif %}
                       {% if let Some(notice) = card.update_notice %}
@@ -284,13 +286,17 @@
                 <div class="flex items-center gap-1.5">
                   {% if can_write %}
                     {% if svc.status.is_in_progress() %}
-                      <button type="button" class="btn-mint py-1 px-2.5 text-xs opacity-60" disabled>Deploying...</button>
+                      <button type="button" class="btn-mint py-1 px-2.5 text-xs opacity-60" disabled>{% if svc.build_only %}Building...{% else %}Deploying...{% endif %}</button>
                     {% else if svc.is_sleeping() %}
                       {% let wake_url = format!("/projects/{}/services/{}/wake", self.project.id, svc.id) %}
                       {% call ui::spinner_button("post", wake_url.as_str(), "Wake", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
                     {% else %}
                       {% let deploy_url = format!("/projects/{}/services/{}/deploy", self.project.id, svc.id) %}
-                      {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+                      {% if svc.build_only %}
+                        {% call ui::spinner_button("post", deploy_url.as_str(), "Build", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+                      {% else %}
+                        {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy", "btn-mint py-1 px-2.5 text-xs") %}{% endcall %}
+                      {% endif %}
                     {% endif %}
 
                     {% if svc.status.as_str() == "running" %}

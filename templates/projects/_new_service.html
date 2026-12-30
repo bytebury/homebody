@@ -140,6 +140,11 @@
           <input name="start_command" type="text" placeholder="e.g. ./server --port 8080" class="input mt-1.5 font-mono text-xs" />
         </label>
 
+        <label class="flex cursor-pointer items-center gap-2.5 text-xs text-zinc-200">
+          <input type="checkbox" name="build_only" value="1" class="toggle" />
+          <span>One-shot / Cron job (build image only, do not run a web server)</span>
+        </label>
+
         <label class="block">
           <span class="label">Environment Variables (KEY=VALUE per line)</span>
           <textarea name="env_vars" rows="3" placeholder="RUST_LOG=info&#10;PORT=8080" class="input mt-1.5 font-mono-dev text-xs"></textarea>

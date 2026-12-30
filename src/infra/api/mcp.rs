@@ -430,6 +430,7 @@ fn tool_definitions() -> Value {
                     "git_repo": { "type": "string" },
                     "git_branch": { "type": "string" },
                     "internal_port": { "type": "integer" },
+                    "build_only": { "type": "boolean", "description": "Build image only without running a long-running container or port check (for Cron / one-shot jobs)." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } }
                 },
                 "required": ["project_id", "environment_id", "name"],
@@ -1234,6 +1235,7 @@ async fn tool_get_project(state: &SharedState, user: &User, args: &Value) -> Val
                     "internal_host": format!("{}:{}", s.internal_hostname(), s.internal_port),
                     "public_domain": s.public_domain,
                     "serverless": s.serverless,
+                    "build_only": s.build_only,
                     "db": db_kind,
                 })
             })
@@ -1829,6 +1831,7 @@ async fn tool_get_service(state: &SharedState, user: &User, args: &Value) -> Val
         "fleet_targets": fleet_targets,
         "serverless": service.serverless,
         "idle_timeout_minutes": service.idle_timeout_minutes,
+        "build_only": service.build_only,
         "db": db_viewer::DatabaseKind::detect(&service).map(|k| k.as_str()),
         "env_var_keys": env_keys,
         "last_deployed_at": service.last_deployed_at,
@@ -1881,6 +1884,10 @@ async fn tool_create_service(
         .and_then(Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
         .unwrap_or(8080);
+    let build_only = args
+        .get("build_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut env_lines = Vec::new();
     if let Some(obj) = args.get("env").and_then(Value::as_object) {
@@ -1910,14 +1917,20 @@ async fn tool_create_service(
         )
         .await
     {
-        Ok(svc) => tool_ok(json!({
-            "id": svc.id,
-            "project_id": svc.project_id,
-            "environment_id": svc.environment_id,
-            "name": svc.name,
-            "slug": svc.slug.as_str(),
-            "status": svc.status.as_str(),
-        })),
+        Ok(svc) => {
+            if build_only && svc.supports_build_only() {
+                let _ = Service::update_build_only(state.db.as_ref(), svc.id, true).await;
+            }
+            tool_ok(json!({
+                "id": svc.id,
+                "project_id": svc.project_id,
+                "environment_id": svc.environment_id,
+                "name": svc.name,
+                "slug": svc.slug.as_str(),
+                "status": svc.status.as_str(),
+                "build_only": build_only && svc.supports_build_only(),
+            }))
+        }
         Err(e) => tool_err(e.to_string()),
     }
 }

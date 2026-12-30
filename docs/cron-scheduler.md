@@ -45,9 +45,10 @@ Supported operators include lists (`1,15`), ranges (`1-5`), steps (`*/5`, `0-30/
 
 If a service is just a batch script or CLI worker with a **Start Command** (not a web server):
 
-1. Deploy the service once so Homebody builds its Docker image (you can stop the long-running container afterward if you only want it to run on a schedule).
-2. In the **Cron Scheduler** inspector, choose **Run Service**, pick that service, and leave **Command Override** blank to run its Start Command (or enter a custom command).
-3. On every tick, Homebody spins up a clean `--rm` container on the environment's private Docker network with the service's volumes and resolved env vars, captures combined stdout/stderr, and removes the container automatically when it exits.
+1. Open the service's **Settings** tab (or **Advanced options** when creating it) and enable **One-Shot / Cron Job (Build Only)**.
+2. Click **Build** (or push to GitHub): Homebody builds the Docker image (locally or via Homebody Builds) and marks the service **ready** without starting a long-running container or running HTTP port readiness checks.
+3. In the **Cron Scheduler** inspector, choose **Run Service**, pick that service, and leave **Command Override** blank to run its Start Command (or enter a custom command).
+4. On every tick, Homebody spins up a clean `--rm` container on the environment's private Docker network with the service's volumes and resolved env vars, captures combined stdout/stderr, and removes the container automatically when it exits.
 
 ## HTTP Headers & Request Body
 

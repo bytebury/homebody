@@ -222,6 +222,10 @@ pub fn routes() -> Router<SharedState> {
             post(update_service_serverless),
         )
         .route(
+            "/projects/{id}/services/{service_id}/build-only",
+            post(update_service_build_only),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/replicas",
             post(update_service_replicas),
         )
@@ -1999,6 +2003,8 @@ struct CreateServiceForm {
     public_domain: String,
     #[serde(default)]
     env_vars: String,
+    #[serde(default)]
+    build_only: Option<String>,
 }
 
 impl Validate for CreateServiceForm {
@@ -2022,7 +2028,7 @@ async fn create_service(
     let source_kind = ServiceSourceKind::parse(&form.source_kind)?;
     let internal_port = form.internal_port.trim().parse::<i32>().unwrap_or(8080);
 
-    state
+    let svc = state
         .orchestrator
         .create_service(
             &user,
@@ -2039,6 +2045,10 @@ async fn create_service(
             &form.env_vars,
         )
         .await?;
+
+    if form.build_only.is_some() && svc.supports_build_only() {
+        Service::update_build_only(state.db.as_ref(), svc.id, true).await?;
+    }
 
     if source_kind == ServiceSourceKind::Git
         && source_picker::parse_github_owner_repo(&form.git_repo).is_some()
@@ -4261,6 +4271,54 @@ async fn update_service_serverless(
         }
     } else if service.is_sleeping() {
         let _ = crate::infra::app_proxy::wake_service(db, service.id).await;
+    }
+
+    let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateBuildOnlyForm {
+    #[serde(default)]
+    build_only: Option<String>,
+}
+
+async fn update_service_build_only(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<UpdateBuildOnlyForm>,
+) -> Result<impl IntoResponse> {
+    let db = state.db.as_ref();
+    let project = Project::find_by_id(db, project_id).await?;
+    Project::ensure_user_can_write(db, &user, &project).await?;
+    let service = Service::find_by_id(db, service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    if !service.supports_build_only() {
+        return Err(AppError::BadRequest(
+            "Build-only job mode is only available for Git and Docker image services.".into(),
+        ));
+    }
+
+    let enabled = form.build_only.is_some();
+    Service::update_build_only(db, service.id, enabled).await?;
+
+    // If switching a running or sleeping container to build-only mode, stop its
+    // long-running container slots so it no longer consumes resources.
+    if enabled
+        && (service.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+            || service.is_sleeping())
+    {
+        let _ = state.orchestrator.stop_service(&user, service.id).await;
     }
 
     let modal = load_inspect_modal(&state, &user, project, service.id, "settings", None).await?;

@@ -18,6 +18,7 @@ pub struct DeploySpec {
     pub public_domain: String,
     pub expose_loopback: bool,
     pub reuse_cached_image: bool,
+    pub build_only: bool,
     pub cdn_caching: bool,
     pub replicas: i32,
     pub env_vars: BTreeMap<String, String>,
@@ -1182,6 +1183,19 @@ impl DockerDriver {
                     ));
                 }
             }
+            if !spec.git_repo.trim().is_empty() {
+                // Keep the canonical `hb-build/<proj>-<env>-<svc>:latest` alias up
+                // to date for offloaded / prebuilt Git images (paired Build Machine
+                // or GitHub Actions) so Cron Scheduler one-shot jobs and cached
+                // restarts always find the latest build.
+                let latest_tag = Self::latest_image_tag(spec);
+                if img != latest_tag {
+                    let _ = Self::command()
+                        .args(["tag", "--", img, &latest_tag])
+                        .output()
+                        .await;
+                }
+            }
             img.to_string()
         } else if !spec.git_repo.trim().is_empty() {
             let latest_tag = Self::latest_image_tag(spec);
@@ -1220,6 +1234,44 @@ impl DockerDriver {
                 has_existing,
             ));
         };
+
+        if spec.build_only {
+            if has_existing {
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    &format!(
+                        "[homebody] build-only job mode: stopping {} previously running container(s)",
+                        active_existing.len()
+                    ),
+                );
+                for old in &active_existing {
+                    let _ = Self::command().args(["rm", "-f", old]).output().await;
+                }
+            }
+            let ready_tag = if !spec.git_repo.trim().is_empty() {
+                Self::latest_image_tag(spec)
+            } else {
+                image_to_run.clone()
+            };
+            emit(
+                &mut logs,
+                &log_tx,
+                &format!(
+                    "[homebody] build-only job mode: image '{ready_tag}' is ready (no long-running container started)"
+                ),
+            );
+            return Ok(DeployOutcome {
+                succeeded: true,
+                runtime_ref: "build-only".to_string(),
+                summary: format!("Built image {ready_tag} (ready for Cron / one-shot runs)"),
+                logs,
+                access_url: None,
+                access_urls: Vec::new(),
+                retiring_runtime_ids: Vec::new(),
+                preserve_existing_on_failure: false,
+            });
+        }
 
         let net_out = Self::command()
             .args(["network", "create", "--driver", "bridge", &network])
@@ -1588,6 +1640,11 @@ impl DockerDriver {
                         &mut logs,
                         &log_tx,
                         &format!("[homebody] readiness check failed on '{container}': {reason}"),
+                    );
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        "[homebody] hint: if this service is a one-shot script or Cron job (not a web server), enable \"One-Shot / Cron Job (Build Only)\" in Service Settings.",
                     );
                     if let Some(crash_logs) = self.container_logs(container).await {
                         emit(

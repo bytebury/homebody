@@ -128,6 +128,8 @@ pub struct TemplateServiceSpec {
     #[serde(default)]
     pub serverless: bool,
     #[serde(default)]
+    pub build_only: bool,
+    #[serde(default)]
     pub attach_to: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -510,6 +512,7 @@ impl TemplateManifest {
                 start_command: safe_start_cmd,
                 internal_port: svc.internal_port,
                 serverless: svc.serverless,
+                build_only: svc.build_only,
                 attach_to,
                 env: sanitized_env,
                 config: BTreeMap::new(),
