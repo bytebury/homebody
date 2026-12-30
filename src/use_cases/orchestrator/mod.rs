@@ -4486,6 +4486,31 @@ impl OrchestratorUseCases {
         Ok(())
     }
 
+    pub async fn start_cron_job_now(
+        &self,
+        user: &User,
+        project_id: PrimaryKey,
+        cron_service_id: PrimaryKey,
+        job_id: PrimaryKey,
+    ) -> Result<(String, crate::domain::cron_job::CronRun)> {
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let cron_svc = Service::find_by_id(self.db.as_ref(), cron_service_id).await?;
+        if cron_svc.project_id != project.id || !cron_svc.is_cron_plugin() {
+            return Err(AppError::NotFound(
+                "Cron Scheduler plugin not found.".into(),
+            ));
+        }
+        let job = crate::domain::cron_job::CronJob::find_by_id(self.db.as_ref(), job_id)
+            .await?
+            .filter(|j| j.cron_service_id == cron_svc.id)
+            .ok_or_else(|| AppError::NotFound("Cron job not found.".into()))?;
+        let job_name = job.name.clone();
+        let run = crate::infra::cron_runner::trigger_job_background(self.db.clone(), job, "manual")
+            .await?;
+        Ok((job_name, run))
+    }
+
     pub async fn run_cron_job_now(
         &self,
         user: &User,

@@ -4660,18 +4660,13 @@ async fn run_cron_job_now_handler(
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     let res = state
         .orchestrator
-        .run_cron_job_now(&user, project.id, service_id, job_id)
+        .start_cron_job_now(&user, project.id, service_id, job_id)
         .await;
     let mut modal = load_inspect_modal(&state, &user, project, service_id, "logs", None).await?;
     match res {
-        Ok(run) if run.status == "succeeded" => {
-            modal.cron_notice = Some(format!("Job ran successfully in {}.", run.duration_label()));
-        }
-        Ok(run) => {
-            modal.cron_error = Some(format!(
-                "Job finished with status '{}' ({}). See Run History below for logs.",
-                run.status,
-                run.duration_label()
+        Ok((job_name, _run)) => {
+            modal.cron_notice = Some(format!(
+                "Started '{job_name}'. Live logs are streaming below."
             ));
         }
         Err(err) => modal.cron_error = Some(err.to_string()),

@@ -659,23 +659,73 @@ impl CronJob {
         Ok(())
     }
 
-    pub async fn recover_interrupted_runs(db: &PgPool) {
-        let _ = sqlx::query!(
+    /// Marks any `running` cron runs/jobs left behind by a previous process crash
+    /// or restart as failed, returning `(job_id, run_id)` pairs so any leftover
+    /// one-shot Docker containers can also be cleaned up.
+    pub async fn recover_interrupted_runs(db: &PgPool) -> Vec<(PrimaryKey, PrimaryKey)> {
+        let rows = sqlx::query!(
             r#"
             UPDATE cron_runs
                SET status = 'failed',
                    output = CASE WHEN output = '' THEN 'Interrupted by Homebody restart.' ELSE output || E'\n[Interrupted by Homebody restart]' END,
                    finished_at = NOW()
              WHERE status = 'running'
+            RETURNING job_id, id
             "#
         )
-        .execute(db)
-        .await;
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
         let _ = sqlx::query!(
             "UPDATE cron_jobs SET last_status = 'failed', updated_at = NOW() WHERE last_status = 'running'"
         )
         .execute(db)
         .await;
+        rows.into_iter().map(|r| (r.job_id, r.id)).collect()
+    }
+
+    /// Reaps any `running` cron runs or jobs in Postgres that are older than 15s
+    /// and are not backed by an active in-memory execution in this process.
+    pub async fn reap_orphaned_runs(
+        db: &PgPool,
+        active_run_ids: &[PrimaryKey],
+        active_job_ids: &[PrimaryKey],
+    ) -> Vec<(PrimaryKey, PrimaryKey)> {
+        let rows = sqlx::query!(
+            r#"
+            UPDATE cron_runs
+               SET status = 'failed',
+                   output = CASE
+                       WHEN output = '' THEN 'Run was interrupted before completion.'
+                       ELSE output || E'\n[Run was interrupted before completion]'
+                   END,
+                   finished_at = NOW()
+             WHERE status = 'running'
+               AND started_at < NOW() - INTERVAL '15 seconds'
+               AND NOT (id = ANY($1))
+            RETURNING job_id, id
+            "#,
+            active_run_ids,
+        )
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+
+        let _ = sqlx::query!(
+            r#"
+            UPDATE cron_jobs
+               SET last_status = 'failed',
+                   updated_at = NOW()
+             WHERE last_status = 'running'
+               AND updated_at < NOW() - INTERVAL '15 seconds'
+               AND NOT (id = ANY($1))
+            "#,
+            active_job_ids,
+        )
+        .execute(db)
+        .await;
+
+        rows.into_iter().map(|r| (r.job_id, r.id)).collect()
     }
 }
 
