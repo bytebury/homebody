@@ -1051,7 +1051,12 @@
             </div>
           </div>
         </div>
-        <span class="badge-neutral font-mono text-[10px]">{{ cron_jobs.len() }} job{% if cron_jobs.len() != 1 %}s{% endif %}</span>
+        <div class="flex items-center gap-2">
+          <a href="/docs/cron-scheduler" target="_blank" rel="noopener noreferrer" class="btn-secondary px-2 py-0.5 text-[11px]">
+            Docs
+          </a>
+          <span class="badge-neutral font-mono text-[10px]">{{ cron_jobs.len() }} job{% if cron_jobs.len() != 1 %}s{% endif %}</span>
+        </div>
       </div>
 
       {% if let Some(msg) = cron_notice %}

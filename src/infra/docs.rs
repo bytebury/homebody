@@ -78,6 +78,14 @@ pub const DOC_PAGES: &[DocPage] = &[
         markdown: include_str!("../../docs/load-balancer.md"),
     },
     DocPage {
+        slug: "cron-scheduler",
+        title: "Cron Scheduler",
+        short_title: "Cron Scheduler",
+        section: "Built-In Plugins",
+        description: "Zero-container native UTC cron scheduler for one-shot service commands and internal or external HTTPS requests with encrypted headers.",
+        markdown: include_str!("../../docs/cron-scheduler.md"),
+    },
+    DocPage {
         slug: "status-page",
         title: "Status Page & Uptime",
         short_title: "Status Page & Uptime",

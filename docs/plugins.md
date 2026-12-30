@@ -12,6 +12,7 @@ These official plugins run natively inside the Homebody binary with zero extra D
 | --- | --- | --- |
 | `worm-audit` | Audit Log (WORM) | Permanent Write-Once Read-Many legal audit ledger with SHA-256 chaining, search, and exports ([Guide](/docs/worm-audit)) |
 | `load-balancer` | Load Balancer | Native L7 traffic routing, weighted/canary splits, path rules, and health checks ([Guide](/docs/load-balancer)) |
+| `cron-runner` | Cron Scheduler | Native UTC scheduler for one-shot service commands and HTTP requests with encrypted headers ([Guide](/docs/cron-scheduler)) |
 | `status-page` | Status Page & Uptime | Uptime monitoring, 30-day bars, incidents, and dark/light SVG badges ([Guide](/docs/status-page)) |
 | `telemetry` | Traffic & Latency Telemetry | Real-user HTTP latency (avg/p95), RPS, and 2xx/4xx/5xx tracking ([Guide](/docs/telemetry)) |
 | `homebody-builds` | Homebody Builds | Remote Docker build offloading for Raspberry Pis and small VPSes ([Guide](/docs/homebody-builds)) |
@@ -27,7 +28,6 @@ These official plugins run natively inside the Homebody binary with zero extra D
 | `sqlite` | SQLite | Lightweight embedded SQL database volume with WAL mode and optional Litestream backups |
 | `minio` | MinIO Object Storage | S3-compatible object storage on your own hardware |
 | `oci-registry` | Private OCI Registry | Local Docker/OCI container image registry |
-| `cron-runner` | Cron Scheduler | Scheduled container tasks; install multiple cron services per project |
 | `tailscale` | Tailscale Private Mesh | Private WireGuard MagicDNS remote access |
 | `wireguard` | WireGuard VPN (QR) | Self-hosted WireGuard VPN with QR code pairing |
 | `cloudflare-tunnel` | Cloudflare Tunnel | Outbound HTTPS tunnel behind any router or CGNAT |
