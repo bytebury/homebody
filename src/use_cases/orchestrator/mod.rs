@@ -2390,6 +2390,137 @@ impl OrchestratorUseCases {
             } else {
                 None
             };
+
+            // If AWS CodeBuild (or another serverless build backend) is ready for
+            // this Git service on Cloud Compute, build the image in an isolated
+            // ephemeral build VM first and then hand the finished image to the
+            // Fleet compute node so untrusted Dockerfiles never build on shared
+            // runtime hosts.
+            let builds_cfg = crate::infra::builds::load_config(self.db.as_ref())
+                .await
+                .unwrap_or_default();
+            if service.source_kind == ServiceSourceKind::Git
+                && !service.git_repo.trim().is_empty()
+                && builds_cfg.backend == crate::infra::builds::BuildsBackend::AwsCodeBuild
+                && builds_cfg.is_aws_configured()
+            {
+                let bg_db = self.db.clone();
+                let bg_project = project.clone();
+                let bg_env = env.clone();
+                let mut bg_service = service.clone();
+                let dep_id = deployment.id;
+                let resolved_env_map = resolved_env.resolved.clone();
+                let effective = caps.effective_limits(service.resource_limits());
+                let build_spec = DeploySpec {
+                    service_id: service.id,
+                    project_slug: project.slug.to_string(),
+                    environment_slug: env.slug.to_string(),
+                    service_slug: service.slug.to_string(),
+                    image: String::new(),
+                    git_repo: service.git_repo.clone(),
+                    git_branch: service.git_branch.clone(),
+                    git_auth_token: fleet_gh_token.clone(),
+                    start_command: service.start_command.clone(),
+                    internal_port: service.internal_port,
+                    public_domain: service.public_domain.clone(),
+                    expose_loopback: true,
+                    reuse_cached_image: false,
+                    build_only: service.build_only,
+                    cdn_caching: project.cdn_caching,
+                    replicas: service.effective_replicas(),
+                    cpu_limit_millicores: effective.cpu_limit_millicores,
+                    memory_limit_mb: effective.memory_limit_mb,
+                    pids_limit: effective.pids_limit,
+                    env_vars: resolved_env_map.clone(),
+                    volumes: Vec::new(),
+                };
+                tokio::spawn(async move {
+                    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let log_db = bg_db.clone();
+                    let flusher = tokio::spawn(async move {
+                        while let Some(line) = log_rx.recv().await {
+                            let _ = Deployment::append_log(log_db.as_ref(), dep_id, &line).await;
+                        }
+                    });
+                    let build_started = std::time::Instant::now();
+                    let res = crate::infra::builds::run_offloaded_build(
+                        bg_db.as_ref(),
+                        &builds_cfg,
+                        &bg_service,
+                        &build_spec,
+                        &Some(log_tx),
+                    )
+                    .await;
+                    let _ = flusher.await;
+                    let elapsed = build_started.elapsed().as_secs() as i64;
+                    if elapsed > 0 {
+                        let _ = crate::domain::usage::UsageBucket::record_build_seconds(
+                            bg_db.as_ref(),
+                            &bg_project,
+                            &bg_service,
+                            elapsed,
+                        )
+                        .await;
+                    }
+                    match res {
+                        Ok((built_image, _)) => {
+                            bg_service.source_kind = ServiceSourceKind::Image;
+                            bg_service.image = built_image;
+                            let queued = crate::infra::fleet::enqueue_service_deploy(
+                                bg_db.as_ref(),
+                                &bg_project,
+                                &bg_env,
+                                &bg_service,
+                                Some(dep_id),
+                                &resolved_env_map,
+                                fleet_gh_token,
+                            )
+                            .await;
+                            if queued == 0 {
+                                let msg = "Built image in AWS CodeBuild, but failed to enqueue on Fleet compute nodes.";
+                                let _ = Deployment::finish(
+                                    bg_db.as_ref(),
+                                    dep_id,
+                                    DeploymentStatus::Failed,
+                                    msg,
+                                    msg,
+                                    "",
+                                )
+                                .await;
+                                let _ = Service::update_runtime_state(
+                                    bg_db.as_ref(),
+                                    bg_service.id,
+                                    ServiceStatus::Failed,
+                                    &bg_service.runtime_id,
+                                    false,
+                                )
+                                .await;
+                            }
+                        }
+                        Err(err_msg) => {
+                            let _ = Deployment::finish(
+                                bg_db.as_ref(),
+                                dep_id,
+                                DeploymentStatus::Failed,
+                                &err_msg,
+                                &err_msg,
+                                "",
+                            )
+                            .await;
+                            let _ = Service::update_runtime_state(
+                                bg_db.as_ref(),
+                                bg_service.id,
+                                ServiceStatus::Failed,
+                                &bg_service.runtime_id,
+                                false,
+                            )
+                            .await;
+                        }
+                    }
+                });
+                return Ok(deployment);
+            }
+
             let queued = crate::infra::fleet::enqueue_service_deploy(
                 self.db.as_ref(),
                 &project,

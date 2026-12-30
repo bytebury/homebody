@@ -362,19 +362,22 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
-    // 14. homebody_builds_config (registry_token_encrypted)
+    // 14. homebody_builds_config (registry_token_encrypted, aws_secret_access_key_encrypted)
     {
         let rows = sqlx::query!(
-            "SELECT id, registry_token_encrypted FROM homebody_builds_config WHERE $1 OR (registry_token_encrypted <> '' AND registry_token_encrypted NOT LIKE 'enc:v1:%')",
+            "SELECT id, registry_token_encrypted, aws_secret_access_key_encrypted FROM homebody_builds_config WHERE $1 OR (registry_token_encrypted <> '' AND registry_token_encrypted NOT LIKE 'enc:v1:%') OR (aws_secret_access_key_encrypted <> '' AND aws_secret_access_key_encrypted NOT LIKE 'enc:v1:%')",
             rotating
         )
         .fetch_all(&mut *tx)
         .await?;
         for row in rows {
-            if let Some(enc) = rotate_non_empty(ring, &row.registry_token_encrypted)? {
+            let reg = rotate_non_empty(ring, &row.registry_token_encrypted)?;
+            let aws = rotate_non_empty(ring, &row.aws_secret_access_key_encrypted)?;
+            if reg.is_some() || aws.is_some() {
                 sqlx::query!(
-                    "UPDATE homebody_builds_config SET registry_token_encrypted = $1 WHERE id = $2",
-                    enc,
+                    "UPDATE homebody_builds_config SET registry_token_encrypted = $1, aws_secret_access_key_encrypted = $2 WHERE id = $3",
+                    reg.unwrap_or(row.registry_token_encrypted),
+                    aws.unwrap_or(row.aws_secret_access_key_encrypted),
                     row.id
                 )
                 .execute(&mut *tx)

@@ -44,6 +44,7 @@ const BUILD_MAX_WAIT: Duration = Duration::from_secs(25 * 60);
 #[serde(rename_all = "snake_case")]
 pub enum BuildsBackend {
     GithubActions,
+    AwsCodeBuild,
     RemoteBuildkit,
 }
 
@@ -51,12 +52,14 @@ impl BuildsBackend {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::GithubActions => "github_actions",
+            Self::AwsCodeBuild => "aws_codebuild",
             Self::RemoteBuildkit => "remote_buildkit",
         }
     }
 
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "aws_codebuild" => Self::AwsCodeBuild,
             "remote_buildkit" => Self::RemoteBuildkit,
             _ => Self::GithubActions,
         }
@@ -65,6 +68,7 @@ impl BuildsBackend {
     pub fn label(&self) -> &'static str {
         match self {
             Self::GithubActions => "GitHub Actions Serverless",
+            Self::AwsCodeBuild => "AWS CodeBuild Serverless",
             Self::RemoteBuildkit => "Remote BuildKit / Docker Host",
         }
     }
@@ -78,18 +82,65 @@ pub struct HomebodyBuildsConfig {
     pub remote_registry_prefix: String,
     pub registry_username: String,
     pub registry_token: String,
+    pub aws_region: String,
+    pub aws_codebuild_project: String,
+    pub aws_access_key_id: String,
+    pub aws_secret_access_key: String,
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl HomebodyBuildsConfig {
+    pub fn is_aws_configured(&self) -> bool {
+        !self.aws_region.trim().is_empty()
+            && !self.aws_codebuild_project.trim().is_empty()
+            && !self.aws_access_key_id.trim().is_empty()
+            && !self.aws_secret_access_key.trim().is_empty()
+            && !self.remote_registry_prefix.trim().is_empty()
+    }
 }
 
 impl Default for HomebodyBuildsConfig {
     fn default() -> Self {
+        let env_project = std::env::var("HOMEBODY_AWS_CODEBUILD_PROJECT")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let env_region = std::env::var("HOMEBODY_AWS_REGION")
+            .or_else(|_| std::env::var("AWS_REGION"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let env_key_id = std::env::var("HOMEBODY_AWS_ACCESS_KEY_ID")
+            .or_else(|_| std::env::var("AWS_ACCESS_KEY_ID"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let env_secret = std::env::var("HOMEBODY_AWS_SECRET_ACCESS_KEY")
+            .or_else(|_| std::env::var("AWS_SECRET_ACCESS_KEY"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let env_ecr = std::env::var("HOMEBODY_AWS_ECR_PREFIX")
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let backend = if !env_project.is_empty() {
+            BuildsBackend::AwsCodeBuild
+        } else {
+            BuildsBackend::GithubActions
+        };
         Self {
-            backend: BuildsBackend::GithubActions,
+            backend,
             auto_offload_small_host: true,
             remote_builder_endpoint: String::new(),
-            remote_registry_prefix: String::new(),
+            remote_registry_prefix: env_ecr,
             registry_username: String::new(),
             registry_token: String::new(),
+            aws_region: env_region,
+            aws_codebuild_project: env_project,
+            aws_access_key_id: env_key_id,
+            aws_secret_access_key: env_secret,
             updated_at: None,
         }
     }
@@ -104,6 +155,11 @@ pub struct UpdateBuildsConfig {
     pub registry_username: String,
     /// When `None` or blank, keeps the previously stored encrypted token.
     pub registry_token: Option<String>,
+    pub aws_region: String,
+    pub aws_codebuild_project: String,
+    pub aws_access_key_id: String,
+    /// When `None` or blank, keeps the previously stored encrypted AWS secret.
+    pub aws_secret_access_key: Option<String>,
 }
 
 /// View-model rendered by `/node` (`templates/node/_builds_card.html`).
@@ -122,15 +178,20 @@ pub struct BuildsStatusView {
     pub status_label: String,
     pub status_badge_class: &'static str,
     pub has_registry_token: bool,
+    pub has_aws_secret: bool,
+    pub notice: Option<String>,
     pub error: Option<String>,
 }
 
-/// Loads persisted node-level Homebody Builds settings (or defaults if never saved).
+/// Loads persisted node-level Homebody Builds settings (falling back to
+/// AWS env vars when DB fields are empty for zero-click cloud configuration).
 pub async fn load_config(db: &PgPool) -> Result<HomebodyBuildsConfig> {
     let row = sqlx::query!(
         r#"
         SELECT backend, auto_offload_small_host, remote_builder_endpoint,
-               remote_registry_prefix, registry_username, registry_token_encrypted, updated_at
+               remote_registry_prefix, registry_username, registry_token_encrypted,
+               aws_region, aws_codebuild_project, aws_access_key_id,
+               aws_secret_access_key_encrypted, updated_at
           FROM homebody_builds_config
          WHERE id = 1
         "#
@@ -138,8 +199,9 @@ pub async fn load_config(db: &PgPool) -> Result<HomebodyBuildsConfig> {
     .fetch_optional(db)
     .await?;
 
+    let env_defaults = HomebodyBuildsConfig::default();
     let Some(r) = row else {
-        return Ok(HomebodyBuildsConfig::default());
+        return Ok(env_defaults);
     };
 
     let registry_token = if r.registry_token_encrypted.is_empty() {
@@ -157,13 +219,48 @@ pub async fn load_config(db: &PgPool) -> Result<HomebodyBuildsConfig> {
         }
     };
 
+    let aws_secret_access_key = if r.aws_secret_access_key_encrypted.is_empty() {
+        env_defaults.aws_secret_access_key
+    } else {
+        match encryption::decrypt(&r.aws_secret_access_key_encrypted) {
+            Ok(plain) => plain,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "Failed to decrypt Homebody Builds AWS secret key (check ENCRYPTION_KEY / ENCRYPTION_KEY_PREVIOUS)"
+                );
+                String::new()
+            }
+        }
+    };
+
     Ok(HomebodyBuildsConfig {
         backend: BuildsBackend::parse(&r.backend),
         auto_offload_small_host: r.auto_offload_small_host,
         remote_builder_endpoint: r.remote_builder_endpoint,
-        remote_registry_prefix: r.remote_registry_prefix,
+        remote_registry_prefix: if r.remote_registry_prefix.is_empty() {
+            env_defaults.remote_registry_prefix
+        } else {
+            r.remote_registry_prefix
+        },
         registry_username: r.registry_username,
         registry_token,
+        aws_region: if r.aws_region.is_empty() {
+            env_defaults.aws_region
+        } else {
+            r.aws_region
+        },
+        aws_codebuild_project: if r.aws_codebuild_project.is_empty() {
+            env_defaults.aws_codebuild_project
+        } else {
+            r.aws_codebuild_project
+        },
+        aws_access_key_id: if r.aws_access_key_id.is_empty() {
+            env_defaults.aws_access_key_id
+        } else {
+            r.aws_access_key_id
+        },
+        aws_secret_access_key,
         updated_at: Some(r.updated_at),
     })
 }
@@ -177,16 +274,38 @@ pub async fn save_config(db: &PgPool, input: UpdateBuildsConfig) -> Result<Homeb
         .trim_end_matches('/')
         .to_string();
     let registry_username = input.registry_username.trim().to_string();
+    let aws_region = input.aws_region.trim().to_ascii_lowercase();
+    let aws_codebuild_project = input.aws_codebuild_project.trim().to_string();
+    let aws_access_key_id = input.aws_access_key_id.trim().to_string();
 
-    if input.backend == BuildsBackend::RemoteBuildkit {
-        validate_remote_builder_endpoint(&endpoint)?;
-        validate_registry_prefix(&registry_prefix)?;
-    } else {
-        if !endpoint.is_empty() {
+    match input.backend {
+        BuildsBackend::RemoteBuildkit => {
             validate_remote_builder_endpoint(&endpoint)?;
-        }
-        if !registry_prefix.is_empty() {
             validate_registry_prefix(&registry_prefix)?;
+        }
+        BuildsBackend::AwsCodeBuild => {
+            validate_aws_region(&aws_region)?;
+            validate_aws_codebuild_project(&aws_codebuild_project)?;
+            validate_registry_prefix(&registry_prefix)?;
+            if aws_access_key_id.is_empty() {
+                return Err(AppError::BadRequest(
+                    "AWS Access Key ID is required for AWS CodeBuild.".into(),
+                ));
+            }
+        }
+        BuildsBackend::GithubActions => {
+            if !endpoint.is_empty() {
+                validate_remote_builder_endpoint(&endpoint)?;
+            }
+            if !registry_prefix.is_empty() {
+                validate_registry_prefix(&registry_prefix)?;
+            }
+            if !aws_region.is_empty() {
+                validate_aws_region(&aws_region)?;
+            }
+            if !aws_codebuild_project.is_empty() {
+                validate_aws_codebuild_project(&aws_codebuild_project)?;
+            }
         }
     }
 
@@ -201,13 +320,30 @@ pub async fn save_config(db: &PgPool, input: UpdateBuildsConfig) -> Result<Homeb
         encryption::encrypt(&final_token)?
     };
 
+    let final_aws_secret = match input.aws_secret_access_key {
+        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => existing.aws_secret_access_key,
+    };
+    if input.backend == BuildsBackend::AwsCodeBuild && final_aws_secret.is_empty() {
+        return Err(AppError::BadRequest(
+            "AWS Secret Access Key is required for AWS CodeBuild.".into(),
+        ));
+    }
+    let encrypted_aws_secret = if final_aws_secret.is_empty() {
+        String::new()
+    } else {
+        encryption::encrypt(&final_aws_secret)?
+    };
+
     sqlx::query!(
         r#"
         INSERT INTO homebody_builds_config (
             id, backend, auto_offload_small_host, remote_builder_endpoint,
-            remote_registry_prefix, registry_username, registry_token_encrypted, updated_at
+            remote_registry_prefix, registry_username, registry_token_encrypted,
+            aws_region, aws_codebuild_project, aws_access_key_id,
+            aws_secret_access_key_encrypted, updated_at
         )
-        VALUES (1, $1, $2, $3, $4, $5, $6, NOW())
+        VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
         ON CONFLICT (id) DO UPDATE SET
             backend = EXCLUDED.backend,
             auto_offload_small_host = EXCLUDED.auto_offload_small_host,
@@ -215,6 +351,10 @@ pub async fn save_config(db: &PgPool, input: UpdateBuildsConfig) -> Result<Homeb
             remote_registry_prefix = EXCLUDED.remote_registry_prefix,
             registry_username = EXCLUDED.registry_username,
             registry_token_encrypted = EXCLUDED.registry_token_encrypted,
+            aws_region = EXCLUDED.aws_region,
+            aws_codebuild_project = EXCLUDED.aws_codebuild_project,
+            aws_access_key_id = EXCLUDED.aws_access_key_id,
+            aws_secret_access_key_encrypted = EXCLUDED.aws_secret_access_key_encrypted,
             updated_at = NOW()
         "#,
         input.backend.as_str(),
@@ -223,6 +363,10 @@ pub async fn save_config(db: &PgPool, input: UpdateBuildsConfig) -> Result<Homeb
         registry_prefix,
         registry_username,
         encrypted_token,
+        aws_region,
+        aws_codebuild_project,
+        aws_access_key_id,
+        encrypted_aws_secret,
     )
     .execute(db)
     .await?;
@@ -293,6 +437,7 @@ pub async fn inspect_status(db: &PgPool, error: Option<String>) -> BuildsStatusV
     let host_ram_mib = ram_bytes / (1024 * 1024);
     let small = ram_bytes > 0 && ram_bytes < SMALL_HOST_RAM_BYTES;
     let has_registry_token = !config.registry_token.is_empty();
+    let has_aws_secret = !config.aws_secret_access_key.is_empty();
     let online_workers = workers.iter().filter(|w| w.is_online).count();
     let total_build_slots: i64 = workers
         .iter()
@@ -307,6 +452,13 @@ pub async fn inspect_status(db: &PgPool, error: Option<String>) -> BuildsStatusV
         match config.backend {
             BuildsBackend::GithubActions => {
                 if !github.authenticated || !github.has_workflow_scope {
+                    (false, "setup needed".to_string(), "badge-warning")
+                } else {
+                    (true, "active".to_string(), "badge-success")
+                }
+            }
+            BuildsBackend::AwsCodeBuild => {
+                if !config.is_aws_configured() {
                     (false, "setup needed".to_string(), "badge-warning")
                 } else {
                     (true, "active".to_string(), "badge-success")
@@ -338,6 +490,8 @@ pub async fn inspect_status(db: &PgPool, error: Option<String>) -> BuildsStatusV
         status_label,
         status_badge_class,
         has_registry_token,
+        has_aws_secret,
+        notice: None,
         error,
     }
 }
@@ -489,6 +643,38 @@ fn validate_registry_prefix(prefix: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_aws_region(region: &str) -> Result<()> {
+    let r = region.trim();
+    if r.is_empty()
+        || r.len() > 32
+        || !r
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || !r.contains('-')
+    {
+        return Err(AppError::BadRequest(
+            "AWS region must look like 'us-east-1' or 'eu-central-1'.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_aws_codebuild_project(name: &str) -> Result<()> {
+    let n = name.trim();
+    if n.is_empty()
+        || n.len() > 255
+        || !n
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(AppError::BadRequest(
+            "AWS CodeBuild project name may only contain letters, digits, hyphens, and underscores."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Generates the clean, fast `.github/workflows/homebody-build.yml` workflow
 /// file automatically installed into repositories using Homebody Builds.
 pub fn render_github_workflow(owner: &str, repo: &str, branch: &str, platform: &str) -> String {
@@ -632,6 +818,13 @@ pub async fn should_offload_build(
     if plugin_attached {
         return true;
     }
+    if config.backend == BuildsBackend::AwsCodeBuild
+        && config.is_aws_configured()
+        && (crate::infra::capabilities::current().cloud_compute_enabled
+            || (config.auto_offload_small_host && is_small_host()))
+    {
+        return true;
+    }
     if !config.auto_offload_small_host || !is_small_host() {
         return false;
     }
@@ -643,6 +836,7 @@ pub async fn should_offload_build(
             parse_github_owner_repo(&service.git_repo).is_some()
                 && source_picker::resolve_github_token(db).await.is_some()
         }
+        BuildsBackend::AwsCodeBuild => config.is_aws_configured(),
         BuildsBackend::RemoteBuildkit => {
             !config.remote_builder_endpoint.trim().is_empty()
                 && !config.remote_registry_prefix.trim().is_empty()
@@ -670,8 +864,8 @@ pub async fn run_offloaded_build(
     let platform = detect_target_platform().await;
 
     // Prefer an online paired Build Machine first (fast, unlimited, zero registry
-    // needed) unless the user explicitly selected Custom Remote BuildKit.
-    if config.backend != BuildsBackend::RemoteBuildkit
+    // needed) unless the user explicitly selected AWS CodeBuild or Remote BuildKit.
+    if config.backend == BuildsBackend::GithubActions
         && !spec.git_repo.starts_with('/')
         && build_worker::has_online_worker(db).await
     {
@@ -699,6 +893,10 @@ pub async fn run_offloaded_build(
         BuildsBackend::GithubActions => {
             run_github_actions_build(db, service, spec, &platform, &mut full_logs, log_tx).await?
         }
+        BuildsBackend::AwsCodeBuild => {
+            run_aws_codebuild_build(db, config, service, spec, &platform, &mut full_logs, log_tx)
+                .await?
+        }
         BuildsBackend::RemoteBuildkit => {
             run_remote_buildkit_build(config, service, spec, &platform, &mut full_logs, log_tx)
                 .await?
@@ -706,6 +904,395 @@ pub async fn run_offloaded_build(
     };
 
     Ok((image, full_logs))
+}
+
+/// Inline CodeBuild buildspec override that logs in to AWS ECR (or a custom
+/// registry), shallow-clones the customer repo, generates a fallback static
+/// Dockerfile when `index.html` is present, and builds + pushes the image.
+pub fn render_codebuild_buildspec() -> &'static str {
+    r#"version: 0.2
+phases:
+  pre_build:
+    commands:
+      - set -eu
+      - REG_HOST="${HB_REGISTRY_PREFIX%%/*}"
+      - |
+        if echo "$REG_HOST" | grep -q '\.dkr\.ecr\..*\.amazonaws\.com$'; then
+          aws ecr get-login-password --region "$HB_AWS_REGION" | docker login --username AWS --password-stdin "$REG_HOST"
+        elif [ -n "${HB_REGISTRY_USER:-}" ] && [ -n "${HB_REGISTRY_TOKEN:-}" ]; then
+          printf '%s' "$HB_REGISTRY_TOKEN" | docker login "$REG_HOST" --username "$HB_REGISTRY_USER" --password-stdin
+        fi
+      - rm -rf /tmp/hb-src
+      - |
+        if [ -n "${HB_GIT_TOKEN:-}" ] && echo "$HB_GIT_REPO" | grep -q '^https://'; then
+          AUTH_URL="https://x-access-token:${HB_GIT_TOKEN}@${HB_GIT_REPO#https://}"
+          git clone --depth 1 --branch "$HB_GIT_BRANCH" "$AUTH_URL" /tmp/hb-src
+        else
+          git clone --depth 1 --branch "$HB_GIT_BRANCH" "$HB_GIT_REPO" /tmp/hb-src
+        fi
+      - cd /tmp/hb-src
+      - |
+        if [ ! -f Dockerfile ]; then
+          if [ -f index.html ]; then
+            printf 'FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nEXPOSE 80\n' > Dockerfile
+          else
+            echo "No Dockerfile found in repository root." >&2
+            exit 1
+          fi
+        fi
+  build:
+    commands:
+      - set -eu
+      - cd /tmp/hb-src
+      - docker build --platform "$HB_TARGET_PLATFORM" -t "$HB_FULL_IMAGE" .
+  post_build:
+    commands:
+      - set -eu
+      - docker push "$HB_FULL_IMAGE"
+"#
+}
+
+fn aws_hex_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_lower(&hasher.finalize())
+}
+
+fn aws_hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key size");
+    mac.update(msg);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+struct AwsSigV4Headers {
+    amz_date: String,
+    payload_hash: String,
+    authorization: String,
+}
+
+fn sign_aws_codebuild_v4(
+    region: &str,
+    host: &str,
+    amz_target: &str,
+    body: &[u8],
+    access_key: &str,
+    secret_key: &str,
+    now: DateTime<Utc>,
+) -> AwsSigV4Headers {
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let payload_hash = aws_hex_sha256(body);
+    let signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date;x-amz-target";
+    let canonical_headers = format!(
+        "content-type:application/x-amz-json-1.1\nhost:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\nx-amz-target:{amz_target}\n"
+    );
+    let canonical_request =
+        format!("POST\n/\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let credential_scope = format!("{date_stamp}/{region}/codebuild/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        aws_hex_sha256(canonical_request.as_bytes())
+    );
+
+    let k_date = aws_hmac_sha256(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = aws_hmac_sha256(&k_date, region.as_bytes());
+    let k_service = aws_hmac_sha256(&k_region, b"codebuild");
+    let k_signing = aws_hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_lower(&aws_hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    AwsSigV4Headers {
+        amz_date,
+        payload_hash,
+        authorization,
+    }
+}
+
+async fn aws_codebuild_rpc(
+    client: &Client,
+    config: &HomebodyBuildsConfig,
+    action: &str,
+    payload: &Value,
+) -> std::result::Result<Value, String> {
+    validate_aws_region(&config.aws_region).map_err(|e| e.to_string())?;
+    let host = format!("codebuild.{}.amazonaws.com", config.aws_region.trim());
+    let url = format!("https://{host}/");
+    let target = format!("CodeBuild_20161006.{action}");
+    let body = serde_json::to_vec(payload).map_err(|e| format!("serialize error: {e}"))?;
+    let sig = sign_aws_codebuild_v4(
+        config.aws_region.trim(),
+        &host,
+        &target,
+        &body,
+        config.aws_access_key_id.trim(),
+        config.aws_secret_access_key.trim(),
+        Utc::now(),
+    );
+
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/x-amz-json-1.1")
+        .header("Host", &host)
+        .header("X-Amz-Date", &sig.amz_date)
+        .header("X-Amz-Content-Sha256", &sig.payload_hash)
+        .header("X-Amz-Target", &target)
+        .header("Authorization", &sig.authorization)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("AWS CodeBuild request failed: {}", e.without_url()))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .or_else(|| v.get("Message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        return Err(format!("AWS CodeBuild {action} failed: {msg}"));
+    }
+    serde_json::from_str::<Value>(&text)
+        .map_err(|e| format!("Invalid JSON from AWS CodeBuild {action}: {e}"))
+}
+
+/// Verifies AWS credentials, region, and that the configured CodeBuild project
+/// exists and has privileged Docker build mode enabled.
+pub async fn test_aws_codebuild_connection(db: &PgPool) -> Result<String> {
+    let config = load_config(db).await?;
+    if !config.is_aws_configured() {
+        return Err(AppError::BadRequest(
+            "Save your AWS region, CodeBuild project name, ECR/registry prefix, and AWS credentials first."
+                .into(),
+        ));
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+
+    let res = aws_codebuild_rpc(
+        &client,
+        &config,
+        "BatchGetProjects",
+        &json!({ "names": [config.aws_codebuild_project] }),
+    )
+    .await
+    .map_err(AppError::BadRequest)?;
+
+    let projects = res
+        .get("projects")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let Some(proj) = projects.first() else {
+        return Err(AppError::BadRequest(format!(
+            "CodeBuild project '{}' was not found in region '{}'.",
+            config.aws_codebuild_project, config.aws_region
+        )));
+    };
+    let privileged = proj
+        .pointer("/environment/privilegedMode")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let compute = proj
+        .pointer("/environment/computeType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    if !privileged {
+        return Err(AppError::BadRequest(format!(
+            "Connected to '{}', but Privileged Mode is disabled in CodeBuild (required for docker build).",
+            config.aws_codebuild_project
+        )));
+    }
+    Ok(format!(
+        "Connected to AWS CodeBuild '{}' in {} ({compute}, Docker privileged mode enabled).",
+        config.aws_codebuild_project, config.aws_region
+    ))
+}
+
+async fn run_aws_codebuild_build(
+    db: &PgPool,
+    config: &HomebodyBuildsConfig,
+    service: &Service,
+    spec: &DeploySpec,
+    platform: &str,
+    full_logs: &mut String,
+    log_tx: &Option<LogSender>,
+) -> std::result::Result<String, String> {
+    let mut emit = |line: &str| {
+        full_logs.push_str(line);
+        full_logs.push('\n');
+        send_log(log_tx, line);
+    };
+
+    if !config.is_aws_configured() {
+        let msg = "AWS CodeBuild is selected, but region, project, registry prefix, or AWS credentials are missing.".to_string();
+        emit(&format!("[homebody:builds] {msg}"));
+        return Err(msg);
+    }
+    let repo_url = spec.git_repo.trim();
+    if !repo_url.starts_with("https://") {
+        let msg = "AWS CodeBuild requires an HTTPS Git repository URL.".to_string();
+        emit(&format!("[homebody:builds] {msg}"));
+        return Err(msg);
+    }
+    let branch = if spec.git_branch.trim().is_empty() {
+        "main"
+    } else {
+        spec.git_branch.trim()
+    };
+
+    let tag = format!("hb-{}", Utc::now().format("%Y%m%d%H%M%S"));
+    let prefix = config.remote_registry_prefix.trim().trim_end_matches('/');
+    let full_image = format!("{prefix}/{}:{tag}", service.slug);
+
+    let mut env_overrides = vec![
+        json!({ "name": "HB_GIT_REPO", "value": repo_url, "type": "PLAINTEXT" }),
+        json!({ "name": "HB_GIT_BRANCH", "value": branch, "type": "PLAINTEXT" }),
+        json!({ "name": "HB_FULL_IMAGE", "value": full_image, "type": "PLAINTEXT" }),
+        json!({ "name": "HB_REGISTRY_PREFIX", "value": prefix, "type": "PLAINTEXT" }),
+        json!({ "name": "HB_TARGET_PLATFORM", "value": platform, "type": "PLAINTEXT" }),
+        json!({ "name": "HB_AWS_REGION", "value": config.aws_region.trim(), "type": "PLAINTEXT" }),
+    ];
+    if !config.registry_username.trim().is_empty() && !config.registry_token.trim().is_empty() {
+        env_overrides.push(json!({
+            "name": "HB_REGISTRY_USER",
+            "value": config.registry_username.trim(),
+            "type": "PLAINTEXT"
+        }));
+        env_overrides.push(json!({
+            "name": "HB_REGISTRY_TOKEN",
+            "value": config.registry_token.trim(),
+            "type": "PLAINTEXT"
+        }));
+    }
+    if repo_url.starts_with("https://github.com/")
+        && let Some(gh_token) = source_picker::resolve_github_token(db).await
+    {
+        env_overrides.push(json!({
+            "name": "HB_GIT_TOKEN",
+            "value": gh_token,
+            "type": "PLAINTEXT"
+        }));
+    }
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    emit(&format!(
+        "[homebody:builds] starting ephemeral AWS CodeBuild VM (project={}, region={}, target={full_image})...",
+        config.aws_codebuild_project, config.aws_region
+    ));
+
+    let started = aws_codebuild_rpc(
+        &client,
+        config,
+        "StartBuild",
+        &json!({
+            "projectName": config.aws_codebuild_project,
+            "buildspecOverride": render_codebuild_buildspec(),
+            "environmentVariablesOverride": env_overrides,
+        }),
+    )
+    .await?;
+
+    let build_id = started
+        .pointer("/build/id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "AWS CodeBuild StartBuild did not return a build ID.".to_string())?
+        .to_string();
+    emit(&format!("[homebody:builds] build queued: {build_id}"));
+
+    let deadline = std::time::Instant::now() + BUILD_MAX_WAIT;
+    let mut last_phase = String::new();
+    loop {
+        if std::time::Instant::now() > deadline {
+            let msg = format!("AWS CodeBuild timed out waiting for {build_id}.");
+            emit(&format!("[homebody:builds] {msg}"));
+            return Err(msg);
+        }
+        tokio::time::sleep(BUILD_POLL_INTERVAL).await;
+
+        let poll = aws_codebuild_rpc(
+            &client,
+            config,
+            "BatchGetBuilds",
+            &json!({ "ids": [&build_id] }),
+        )
+        .await?;
+        let Some(build) = poll
+            .get("builds")
+            .and_then(|b| b.as_array())
+            .and_then(|arr| arr.first())
+        else {
+            continue;
+        };
+        let phase = build
+            .get("currentPhase")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
+        let status = build
+            .get("buildStatus")
+            .and_then(|v| v.as_str())
+            .unwrap_or("IN_PROGRESS");
+
+        if phase != last_phase {
+            last_phase = phase.to_string();
+            emit(&format!("[homebody:builds] AWS CodeBuild phase: {phase}"));
+        }
+
+        match status {
+            "IN_PROGRESS" => continue,
+            "SUCCEEDED" => {
+                emit(&format!(
+                    "[homebody:builds] AWS CodeBuild succeeded -> {full_image}"
+                ));
+                return Ok(full_image);
+            }
+            other => {
+                let reason = build
+                    .get("phases")
+                    .and_then(|p| p.as_array())
+                    .and_then(|phases| {
+                        phases.iter().rev().find_map(|ph| {
+                            ph.get("contexts")
+                                .and_then(|c| c.as_array())
+                                .and_then(|arr| arr.first())
+                                .and_then(|ctx| ctx.get("message"))
+                                .and_then(|m| m.as_str())
+                        })
+                    })
+                    .unwrap_or("check AWS CodeBuild CloudWatch logs");
+                let msg = format!("AWS CodeBuild finished with status {other}: {reason}");
+                emit(&format!("[homebody:builds] {msg}"));
+                return Err(msg);
+            }
+        }
+    }
 }
 
 async fn run_github_actions_build(
@@ -1321,5 +1908,36 @@ mod tests {
         assert!(validate_registry_prefix("registry.internal:5000/apps").is_ok());
         assert!(validate_registry_prefix("dockerhub").is_err());
         assert!(validate_registry_prefix("-flag/evil").is_err());
+    }
+
+    #[test]
+    fn validates_aws_codebuild_settings_and_sigv4_headers() {
+        assert!(validate_aws_region("us-east-1").is_ok());
+        assert!(validate_aws_region("eu-central-1").is_ok());
+        assert!(validate_aws_region("us_east_1").is_err());
+        assert!(validate_aws_region("us-east-1.evil.com").is_err());
+
+        assert!(validate_aws_codebuild_project("homebody-cloud-builder").is_ok());
+        assert!(validate_aws_codebuild_project("bad project;id").is_err());
+
+        let fixed = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 30, 4, 0, 0).unwrap();
+        let sig = sign_aws_codebuild_v4(
+            "us-east-1",
+            "codebuild.us-east-1.amazonaws.com",
+            "CodeBuild_20161006.StartBuild",
+            br#"{"projectName":"homebody-builder"}"#,
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            fixed,
+        );
+        assert_eq!(sig.amz_date, "20261230T040000Z");
+        assert_eq!(sig.payload_hash.len(), 64);
+        assert!(sig.authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261230/us-east-1/codebuild/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-target, Signature="
+        ));
+
+        let spec = render_codebuild_buildspec();
+        assert!(spec.contains("aws ecr get-login-password"));
+        assert!(spec.contains("docker push \"$HB_FULL_IMAGE\""));
     }
 }

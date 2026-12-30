@@ -5,6 +5,11 @@
       {{ err }}
     </div>
   {% endif %}
+  {% if let Some(msg) = b.notice %}
+    <div class="mb-4 border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 font-mono text-xs text-emerald-300" role="status">
+      {{ msg }}
+    </div>
+  {% endif %}
 
   <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
     <div class="flex min-w-0 items-start gap-3.5">
@@ -27,6 +32,8 @@
               {% if let Some(acct) = b.github.account %}
                 (via GitHub <span class="font-mono text-emerald-400">@{{ acct }}</span>)
               {% endif %}
+            {% else if b.config.backend.as_str() == "aws_codebuild" %}
+              (via AWS CodeBuild <span class="font-mono text-emerald-400">{{ b.config.aws_codebuild_project }}</span> in {{ b.config.aws_region }})
             {% else %}
               (via your remote builder)
             {% endif %}
@@ -199,7 +206,7 @@
   {% if is_admin %}
     <details
       class="mt-3 border-t border-zinc-800/80 pt-3"
-      {% if b.config.backend.as_str() == "remote_buildkit" && !b.ready %}open{% endif %}
+      {% if (b.config.backend.as_str() == "remote_buildkit" || b.config.backend.as_str() == "aws_codebuild") && !b.ready %}open{% endif %}
     >
       <summary class="flex cursor-pointer list-none items-center justify-between gap-2 font-mono text-[11px] text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
         <span>Advanced build settings</span>
@@ -223,6 +230,9 @@
               <option value="github_actions" {% if b.config.backend.as_str() == "github_actions" %}selected{% endif %}>
                 GitHub Cloud (Free &middot; Default)
               </option>
+              <option value="aws_codebuild" {% if b.config.backend.as_str() == "aws_codebuild" %}selected{% endif %}>
+                AWS CodeBuild (Serverless &middot; Auto-Scale)
+              </option>
               <option value="remote_buildkit" {% if b.config.backend.as_str() == "remote_buildkit" %}selected{% endif %}>
                 Custom Remote Builder (BuildKit)
               </option>
@@ -244,9 +254,65 @@
           </label>
         </div>
 
-        <details {% if b.config.backend.as_str() == "remote_buildkit" %}open{% endif %}>
+        <details {% if b.config.backend.as_str() == "aws_codebuild" %}open{% endif %}>
           <summary class="cursor-pointer font-mono text-[11px] text-zinc-500 hover:text-zinc-300">
-            Custom Remote Builder credentials (only if using BuildKit)
+            AWS CodeBuild settings (scale-to-zero ephemeral Docker builds)
+          </summary>
+          <div class="mt-2.5 space-y-2.5">
+            <div class="grid gap-2.5 sm:grid-cols-2">
+              <label class="block space-y-1">
+                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">AWS Region</span>
+                <input
+                  type="text"
+                  name="aws_region"
+                  value="{{ b.config.aws_region }}"
+                  placeholder="us-east-1"
+                  class="input py-1.5 font-mono text-xs"
+                />
+              </label>
+              <label class="block space-y-1">
+                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">CodeBuild Project Name</span>
+                <input
+                  type="text"
+                  name="aws_codebuild_project"
+                  value="{{ b.config.aws_codebuild_project }}"
+                  placeholder="homebody-cloud-builder"
+                  class="input py-1.5 font-mono text-xs"
+                />
+              </label>
+              <label class="block space-y-1">
+                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">AWS Access Key ID</span>
+                <input
+                  type="text"
+                  name="aws_access_key_id"
+                  value="{{ b.config.aws_access_key_id }}"
+                  placeholder="AKIA..."
+                  class="input py-1.5 font-mono text-xs"
+                />
+              </label>
+              <label class="block space-y-1">
+                <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                  AWS Secret Access Key {% if b.has_aws_secret %}(saved, leave blank to keep){% endif %}
+                </span>
+                <input
+                  type="password"
+                  name="aws_secret_access_key"
+                  value=""
+                  autocomplete="off"
+                  placeholder="{% if b.has_aws_secret %}••••••••••••{% else %}Secret access key{% endif %}"
+                  class="input py-1.5 font-mono text-xs"
+                />
+              </label>
+            </div>
+            <p class="font-mono text-[10px] text-zinc-500">
+              Set Registry Prefix below to your AWS ECR repo prefix (e.g. <code class="text-zinc-300">123456789012.dkr.ecr.us-east-1.amazonaws.com/homebody</code>). Env vars (<code class="text-zinc-300">HOMEBODY_AWS_CODEBUILD_PROJECT</code>, <code class="text-zinc-300">AWS_REGION</code>, <code class="text-zinc-300">HOMEBODY_AWS_ECR_PREFIX</code>) also configure this automatically.
+            </p>
+          </div>
+        </details>
+
+        <details {% if b.config.backend.as_str() == "remote_buildkit" || b.config.backend.as_str() == "aws_codebuild" %}open{% endif %}>
+          <summary class="cursor-pointer font-mono text-[11px] text-zinc-500 hover:text-zinc-300">
+            Registry &amp; Custom Remote Builder credentials
           </summary>
           <div class="mt-2.5 grid gap-2.5 sm:grid-cols-2">
             <label class="block space-y-1">
@@ -299,7 +365,21 @@
           <span class="font-mono text-[10px] text-zinc-500">
             Target architecture: <code class="text-zinc-300">{{ b.target_platform }}</code>
           </span>
-          <button type="submit" class="btn-secondary px-3 py-1.5 text-xs">Save Settings</button>
+          <div class="flex flex-wrap items-center gap-2">
+            {% if b.config.backend.as_str() == "aws_codebuild" && b.config.is_aws_configured() %}
+              <button
+                type="button"
+                hx-post="/node/builds/test-aws"
+                hx-target="#homebody_builds_card"
+                hx-swap="outerHTML"
+                hx-disabled-elt="this"
+                class="btn-secondary px-3 py-1.5 text-xs"
+              >
+                Test AWS Connection
+              </button>
+            {% endif %}
+            <button type="submit" class="btn-secondary px-3 py-1.5 text-xs">Save Settings</button>
+          </div>
         </div>
       </form>
     </details>

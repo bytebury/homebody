@@ -27,6 +27,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/node", get(node_page))
         .route("/node/telemetry", get(node_telemetry_partial))
         .route("/node/builds/config", post(update_node_builds_config))
+        .route("/node/builds/test-aws", post(test_node_builds_aws))
         .route("/node/backups/config", post(update_node_backups_config))
         .route("/node/backups/test", post(test_node_backups_s3))
         .route(
@@ -303,6 +304,14 @@ struct UpdateBuildsConfigForm {
     registry_username: String,
     #[serde(default)]
     registry_token: String,
+    #[serde(default)]
+    aws_region: String,
+    #[serde(default)]
+    aws_codebuild_project: String,
+    #[serde(default)]
+    aws_access_key_id: String,
+    #[serde(default)]
+    aws_secret_access_key: String,
 }
 
 impl Validate for UpdateBuildsConfigForm {
@@ -321,7 +330,7 @@ async fn update_node_builds_config(
             "Admin privileges are required to configure Homebody Builds.".into(),
         ));
     }
-    let err = match builds::save_config(
+    let (notice, err) = match builds::save_config(
         state.db.as_ref(),
         UpdateBuildsConfig {
             backend: BuildsBackend::parse(&form.backend),
@@ -330,14 +339,38 @@ async fn update_node_builds_config(
             remote_registry_prefix: form.remote_registry_prefix,
             registry_username: form.registry_username,
             registry_token: (!form.registry_token.trim().is_empty()).then_some(form.registry_token),
+            aws_region: form.aws_region,
+            aws_codebuild_project: form.aws_codebuild_project,
+            aws_access_key_id: form.aws_access_key_id,
+            aws_secret_access_key: (!form.aws_secret_access_key.trim().is_empty())
+                .then_some(form.aws_secret_access_key),
         },
     )
     .await
     {
-        Ok(_) => None,
-        Err(e) => Some(e.to_string()),
+        Ok(_) => (Some("Build settings saved.".to_string()), None),
+        Err(e) => (None, Some(e.to_string())),
     };
-    let b = builds::inspect_status(state.db.as_ref(), err).await;
+    let mut b = builds::inspect_status(state.db.as_ref(), err).await;
+    b.notice = notice;
+    Ok(BuildsCardTemplate { b, is_admin: true })
+}
+
+async fn test_node_builds_aws(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to test AWS CodeBuild.".into(),
+        ));
+    }
+    let (notice, err) = match builds::test_aws_codebuild_connection(state.db.as_ref()).await {
+        Ok(msg) => (Some(msg), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let mut b = builds::inspect_status(state.db.as_ref(), err).await;
+    b.notice = notice;
     Ok(BuildsCardTemplate { b, is_admin: true })
 }
 
