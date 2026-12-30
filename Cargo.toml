@@ -8,6 +8,7 @@ name = "homebody-server"
 version = "0.8.1"
 edition = "2024"
 rust-version = "1.95"
+license-file = "LICENSE"
 publish = false
 
 [lib]
