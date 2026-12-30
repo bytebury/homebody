@@ -1190,20 +1190,11 @@ async fn show_project(
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
-    let mut cron_targets_by_service: std::collections::HashMap<
-        PrimaryKey,
-        std::collections::HashSet<PrimaryKey>,
-    > = std::collections::HashMap::new();
-    for j in &cron_jobs_env {
-        if j.enabled
-            && let Some(tid) = j.target_service_id
-        {
-            cron_targets_by_service
-                .entry(j.cron_service_id)
-                .or_default()
-                .insert(tid);
-        }
-    }
+    let slug_by_id: std::collections::HashMap<PrimaryKey, String> = raw_services
+        .iter()
+        .map(|s| (s.id, s.slug.to_string()))
+        .collect();
+    let cron_targets_by_service = build_cron_outbound_targets(&cron_jobs_env, &slug_by_id);
 
     let active_native_links: Vec<(
         PrimaryKey,
@@ -1236,11 +1227,6 @@ async fn show_project(
                     "load balancer",
                     s.attached_service_ids().into_iter().collect(),
                 )
-            } else if s.is_cron_plugin() {
-                (
-                    "cron schedule",
-                    cron_targets_by_service.remove(&s.id).unwrap_or_default(),
-                )
             } else if s.is_worm_audit_plugin() {
                 ("WORM audit", s.attached_service_ids().into_iter().collect())
             } else {
@@ -1271,16 +1257,28 @@ async fn show_project(
             let mut linked_slugs = service.linked_service_slugs();
             for (plugin_svc_id, plugin_slug, kind_label, attached_ids) in &active_native_links {
                 if service.id != *plugin_svc_id && attached_ids.contains(&service.id) {
-                    let pair = format!("{plugin_slug}:{kind_label}");
-                    if link_labels.is_empty() {
-                        link_labels = pair;
-                    } else {
-                        link_labels.push(';');
-                        link_labels.push_str(&pair);
-                    }
-                    if !linked_slugs.iter().any(|s| s == plugin_slug) {
-                        linked_slugs.push(plugin_slug.clone());
-                    }
+                    append_canvas_link(
+                        &mut link_labels,
+                        &mut linked_slugs,
+                        plugin_slug,
+                        kind_label,
+                    );
+                }
+            }
+            // Cron Scheduler invokes target services, so arrows point outward
+            // from the cron service toward each target it calls.
+            if service.is_cron_plugin()
+                && service.status
+                    == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+                && let Some(target_slugs) = cron_targets_by_service.get(&service.id)
+            {
+                for target_slug in target_slugs {
+                    append_canvas_link(
+                        &mut link_labels,
+                        &mut linked_slugs,
+                        target_slug,
+                        "cron schedule",
+                    );
                 }
             }
             let fleet_region_count = fleet_counts_by_service
@@ -6215,4 +6213,114 @@ async fn rotate_worm_token_handler(
         },
     )
     .await
+}
+
+fn append_canvas_link(
+    link_labels: &mut String,
+    linked_slugs: &mut Vec<String>,
+    target_slug: &str,
+    kind_label: &str,
+) {
+    if !link_labels.is_empty() {
+        link_labels.push(';');
+    }
+    link_labels.push_str(target_slug);
+    link_labels.push(':');
+    link_labels.push_str(kind_label);
+    if !linked_slugs.iter().any(|s| s == target_slug) {
+        linked_slugs.push(target_slug.to_string());
+    }
+}
+
+fn build_cron_outbound_targets(
+    cron_jobs: &[crate::domain::cron_job::CronJob],
+    slug_by_id: &std::collections::HashMap<PrimaryKey, String>,
+) -> std::collections::HashMap<PrimaryKey, std::collections::BTreeSet<String>> {
+    let mut targets: std::collections::HashMap<PrimaryKey, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    for j in cron_jobs {
+        if j.enabled
+            && let Some(tid) = j.target_service_id
+            && tid != j.cron_service_id
+            && let Some(target_slug) = slug_by_id.get(&tid)
+        {
+            targets
+                .entry(j.cron_service_id)
+                .or_default()
+                .insert(target_slug.clone());
+        }
+    }
+    targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cron_job(
+        cron_service_id: PrimaryKey,
+        target_service_id: Option<PrimaryKey>,
+        enabled: bool,
+    ) -> crate::domain::cron_job::CronJob {
+        let now = Utc::now();
+        crate::domain::cron_job::CronJob {
+            id: 1,
+            cron_service_id,
+            project_id: 1,
+            environment_id: 1,
+            name: "tick".into(),
+            schedule: "*/5 * * * *".into(),
+            job_kind: "service_command".into(),
+            target_service_id,
+            command_override: String::new(),
+            http_method: "POST".into(),
+            http_url: String::new(),
+            http_headers_encrypted: String::new(),
+            http_body: String::new(),
+            timeout_secs: 60,
+            enabled,
+            last_run_at: None,
+            last_status: String::new(),
+            last_duration_ms: 0,
+            last_exit_code: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn cron_canvas_links_point_from_scheduler_to_called_targets() {
+        let slugs = std::collections::HashMap::from([
+            (10, "cron-scheduler".to_string()),
+            (20, "worker".to_string()),
+            (30, "api".to_string()),
+            (40, "disabled-target".to_string()),
+        ]);
+        let jobs = vec![
+            cron_job(10, Some(20), true),
+            cron_job(10, Some(30), true),
+            cron_job(10, Some(20), true),  // duplicate target
+            cron_job(10, Some(40), false), // paused job ignored
+            cron_job(10, Some(10), true),  // self-link ignored
+            cron_job(10, None, true),      // external URL job has no target card
+        ];
+
+        let outbound = build_cron_outbound_targets(&jobs, &slugs);
+        let cron_targets = outbound.get(&10).expect("cron scheduler has targets");
+        let mut link_labels = String::new();
+        let mut linked_slugs = Vec::new();
+        for target_slug in cron_targets {
+            append_canvas_link(
+                &mut link_labels,
+                &mut linked_slugs,
+                target_slug,
+                "cron schedule",
+            );
+        }
+
+        assert_eq!(link_labels, "api:cron schedule;worker:cron schedule");
+        assert_eq!(linked_slugs, vec!["api".to_string(), "worker".to_string()]);
+        assert!(!outbound.contains_key(&20));
+        assert!(!outbound.contains_key(&30));
+    }
 }
