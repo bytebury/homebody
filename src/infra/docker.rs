@@ -313,6 +313,7 @@ impl DockerDriver {
                 };
             }
             if !Self::image_exists_locally(img).await {
+                ensure_ecr_docker_login_if_needed(img).await;
                 let pull = tokio::time::timeout(
                     Duration::from_secs(120),
                     Self::command()
@@ -1299,6 +1300,7 @@ impl DockerDriver {
                         let _ = docker_login_ghcr(&token).await;
                     }
                 }
+                ensure_ecr_docker_login_if_needed(img).await;
                 emit(&mut logs, &log_tx, &format!("[docker] pulling '{img}'..."));
                 let pull_child = Self::command()
                     .args(["pull", "--", img])
@@ -2587,6 +2589,88 @@ fn extract_published_container_port(ports_json: &str) -> Option<i32> {
     None
 }
 
+/// Extracts `(registry_host, aws_region)` from an AWS ECR image URI like
+/// `978355607776.dkr.ecr.us-east-2.amazonaws.com/homebody/release:api-hb-1`.
+pub fn parse_aws_ecr_host_and_region(image: &str) -> Option<(String, String)> {
+    let host = image.trim().split('/').next()?;
+    let after_ecr = host.split_once(".dkr.ecr.")?.1;
+    let region = after_ecr.strip_suffix(".amazonaws.com")?;
+    if region.is_empty()
+        || region.len() > 32
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    Some((host.to_string(), region.to_string()))
+}
+
+static ECR_LOGIN_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Ensures Docker is logged into AWS ECR before pulling a private ECR image.
+/// Uses the host `aws` CLI (which picks up EC2 IAM Instance Roles automatically)
+/// and caches logins for 6 hours (ECR tokens are valid for 12 hours).
+async fn ensure_ecr_docker_login_if_needed(image: &str) {
+    let Some((host, region)) = parse_aws_ecr_host_and_region(image) else {
+        return;
+    };
+    {
+        let cache = ECR_LOGIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = cache.get(&host)
+            && last.elapsed() < Duration::from_secs(6 * 3600)
+        {
+            return;
+        }
+    }
+
+    let pw_out = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new("aws")
+            .args(["ecr", "get-login-password", "--region", &region])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    let Ok(Ok(out)) = pw_out else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let password = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if password.is_empty() {
+        return;
+    }
+
+    let Ok(mut child) = DockerDriver::command()
+        .args(["login", "--username", "AWS", "--password-stdin", &host])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(password.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(15), child.wait()).await
+        && status.success()
+    {
+        ECR_LOGIN_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host, std::time::Instant::now());
+    }
+}
+
 async fn docker_login_ghcr(token: &str) -> bool {
     use tokio::io::AsyncWriteExt;
     let mut cmd = DockerDriver::command();
@@ -3436,6 +3520,20 @@ mod tests {
         assert!(strict_args.windows(2).any(|w| w == ["--cpus", "0.50"]));
         assert!(strict_args.windows(2).any(|w| w == ["--memory", "512m"]));
         assert!(strict_args.windows(2).any(|w| w == ["--pids-limit", "256"]));
+
+        assert_eq!(
+            parse_aws_ecr_host_and_region(
+                "978355607776.dkr.ecr.us-east-2.amazonaws.com/homebody/release:api-hb-1"
+            ),
+            Some((
+                "978355607776.dkr.ecr.us-east-2.amazonaws.com".to_string(),
+                "us-east-2".to_string(),
+            ))
+        );
+        assert_eq!(
+            parse_aws_ecr_host_and_region("ghcr.io/bytebury/homebody:latest"),
+            None
+        );
     }
 
     #[test]

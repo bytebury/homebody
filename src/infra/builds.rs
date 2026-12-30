@@ -461,7 +461,7 @@ pub async fn inspect_status(db: &PgPool, error: Option<String>) -> BuildsStatusV
                 if !config.is_aws_configured() {
                     (false, "setup needed".to_string(), "badge-warning")
                 } else {
-                    (true, "active".to_string(), "badge-success")
+                    (true, "connected to AWS".to_string(), "badge-success")
                 }
             }
             BuildsBackend::RemoteBuildkit => {
@@ -560,7 +560,11 @@ pub fn validate_pushed_image_for_service(
     }
     if !config.remote_registry_prefix.trim().is_empty() {
         let prefix = config.remote_registry_prefix.trim().trim_end_matches('/');
-        allowed_prefixes.push(format!("{prefix}/{}", service.slug));
+        if is_aws_ecr_repo_uri(prefix) {
+            allowed_prefixes.push(prefix.to_string());
+        } else {
+            allowed_prefixes.push(format!("{prefix}/{}", service.slug));
+        }
     }
 
     if allowed_prefixes.is_empty() {
@@ -641,6 +645,27 @@ fn validate_registry_prefix(prefix: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn is_aws_ecr_repo_uri(prefix: &str) -> bool {
+    let trimmed = prefix.trim().trim_end_matches('/');
+    let Some((host, repo)) = trimmed.split_once('/') else {
+        return false;
+    };
+    !repo.is_empty() && host.contains(".dkr.ecr.") && host.ends_with(".amazonaws.com")
+}
+
+/// Formats the target container image reference for an offloaded build.
+/// For AWS ECR repository URIs (e.g. `123.dkr.ecr.us-east-2.amazonaws.com/homebody/release`),
+/// pushes all services into that single repo using unique `<service_slug>-<tag>` tags
+/// so immutable ECR repos work out of the box with zero per-service repo creation.
+pub fn build_target_image_ref(prefix: &str, service_slug: &str, tag: &str) -> String {
+    let clean = prefix.trim().trim_end_matches('/');
+    if is_aws_ecr_repo_uri(clean) {
+        format!("{clean}:{service_slug}-{tag}")
+    } else {
+        format!("{clean}/{service_slug}:{tag}")
+    }
 }
 
 fn validate_aws_region(region: &str) -> Result<()> {
@@ -1166,7 +1191,7 @@ async fn run_aws_codebuild_build(
 
     let tag = format!("hb-{}", Utc::now().format("%Y%m%d%H%M%S"));
     let prefix = config.remote_registry_prefix.trim().trim_end_matches('/');
-    let full_image = format!("{prefix}/{}:{tag}", service.slug);
+    let full_image = build_target_image_ref(prefix, service.slug.as_str(), &tag);
 
     let mut env_overrides = vec![
         json!({ "name": "HB_GIT_REPO", "value": repo_url, "type": "PLAINTEXT" }),
@@ -1939,5 +1964,19 @@ mod tests {
         let spec = render_codebuild_buildspec();
         assert!(spec.contains("aws ecr get-login-password"));
         assert!(spec.contains("docker push \"$HB_FULL_IMAGE\""));
+
+        // Single immutable ECR repo uses unique <slug>-<tag> tags; GHCR uses <prefix>/<slug>:<tag>
+        assert_eq!(
+            build_target_image_ref(
+                "978355607776.dkr.ecr.us-east-2.amazonaws.com/homebody/release",
+                "api",
+                "hb-20261230"
+            ),
+            "978355607776.dkr.ecr.us-east-2.amazonaws.com/homebody/release:api-hb-20261230"
+        );
+        assert_eq!(
+            build_target_image_ref("ghcr.io/bytebury", "api", "hb-20261230"),
+            "ghcr.io/bytebury/api:hb-20261230"
+        );
     }
 }
