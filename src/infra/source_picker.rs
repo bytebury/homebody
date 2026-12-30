@@ -377,6 +377,7 @@ async fn save_github_auth(db: &PgPool, account: &str, token: &str) {
     *GITHUB_TOKEN_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner()) = Some(clean.to_string());
+    *GITHUB_SCOPES_CACHE.lock().await = None;
 }
 
 /// Signs out of GitHub by clearing the persisted encrypted token and best-effort
@@ -388,6 +389,7 @@ pub async fn disconnect_github(db: &PgPool) -> Result<()> {
     *GITHUB_TOKEN_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    *GITHUB_SCOPES_CACHE.lock().await = None;
     let _ = tokio::time::timeout(
         Duration::from_secs(4),
         Command::new("gh")
@@ -905,12 +907,67 @@ fn parse_gh_active_account(output: &str) -> Option<String> {
     current
 }
 
-/// Starts a GitHub OAuth device-code login via `gh auth login --web` without
-/// opening a terminal, returning the one-time code and verification URL while
-/// keeping `gh` running in the background until login completes and persisting
-/// the encrypted OAuth token into Postgres.
+#[derive(Debug, Clone)]
+enum DeviceLoginOutcome {
+    Pending,
+    Succeeded,
+    Failed(String),
+}
+
+static GITHUB_DEVICE_LOGIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GITHUB_DEVICE_LOGIN_STATE: LazyLock<std::sync::Mutex<Option<(u64, DeviceLoginOutcome)>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Consumes any failure from the most recent GitHub device-code login attempt
+/// so polling UI can stop spinning and display an actionable message.
+pub fn take_github_device_login_error() -> Option<String> {
+    let mut guard = GITHUB_DEVICE_LOGIN_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((_, DeviceLoginOutcome::Failed(_))) = guard.as_ref()
+        && let Some((_, DeviceLoginOutcome::Failed(msg))) = guard.take()
+    {
+        return Some(msg);
+    }
+    None
+}
+
+/// Returns `true` if the most recent GitHub device-code login finished
+/// successfully (clears the marker once consumed).
+pub fn take_github_device_login_succeeded() -> bool {
+    let mut guard = GITHUB_DEVICE_LOGIN_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if matches!(guard.as_ref(), Some((_, DeviceLoginOutcome::Succeeded))) {
+        guard.take();
+        return true;
+    }
+    false
+}
+
+/// Starts a GitHub OAuth device-code login via `gh auth login --web` in an
+/// isolated ephemeral `GH_CONFIG_DIR`, returning the one-time code and
+/// verification URL while draining `stderr` in the background until login
+/// completes, then persisting the encrypted OAuth token into Postgres.
 pub async fn start_github_device_login(db: PgPool) -> Result<GitHubLoginChallenge> {
-    let mut child = Command::new("gh")
+    let run_id = GITHUB_DEVICE_LOGIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_config_dir =
+        std::env::temp_dir().join(format!("hb-gh-login-{}-{nonce}", std::process::id()));
+    tokio::fs::create_dir_all(&tmp_config_dir)
+        .await
+        .map_err(|e| AppError::Internal(format!("Could not prepare temp GitHub dir: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&tmp_config_dir, std::fs::Permissions::from_mode(0o700))
+            .await;
+    }
+
+    let mut child = match Command::new("gh")
         .args([
             "auth",
             "login",
@@ -919,30 +976,44 @@ pub async fn start_github_device_login(db: PgPool) -> Result<GitHubLoginChalleng
             "--git-protocol",
             "https",
             "--web",
+            "--insecure-storage",
             "--scopes",
             "repo,admin:repo_hook,read:org,read:packages,workflow",
         ])
+        .env("GH_CONFIG_DIR", &tmp_config_dir)
         .env("BROWSER", "true")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| {
-            AppError::BadRequest(
+    {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = tokio::fs::remove_dir_all(&tmp_config_dir).await;
+            return Err(AppError::BadRequest(
                 "GitHub CLI (`gh`) is not installed on this host. You can still paste any public Git URL directly."
                     .to_string(),
-            )
-        })?;
+            ));
+        }
+    };
 
     // Send a newline so `gh` proceeds past "Press Enter to open github.com in your browser..."
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"\n").await;
     }
 
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| AppError::Internal("Could not read GitHub login output.".into()))?;
+    let stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill().await;
+            let _ = tokio::fs::remove_dir_all(&tmp_config_dir).await;
+            return Err(AppError::Internal(
+                "Could not read GitHub login output.".into(),
+            ));
+        }
+    };
     let mut lines = BufReader::new(stderr).lines();
 
     let mut user_code: Option<String> = None;
@@ -968,36 +1039,112 @@ pub async fn start_github_device_login(db: PgPool) -> Result<GitHubLoginChalleng
 
     if read_result.is_err() || user_code.is_none() {
         let _ = child.kill().await;
+        let _ = tokio::fs::remove_dir_all(&tmp_config_dir).await;
         return Err(AppError::BadRequest(
             "Could not start GitHub device login. Try pasting a public Git URL or signing in with `gh auth login`."
                 .to_string(),
         ));
     }
 
-    // Keep `gh auth login` alive in the background (max 5 minutes) until the user
-    // finishes browser auth, then persist the encrypted token into Postgres.
+    *GITHUB_DEVICE_LOGIN_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((run_id, DeviceLoginOutcome::Pending));
+
+    // Keep `gh auth login` AND its `stderr` reader alive in the background (max
+    // 5 minutes). Closing `stderr` early causes `SIGPIPE` when `gh` prints
+    // "Authentication complete." right after browser approval.
     tokio::spawn(async move {
-        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(300), child.wait()).await
-            && status.success()
-            && let Some(tok) = read_gh_cli_token().await
-        {
-            let account = match tokio::time::timeout(
-                Duration::from_secs(4),
-                Command::new("gh").args(["auth", "status"]).output(),
-            )
-            .await
-            {
-                Ok(Ok(out)) => {
-                    let combined = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    parse_gh_active_account(&combined).unwrap_or_default()
+        let drain_stderr = tokio::spawn(async move {
+            let mut last_line = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    last_line = trimmed.to_string();
                 }
-                _ => String::new(),
-            };
-            save_github_auth(&db, &account, &tok).await;
+            }
+            last_line
+        });
+
+        let outcome = match tokio::time::timeout(Duration::from_secs(300), child.wait()).await {
+            Ok(Ok(status)) if status.success() => {
+                let _ = drain_stderr.await;
+                let tok = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    Command::new("gh")
+                        .args(["auth", "token", "--hostname", "github.com"])
+                        .env("GH_CONFIG_DIR", &tmp_config_dir)
+                        .env_remove("GH_TOKEN")
+                        .env_remove("GITHUB_TOKEN")
+                        .output(),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|t| !t.is_empty());
+
+                if let Some(tok) = tok {
+                    let account = match tokio::time::timeout(
+                        Duration::from_secs(4),
+                        Command::new("gh")
+                            .args(["auth", "status"])
+                            .env("GH_CONFIG_DIR", &tmp_config_dir)
+                            .env_remove("GH_TOKEN")
+                            .env_remove("GITHUB_TOKEN")
+                            .output(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(out)) => {
+                            let combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&out.stdout),
+                                String::from_utf8_lossy(&out.stderr)
+                            );
+                            parse_gh_active_account(&combined).unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    save_github_auth(&db, &account, &tok).await;
+                    DeviceLoginOutcome::Succeeded
+                } else {
+                    DeviceLoginOutcome::Failed(
+                        "GitHub authorization finished, but no OAuth token was returned. Try again."
+                            .to_string(),
+                    )
+                }
+            }
+            Ok(Ok(_)) => {
+                let last_err = drain_stderr.await.unwrap_or_default();
+                let detail = if last_err.is_empty() {
+                    "GitHub authorization did not complete. Click Enable Cloud Builds to try again."
+                        .to_string()
+                } else {
+                    format!("GitHub authorization failed: {last_err}")
+                };
+                DeviceLoginOutcome::Failed(detail)
+            }
+            Ok(Err(e)) => {
+                let _ = drain_stderr.await;
+                DeviceLoginOutcome::Failed(format!("GitHub login process error: {e}"))
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = drain_stderr.await;
+                DeviceLoginOutcome::Failed(
+                    "GitHub device code expired after 5 minutes. Click Enable Cloud Builds for a fresh code."
+                        .to_string(),
+                )
+            }
+        };
+
+        let _ = tokio::fs::remove_dir_all(&tmp_config_dir).await;
+        let mut guard = GITHUB_DEVICE_LOGIN_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|(id, _)| *id == run_id) {
+            *guard = Some((run_id, outcome));
         }
     });
 

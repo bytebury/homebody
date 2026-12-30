@@ -2242,7 +2242,14 @@ SERVER_URL="${{HOMEBODY_SERVER_URL:-{safe_default}}}"
 BUILD_TOKEN="${{HOMEBODY_BUILD_TOKEN:-}}"
 BUILD_CONCURRENCY="${{HOMEBODY_BUILD_CONCURRENCY:-}}"
 IMAGE="${{HOMEBODY_WORKER_IMAGE:-{WORKER_IMAGE}}}"
-CONTAINER_NAME="homebody-build-worker"
+HOST_SLUG="$(printf '%s' "$SERVER_URL" | sed -e 's|^[a-zA-Z]*://||' -e 's|/.*||' -e 's|[^a-zA-Z0-9]|-|g' -e 's|--*|-|g' -e 's|^-||' -e 's|-$||' | tr '[:upper:]' '[:lower:]')"
+if [ -n "${{HOMEBODY_WORKER_CONTAINER_NAME:-}}" ]; then
+  CONTAINER_NAME="$HOMEBODY_WORKER_CONTAINER_NAME"
+elif [ -n "$HOST_SLUG" ]; then
+  CONTAINER_NAME="homebody-build-worker-$HOST_SLUG"
+else
+  CONTAINER_NAME="homebody-build-worker"
+fi
 
 if [ -z "$SERVER_URL" ] || [ -z "$BUILD_TOKEN" ]; then
   echo "Error: HOMEBODY_SERVER_URL and HOMEBODY_BUILD_TOKEN are required." >&2
@@ -2517,13 +2524,17 @@ pub async fn run_worker_cli() -> Result<()> {
     let endpoint: SharedWorkerEndpoint = std::sync::Arc::new(std::sync::RwLock::new(initial_state));
 
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .user_agent("homebody-build-worker/0.1")
         .build()
         .map_err(|e| AppError::Internal(format!("HTTP client init failed: {e}")))?;
 
     let upload_client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .user_agent("homebody-build-worker/0.1")
         .build()
         .map_err(|e| AppError::Internal(format!("Upload HTTP client init failed: {e}")))?;
