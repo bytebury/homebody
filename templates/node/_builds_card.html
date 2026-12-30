@@ -94,24 +94,28 @@
           Your Build Machines
           {% if b.online_workers > 0 %}
             &middot; <span class="text-emerald-400">{{ b.online_workers }} online</span>
+            {% if b.online_workers > 1 %}
+              &middot; <span class="text-sky-400">round-robin</span>
+            {% endif %}
+            &middot; <span class="text-zinc-300">{{ b.total_build_slots }} concurrent slot{% if b.total_build_slots != 1 %}s{% endif %}</span>
           {% endif %}
         </div>
         <p class="mt-0.5 text-[11px] text-zinc-500">
-          Use your desktop PC, Mac, or a bigger VPS to build apps fast: 1 command, zero open ports.
+          Use your desktop PC, Mac, or a bigger VPS to build apps fast: 1 command, zero open ports. Pair multiple machines for automatic round-robin builds.
         </p>
       </div>
     </div>
 
     {% if !b.workers.is_empty() %}
       <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
-        {% for w in b.workers %}
+        {% for w in &b.workers %}
           <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="led {% if w.is_busy %}led-building{% else if w.is_online %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
                 <span class="truncate text-xs font-medium text-zinc-100">{{ w.name }}</span>
                 {% if w.is_busy %}
-                  <span class="badge-warning text-[10px]">building</span>
+                  <span class="badge-warning text-[10px]">building {{ w.active_builds }}/{{ w.max_concurrent_builds }}</span>
                 {% else if w.is_online %}
                   <span class="badge-success text-[10px]">online</span>
                 {% else %}
@@ -120,19 +124,50 @@
               </div>
               <div class="mt-0.5 truncate font-mono text-[10px] text-zinc-500">
                 {{ w.specs_summary() }}
+                {% if !is_admin %}
+                  &middot; {{ w.max_concurrent_builds }} concurrent build{% if w.max_concurrent_builds != 1 %}s{% endif %}
+                {% endif %}
               </div>
             </div>
             {% if is_admin %}
-              <form
-                hx-post="/node/builds/workers/{{ w.id }}/delete"
-                hx-target="#homebody_builds_card"
-                hx-swap="outerHTML"
-                hx-confirm="Revoke and remove build machine '{{ w.name }}'?"
-              >
-                <button type="submit" class="btn-ghost px-2 py-1 font-mono text-[11px] text-zinc-400 hover:text-rose-300">
-                  Remove
-                </button>
-              </form>
+              <div class="flex items-center gap-2">
+                <form
+                  hx-post="/node/builds/workers/{{ w.id }}/concurrency"
+                  hx-trigger="change"
+                  hx-target="#homebody_builds_card"
+                  hx-swap="outerHTML"
+                  class="inline-flex items-center"
+                >
+                  <select
+                    name="max_concurrent_builds"
+                    aria-label="Concurrent builds for {{ w.name }}"
+                    data-tooltip="Max concurrent builds on this machine"
+                    class="input w-auto py-1 font-mono text-[11px]"
+                  >
+                    {% if w.max_concurrent_builds != 1 && w.max_concurrent_builds != 2 && w.max_concurrent_builds != 3 && w.max_concurrent_builds != 4 && w.max_concurrent_builds != 6 && w.max_concurrent_builds != 8 && w.max_concurrent_builds != 12 && w.max_concurrent_builds != 16 %}
+                      <option value="{{ w.max_concurrent_builds }}" selected>{{ w.max_concurrent_builds }} concurrent</option>
+                    {% endif %}
+                    <option value="1" {% if w.max_concurrent_builds == 1 %}selected{% endif %}>1 concurrent</option>
+                    <option value="2" {% if w.max_concurrent_builds == 2 %}selected{% endif %}>2 concurrent</option>
+                    <option value="3" {% if w.max_concurrent_builds == 3 %}selected{% endif %}>3 concurrent</option>
+                    <option value="4" {% if w.max_concurrent_builds == 4 %}selected{% endif %}>4 concurrent</option>
+                    <option value="6" {% if w.max_concurrent_builds == 6 %}selected{% endif %}>6 concurrent</option>
+                    <option value="8" {% if w.max_concurrent_builds == 8 %}selected{% endif %}>8 concurrent</option>
+                    <option value="12" {% if w.max_concurrent_builds == 12 %}selected{% endif %}>12 concurrent</option>
+                    <option value="16" {% if w.max_concurrent_builds == 16 %}selected{% endif %}>16 concurrent</option>
+                  </select>
+                </form>
+                <form
+                  hx-post="/node/builds/workers/{{ w.id }}/delete"
+                  hx-target="#homebody_builds_card"
+                  hx-swap="outerHTML"
+                  hx-confirm="Revoke and remove build machine '{{ w.name }}'?"
+                >
+                  <button type="submit" class="btn-ghost px-2 py-1 font-mono text-[11px] text-zinc-400 hover:text-rose-300">
+                    Remove
+                  </button>
+                </form>
+              </div>
             {% endif %}
           </div>
         {% endfor %}
