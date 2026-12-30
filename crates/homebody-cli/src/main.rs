@@ -97,6 +97,11 @@ enum Commands {
         #[command(subcommand)]
         action: StatusPageCommands,
     },
+    /// Search permanent WORM audit logs or cryptographically verify chain integrity
+    Worm {
+        #[command(subcommand)]
+        action: WormCommands,
+    },
     /// Install an approved plugin into a project environment
     PluginInstall {
         /// Numeric project ID
@@ -263,6 +268,41 @@ enum StatusPageCommands {
         /// Impact: none, minor, major, critical
         #[arg(long)]
         impact: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum WormCommands {
+    /// Search and list permanent WORM audit events for a worm-audit plugin service
+    Events {
+        /// Numeric Audit Log (WORM) service ID
+        service_id: i32,
+        /// Full-text or substring search query (event, actor, resource, JSON, or hash)
+        #[arg(long, short = 'q')]
+        query: Option<String>,
+        /// Filter by source (platform, app, http, webhook, vault)
+        #[arg(long)]
+        source: Option<String>,
+        /// Filter by severity (info, notice, warning, critical)
+        #[arg(long)]
+        severity: Option<String>,
+        /// Filter by actor identifier
+        #[arg(long)]
+        actor: Option<String>,
+        /// Lower UTC bound (RFC3339 or YYYY-MM-DD)
+        #[arg(long)]
+        from: Option<String>,
+        /// Upper UTC bound (RFC3339 or YYYY-MM-DD)
+        #[arg(long)]
+        to: Option<String>,
+        /// Maximum entries to return (1..200)
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+    /// Cryptographically verify the entire SHA-256 hash chain and HMAC seals for a vault
+    Verify {
+        /// Numeric Audit Log (WORM) service ID
+        service_id: i32,
     },
 }
 
@@ -912,6 +952,111 @@ async fn dispatch_command(
                 Ok(())
             }
         },
+        Commands::Worm { action } => match action {
+            WormCommands::Events {
+                service_id,
+                query,
+                source,
+                severity,
+                actor,
+                from,
+                to,
+                limit,
+            } => {
+                let mut payload = json!({
+                    "service_id": service_id,
+                    "limit": limit.clamp(1, 200),
+                });
+                if let Some(q) = query {
+                    payload["query"] = json!(q);
+                }
+                if let Some(s) = source {
+                    payload["source"] = json!(s);
+                }
+                if let Some(sev) = severity {
+                    payload["severity"] = json!(sev);
+                }
+                if let Some(a) = actor {
+                    payload["actor"] = json!(a);
+                }
+                if let Some(f) = from {
+                    payload["from"] = json!(f);
+                }
+                if let Some(t) = to {
+                    payload["to"] = json!(t);
+                }
+                let data = client.call_tool("list_worm_events", payload).await?;
+                if json_out {
+                    print_json(&data);
+                    return Ok(());
+                }
+                println!(
+                    "Vault: {} (permanent) | matching {} of {} total entries",
+                    str_field(&data, "vault_slug"),
+                    val_str(&data["total_matching"]),
+                    val_str(&data["total_vault_entries"]),
+                );
+                let rows: Vec<Vec<String>> = data["events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|ev| {
+                        let hash = str_field(ev, "entry_hash");
+                        let short_hash = &hash[..hash.len().min(12)];
+                        vec![
+                            format!("#{}", val_str(&ev["sequence_no"])),
+                            str_field(ev, "occurred_at").to_string(),
+                            str_field(ev, "source").to_string(),
+                            str_field(ev, "event_type").to_string(),
+                            str_field(ev, "actor").to_string(),
+                            str_field(ev, "resource").to_string(),
+                            short_hash.to_string(),
+                        ]
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    println!("No matching WORM audit events.");
+                } else {
+                    print!(
+                        "\n{}",
+                        format_table(
+                            &[
+                                "SEQ", "UTC TIME", "SOURCE", "EVENT", "ACTOR", "RESOURCE", "HASH"
+                            ],
+                            &rows
+                        )
+                    );
+                }
+                Ok(())
+            }
+            WormCommands::Verify { service_id } => {
+                let data = client
+                    .call_tool("verify_worm_chain", json!({ "service_id": service_id }))
+                    .await?;
+                if json_out {
+                    print_json(&data);
+                } else {
+                    let verified = data["verified"].as_bool().unwrap_or(false);
+                    let checked = val_str(&data["checked_count"]);
+                    let slug = str_field(&data, "vault_slug");
+                    let root = str_field(&data, "root_hash");
+                    if verified {
+                        println!(
+                            "VERIFIED: vault '{slug}' ({checked} permanent entries intact)\nRoot hash: {root}"
+                        );
+                    } else {
+                        let reason = str_field(&data, "failure_reason");
+                        eprintln!(
+                            "INTEGRITY FAILURE: vault '{slug}' after {checked} entries\nReason: {reason}"
+                        );
+                    }
+                }
+                if !data["verified"].as_bool().unwrap_or(false) {
+                    return Err("WORM chain verification failed.".into());
+                }
+                Ok(())
+            }
+        },
         Commands::PluginInstall {
             project_id,
             plugin_slug,
@@ -1440,6 +1585,32 @@ mod tests {
             sp.command,
             Commands::StatusPage {
                 action: StatusPageCommands::Show { service_id: 9 }
+            }
+        ));
+
+        let worm_ev = Cli::try_parse_from([
+            "homebody",
+            "worm",
+            "events",
+            "12",
+            "--query",
+            "invoice.paid",
+            "--source",
+            "app",
+        ])
+        .unwrap();
+        assert!(matches!(
+            worm_ev.command,
+            Commands::Worm {
+                action: WormCommands::Events { service_id: 12, .. }
+            }
+        ));
+
+        let worm_ver = Cli::try_parse_from(["homebody", "worm", "verify", "12"]).unwrap();
+        assert!(matches!(
+            worm_ver.command,
+            Commands::Worm {
+                action: WormCommands::Verify { service_id: 12 }
             }
         ));
     }

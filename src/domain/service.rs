@@ -304,6 +304,13 @@ impl Service {
                     || self.slug.as_str().contains("cron-scheduler")))
     }
 
+    pub fn is_worm_audit_plugin(&self) -> bool {
+        self.runtime_id == "builtin:worm-audit"
+            || (self.source_kind == ServiceSourceKind::Plugin
+                && self.image.trim().is_empty()
+                && self.slug.as_str().contains("worm-audit"))
+    }
+
     pub fn is_native_builtin_plugin(&self) -> bool {
         self.is_telemetry_plugin()
             || self.is_builds_plugin()
@@ -311,6 +318,7 @@ impl Service {
             || self.is_status_page_plugin()
             || self.is_load_balancer_plugin()
             || self.is_cron_plugin()
+            || self.is_worm_audit_plugin()
     }
 
     pub fn is_database_service(&self) -> bool {
@@ -364,6 +372,10 @@ impl Service {
         self.attached_service_ids()
     }
 
+    pub fn worm_audit_attached_ids(&self) -> Vec<PrimaryKey> {
+        self.attached_service_ids()
+    }
+
     pub fn attached_service_ids(&self) -> Vec<PrimaryKey> {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&self.plugin_config_json) else {
             return Vec::new();
@@ -394,6 +406,10 @@ impl Service {
     }
 
     pub fn encode_status_page_attached_ids(ids: &[PrimaryKey]) -> String {
+        Self::encode_attached_service_ids(ids)
+    }
+
+    pub fn encode_worm_audit_attached_ids(ids: &[PrimaryKey]) -> String {
         Self::encode_attached_service_ids(ids)
     }
 
@@ -447,6 +463,8 @@ impl Service {
             || self.runtime_id == "builtin:cron"
         {
             "cron-runner"
+        } else if slug.contains("worm-audit") || self.runtime_id == "builtin:worm-audit" {
+            "worm-audit"
         } else {
             ""
         }

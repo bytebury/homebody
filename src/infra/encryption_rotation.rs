@@ -536,6 +536,33 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
+    // 21. worm_vaults (write_token_encrypted)
+    {
+        let rows = sqlx::query!(
+            r#"
+            SELECT id, write_token_encrypted
+              FROM worm_vaults
+             WHERE write_token_encrypted <> ''
+               AND ($1 OR write_token_encrypted NOT LIKE 'enc:v1:%')
+            "#,
+            rotating
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            if let Some(enc) = rotate_non_empty(ring, &row.write_token_encrypted)? {
+                sqlx::query!(
+                    "UPDATE worm_vaults SET write_token_encrypted = $1 WHERE id = $2",
+                    enc,
+                    row.id
+                )
+                .execute(&mut *tx)
+                .await?;
+                updated += 1;
+            }
+        }
+    }
+
     tx.commit().await?;
 
     if rotating {

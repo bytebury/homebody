@@ -29,6 +29,7 @@ pub mod user_activity;
 pub mod user_flag;
 pub mod user_note;
 pub mod value_objects;
+pub mod worm_audit;
 
 use crate::prelude::*;
 
