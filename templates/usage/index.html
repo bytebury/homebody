@@ -106,7 +106,7 @@
             <thead class="border-b border-zinc-800 bg-[#111116] text-[10px] uppercase tracking-wider text-zinc-500">
               <tr>
                 <th class="px-3.5 py-2.5">Project</th>
-                <th class="px-3.5 py-2.5">Scope</th>
+                <th class="px-3.5 py-2.5">Owner</th>
                 <th class="px-3.5 py-2.5">Compute</th>
                 <th class="px-3.5 py-2.5">Memory</th>
                 <th class="px-3.5 py-2.5">Disk</th>
@@ -124,7 +124,12 @@
                   </td>
                   <td class="px-3.5 py-2.5">
                     {% if let Some(team) = &row.team_name %}
-                      <span class="badge-info text-[10px]">{{ team }}</span>
+                      <span class="badge-info inline-flex items-center gap-1.5 text-[10px]" title="Team: {{ team }}">
+                        <svg width="11" height="11" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                          <path fill="currentColor" d="M3 2h2v2H3V2zm4 1h2v2H7V3zM1 6h6v4H1V6zm1 1v2h4V7H2zm6 0h3v3H8V7z" />
+                        </svg>
+                        <span>{{ team }}</span>
+                      </span>
                     {% else %}
                       <span class="badge-neutral text-[10px]">Personal</span>
                     {% endif %}
