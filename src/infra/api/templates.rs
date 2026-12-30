@@ -627,7 +627,8 @@ fn parse_env_override_fields(
                     "Environment variable '{env_key}' for '{svc_name}' exceeds {MAX_TEMPLATE_ENV_VALUE_LEN} bytes."
                 )));
             }
-            map.insert((svc_name.clone(), env_key.clone()), trimmed.to_string());
+            let unquoted = crate::domain::service::Service::unquote_env_value(trimmed);
+            map.insert((svc_name.clone(), env_key.clone()), unquoted);
         }
     }
     Ok(map)

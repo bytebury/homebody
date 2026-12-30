@@ -117,11 +117,46 @@
       <span class="text-[11px] text-zinc-500">Uptime</span>
       <span class="text-zinc-200">{{ usage.uptime }}</span>
     </div>
+    {% if service.supports_resource_limits() %}
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+        <span class="text-[11px] text-zinc-500">Resource Limits</span>
+        <span class="text-zinc-200">{{ service.resource_limits_summary() }}</span>
+      </div>
+    {% endif %}
     {% if let Some(hd) = host_disk %}
       <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
         <span class="text-[11px] text-zinc-500">Host Disk</span>
         <span class="text-zinc-200">{{ hd.used_human() }} / {{ hd.total_human() }} ({{ hd.avail_human() }} free)</span>
       </div>
     {% endif %}
+  </div>
+
+  <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3">
+    <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+      <span>Month-to-Date ({{ monthly.period_label }})</span>
+      <span>{{ monthly.sample_count }} samples</span>
+    </div>
+    <div class="grid grid-cols-2 gap-2 font-mono text-xs sm:grid-cols-5">
+      <div>
+        <div class="text-[10px] text-zinc-500">Compute</div>
+        <div class="text-zinc-100">{{ monthly.vcpu_hours_display() }}</div>
+      </div>
+      <div>
+        <div class="text-[10px] text-zinc-500">Memory</div>
+        <div class="text-zinc-100">{{ monthly.memory_gib_hours_display() }}</div>
+      </div>
+      <div>
+        <div class="text-[10px] text-zinc-500">Disk</div>
+        <div class="text-zinc-100">{{ monthly.disk_gib_hours_display() }}</div>
+      </div>
+      <div>
+        <div class="text-[10px] text-zinc-500">Egress</div>
+        <div class="text-sky-300">{{ monthly.egress_human() }}</div>
+      </div>
+      <div>
+        <div class="text-[10px] text-zinc-500">Builds</div>
+        <div class="text-zinc-100">{{ monthly.build_minutes_display() }}</div>
+      </div>
+    </div>
   </div>
 </div>
