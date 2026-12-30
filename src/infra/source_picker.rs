@@ -51,6 +51,26 @@ pub async fn user_github_account(db: &PgPool, user_id: PrimaryKey) -> Option<Str
     .filter(|a| !a.is_empty())
 }
 
+/// Returns `true` when `user_id` already has a GitHub connection (their own
+/// encrypted connection, or host-level `github_auth` when `allow_host_fallback`
+/// is permitted on a self-hosted admin server). Never spawns a subprocess.
+pub async fn is_github_connected_for_user(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    allow_host_fallback: bool,
+) -> bool {
+    if user_github_account(db, user_id).await.is_some() {
+        return true;
+    }
+    if allow_host_fallback {
+        if cached_github_token().is_some() {
+            return true;
+        }
+        return load_github_auth(db).await.is_some();
+    }
+    false
+}
+
 /// Loads a user's own encrypted GitHub connection `(account, token)`.
 pub async fn load_user_github_auth(db: &PgPool, user_id: PrimaryKey) -> Option<(String, String)> {
     let row = sqlx::query!(

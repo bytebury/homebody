@@ -2764,21 +2764,29 @@
           </div>
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="font-mono text-xs font-medium text-zinc-100">Homebody Builds (Serverless)</span>
-              {% if builds_attached %}
+              <span class="font-mono text-xs font-medium text-zinc-100">Homebody Builds</span>
+              {% if builds_has_personal_builder %}
+                <span class="badge-success text-[10px]">personal builder ($0)</span>
+              {% else if builds_managed_automatically %}
+                <span class="badge-success text-[10px]">enabled (auto)</span>
+              {% else if builds_attached %}
                 <span class="badge-success text-[10px]">attached</span>
               {% else %}
                 <span class="badge-neutral text-[10px]">local build</span>
               {% endif %}
             </div>
             <p class="mt-0.5 text-[11px] text-zinc-400">
-              {% if builds_attached %}
+              {% if builds_has_personal_builder %}
+                Builds on your paired personal Build Machine (<a href="/settings?tab=builders" class="cozy-accent hover:underline">Settings &rarr; Builders</a>) with $0 cloud build fees.
+              {% else if builds_managed_automatically %}
+                Builds automatically via {{ builds_backend_label }} ({{ builds_target_platform }}) with BuildKit layer caching. Pair your own builder in <a href="/settings?tab=builders" class="cozy-accent hover:underline">Settings &rarr; Builders</a> for $0 build fees.
+              {% else if builds_attached %}
                 Builds off-box via {{ builds_backend_label }} ({{ builds_target_platform }}) and auto-pulls onto this server.
               {% else %}
                 Offload Docker builds off this box to prevent OOM &amp; disk exhaustion.
               {% endif %}
             </p>
-            {% if builds_attached %}
+            {% if builds_attached && !builds_managed_automatically %}
               <div class="mt-1 truncate font-mono text-[10px] text-zinc-500">
                 Webhook: <code class="text-zinc-300">{{ builds_webhook_url }}</code>
               </div>
@@ -2786,7 +2794,7 @@
           </div>
         </div>
         <div class="flex shrink-0 flex-wrap items-center gap-2">
-          {% if builds_is_aws_codebuild %}
+          {% if builds_is_aws_codebuild && !builds_has_personal_builder %}
             <form
               hx-post="/projects/{{ project.id }}/services/{{ service.id }}/build-runner"
               hx-trigger="change"
@@ -2815,22 +2823,24 @@
               </select>
             </form>
           {% endif %}
-          <form
-            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/builds"
-            hx-target="#modal"
-            hx-swap="innerHTML"
-            class="shrink-0"
-          >
-            <input type="hidden" name="target_service_id" value="{{ service.id }}" />
-            <input type="hidden" name="return_tab" value="settings" />
-            {% if builds_attached %}
-              <input type="hidden" name="attached" value="0" />
-              <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Disable</button>
-            {% else %}
-              <input type="hidden" name="attached" value="1" />
-              <button type="submit" class="btn-mint px-2.5 py-1 text-xs">Enable Serverless Builds</button>
-            {% endif %}
-          </form>
+          {% if !builds_managed_automatically %}
+            <form
+              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/builds"
+              hx-target="#modal"
+              hx-swap="innerHTML"
+              class="shrink-0"
+            >
+              <input type="hidden" name="target_service_id" value="{{ service.id }}" />
+              <input type="hidden" name="return_tab" value="settings" />
+              {% if builds_attached %}
+                <input type="hidden" name="attached" value="0" />
+                <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Disable</button>
+              {% else %}
+                <input type="hidden" name="attached" value="1" />
+                <button type="submit" class="btn-mint px-2.5 py-1 text-xs">Enable Serverless Builds</button>
+              {% endif %}
+            </form>
+          {% endif %}
         </div>
       </div>
     {% endif %}

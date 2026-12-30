@@ -5,7 +5,7 @@
 >
   {% if shared.user.is_some() %}
     <div class="mx-auto grid max-w-md grid-cols-4 font-mono text-[11px]">
-      {% if shared.can_manage_local_host() %}
+      {% if shared.can_use_projects() %}
         <a href="/projects" class="flex flex-col items-center gap-1 py-2.5 text-zinc-400 transition-colors hover:text-zinc-100">
           <svg width="16" height="16" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art" aria-hidden="true">
             <path fill="currentColor" d="M1 1h4v4H1V1zm6 0h4v4H7V1zM1 7h4v4H1V7zm6 0h4v4H7V7z" />

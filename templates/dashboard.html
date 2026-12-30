@@ -19,12 +19,6 @@
     </div>
     <div class="flex flex-wrap items-center gap-2">
       {% if can_use_projects %}
-        <a href="/templates" class="btn-secondary">
-          <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-            <path fill="currentColor" d="M1 1h10v3H1V1zm1 1v1h8V2H2zM1 5h4v6H1V5zm1 1v4h2V6H2zm4-1h5v2H6V5zm0 3h5v3H6V8z" />
-          </svg>
-          <span>Templates</span>
-        </a>
         <button type="button" hx-get="/projects/new" hx-target="#modal" class="btn-primary">
           <svg width="14" height="14" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
             <path fill="currentColor" d="M5 2h2v3h3v2H7v3H5V7H2V5h3V2z" />
@@ -59,17 +53,11 @@
           <span class="badge-neutral font-mono text-[10px]">{{ projects.len() }}</span>
         </div>
         <div class="flex flex-wrap items-center gap-3 font-mono text-xs">
-          {% if let Some(acct) = &github_account %}
-            <a href="/settings?tab=github" class="inline-flex items-center gap-1.5 cozy-muted hover:underline">
-              <span class="led led-running" aria-hidden="true"></span>
-              <span>GitHub: @{{ acct }}</span>
-            </a>
-          {% else %}
-            <a href="/settings?tab=github" class="cozy-accent hover:underline">Connect GitHub &rarr;</a>
+          {% if !github_connected %}
+            <a href="/settings?tab=github" class="cozy-accent hover:underline">Connect GitHub&nbsp;&rarr;</a>
           {% endif %}
-          <a href="/usage" class="cozy-muted hover:underline">Usage</a>
           {% if !projects.is_empty() %}
-            <a href="/projects" class="cozy-muted hover:underline">All projects &rarr;</a>
+            <a href="/projects" class="cozy-muted hover:underline">All projects&nbsp;&rarr;</a>
           {% endif %}
         </div>
       </div>
@@ -90,7 +78,7 @@
               Create Project
             </button>
             <a href="/templates" class="btn-secondary text-xs">Start from a Template</a>
-            {% if github_account.is_none() %}
+            {% if !github_connected %}
               <a href="/settings?tab=github" class="btn-ghost text-xs">Connect GitHub</a>
             {% endif %}
           </div>
@@ -171,12 +159,84 @@
 
               <div class="mt-4 flex items-center justify-between border-t border-zinc-800/80 pt-3 font-mono text-[11px] cozy-muted">
                 <span>Updated <time data-utc="{{ card.project.updated_at }}"></time></span>
-                <span class="cozy-accent">Open &rarr;</span>
+                <span class="shrink-0 whitespace-nowrap cozy-accent">Open&nbsp;&rarr;</span>
               </div>
             </a>
           {% endfor %}
         </div>
       {% endif %}
+    </section>
+
+    {# Total Usage Section #}
+    <section class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <h2 class="text-sm font-semibold">Total Usage</h2>
+          <span class="badge-neutral font-mono text-[10px]">{{ usage.period_label }}</span>
+        </div>
+        <a href="/usage" class="font-mono text-xs cozy-muted hover:underline">Usage details&nbsp;&rarr;</a>
+      </div>
+
+      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+        <div class="card">
+          <div class="card-body space-y-1.5">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">
+              {% if cloud_compute_enabled %}Est. Spend{% else %}Cloud Est.{% endif %}
+            </div>
+            <div class="font-mono text-lg font-semibold cozy-accent">{{ period_cost.total_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">
+              {% if let Some(credit) = &remaining_credit %}
+                Credits left: {{ credit }}
+              {% else %}
+                Saved by self-hosting
+              {% endif %}
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-body space-y-1.5">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Compute</div>
+            <div class="font-mono text-lg font-semibold">{{ usage.vcpu_hours_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">{{ period_cost.compute_display() }}</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-body space-y-1.5">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Memory</div>
+            <div class="font-mono text-lg font-semibold">{{ usage.memory_gib_hours_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">{{ period_cost.memory_display() }}</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-body space-y-1.5">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Writable Disk</div>
+            <div class="font-mono text-lg font-semibold">{{ usage.disk_gib_hours_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">{{ period_cost.disk_display() }}</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-body space-y-1.5">
+            <div class="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider cozy-muted">
+              <span>Net Egress</span>
+              <span class="text-sky-400">RX {{ usage.ingress_human() }}</span>
+            </div>
+            <div class="font-mono text-lg font-semibold">{{ usage.egress_human() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">{{ period_cost.egress_display() }}</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-body space-y-1.5">
+            <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Build Time</div>
+            <div class="font-mono text-lg font-semibold">{{ usage.build_minutes_display() }}</div>
+            <div class="font-mono text-[10px] cozy-muted">{{ period_cost.build_display() }}</div>
+          </div>
+        </div>
+      </div>
     </section>
   {% endif %}
 
@@ -188,7 +248,7 @@
           <h2 class="text-sm font-semibold">Self-Hosted Servers</h2>
           <span class="badge-neutral font-mono text-[10px]">{{ nodes.len() }}/{{ max_nodes }}</span>
         </div>
-        <a href="/connect" class="font-mono text-xs cozy-muted hover:underline">Manage servers &rarr;</a>
+        <a href="/connect" class="font-mono text-xs cozy-muted hover:underline">Manage servers&nbsp;&rarr;</a>
       </div>
 
       {% if nodes.is_empty() %}

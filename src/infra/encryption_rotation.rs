@@ -409,19 +409,28 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
         }
     }
 
-    // 15. homebody_build_jobs (github_token_encrypted)
+    // 15. homebody_build_jobs (github_token_encrypted, registry_password_encrypted)
     {
         let rows = sqlx::query!(
-            "SELECT id, github_token_encrypted FROM homebody_build_jobs WHERE $1 OR (github_token_encrypted <> '' AND github_token_encrypted NOT LIKE 'enc:v1:%')",
+            r#"
+            SELECT id, github_token_encrypted, registry_password_encrypted
+              FROM homebody_build_jobs
+             WHERE $1
+                OR (github_token_encrypted <> '' AND github_token_encrypted NOT LIKE 'enc:v1:%')
+                OR (registry_password_encrypted <> '' AND registry_password_encrypted NOT LIKE 'enc:v1:%')
+            "#,
             rotating
         )
         .fetch_all(&mut *tx)
         .await?;
         for row in rows {
-            if let Some(enc) = rotate_non_empty(ring, &row.github_token_encrypted)? {
+            let new_gh = rotate_non_empty(ring, &row.github_token_encrypted)?;
+            let new_reg = rotate_non_empty(ring, &row.registry_password_encrypted)?;
+            if new_gh.is_some() || new_reg.is_some() {
                 sqlx::query!(
-                    "UPDATE homebody_build_jobs SET github_token_encrypted = $1 WHERE id = $2",
-                    enc,
+                    "UPDATE homebody_build_jobs SET github_token_encrypted = $1, registry_password_encrypted = $2 WHERE id = $3",
+                    new_gh.unwrap_or(row.github_token_encrypted),
+                    new_reg.unwrap_or(row.registry_password_encrypted),
                     row.id
                 )
                 .execute(&mut *tx)

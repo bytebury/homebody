@@ -1178,11 +1178,42 @@ async fn ensure_codebuild_project(
         ))
     })?;
 
-    if existing
+    if let Some(existing_proj) = existing
         .get("projects")
         .and_then(|v| v.as_array())
-        .is_some_and(|arr| !arr.is_empty())
+        .and_then(|arr| arr.first())
     {
+        let has_local_docker_cache = existing_proj
+            .pointer("/cache/type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t == "LOCAL")
+            && existing_proj
+                .pointer("/cache/modes")
+                .and_then(|v| v.as_array())
+                .is_some_and(|modes| {
+                    modes
+                        .iter()
+                        .any(|m| m.as_str() == Some("LOCAL_DOCKER_LAYER_CACHE"))
+                });
+        if !has_local_docker_cache {
+            let update_payload = json!({
+                "name": project_name,
+                "cache": {
+                    "type": "LOCAL",
+                    "modes": ["LOCAL_DOCKER_LAYER_CACHE", "LOCAL_SOURCE_CACHE"]
+                }
+            });
+            let _ = aws_json_rpc(
+                client,
+                creds,
+                "codebuild",
+                "codebuild",
+                "CodeBuild_20161006",
+                "UpdateProject",
+                &update_payload,
+            )
+            .await;
+        }
         return Ok(());
     }
 
@@ -1194,6 +1225,10 @@ async fn ensure_codebuild_project(
             "buildspec": "version: 0.2\nphases:\n  build:\n    commands:\n      - echo Homebody overrides this buildspec per deploy\n"
         },
         "artifacts": { "type": "NO_ARTIFACTS" },
+        "cache": {
+            "type": "LOCAL",
+            "modes": ["LOCAL_DOCKER_LAYER_CACHE", "LOCAL_SOURCE_CACHE"]
+        },
         "environment": {
             "type": "LINUX_CONTAINER",
             "image": "aws/codebuild/standard:7.0",

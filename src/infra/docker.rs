@@ -3164,9 +3164,10 @@ fn tail_lines(text: &str, max_lines: usize) -> String {
     }
 }
 
-/// Uses an existing Dockerfile if present, or auto-generates a smart default
-/// Dockerfile for Rust, Node.js, Go, Python, or Static sites.
-fn detect_or_generate_dockerfile(
+/// Uses an existing Dockerfile if present, or auto-generates a fast,
+/// BuildKit-cached multi-stage Dockerfile for Rust (cargo-chef), Node.js / Bun
+/// / Next.js / Vite, Go, Python (uv), or Static sites.
+pub(crate) fn detect_or_generate_dockerfile(
     repo_dir: &Path,
     scratch_dir: &Path,
     port: i32,
@@ -3181,14 +3182,32 @@ fn detect_or_generate_dockerfile(
 
     let generated_path = scratch_dir.join(".homebody.Dockerfile");
     let (label, contents) = if repo_dir.join("Cargo.toml").is_file() {
+        let sqlx_offline = if repo_dir.join(".sqlx").is_dir() {
+            "ENV SQLX_OFFLINE=true\n"
+        } else {
+            ""
+        };
         (
-            "auto-detected Rust (Cargo.toml) — generated multi-stage Dockerfile",
+            "auto-detected Rust (Cargo.toml): generated cargo-chef multi-stage Dockerfile with BuildKit cache mounts",
             format!(
-                r#"FROM rust:slim AS builder
+                r#"# syntax=docker/dockerfile:1
+FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+
+FROM chef AS planner
 COPY . .
-RUN cargo build --release && \
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+COPY --from=planner /app/recipe.json recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo chef cook --release --recipe-path recipe.json
+COPY . .
+{sqlx_offline}RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release && \
     BIN=$(find target/release -maxdepth 1 -type f -executable ! -name '*.d' ! -name '*.so' | head -n 1) && \
     cp "$BIN" /app/app-bin
 
@@ -3203,31 +3222,169 @@ CMD ["/app/app-bin"]
             ),
         )
     } else if repo_dir.join("package.json").is_file() {
-        (
-            "auto-detected Node.js (package.json) — generated Dockerfile",
-            format!(
-                r#"FROM node:22-alpine
+        let pkg_raw = std::fs::read_to_string(repo_dir.join("package.json")).unwrap_or_default();
+        let pkg_json: serde_json::Value = serde_json::from_str(&pkg_raw).unwrap_or_default();
+        let scripts = pkg_json.get("scripts").and_then(|v| v.as_object());
+        let has_build = scripts.is_some_and(|s| s.contains_key("build"));
+        let has_start = scripts.is_some_and(|s| s.contains_key("start"));
+        let is_nextjs = repo_dir.join("next.config.js").is_file()
+            || repo_dir.join("next.config.mjs").is_file()
+            || repo_dir.join("next.config.ts").is_file()
+            || pkg_raw.contains("\"next\"");
+        let is_vite_spa = !has_start
+            && has_build
+            && (repo_dir.join("vite.config.ts").is_file()
+                || repo_dir.join("vite.config.js").is_file()
+                || repo_dir.join("vite.config.mjs").is_file());
+        let next_cache_mount = if is_nextjs {
+            "--mount=type=cache,target=/app/.next/cache "
+        } else {
+            ""
+        };
+
+        if repo_dir.join("bun.lock").is_file() || repo_dir.join("bun.lockb").is_file() {
+            if is_vite_spa {
+                (
+                    "auto-detected Bun + Vite SPA: generated BuildKit-cached multi-stage Nginx Dockerfile",
+                    format!(
+                        r#"# syntax=docker/dockerfile:1
+FROM oven/bun:1-alpine AS builder
+WORKDIR /app
+COPY package.json bun.lock* ./
+RUN --mount=type=cache,target=/root/.bun/install/cache bun install --frozen-lockfile || bun install
+COPY . .
+RUN bun run build
+
+FROM nginx:alpine
+COPY --from=builder /app/dist /usr/share/nginx/html
+EXPOSE {port}
+"#
+                    ),
+                )
+            } else {
+                (
+                    "auto-detected Bun (bun.lock): generated BuildKit-cached Dockerfile",
+                    format!(
+                        r#"# syntax=docker/dockerfile:1
+FROM oven/bun:1-alpine
+WORKDIR /app
+COPY package.json bun.lock* ./
+RUN --mount=type=cache,target=/root/.bun/install/cache bun install --frozen-lockfile || bun install
+COPY . .
+RUN {next_cache_mount}bun run build 2>/dev/null || true
+ENV PORT={port}
+EXPOSE {port}
+CMD ["bun", "run", "start"]
+"#
+                    ),
+                )
+            }
+        } else if repo_dir.join("pnpm-lock.yaml").is_file() {
+            if is_vite_spa {
+                (
+                    "auto-detected pnpm + Vite SPA: generated BuildKit-cached multi-stage Nginx Dockerfile",
+                    format!(
+                        r#"# syntax=docker/dockerfile:1
+FROM node:22-alpine AS builder
+WORKDIR /app
+RUN corepack enable
+COPY package.json pnpm-lock.yaml ./
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile
+COPY . .
+RUN pnpm run build
+
+FROM nginx:alpine
+COPY --from=builder /app/dist /usr/share/nginx/html
+EXPOSE {port}
+"#
+                    ),
+                )
+            } else {
+                (
+                    "auto-detected Node.js (pnpm): generated BuildKit-cached Dockerfile",
+                    format!(
+                        r#"# syntax=docker/dockerfile:1
+FROM node:22-alpine
+WORKDIR /app
+RUN corepack enable
+COPY package.json pnpm-lock.yaml ./
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile
+COPY . .
+RUN {next_cache_mount}pnpm run build --if-present
+ENV PORT={port}
+EXPOSE {port}
+CMD ["pnpm", "start"]
+"#
+                    ),
+                )
+            }
+        } else if repo_dir.join("yarn.lock").is_file() {
+            (
+                "auto-detected Node.js (yarn): generated BuildKit-cached Dockerfile",
+                format!(
+                    r#"# syntax=docker/dockerfile:1
+FROM node:22-alpine
+WORKDIR /app
+RUN corepack enable
+COPY package.json yarn.lock ./
+RUN --mount=type=cache,target=/usr/local/share/.cache/yarn yarn install --frozen-lockfile || yarn install
+COPY . .
+RUN {next_cache_mount}yarn build 2>/dev/null || true
+ENV PORT={port}
+EXPOSE {port}
+CMD ["yarn", "start"]
+"#
+                ),
+            )
+        } else if is_vite_spa {
+            (
+                "auto-detected Node.js + Vite SPA: generated BuildKit-cached multi-stage Nginx Dockerfile",
+                format!(
+                    r#"# syntax=docker/dockerfile:1
+FROM node:22-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci --omit=dev 2>/dev/null || npm install
+RUN --mount=type=cache,target=/root/.npm npm ci 2>/dev/null || npm install
 COPY . .
-RUN npm run build --if-present
+RUN npm run build
+
+FROM nginx:alpine
+COPY --from=builder /app/dist /usr/share/nginx/html
+EXPOSE {port}
+"#
+                ),
+            )
+        } else {
+            (
+                "auto-detected Node.js (npm): generated BuildKit-cached Dockerfile",
+                format!(
+                    r#"# syntax=docker/dockerfile:1
+FROM node:22-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci 2>/dev/null || npm install
+COPY . .
+RUN {next_cache_mount}npm run build --if-present
 ENV PORT={port}
 EXPOSE {port}
 CMD ["npm", "start"]
 "#
-            ),
-        )
+                ),
+            )
+        }
     } else if repo_dir.join("go.mod").is_file() {
         (
-            "auto-detected Go (go.mod) — generated multi-stage Dockerfile",
+            "auto-detected Go (go.mod): generated multi-stage Dockerfile with BuildKit cache mounts",
             format!(
-                r#"FROM golang:1.24-alpine AS builder
+                r#"# syntax=docker/dockerfile:1
+FROM golang:1.24-alpine AS builder
 WORKDIR /app
 COPY go.* ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /app/server ./...
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -o /app/server ./...
 
 FROM alpine:3.21
 WORKDIR /app
@@ -3243,13 +3400,19 @@ CMD ["/app/server"]
         || repo_dir.join("pyproject.toml").is_file()
     {
         (
-            "auto-detected Python — generated Dockerfile",
+            "auto-detected Python: generated uv BuildKit-cached Dockerfile",
             format!(
-                r#"FROM python:3.12-slim
+                r#"# syntax=docker/dockerfile:1
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+COPY pyproject.toml* uv.lock* requirements.txt* ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    if [ -f uv.lock ]; then uv sync --frozen --no-dev; \
+    elif [ -f requirements.txt ]; then uv pip install --system -r requirements.txt; \
+    elif [ -f pyproject.toml ]; then uv pip install --system .; fi
 COPY . .
-RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; \
-    elif [ -f pyproject.toml ]; then pip install --no-cache-dir .; fi
+ENV PATH="/app/.venv/bin:$PATH"
 ENV PORT={port}
 EXPOSE {port}
 CMD ["sh", "-c", "if [ -f app.py ]; then python app.py; elif [ -f main.py ]; then python main.py; else python -m http.server $PORT; fi"]
@@ -3596,6 +3759,93 @@ mod tests {
         assert!(path.starts_with(scratch.path()));
         let df = std::fs::read_to_string(&path).unwrap();
         assert!(df.contains("EXPOSE 3000"));
+        assert!(df.contains("--mount=type=cache,target=/root/.npm"));
+
+        // Rust projects get cargo-chef + BuildKit cache mounts (+ SQLX_OFFLINE when .sqlx exists)
+        let rust_dir = TempBuildDir::create("test-rust").unwrap();
+        let rust_scratch = TempBuildDir::create("test-rust-scratch").unwrap();
+        std::fs::write(
+            rust_dir.path().join("Cargo.toml"),
+            "[package]\nname=\"api\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(rust_dir.path().join(".sqlx")).unwrap();
+        let (rust_df, rust_strategy) =
+            detect_or_generate_dockerfile(rust_dir.path(), rust_scratch.path(), 8080, true)
+                .unwrap();
+        assert!(rust_strategy.contains("cargo-chef"));
+        let rust_text = std::fs::read_to_string(&rust_df).unwrap();
+        assert!(rust_text.contains("cargo chef cook --release"));
+        assert!(rust_text.contains("--mount=type=cache,target=/usr/local/cargo/registry"));
+        assert!(rust_text.contains("ENV SQLX_OFFLINE=true"));
+
+        // pnpm + Next.js gets pnpm store cache + .next/cache mount
+        let next_dir = TempBuildDir::create("test-next").unwrap();
+        let next_scratch = TempBuildDir::create("test-next-scratch").unwrap();
+        std::fs::write(
+            next_dir.path().join("package.json"),
+            r#"{"dependencies":{"next":"15.0.0"},"scripts":{"build":"next build","start":"next start"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            next_dir.path().join("pnpm-lock.yaml"),
+            "lockfileVersion: 9\n",
+        )
+        .unwrap();
+        let (next_df, next_strategy) =
+            detect_or_generate_dockerfile(next_dir.path(), next_scratch.path(), 3000, true)
+                .unwrap();
+        assert!(next_strategy.contains("pnpm"));
+        let next_text = std::fs::read_to_string(&next_df).unwrap();
+        assert!(next_text.contains("--mount=type=cache,target=/root/.local/share/pnpm/store"));
+        assert!(next_text.contains("--mount=type=cache,target=/app/.next/cache"));
+
+        // Bun + Vite SPA builds dist/ and serves via nginx:alpine
+        let vite_dir = TempBuildDir::create("test-vite").unwrap();
+        let vite_scratch = TempBuildDir::create("test-vite-scratch").unwrap();
+        std::fs::write(
+            vite_dir.path().join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        std::fs::write(vite_dir.path().join("bun.lock"), "").unwrap();
+        std::fs::write(
+            vite_dir.path().join("vite.config.ts"),
+            "export default {}\n",
+        )
+        .unwrap();
+        let (vite_df, vite_strategy) =
+            detect_or_generate_dockerfile(vite_dir.path(), vite_scratch.path(), 80, true).unwrap();
+        assert!(vite_strategy.contains("Bun + Vite SPA"));
+        let vite_text = std::fs::read_to_string(&vite_df).unwrap();
+        assert!(vite_text.contains("FROM oven/bun:1-alpine AS builder"));
+        assert!(vite_text.contains("FROM nginx:alpine"));
+
+        // Go gets Go module & build cache mounts
+        let go_dir = TempBuildDir::create("test-go").unwrap();
+        let go_scratch = TempBuildDir::create("test-go-scratch").unwrap();
+        std::fs::write(go_dir.path().join("go.mod"), "module example.com/app\n").unwrap();
+        let (go_df, go_strategy) =
+            detect_or_generate_dockerfile(go_dir.path(), go_scratch.path(), 8080, true).unwrap();
+        assert!(go_strategy.contains("Go"));
+        let go_text = std::fs::read_to_string(&go_df).unwrap();
+        assert!(go_text.contains("--mount=type=cache,target=/go/pkg/mod"));
+        assert!(go_text.contains("--mount=type=cache,target=/root/.cache/go-build"));
+
+        // Python gets uv + BuildKit cache mount
+        let py_dir = TempBuildDir::create("test-py").unwrap();
+        let py_scratch = TempBuildDir::create("test-py-scratch").unwrap();
+        std::fs::write(
+            py_dir.path().join("pyproject.toml"),
+            "[project]\nname=\"api\"\n",
+        )
+        .unwrap();
+        let (py_df, py_strategy) =
+            detect_or_generate_dockerfile(py_dir.path(), py_scratch.path(), 8000, true).unwrap();
+        assert!(py_strategy.contains("uv"));
+        let py_text = std::fs::read_to_string(&py_df).unwrap();
+        assert!(py_text.contains("ghcr.io/astral-sh/uv:python3.12-bookworm-slim"));
+        assert!(py_text.contains("--mount=type=cache,target=/root/.cache/uv"));
 
         std::fs::write(dir.path().join("Dockerfile"), "FROM alpine:latest\n").unwrap();
         let (path2, strategy2) =

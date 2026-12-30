@@ -197,7 +197,7 @@
           <h2 class="card-title">Create New Project</h2>
         </div>
         <div class="card-body space-y-4">
-          {% if shared.can_manage_local_host() %}
+          {% if shared.can_use_projects() %}
             {% if !template.is_approved() %}
               <p class="text-xs text-amber-400">This template must be approved before it can be deployed.</p>
             {% else %}
@@ -262,7 +262,7 @@
         </div>
       </div>
 
-      {% if shared.can_manage_local_host() && template.is_approved() && !target_envs.is_empty() %}
+      {% if shared.can_use_projects() && template.is_approved() && !target_envs.is_empty() %}
         <div class="card">
           <div class="card-header">
             <h2 class="card-title">Add to Existing Project</h2>

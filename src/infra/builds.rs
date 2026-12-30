@@ -24,6 +24,7 @@ use crate::infra::source_picker::{self, GitHubAuthScopes};
 use crate::prelude::*;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use rand::RngExt;
 use reqwest::Client;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -967,16 +968,23 @@ fn send_log(log_tx: &Option<LogSender>, line: &str) {
 }
 
 /// Decides whether a service deployment should offload its Docker build via
-/// Homebody Builds (either explicitly attached via the `homebody-builds` plugin
-/// or automatically offloaded on a small host `< 2 GB RAM`).
+/// Homebody Builds (either explicitly attached via the `homebody-builds` plugin,
+/// an online personal BYO Build Machine for the project owner, or automatically
+/// offloaded on a small host `< 2 GB RAM`).
 pub async fn should_offload_build(
     db: &PgPool,
     service: &Service,
+    owner_user_id: PrimaryKey,
     plugin_attached: bool,
     config: &HomebodyBuildsConfig,
 ) -> bool {
     if !service.image.trim().is_empty() || service.git_repo.trim().is_empty() {
         return false;
+    }
+    if !service.git_repo.starts_with('/')
+        && build_worker::has_online_worker_for_user(db, owner_user_id).await
+    {
+        return true;
     }
     if plugin_attached {
         return true;
@@ -1005,6 +1013,75 @@ pub async fn should_offload_build(
                 && !config.remote_registry_prefix.trim().is_empty()
         }
     }
+}
+
+pub struct OffloadBuildOutcome {
+    pub image: String,
+    pub logs: String,
+    /// True when the build ran on the user's own personal BYO Build Machine
+    /// (exempt from Homebody Cloud build-minute billing).
+    pub used_personal_builder: bool,
+}
+
+async fn resolve_platform_registry_push(
+    db: &PgPool,
+    config: &HomebodyBuildsConfig,
+    service: &Service,
+) -> Option<build_worker::RegistryPushConfig> {
+    let prefix = config.remote_registry_prefix.trim().trim_end_matches('/');
+    if prefix.is_empty() {
+        return None;
+    }
+    let suffix: u16 = rand::rng().random();
+    let tag = format!("s{}-hb-{}-{suffix:04x}", service.id, Utc::now().timestamp());
+    let image_tag = build_target_image_ref(prefix, service.slug.as_str(), &tag);
+    if let Some(ecr) = crate::infra::aws::resolve_ecr_pull_auth_for_image(db, &image_tag).await {
+        return Some(build_worker::RegistryPushConfig {
+            image_tag,
+            server: ecr.host,
+            username: ecr.username,
+            password: ecr.password,
+        });
+    }
+    let server = prefix.split('/').next().unwrap_or("").to_string();
+    let username = config.registry_username.trim().to_string();
+    let password = config.registry_token.trim().to_string();
+    if server.is_empty() || username.is_empty() || password.is_empty() {
+        return None;
+    }
+    Some(build_worker::RegistryPushConfig {
+        image_tag,
+        server,
+        username,
+        password,
+    })
+}
+
+async fn resolve_personal_ghcr_push(
+    db: &PgPool,
+    owner_user_id: PrimaryKey,
+    service: &Service,
+    spec: &DeploySpec,
+) -> Option<build_worker::RegistryPushConfig> {
+    let (owner, repo) = parse_github_owner_repo(&spec.git_repo)?;
+    let token = spec
+        .git_auth_token
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or(source_picker::resolve_github_token_for_user(db, owner_user_id, false).await)?;
+    let suffix: u16 = rand::rng().random();
+    let tag = format!(
+        "{}-hb-{}-{suffix:04x}",
+        service.slug.as_str().to_ascii_lowercase(),
+        Utc::now().timestamp()
+    );
+    let image_tag = format!("{}:{tag}", expected_ghcr_repo(&owner, &repo));
+    Some(build_worker::RegistryPushConfig {
+        image_tag,
+        server: "ghcr.io".to_string(),
+        username: "x-access-token".to_string(),
+        password: token,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1068,14 +1145,15 @@ async fn is_configured_backend_ready(
 
 /// Executes a serverless / remote Docker build and returns the built container
 /// image reference (`hb-remote/...:<tag>`, `ghcr.io/...:<tag>`, or
-/// `<registry>/<slug>:<tag>`) ready for `DockerDriver` to run and blue/green swap.
+/// `<registry>/<slug>:<tag>`) ready for `DockerDriver` or Fleet to run.
 pub async fn run_offloaded_build(
     db: &PgPool,
     config: &HomebodyBuildsConfig,
     service: &Service,
     spec: &DeploySpec,
+    owner_user_id: PrimaryKey,
     log_tx: &Option<LogSender>,
-) -> std::result::Result<(String, String), String> {
+) -> std::result::Result<OffloadBuildOutcome, String> {
     let mut full_logs = String::new();
     let mut emit = |line: &str| {
         full_logs.push_str(line);
@@ -1087,17 +1165,85 @@ pub async fn run_offloaded_build(
     let local_docker_delivery =
         crate::infra::capabilities::current().local_docker_workloads_enabled();
     let is_local_path_repo = spec.git_repo.starts_with('/');
-    let (workers, fallback_ready) = tokio::join!(
+    let (user_workers, workers, fallback_ready) = tokio::join!(
+        build_worker::list_workers_for_user(db, owner_user_id),
         build_worker::list_workers(db),
         is_configured_backend_ready(db, config, &spec.git_repo),
     );
+
+    // Priority 1: Project owner's personal BYO Build Machine ($0 cloud build fees).
+    if !is_local_path_repo && user_workers.iter().any(|w| w.is_online) {
+        if local_docker_delivery {
+            emit(&format!(
+                "[homebody:builds] using your personal Build Machine (target_platform={platform})"
+            ));
+            let image = build_worker::run_paired_worker_build_with_options(
+                db,
+                service,
+                spec,
+                &platform,
+                build_worker::PairedBuildOptions {
+                    owner_user_id: Some(owner_user_id),
+                    registry_push: None,
+                },
+                &mut full_logs,
+                log_tx,
+            )
+            .await?;
+            return Ok(OffloadBuildOutcome {
+                image,
+                logs: full_logs,
+                used_personal_builder: true,
+            });
+        } else if let Some(push_cfg) =
+            resolve_personal_ghcr_push(db, owner_user_id, service, spec).await
+        {
+            emit(&format!(
+                "[homebody:builds] using your personal Build Machine -> {} (target_platform={platform}, $0 build fee)",
+                push_cfg.image_tag
+            ));
+            let image = build_worker::run_paired_worker_build_with_options(
+                db,
+                service,
+                spec,
+                &platform,
+                build_worker::PairedBuildOptions {
+                    owner_user_id: Some(owner_user_id),
+                    registry_push: Some(push_cfg),
+                },
+                &mut full_logs,
+                log_tx,
+            )
+            .await?;
+            record_last_built_image(db, service.id, &image).await;
+            return Ok(OffloadBuildOutcome {
+                image,
+                logs: full_logs,
+                used_personal_builder: true,
+            });
+        } else {
+            emit(
+                "[homebody:builds] personal Build Machine is online, but pushing to GHCR on Homebody Cloud requires a GitHub repo + connected GitHub account (Settings -> GitHub); falling back to platform build...",
+            );
+        }
+    }
+
+    // Priority 2: Platform / admin Build Machines (local tarball on self-hosted,
+    // or direct ECR/registry push on Cloud Compute when a registry prefix is configured).
     let has_online_worker = workers.iter().any(|w| w.is_online);
     let has_free_worker_slot = workers
         .iter()
         .any(|w| w.is_online && w.active_builds < i64::from(w.max_concurrent_builds));
+    let platform_registry_push =
+        if !local_docker_delivery && !is_local_path_repo && has_online_worker {
+            resolve_platform_registry_push(db, config, service).await
+        } else {
+            None
+        };
+    let can_use_platform_worker = local_docker_delivery || platform_registry_push.is_some();
 
     match select_offload_route(
-        local_docker_delivery,
+        can_use_platform_worker,
         is_local_path_repo,
         has_online_worker,
         has_free_worker_slot,
@@ -1107,16 +1253,25 @@ pub async fn run_offloaded_build(
             emit(&format!(
                 "[homebody:builds] using paired Build Machine (target_platform={platform})"
             ));
-            let image = build_worker::run_paired_worker_build(
+            let image = build_worker::run_paired_worker_build_with_options(
                 db,
                 service,
                 spec,
                 &platform,
+                build_worker::PairedBuildOptions {
+                    owner_user_id: None,
+                    registry_push: platform_registry_push,
+                },
                 &mut full_logs,
                 log_tx,
             )
             .await?;
-            return Ok((image, full_logs));
+            record_last_built_image(db, service.id, &image).await;
+            return Ok(OffloadBuildOutcome {
+                image,
+                logs: full_logs,
+                used_personal_builder: false,
+            });
         }
         OffloadBuildRoute::ConfiguredBackend {
             overflowed_from_workers,
@@ -1149,14 +1304,53 @@ pub async fn run_offloaded_build(
         }
     };
 
-    Ok((image, full_logs))
+    record_last_built_image(db, service.id, &image).await;
+
+    Ok(OffloadBuildOutcome {
+        image,
+        logs: full_logs,
+        used_personal_builder: false,
+    })
+}
+
+async fn load_last_built_image(db: &PgPool, service_id: PrimaryKey) -> Option<String> {
+    sqlx::query_scalar!(
+        "SELECT last_built_image FROM services WHERE id = $1",
+        service_id
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty() && !s.starts_with("hb-remote/"))
+}
+
+async fn record_last_built_image(db: &PgPool, service_id: PrimaryKey, image: &str) {
+    let clean = image.trim();
+    if clean.is_empty() || clean.starts_with("hb-remote/") {
+        return;
+    }
+    let _ = sqlx::query!(
+        "UPDATE services SET last_built_image = $2 WHERE id = $1",
+        service_id,
+        clean,
+    )
+    .execute(db)
+    .await;
 }
 
 /// Inline CodeBuild buildspec override that logs in to AWS ECR (or a custom
-/// registry), shallow-clones the customer repo, generates a fallback static
-/// Dockerfile when `index.html` is present, and builds + pushes the image.
+/// registry), shallow-clones the customer repo, auto-generates a fast
+/// BuildKit-cached multi-stage Dockerfile for Rust (cargo-chef), Node/Bun/pnpm/
+/// yarn/npm, Go, Python (uv), or Static sites when no Dockerfile is present,
+/// and builds with `DOCKER_BUILDKIT=1`, `--cache-from` (previous image tag),
+/// and `BUILDKIT_INLINE_CACHE=1` (works cleanly on immutable ECR repos!).
 pub fn render_codebuild_buildspec() -> &'static str {
     r#"version: 0.2
+env:
+  variables:
+    DOCKER_BUILDKIT: "1"
 phases:
   pre_build:
     commands:
@@ -1178,19 +1372,156 @@ phases:
         fi
       - cd /tmp/hb-src
       - |
-        if [ ! -f Dockerfile ]; then
-          if [ -f index.html ]; then
-            printf 'FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nEXPOSE 80\n' > Dockerfile
+        PORT_NUM="${HB_PORT:-8080}"
+        if [ -f Dockerfile ] || [ -f dockerfile ] || [ -f Containerfile ]; then
+          echo "[homebody:detect] using repository Dockerfile"
+        elif [ -f Cargo.toml ]; then
+          echo "[homebody:detect] auto-detected Rust (Cargo.toml): generating cargo-chef multi-stage Dockerfile"
+          SQLX_LINE=""
+          if [ -d .sqlx ]; then SQLX_LINE="ENV SQLX_OFFLINE=true"; fi
+          cat > Dockerfile <<EOF
+        # syntax=docker/dockerfile:1
+        FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
+        WORKDIR /app
+        FROM chef AS planner
+        COPY . .
+        RUN cargo chef prepare --recipe-path recipe.json
+        FROM chef AS builder
+        RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+        COPY --from=planner /app/recipe.json recipe.json
+        RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git cargo chef cook --release --recipe-path recipe.json
+        COPY . .
+        ${SQLX_LINE}
+        RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git cargo build --release && BIN=\$(find target/release -maxdepth 1 -type f -executable ! -name '*.d' ! -name '*.so' | head -n 1) && cp "\$BIN" /app/app-bin
+        FROM debian:bookworm-slim
+        WORKDIR /app
+        RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+        COPY --from=builder /app/app-bin /app/app-bin
+        ENV PORT=${PORT_NUM}
+        EXPOSE ${PORT_NUM}
+        CMD ["/app/app-bin"]
+        EOF
+        elif [ -f package.json ]; then
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            echo "[homebody:detect] auto-detected Bun: generating BuildKit-cached Dockerfile"
+            cat > Dockerfile <<EOF
+        # syntax=docker/dockerfile:1
+        FROM oven/bun:1-alpine
+        WORKDIR /app
+        COPY package.json bun.lock* ./
+        RUN --mount=type=cache,target=/root/.bun/install/cache bun install --frozen-lockfile || bun install
+        COPY . .
+        RUN bun run build 2>/dev/null || true
+        ENV PORT=${PORT_NUM}
+        EXPOSE ${PORT_NUM}
+        CMD ["bun", "run", "start"]
+        EOF
+          elif [ -f pnpm-lock.yaml ]; then
+            echo "[homebody:detect] auto-detected Node.js (pnpm): generating BuildKit-cached Dockerfile"
+            cat > Dockerfile <<EOF
+        # syntax=docker/dockerfile:1
+        FROM node:22-alpine
+        WORKDIR /app
+        RUN corepack enable
+        COPY package.json pnpm-lock.yaml ./
+        RUN --mount=type=cache,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile
+        COPY . .
+        RUN pnpm run build --if-present
+        ENV PORT=${PORT_NUM}
+        EXPOSE ${PORT_NUM}
+        CMD ["pnpm", "start"]
+        EOF
+          elif [ -f yarn.lock ]; then
+            echo "[homebody:detect] auto-detected Node.js (yarn): generating BuildKit-cached Dockerfile"
+            cat > Dockerfile <<EOF
+        # syntax=docker/dockerfile:1
+        FROM node:22-alpine
+        WORKDIR /app
+        RUN corepack enable
+        COPY package.json yarn.lock ./
+        RUN --mount=type=cache,target=/usr/local/share/.cache/yarn yarn install --frozen-lockfile || yarn install
+        COPY . .
+        RUN yarn build 2>/dev/null || true
+        ENV PORT=${PORT_NUM}
+        EXPOSE ${PORT_NUM}
+        CMD ["yarn", "start"]
+        EOF
           else
-            echo "No Dockerfile found in repository root." >&2
-            exit 1
+            echo "[homebody:detect] auto-detected Node.js (npm): generating BuildKit-cached Dockerfile"
+            cat > Dockerfile <<EOF
+        # syntax=docker/dockerfile:1
+        FROM node:22-alpine
+        WORKDIR /app
+        COPY package*.json ./
+        RUN --mount=type=cache,target=/root/.npm npm ci 2>/dev/null || npm install
+        COPY . .
+        RUN npm run build --if-present
+        ENV PORT=${PORT_NUM}
+        EXPOSE ${PORT_NUM}
+        CMD ["npm", "start"]
+        EOF
           fi
+        elif [ -f go.mod ]; then
+          echo "[homebody:detect] auto-detected Go (go.mod): generating multi-stage cached Dockerfile"
+          cat > Dockerfile <<EOF
+        # syntax=docker/dockerfile:1
+        FROM golang:1.24-alpine AS builder
+        WORKDIR /app
+        COPY go.* ./
+        RUN --mount=type=cache,target=/go/pkg/mod go mod download
+        COPY . .
+        RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 go build -o /app/server ./...
+        FROM alpine:3.21
+        WORKDIR /app
+        RUN apk add --no-cache ca-certificates
+        COPY --from=builder /app/server /app/server
+        ENV PORT=${PORT_NUM}
+        EXPOSE ${PORT_NUM}
+        CMD ["/app/server"]
+        EOF
+        elif [ -f pyproject.toml ] || [ -f requirements.txt ]; then
+          echo "[homebody:detect] auto-detected Python: generating uv cached Dockerfile"
+          cat > Dockerfile <<EOF
+        # syntax=docker/dockerfile:1
+        FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+        WORKDIR /app
+        ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+        COPY pyproject.toml* uv.lock* requirements.txt* ./
+        RUN --mount=type=cache,target=/root/.cache/uv if [ -f uv.lock ]; then uv sync --frozen --no-dev; elif [ -f requirements.txt ]; then uv pip install --system -r requirements.txt; elif [ -f pyproject.toml ]; then uv pip install --system .; fi
+        COPY . .
+        ENV PATH="/app/.venv/bin:\$PATH"
+        ENV PORT=${PORT_NUM}
+        EXPOSE ${PORT_NUM}
+        CMD ["sh", "-c", "if [ -f app.py ]; then python app.py; elif [ -f main.py ]; then python main.py; else python -m http.server \$PORT; fi"]
+        EOF
+        elif [ -f index.html ]; then
+          echo "[homebody:detect] auto-detected Static site (index.html)"
+          printf 'FROM nginx:alpine\nCOPY . /usr/share/nginx/html\nEXPOSE 80\n' > Dockerfile
+        elif [ -f dist/index.html ]; then
+          echo "[homebody:detect] auto-detected Static site (dist/index.html)"
+          printf 'FROM nginx:alpine\nCOPY dist /usr/share/nginx/html\nEXPOSE 80\n' > Dockerfile
+        elif [ -f public/index.html ]; then
+          echo "[homebody:detect] auto-detected Static site (public/index.html)"
+          printf 'FROM nginx:alpine\nCOPY public /usr/share/nginx/html\nEXPOSE 80\n' > Dockerfile
+        else
+          echo "No Dockerfile found and project language could not be auto-detected." >&2
+          exit 1
         fi
   build:
     commands:
       - set -eu
       - cd /tmp/hb-src
-      - docker build --platform "$HB_TARGET_PLATFORM" -t "$HB_FULL_IMAGE" .
+      - export DOCKER_BUILDKIT=1
+      - |
+        DF="Dockerfile"
+        if [ ! -f "$DF" ] && [ -f dockerfile ]; then DF="dockerfile"; fi
+        if [ ! -f "$DF" ] && [ -f Containerfile ]; then DF="Containerfile"; fi
+        if [ -n "${HB_CACHE_FROM:-}" ]; then
+          echo "[homebody:builds] warming BuildKit layer cache from $HB_CACHE_FROM"
+          docker build --platform "$HB_TARGET_PLATFORM" --build-arg BUILDKIT_INLINE_CACHE=1 --cache-from "$HB_CACHE_FROM" -f "$DF" -t "$HB_FULL_IMAGE" .
+        else
+          docker build --platform "$HB_TARGET_PLATFORM" --build-arg BUILDKIT_INLINE_CACHE=1 -f "$DF" -t "$HB_FULL_IMAGE" .
+        fi
   post_build:
     commands:
       - set -eu
@@ -1419,6 +1750,7 @@ async fn run_aws_codebuild_build(
     };
     let full_image = build_target_image_ref(prefix, &scoped_slug, &tag);
 
+    let prev_image = load_last_built_image(db, service.id).await;
     let mut env_overrides = vec![
         json!({ "name": "HB_GIT_REPO", "value": repo_url, "type": "PLAINTEXT" }),
         json!({ "name": "HB_GIT_BRANCH", "value": branch, "type": "PLAINTEXT" }),
@@ -1426,7 +1758,15 @@ async fn run_aws_codebuild_build(
         json!({ "name": "HB_REGISTRY_PREFIX", "value": prefix, "type": "PLAINTEXT" }),
         json!({ "name": "HB_TARGET_PLATFORM", "value": platform, "type": "PLAINTEXT" }),
         json!({ "name": "HB_AWS_REGION", "value": config.aws_region.trim(), "type": "PLAINTEXT" }),
+        json!({ "name": "HB_PORT", "value": service.internal_port.to_string(), "type": "PLAINTEXT" }),
     ];
+    if let Some(cache_ref) = prev_image {
+        env_overrides.push(json!({
+            "name": "HB_CACHE_FROM",
+            "value": cache_ref,
+            "type": "PLAINTEXT"
+        }));
+    }
     if !config.registry_username.trim().is_empty() && !config.registry_token.trim().is_empty() {
         env_overrides.push(json!({
             "name": "HB_REGISTRY_USER",
@@ -2217,6 +2557,13 @@ mod tests {
 
         let spec = render_codebuild_buildspec();
         assert!(spec.contains("aws ecr get-login-password"));
+        assert!(spec.contains("DOCKER_BUILDKIT: \"1\""));
+        assert!(spec.contains("BUILDKIT_INLINE_CACHE=1"));
+        assert!(spec.contains("--cache-from \"$HB_CACHE_FROM\""));
+        assert!(spec.contains("cargo-chef"));
+        assert!(spec.contains("ghcr.io/astral-sh/uv"));
+        assert!(spec.contains("pnpm-lock.yaml"));
+        assert!(spec.contains("go mod download"));
         assert!(spec.contains("docker push \"$HB_FULL_IMAGE\""));
 
         // Single immutable ECR repo uses unique <slug>-<tag> tags; GHCR uses <prefix>/<slug>:<tag>

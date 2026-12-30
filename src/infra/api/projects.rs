@@ -370,16 +370,11 @@ pub struct ProjectCard {
     pub usage: crate::infra::project_metrics::ProjectCardUsage,
 }
 
-/// Loads all projects visible to `user` along with their team labels and
-/// batched live/runtime summaries (shared by `/projects` and `/` dashboard).
-pub async fn load_project_cards_for_user(
+async fn hydrate_project_cards(
     db: &sqlx::PgPool,
-    user: &crate::domain::user::User,
+    teams: Vec<Team>,
+    raw_projects: Vec<Project>,
 ) -> Result<Vec<ProjectCard>> {
-    let (teams, raw_projects) = tokio::try_join!(
-        Team::list_for_user(db, user),
-        Project::list_visible(db, user),
-    )?;
     let team_names: std::collections::HashMap<PrimaryKey, String> =
         teams.into_iter().map(|t| (t.id, t.name)).collect();
     let project_ids: Vec<PrimaryKey> = raw_projects.iter().map(|p| p.id).collect();
@@ -401,6 +396,32 @@ pub async fn load_project_cards_for_user(
         });
     }
     Ok(projects)
+}
+
+/// Loads all projects visible to `user` along with their team labels and
+/// batched live/runtime summaries (used by `/projects`).
+pub async fn load_project_cards_for_user(
+    db: &sqlx::PgPool,
+    user: &crate::domain::user::User,
+) -> Result<Vec<ProjectCard>> {
+    let (teams, raw_projects) = tokio::try_join!(
+        Team::list_for_user(db, user),
+        Project::list_visible(db, user),
+    )?;
+    hydrate_project_cards(db, teams, raw_projects).await
+}
+
+/// Loads only `user`'s own and team projects for the `/` home page dashboard
+/// (never shows other users' projects, even to admins).
+pub async fn load_personal_project_cards_for_user(
+    db: &sqlx::PgPool,
+    user: &crate::domain::user::User,
+) -> Result<Vec<ProjectCard>> {
+    let (teams, raw_projects) = tokio::try_join!(
+        Team::list_for_user(db, user),
+        Project::list_for_member(db, user),
+    )?;
+    hydrate_project_cards(db, teams, raw_projects).await
 }
 
 #[derive(Template, WebTemplate)]
@@ -2528,6 +2549,8 @@ struct InspectServiceModal {
     telemetry_targets: Vec<TelemetryTargetOption>,
     builds_targets: Vec<BuildsTargetOption>,
     builds_attached: bool,
+    builds_managed_automatically: bool,
+    builds_has_personal_builder: bool,
     builds_target_platform: String,
     builds_backend_label: String,
     builds_is_aws_codebuild: bool,
@@ -2783,6 +2806,15 @@ async fn load_inspect_modal_ext(
                 && s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
                 && s.builds_attached_ids().contains(&service.id)
         });
+    let builds_managed_automatically =
+        !crate::infra::capabilities::current().local_docker_workloads_enabled();
+    let builds_has_personal_builder = !service.is_native_builtin_plugin()
+        && !service.git_repo.trim().is_empty()
+        && crate::infra::build_worker::has_online_worker_for_user(
+            state.db.as_ref(),
+            project.user_id,
+        )
+        .await;
     let builds_webhook_url = format!("{builds_base_url}/api/webhooks/builds/{}", service.id);
     let backups_attached = !service.is_native_builtin_plugin()
         && siblings.iter().any(|s| {
@@ -3366,6 +3398,8 @@ async fn load_inspect_modal_ext(
         telemetry_targets,
         builds_targets,
         builds_attached,
+        builds_managed_automatically,
+        builds_has_personal_builder,
         builds_target_platform,
         builds_backend_label,
         builds_is_aws_codebuild,

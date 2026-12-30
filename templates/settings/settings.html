@@ -87,6 +87,18 @@
         </svg>
         <span>GitHub</span>
       </a>
+      <a
+        href="/settings?tab=builders"
+        role="tab"
+        data-page-tab="builders"
+        aria-selected="{% if active_tab == "builders" %}true{% else %}false{% endif %}"
+        class="modal-tab {% if active_tab == "builders" %}modal-tab-active{% endif %}"
+      >
+        <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+          <path fill="currentColor" d="M2 2h8v3H2V2zm1 1v1h2V3H3zM2 7h8v3H2V7zm1 1v1h2V8H3z" />
+        </svg>
+        <span>Builders{% if !personal_builders.is_empty() %} ({{ personal_builders.len() }}){% endif %}</span>
+      </a>
     {% endif %}
   </nav>
 
@@ -506,6 +518,11 @@
           </div>
         </div>
       </section>
+    </div>
+
+    {# TAB 7: Personal Build Machines (BYO Builders) #}
+    <div class="space-y-4" data-page-panel="builders" {% if active_tab != "builders" %}hidden{% endif %}>
+      {% include "settings/_builders_card.html" %}
     </div>
   {% endif %}
 </div>
