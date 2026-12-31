@@ -1247,18 +1247,27 @@ impl OrchestratorUseCases {
                     .as_ref()
                     .map(|s| s.public_domain.as_str())
                     .unwrap_or(service.public_domain.as_str());
-                let mut domain_urls: Vec<String> = Service::list_domains(db.as_ref(), service.id)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|d| d.url)
-                    .collect();
+                let mut domain_entries: Vec<(String, bool)> =
+                    Service::list_domains(db.as_ref(), service.id)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|d| {
+                            (
+                                d.url,
+                                matches!(
+                                    d.provider.as_str(),
+                                    "cloudflare" | "connect" | "connect_custom"
+                                ),
+                            )
+                        })
+                        .collect();
                 if fresh_public_domain.starts_with("https://")
-                    && !domain_urls.iter().any(|u| u == fresh_public_domain)
+                    && !domain_entries.iter().any(|(u, _)| u == fresh_public_domain)
                 {
-                    domain_urls.push(fresh_public_domain.to_string());
+                    domain_entries.push((fresh_public_domain.to_string(), true));
                 }
-                if !domain_urls.is_empty() {
+                if !domain_entries.is_empty() {
                     let telemetry_active =
                         Service::is_service_telemetry_attached(db.as_ref(), env.id, service.id)
                             .await
@@ -1276,7 +1285,7 @@ impl OrchestratorUseCases {
                         vec![url.clone()]
                     };
                     let tunnel_target = crate::infra::app_proxy::proxy_target_url();
-                    for domain_url in domain_urls {
+                    for (domain_url, sync_tunnel) in domain_entries {
                         // Atomic <1ms cutover in Homebody's built-in proxy BEFORE
                         // draining the old container slot(s).
                         crate::infra::app_proxy::register_replica_route(
@@ -1287,12 +1296,13 @@ impl OrchestratorUseCases {
                             &upstreams,
                             telemetry_active,
                         );
-                        if let Ok(true) = crate::infra::cloudflare::sync_hostname_target(
-                            db.as_ref(),
-                            &domain_url,
-                            &tunnel_target,
-                        )
-                        .await
+                        if sync_tunnel
+                            && let Ok(true) = crate::infra::cloudflare::sync_hostname_target(
+                                db.as_ref(),
+                                &domain_url,
+                                &tunnel_target,
+                            )
+                            .await
                         {
                             full_logs.push_str(&format!(
                                 "[cloudflare] synced {domain_url} -> {tunnel_target} (zero-downtime proxy -> {} replica(s))\n",

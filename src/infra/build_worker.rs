@@ -264,6 +264,38 @@ fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Creates a `0o700` subdirectory directly inside a worker job's `work_dir`
+/// (e.g. `docker-cfg` for ephemeral `DOCKER_CONFIG`), rejecting path traversal.
+fn ensure_private_work_subdir(
+    work_dir: &std::path::Path,
+    child_name: &str,
+) -> std::io::Result<PathBuf> {
+    if child_name.is_empty()
+        || child_name.contains('/')
+        || child_name.contains('\\')
+        || child_name.contains("..")
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing invalid worker subdirectory name",
+        ));
+    }
+    let path = work_dir.join(child_name);
+    if path.parent() != Some(work_dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to create directory outside worker job root",
+        ));
+    }
+    std::fs::create_dir_all(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(path)
+}
+
 /// Computes the newly appended suffix of a sliding-window (`RIGHT(..., N)`) log
 /// buffer without risking UTF-8 boundary panics or stalling past 256 KiB.
 fn diff_sliding_logs<'a>(previous: &str, current: &'a str) -> &'a str {
@@ -3017,6 +3049,11 @@ async fn run_job_steps(
     tokio::fs::create_dir_all(&work_dir)
         .await
         .map_err(|e| format!("Failed to create worker temp dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700));
+    }
 
     let outcome = run_job_steps_in_dir(
         client,
@@ -3168,8 +3205,7 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
     }
 
     if job.push_to_registry {
-        let docker_cfg = work_dir.join("docker-cfg");
-        ensure_private_dir(&docker_cfg)
+        let docker_cfg = ensure_private_work_subdir(work_dir, "docker-cfg")
             .map_err(|e| format!("Failed creating temp docker config dir: {e}"))?;
 
         if let (Some(server), Some(username), Some(password)) = (
@@ -4216,5 +4252,29 @@ mod tests {
         assert_eq!(row.status, "succeeded");
         assert!(row.github_token_encrypted.is_empty());
         assert!(row.registry_password_encrypted.is_empty());
+    }
+
+    #[test]
+    fn ensure_private_work_subdir_creates_private_child_and_blocks_traversal() {
+        let root =
+            std::env::temp_dir().join(format!("hb-worker-subdir-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let cfg = ensure_private_work_subdir(&root, "docker-cfg").unwrap();
+        assert_eq!(cfg, root.join("docker-cfg"));
+        assert!(cfg.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        assert!(ensure_private_work_subdir(&root, "").is_err());
+        assert!(ensure_private_work_subdir(&root, "../escape").is_err());
+        assert!(ensure_private_work_subdir(&root, "a/b").is_err());
+        assert!(ensure_private_work_subdir(&root, r"a\b").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

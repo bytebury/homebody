@@ -1053,7 +1053,7 @@ fn sanitize_github_connect_next(raw: &str) -> String {
     if is_local_path(trimmed) && trimmed.len() <= 200 {
         trimmed.to_string()
     } else {
-        "/settings?tab=github".to_string()
+        "/settings?tab=integrations".to_string()
     }
 }
 
@@ -1128,12 +1128,12 @@ async fn sign_in_with_github_callback(
             .and_then(|s| s.parse::<PrimaryKey>().ok())
             .ok_or_else(|| AppError::BadRequest("Invalid GitHub connect state.".to_string()))?;
         let next_path =
-            sanitize_github_connect_next(parts.next().unwrap_or("/settings?tab=github"));
+            sanitize_github_connect_next(parts.next().unwrap_or("/settings?tab=integrations"));
 
         let Some(user) = current_user else {
             return Ok((
                 clear_oauth_cookies(cookies),
-                redirect!("/sign-in?next=%2Fsettings%3Ftab%3Dgithub", &headers),
+                redirect!("/sign-in?next=%2Fsettings%3Ftab%3Dintegrations", &headers),
             )
                 .into_response());
         };
@@ -1149,7 +1149,7 @@ async fn sign_in_with_github_callback(
         else {
             return Ok((
                 clear_oauth_cookies(cookies),
-                redirect!("/settings?tab=github&github_err=state", &headers),
+                redirect!("/settings?tab=integrations&github_err=state", &headers),
             )
                 .into_response());
         };
@@ -1160,7 +1160,7 @@ async fn sign_in_with_github_callback(
                 Err(_) => {
                     return Ok((
                         clear_oauth_cookies(cookies),
-                        redirect!("/settings?tab=github&github_err=exchange", &headers),
+                        redirect!("/settings?tab=integrations&github_err=exchange", &headers),
                     )
                         .into_response());
                 }
@@ -1174,11 +1174,12 @@ async fn sign_in_with_github_callback(
         )
         .await?;
 
-        let dest = if next_path == "/settings?tab=github" {
-            "/settings?tab=github&connected=github".to_string()
-        } else {
-            next_path
-        };
+        let dest =
+            if next_path == "/settings?tab=integrations" || next_path == "/settings?tab=github" {
+                "/settings?tab=integrations&connected=github".to_string()
+            } else {
+                next_path
+            };
         return Ok((clear_oauth_cookies(cookies), redirect!(&dest, &headers)).into_response());
     }
 
@@ -1458,19 +1459,19 @@ mod tests {
         assert_eq!(sanitize_github_connect_next("/projects/42"), "/projects/42");
         assert_eq!(
             sanitize_github_connect_next("//evil.com/phish"),
-            "/settings?tab=github"
+            "/settings?tab=integrations"
         );
         assert_eq!(
             sanitize_github_connect_next("/\\evil.com"),
-            "/settings?tab=github"
+            "/settings?tab=integrations"
         );
         assert_eq!(
             sanitize_github_connect_next("https://evil.com"),
-            "/settings?tab=github"
+            "/settings?tab=integrations"
         );
         assert_eq!(
             sanitize_github_connect_next("/ok\r\nX-Injected: 1"),
-            "/settings?tab=github"
+            "/settings?tab=integrations"
         );
     }
 

@@ -309,6 +309,14 @@ pub struct ServiceDomain {
     pub url: String,
     pub provider: String,
     pub zone_id: String,
+    pub verification_status: String,
+    pub verification_token: String,
+    pub cf_custom_hostname_id: String,
+    pub ownership_txt_name: String,
+    pub ownership_txt_value: String,
+    pub ssl_status: String,
+    pub last_error: String,
+    pub verified_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -316,19 +324,115 @@ impl ServiceDomain {
     pub fn is_custom(&self) -> bool {
         matches!(
             self.provider.as_str(),
-            "cloudflare" | "manual" | "fleet_custom"
+            "cloudflare" | "manual" | "fleet_custom" | "connect_custom"
         )
+    }
+
+    pub fn is_cloud_managed_custom(&self) -> bool {
+        matches!(self.provider.as_str(), "fleet_custom" | "connect_custom")
+    }
+
+    pub fn is_verified(&self) -> bool {
+        self.verification_status == "active"
+    }
+
+    pub fn is_routing_active(&self) -> bool {
+        matches!(
+            self.verification_status.as_str(),
+            "verifying_ssl" | "active"
+        )
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.verification_status == "pending"
+    }
+
+    pub fn is_verifying_ssl(&self) -> bool {
+        self.verification_status == "verifying_ssl"
+    }
+
+    pub fn is_wildcard(&self) -> bool {
+        self.hostname.starts_with("*.")
+    }
+
+    pub fn needs_setup_instructions(&self) -> bool {
+        matches!(
+            self.provider.as_str(),
+            "fleet_custom" | "connect_custom" | "manual"
+        ) && !self.is_verified()
+    }
+
+    pub fn verification_txt_host(&self) -> String {
+        if !self.ownership_txt_name.trim().is_empty() {
+            self.ownership_txt_name.clone()
+        } else {
+            format!(
+                "_homebody-verify.{}",
+                self.hostname.trim_start_matches("*.")
+            )
+        }
+    }
+
+    pub fn verification_txt_value(&self) -> String {
+        if !self.ownership_txt_value.trim().is_empty() {
+            self.ownership_txt_value.clone()
+        } else if !self.verification_token.trim().is_empty() {
+            format!("hb-verify={}", self.verification_token)
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        match (self.provider.as_str(), self.verification_status.as_str()) {
+            ("manual", "pending") => "Setup Required",
+            ("manual", "active") => "Verified HTTPS",
+            (_, "pending") => "Pending DNS",
+            (_, "verifying_ssl") => "Issuing SSL",
+            _ => "Active HTTPS",
+        }
+    }
+
+    pub fn status_badge_class(&self) -> &'static str {
+        match self.verification_status.as_str() {
+            "active" => "badge-success",
+            "verifying_ssl" => "badge-info",
+            _ => "badge-warning",
+        }
     }
 
     pub fn provider_badge(&self) -> &'static str {
         match self.provider.as_str() {
-            "cloudflare" => "Cloudflare",
-            "manual" | "fleet_custom" => "Custom Domain",
+            "cloudflare" => "Cloudflare Tunnel",
+            "manual" => "BYO Proxy",
+            "fleet_custom" => "Custom Domain",
+            "connect_custom" => "Custom Domain (Connect)",
             "fleet_named" => "Custom Subdomain",
             "fleet" => "Homebody Cloud",
             _ => "Homebody Connect",
         }
     }
+}
+
+pub struct PendingDomainInput<'a> {
+    pub hostname: &'a str,
+    pub url: &'a str,
+    pub provider: &'a str,
+    pub zone_id: &'a str,
+    pub verification_token: &'a str,
+    pub ownership_txt_name: &'a str,
+    pub ownership_txt_value: &'a str,
+    pub last_error: &'a str,
+}
+
+pub struct DomainVerificationUpdate<'a> {
+    pub verification_status: &'a str,
+    pub zone_id: Option<&'a str>,
+    pub cf_custom_hostname_id: Option<&'a str>,
+    pub ownership_txt_name: Option<&'a str>,
+    pub ownership_txt_value: Option<&'a str>,
+    pub ssl_status: &'a str,
+    pub last_error: &'a str,
 }
 
 impl Service {
@@ -1935,12 +2039,21 @@ impl Service {
         let rows = sqlx::query_as!(
             ServiceDomain,
             r#"
-            SELECT id, service_id, hostname, url, provider, zone_id, created_at
+            SELECT id, service_id, hostname, url, provider, zone_id,
+                   verification_status, verification_token, cf_custom_hostname_id,
+                   ownership_txt_name, ownership_txt_value, ssl_status, last_error,
+                   verified_at, created_at
               FROM service_domains
              WHERE service_id = $1
-             ORDER BY CASE provider
+             ORDER BY CASE verification_status
+                          WHEN 'active' THEN 0
+                          WHEN 'verifying_ssl' THEN 1
+                          ELSE 2
+                      END ASC,
+                      CASE provider
                           WHEN 'cloudflare' THEN 0
                           WHEN 'fleet_custom' THEN 0
+                          WHEN 'connect_custom' THEN 0
                           WHEN 'manual' THEN 0
                           WHEN 'fleet_named' THEN 1
                           WHEN 'connect' THEN 2
@@ -1953,6 +2066,33 @@ impl Service {
         .fetch_all(exec)
         .await?;
         Ok(rows)
+    }
+
+    pub async fn find_service_domain(
+        db: &sqlx::PgPool,
+        service_id: PrimaryKey,
+        hostname: &str,
+    ) -> Result<Option<ServiceDomain>> {
+        let host = hostname.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query_as!(
+            ServiceDomain,
+            r#"
+            SELECT id, service_id, hostname, url, provider, zone_id,
+                   verification_status, verification_token, cf_custom_hostname_id,
+                   ownership_txt_name, ownership_txt_value, ssl_status, last_error,
+                   verified_at, created_at
+              FROM service_domains
+             WHERE service_id = $1 AND LOWER(hostname) = $2
+            "#,
+            service_id,
+            host
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(row)
     }
 
     /// Batch-loads `service_domains` for a slice of service IDs in a single
@@ -1969,12 +2109,21 @@ impl Service {
         let rows = sqlx::query_as!(
             ServiceDomain,
             r#"
-            SELECT id, service_id, hostname, url, provider, zone_id, created_at
+            SELECT id, service_id, hostname, url, provider, zone_id,
+                   verification_status, verification_token, cf_custom_hostname_id,
+                   ownership_txt_name, ownership_txt_value, ssl_status, last_error,
+                   verified_at, created_at
               FROM service_domains
              WHERE service_id = ANY($1)
-             ORDER BY CASE provider
+             ORDER BY CASE verification_status
+                          WHEN 'active' THEN 0
+                          WHEN 'verifying_ssl' THEN 1
+                          ELSE 2
+                      END ASC,
+                      CASE provider
                           WHEN 'cloudflare' THEN 0
                           WHEN 'fleet_custom' THEN 0
+                          WHEN 'connect_custom' THEN 0
                           WHEN 'manual' THEN 0
                           WHEN 'fleet_named' THEN 1
                           WHEN 'connect' THEN 2
@@ -1992,7 +2141,9 @@ impl Service {
         Ok(by_service)
     }
 
-    /// Returns the `service_id` currently owning `hostname`, if any.
+    /// Returns the `service_id` currently holding an active/verified claim on
+    /// `hostname`, if any. Unverified `pending` claims never block the real
+    /// domain owner from claiming and verifying the domain.
     pub async fn find_domain_owner(
         db: &sqlx::PgPool,
         hostname: &str,
@@ -2002,7 +2153,13 @@ impl Service {
             return Ok(None);
         }
         let owner = sqlx::query_scalar!(
-            "SELECT service_id FROM service_domains WHERE LOWER(hostname) = $1",
+            r#"
+            SELECT service_id
+              FROM service_domains
+             WHERE LOWER(hostname) = $1
+               AND verification_status IN ('verifying_ssl', 'active')
+             LIMIT 1
+            "#,
             host
         )
         .fetch_optional(db)
@@ -2010,8 +2167,8 @@ impl Service {
         Ok(owner)
     }
 
-    /// Attaches or updates an HTTPS domain on `service_id` and syncs the
-    /// primary `services.public_domain` column (preferring custom domains).
+    /// Attaches or updates an active HTTPS domain on `service_id` and syncs the
+    /// primary `services.public_domain` column (preferring verified custom domains).
     /// Refuses to silently hijack a hostname already owned by another service.
     pub async fn upsert_domain(
         db: &sqlx::PgPool,
@@ -2022,23 +2179,59 @@ impl Service {
         zone_id: &str,
     ) -> Result<()> {
         let host = hostname.trim().to_ascii_lowercase();
-        if let Some(existing_owner) = Self::find_domain_owner(db, &host).await?
-            && existing_owner != service_id
+        let mut tx = db.begin().await?;
+        sqlx::query!("SELECT pg_advisory_xact_lock(hashtext($1))", host)
+            .execute(&mut *tx)
+            .await?;
+
+        let existing_owner = sqlx::query_scalar!(
+            r#"
+            SELECT service_id
+              FROM service_domains
+             WHERE LOWER(hostname) = $1
+               AND verification_status IN ('verifying_ssl', 'active')
+             LIMIT 1
+            "#,
+            host
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(owner) = existing_owner
+            && owner != service_id
         {
             return Err(AppError::Conflict(format!(
                 "Domain '{host}' is already attached to another service."
             )));
         }
 
-        let res = sqlx::query!(
+        sqlx::query!(
             r#"
-            INSERT INTO service_domains (service_id, hostname, url, provider, zone_id)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (hostname) DO UPDATE SET
+            DELETE FROM service_domains
+             WHERE LOWER(hostname) = $1
+               AND service_id <> $2
+               AND verification_status = 'pending'
+            "#,
+            host,
+            service_id
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query!(
+            r#"
+            INSERT INTO service_domains (
+                service_id, hostname, url, provider, zone_id,
+                verification_status, ssl_status, last_error, verified_at
+            )
+            VALUES ($1, $2, $3, $4, $5, 'active', 'active', '', NOW())
+            ON CONFLICT (service_id, hostname) DO UPDATE SET
                 url = EXCLUDED.url,
                 provider = EXCLUDED.provider,
-                zone_id = EXCLUDED.zone_id
-             WHERE service_domains.service_id = EXCLUDED.service_id
+                zone_id = EXCLUDED.zone_id,
+                verification_status = 'active',
+                ssl_status = 'active',
+                last_error = '',
+                verified_at = COALESCE(service_domains.verified_at, NOW())
             "#,
             service_id,
             host,
@@ -2046,15 +2239,156 @@ impl Service {
             provider,
             zone_id,
         )
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
 
-        if res.rows_affected() == 0 {
+        tx.commit().await?;
+        Self::sync_primary_public_domain(db, service_id).await
+    }
+
+    /// Creates or updates a pending custom domain claim on `service_id` that
+    /// requires DNS ownership / HTTPS verification before activation.
+    pub async fn upsert_pending_domain(
+        db: &sqlx::PgPool,
+        service_id: PrimaryKey,
+        input: PendingDomainInput<'_>,
+    ) -> Result<ServiceDomain> {
+        let host = input.hostname.trim().to_ascii_lowercase();
+        if let Some(existing_owner) = Self::find_domain_owner(db, &host).await?
+            && existing_owner != service_id
+        {
             return Err(AppError::Conflict(format!(
-                "Domain '{host}' is already attached to another service."
+                "Domain '{host}' is already verified and attached to another service."
             )));
         }
 
+        let row = sqlx::query_as!(
+            ServiceDomain,
+            r#"
+            INSERT INTO service_domains (
+                service_id, hostname, url, provider, zone_id,
+                verification_status, verification_token,
+                ownership_txt_name, ownership_txt_value,
+                ssl_status, last_error
+            )
+            VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, 'pending', $9)
+            ON CONFLICT (service_id, hostname) DO UPDATE SET
+                url = EXCLUDED.url,
+                provider = EXCLUDED.provider,
+                zone_id = CASE WHEN EXCLUDED.zone_id <> '' THEN EXCLUDED.zone_id ELSE service_domains.zone_id END,
+                verification_token = CASE
+                    WHEN service_domains.verification_token <> '' THEN service_domains.verification_token
+                    ELSE EXCLUDED.verification_token
+                END,
+                ownership_txt_name = CASE
+                    WHEN service_domains.ownership_txt_name <> '' THEN service_domains.ownership_txt_name
+                    ELSE EXCLUDED.ownership_txt_name
+                END,
+                ownership_txt_value = CASE
+                    WHEN service_domains.ownership_txt_value <> '' THEN service_domains.ownership_txt_value
+                    ELSE EXCLUDED.ownership_txt_value
+                END,
+                last_error = EXCLUDED.last_error
+            RETURNING id, service_id, hostname, url, provider, zone_id,
+                      verification_status, verification_token, cf_custom_hostname_id,
+                      ownership_txt_name, ownership_txt_value, ssl_status, last_error,
+                      verified_at, created_at
+            "#,
+            service_id,
+            host,
+            input.url.trim(),
+            input.provider,
+            input.zone_id,
+            input.verification_token,
+            input.ownership_txt_name,
+            input.ownership_txt_value,
+            input.last_error,
+        )
+        .fetch_one(db)
+        .await?;
+
+        Self::sync_primary_public_domain(db, service_id).await?;
+        Ok(row)
+    }
+
+    /// Updates the verification/SSL state of a custom domain. Promoting to
+    /// `verifying_ssl` or `active` acquires an advisory lock on the hostname
+    /// and evicts any stale unverified claims by other services.
+    pub async fn update_domain_verification(
+        db: &sqlx::PgPool,
+        service_id: PrimaryKey,
+        hostname: &str,
+        update: DomainVerificationUpdate<'_>,
+    ) -> Result<()> {
+        let host = hostname.trim().to_ascii_lowercase();
+        let promoting = matches!(update.verification_status, "verifying_ssl" | "active");
+        let mut tx = db.begin().await?;
+        if promoting {
+            sqlx::query!("SELECT pg_advisory_xact_lock(hashtext($1))", host)
+                .execute(&mut *tx)
+                .await?;
+            let existing_owner = sqlx::query_scalar!(
+                r#"
+                SELECT service_id
+                  FROM service_domains
+                 WHERE LOWER(hostname) = $1
+                   AND verification_status IN ('verifying_ssl', 'active')
+                 LIMIT 1
+                "#,
+                host
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(owner) = existing_owner
+                && owner != service_id
+            {
+                return Err(AppError::Conflict(format!(
+                    "Domain '{host}' is already verified on another service."
+                )));
+            }
+            sqlx::query!(
+                r#"
+                DELETE FROM service_domains
+                 WHERE LOWER(hostname) = $1
+                   AND service_id <> $2
+                   AND verification_status = 'pending'
+                "#,
+                host,
+                service_id
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let is_active = update.verification_status == "active";
+        sqlx::query!(
+            r#"
+            UPDATE service_domains
+               SET verification_status = $3,
+                   zone_id = COALESCE(NULLIF($4, ''), zone_id),
+                   cf_custom_hostname_id = COALESCE(NULLIF($5, ''), cf_custom_hostname_id),
+                   ownership_txt_name = COALESCE(NULLIF($6, ''), ownership_txt_name),
+                   ownership_txt_value = COALESCE(NULLIF($7, ''), ownership_txt_value),
+                   ssl_status = $8,
+                   last_error = $9,
+                   verified_at = CASE WHEN $10 THEN COALESCE(verified_at, NOW()) ELSE verified_at END
+             WHERE service_id = $1 AND LOWER(hostname) = $2
+            "#,
+            service_id,
+            host,
+            update.verification_status,
+            update.zone_id.unwrap_or(""),
+            update.cf_custom_hostname_id.unwrap_or(""),
+            update.ownership_txt_name.unwrap_or(""),
+            update.ownership_txt_value.unwrap_or(""),
+            update.ssl_status,
+            update.last_error,
+            is_active,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
         Self::sync_primary_public_domain(db, service_id).await
     }
 
@@ -2099,7 +2433,14 @@ impl Service {
 
     async fn sync_primary_public_domain(db: &sqlx::PgPool, service_id: PrimaryKey) -> Result<()> {
         let domains = Self::list_domains(db, service_id).await?;
-        let primary = domains.first().map(|d| d.url.as_str()).unwrap_or("");
+        // Prefer verified/active domains so an unverified custom domain never
+        // hijacks the service's working "Open App" URL before DNS/SSL is ready.
+        let primary = domains
+            .iter()
+            .find(|d| d.is_verified())
+            .or_else(|| domains.iter().find(|d| d.is_routing_active()))
+            .map(|d| d.url.as_str())
+            .unwrap_or("");
         Self::update_public_domain(db, service_id, primary).await
     }
 

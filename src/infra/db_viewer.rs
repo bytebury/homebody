@@ -181,7 +181,7 @@ impl DatabaseView {
 }
 
 /// Loads the database overview on either local Docker (self-hosted) or a
-/// paired Fleet node (Cloud Compute).
+/// paired Fleet node (Cloud Compute / remote Fleet target).
 pub async fn inspect_database_for_service(
     db: &sqlx::PgPool,
     project: &Project,
@@ -190,7 +190,13 @@ pub async fn inspect_database_for_service(
     selected_table: Option<&str>,
     page: usize,
 ) -> DatabaseView {
-    if crate::infra::capabilities::current().local_docker_workloads_enabled() {
+    let use_remote_fleet = if crate::infra::capabilities::current().local_docker_workloads_enabled()
+    {
+        crate::infra::fleet::has_fleet_targets_for_service(db, service.id).await
+    } else {
+        true
+    };
+    if !use_remote_fleet {
         return inspect_database(project, env, service, selected_table, page).await;
     }
 
@@ -764,7 +770,7 @@ pub async fn execute_query_on_local_container(
 
 /// Executes an ad-hoc SQL query or Redis command for a service, automatically
 /// routing to the local Docker host in self-hosted mode or dispatching an
-/// encrypted zero-port Fleet query job in Cloud Compute mode.
+/// encrypted zero-port Fleet query job in Cloud Compute / Fleet mode.
 pub async fn run_query_for_service(
     db: &sqlx::PgPool,
     project: &Project,
@@ -774,7 +780,13 @@ pub async fn run_query_for_service(
     read_only: bool,
     refresh_tables: bool,
 ) -> DatabaseView {
-    if crate::infra::capabilities::current().local_docker_workloads_enabled() {
+    let use_remote_fleet = if crate::infra::capabilities::current().local_docker_workloads_enabled()
+    {
+        crate::infra::fleet::has_fleet_targets_for_service(db, service.id).await
+    } else {
+        true
+    };
+    if !use_remote_fleet {
         return run_query_with_options(project, env, service, raw_query, read_only, refresh_tables)
             .await;
     }
@@ -1807,6 +1819,251 @@ fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
     records
 }
 
+/// Streams a portable SQL dump (`.sql` or `.sql.gz`) for either a local Docker
+/// database or a database hosted on a paired Fleet compute node.
+pub async fn stream_database_dump_for_service(
+    db: &sqlx::PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    gzip: bool,
+) -> Result<StreamingDatabaseDump> {
+    let kind = DatabaseKind::detect(service).ok_or_else(|| {
+        AppError::BadRequest("This service is not a supported database.".to_string())
+    })?;
+    if kind == DatabaseKind::Redis {
+        return Err(AppError::BadRequest(
+            "SQL dumps are available for PostgreSQL and SQLite databases.".to_string(),
+        ));
+    }
+
+    let caps = crate::infra::capabilities::current();
+    let use_remote_fleet = if caps.local_docker_workloads_enabled() {
+        crate::infra::fleet::has_fleet_targets_for_service(db, service.id).await
+    } else {
+        if !caps.fleet_enabled() {
+            return Err(AppError::Forbidden(
+                "In-browser dump and import are not available on this relay-only hub.".into(),
+            ));
+        }
+        true
+    };
+
+    if use_remote_fleet {
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+        let ext = if gzip { "sql.gz" } else { "sql" };
+        let filename = format!("{}-{}-{stamp}.{ext}", project.slug, service.slug);
+        let content_type = if gzip {
+            "application/gzip"
+        } else {
+            "application/sql; charset=utf-8"
+        };
+        let async_file =
+            crate::infra::fleet::run_remote_db_sql_dump(db, project, env, service, kind, gzip)
+                .await?;
+        return Ok(StreamingDatabaseDump {
+            filename,
+            content_type,
+            body: axum::body::Body::new(reqwest::Body::from(async_file)),
+        });
+    }
+
+    stream_database_dump(project, env, service, gzip).await
+}
+
+/// Captures a portable SQL dump (`.sql` or `.sql.gz`) from a local running
+/// container on a Fleet node agent, capped to fit within Fleet blob limits.
+pub(crate) async fn dump_container_sql_bytes(
+    kind: DatabaseKind,
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    gzip: bool,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    if kind == DatabaseKind::Redis {
+        return Err(AppError::BadRequest(
+            "SQL dumps are available for PostgreSQL and SQLite databases.".to_string(),
+        ));
+    }
+    const MAX_REMOTE_SQL_DUMP_BYTES: usize = 120 * 1024 * 1024;
+
+    let mut cmd = Command::new("docker");
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match kind {
+        DatabaseKind::Postgres => {
+            let pg_user = env_vars
+                .get("POSTGRES_USER")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("postgres");
+            let pg_db = env_vars
+                .get("POSTGRES_DB")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(pg_user);
+            let script = r#"set -eu
+PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec pg_dump -h 127.0.0.1 -U "$1" -d "$2" --no-owner --no-privileges --clean --if-exists"#;
+            cmd.args(["exec", container, "sh", "-c", script, "--", pg_user, pg_db]);
+        }
+        DatabaseKind::Sqlite => {
+            let db_path = env_vars
+                .get("SQLITE_DB_PATH")
+                .or_else(|| env_vars.get("SQLITE_PATH"))
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
+                .unwrap_or("/data/app.db");
+            let script = r#"set -eu
+exec sqlite3 "$1" .dump"#;
+            cmd.args(["exec", container, "sh", "-c", script, "--", db_path]);
+        }
+        DatabaseKind::Redis => unreachable!(),
+    }
+
+    if gzip {
+        let mut dump_child = cmd
+            .spawn()
+            .map_err(|e| AppError::Internal(format!("Failed to start database dump: {e}")))?;
+        let mut dump_stdout = dump_child
+            .stdout
+            .take()
+            .ok_or_else(|| AppError::Internal("Database dump stdout unavailable.".into()))?;
+        let mut gzip_child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| AppError::Internal(format!("Failed to start gzip compressor: {e}")))?;
+        let mut gzip_stdin = gzip_child
+            .stdin
+            .take()
+            .ok_or_else(|| AppError::Internal("gzip stdin unavailable.".into()))?;
+        let gzip_stdout = gzip_child
+            .stdout
+            .take()
+            .ok_or_else(|| AppError::Internal("gzip stdout unavailable.".into()))?;
+        let gzip_stderr = gzip_child
+            .stderr
+            .take()
+            .ok_or_else(|| AppError::Internal("gzip stderr unavailable.".into()))?;
+
+        let (copy_res, read_res, gzip_err_bytes, dump_res, gzip_status_res) =
+            tokio::time::timeout(DUMP_IMPORT_TIMEOUT, async {
+                let copy_fut = async {
+                    let res = tokio::io::copy(&mut dump_stdout, &mut gzip_stdin).await;
+                    drop(dump_stdout);
+                    drop(gzip_stdin);
+                    res
+                };
+                let read_fut = async {
+                    let mut buf = Vec::new();
+                    let mut limited = gzip_stdout.take((MAX_REMOTE_SQL_DUMP_BYTES + 1) as u64);
+                    limited.read_to_end(&mut buf).await?;
+                    Ok::<Vec<u8>, std::io::Error>(buf)
+                };
+                let err_fut = async {
+                    let mut buf = Vec::new();
+                    let mut limited = gzip_stderr.take(16 * 1024);
+                    let _ = limited.read_to_end(&mut buf).await;
+                    buf
+                };
+                tokio::join!(
+                    copy_fut,
+                    read_fut,
+                    err_fut,
+                    dump_child.wait_with_output(),
+                    gzip_child.wait()
+                )
+            })
+            .await
+            .map_err(|_| AppError::Internal("Database dump timed out after 2 minutes.".into()))?;
+
+        let bytes = read_res
+            .map_err(|e| AppError::Internal(format!("Failed reading compressed dump: {e}")))?;
+        if bytes.len() > MAX_REMOTE_SQL_DUMP_BYTES {
+            return Err(AppError::BadRequest(
+                "Database dump exceeds the 120 MB in-browser transfer limit. Use Homebody Backups for larger snapshots."
+                    .into(),
+            ));
+        }
+        let dump_out = dump_res
+            .map_err(|e| AppError::Internal(format!("Failed to run database dump: {e}")))?;
+        let gzip_status = gzip_status_res
+            .map_err(|e| AppError::Internal(format!("Failed to compress dump: {e}")))?;
+        if !dump_out.status.success() {
+            let stderr = String::from_utf8_lossy(&dump_out.stderr).trim().to_string();
+            return Err(AppError::Internal(if stderr.is_empty() {
+                "Database dump failed with non-zero exit status.".to_string()
+            } else {
+                format!("Database dump failed: {stderr}")
+            }));
+        }
+        copy_res.map_err(|e| AppError::Internal(format!("Failed piping dump to gzip: {e}")))?;
+        if !gzip_status.success() {
+            let stderr = String::from_utf8_lossy(&gzip_err_bytes).trim().to_string();
+            return Err(AppError::Internal(if stderr.is_empty() {
+                "Failed compressing database dump with gzip.".to_string()
+            } else {
+                format!("gzip failed: {stderr}")
+            }));
+        }
+        return Ok(bytes);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Internal(format!("Failed to start database dump: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Internal("Database dump stdout unavailable.".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| AppError::Internal("Database dump stderr unavailable.".into()))?;
+
+    let (out_res, err_bytes, status_res) = tokio::time::timeout(DUMP_IMPORT_TIMEOUT, async {
+        let out_fut = async {
+            let mut buf = Vec::new();
+            let mut limited = stdout.take((MAX_REMOTE_SQL_DUMP_BYTES + 1) as u64);
+            limited.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let err_fut = async {
+            let mut buf = Vec::new();
+            let mut limited = stderr.take(16 * 1024);
+            let _ = limited.read_to_end(&mut buf).await;
+            buf
+        };
+        tokio::join!(out_fut, err_fut, child.wait())
+    })
+    .await
+    .map_err(|_| AppError::Internal("Database dump timed out after 2 minutes.".into()))?;
+
+    let bytes = out_res.map_err(|e| AppError::Internal(format!("Failed reading dump: {e}")))?;
+    if bytes.len() > MAX_REMOTE_SQL_DUMP_BYTES {
+        return Err(AppError::BadRequest(
+            "Database dump exceeds the 120 MB in-browser transfer limit. Download as .sql.gz or use Homebody Backups."
+                .into(),
+        ));
+    }
+    let status = status_res
+        .map_err(|e| AppError::Internal(format!("Failed waiting for database dump: {e}")))?;
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&err_bytes).trim().to_string();
+        return Err(AppError::Internal(if stderr_str.is_empty() {
+            "Database dump failed with non-zero exit status.".to_string()
+        } else {
+            format!("Database dump failed: {stderr_str}")
+        }));
+    }
+    Ok(bytes)
+}
+
 /// Streams a portable SQL dump (`.sql` or `.sql.gz`) without buffering the dump
 /// into RAM: writes `docker exec` stdout directly to an unlinked temp file,
 /// verifies exit status before responding, and streams the file handle in chunks.
@@ -2004,6 +2261,282 @@ exec sqlite3 "$1" .dump"#;
     })
 }
 
+/// Imports a `.sql`, `.sql.gz`, `.dump`, or `.db` payload into either a local
+/// Docker database or a database hosted on a paired Fleet compute node.
+pub async fn import_database_for_service(
+    db: &sqlx::PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    payload: &[u8],
+    source_label: &str,
+    reset_schema: bool,
+) -> DatabaseView {
+    let kind = DatabaseKind::detect(service).unwrap_or(DatabaseKind::Postgres);
+    let db_name = display_db_name(kind, service);
+    let connection_internal = connection_hint(kind, service);
+
+    let caps = crate::infra::capabilities::current();
+    let use_remote_fleet = if caps.local_docker_workloads_enabled() {
+        crate::infra::fleet::has_fleet_targets_for_service(db, service.id).await
+    } else {
+        true
+    };
+
+    if !use_remote_fleet {
+        return import_database(project, env, service, payload, source_label, reset_schema).await;
+    }
+
+    let mut view = DatabaseView {
+        kind,
+        db_name,
+        connection_internal,
+        tables: Vec::new(),
+        selected_table: None,
+        page: 0,
+        has_prev: false,
+        has_next: false,
+        sql_query: String::new(),
+        result: None,
+        error: None,
+    };
+
+    if !caps.fleet_enabled() {
+        view.error = Some(
+            "In-browser dump and import are not available on this relay-only hub.".to_string(),
+        );
+        return view;
+    }
+    if kind == DatabaseKind::Redis {
+        view.result = Some(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            row_count: 0,
+            duration_ms: 0,
+            message: None,
+            error: Some("SQL import is available for PostgreSQL and SQLite databases.".to_string()),
+            truncated: false,
+        });
+        return view;
+    }
+    if payload.is_empty() {
+        view.result = Some(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            row_count: 0,
+            duration_ms: 0,
+            message: None,
+            error: Some("Choose a .sql, .sql.gz, or .dump file to import.".to_string()),
+            truncated: false,
+        });
+        return view;
+    }
+    if payload.len() > MAX_IMPORT_BYTES {
+        view.result = Some(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            row_count: 0,
+            duration_ms: 0,
+            message: None,
+            error: Some(format!(
+                "Dump exceeds the {} upload limit.",
+                format_bytes_short(MAX_IMPORT_BYTES)
+            )),
+            truncated: false,
+        });
+        return view;
+    }
+
+    let start = Instant::now();
+    let remote_res = crate::infra::fleet::run_remote_db_import(
+        db,
+        project,
+        env,
+        service,
+        kind,
+        payload,
+        reset_schema,
+    )
+    .await;
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    if let Ok(tables) = list_tables_remote(db, project, env, service, kind).await {
+        view.tables = tables;
+    }
+
+    match remote_res {
+        Ok(()) => {
+            let label = if source_label.trim().is_empty() {
+                "dump.sql"
+            } else {
+                source_label.trim()
+            };
+            let table_word = if view.tables.len() == 1 {
+                "table"
+            } else {
+                "tables"
+            };
+            view.result = Some(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                row_count: 0,
+                duration_ms,
+                message: Some(format!(
+                    "Imported {label} ({}) into {} ({} {table_word} now present).",
+                    format_bytes_short(payload.len()),
+                    view.db_name,
+                    view.tables.len()
+                )),
+                error: None,
+                truncated: false,
+            });
+        }
+        Err(err) => {
+            view.result = Some(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                row_count: 0,
+                duration_ms,
+                message: None,
+                error: Some(err.to_string()),
+                truncated: false,
+            });
+        }
+    }
+
+    view
+}
+
+/// Executes an import payload (`.sql`, `.sql.gz`, `.dump`, or `.db`) against a
+/// running local database container. Shared by local Docker imports and remote
+/// Fleet node agents.
+pub(crate) async fn import_container_bytes(
+    kind: DatabaseKind,
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    payload: &[u8],
+    reset_schema: bool,
+) -> std::result::Result<(), String> {
+    if kind == DatabaseKind::Redis {
+        return Err("SQL import is available for PostgreSQL and SQLite databases.".to_string());
+    }
+    if payload.is_empty() {
+        return Err("Choose a .sql, .sql.gz, or .dump file to import.".to_string());
+    }
+    if payload.len() > MAX_IMPORT_BYTES {
+        return Err(format!(
+            "Dump exceeds the {} upload limit.",
+            format_bytes_short(MAX_IMPORT_BYTES)
+        ));
+    }
+
+    let payload_kind = ImportPayloadKind::detect(payload);
+
+    // Decompress `.sql.gz` on the host first with an explicit decompression cap
+    // and exit-status verification so corrupt/truncated archives never succeed
+    // silently behind a POSIX `sh` pipeline (`gzip -dc | psql`).
+    let decompressed_sql: Option<Vec<u8>> = if payload_kind == ImportPayloadKind::GzipSql {
+        Some(gunzip_bounded(payload, MAX_IMPORT_BYTES * 4).await?)
+    } else {
+        None
+    };
+    let effective_payload: &[u8] = decompressed_sql.as_deref().unwrap_or(payload);
+
+    let exec_result: std::result::Result<std::process::Output, String> = match kind {
+        DatabaseKind::Postgres => {
+            if payload_kind == ImportPayloadKind::SqliteBinary {
+                Err("SQLite binary (.db) snapshots cannot be imported into PostgreSQL. Export as plain .sql instead.".to_string())
+            } else {
+                let pg_user = env_vars
+                    .get("POSTGRES_USER")
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("postgres");
+                let pg_db = env_vars
+                    .get("POSTGRES_DB")
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(pg_user);
+
+                let reset_cmd = if reset_schema {
+                    "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" psql -h 127.0.0.1 -U \"$1\" -d \"$2\" -X -v ON_ERROR_STOP=1 -c 'DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;'\n"
+                } else {
+                    ""
+                };
+                let import_cmd = match payload_kind {
+                    ImportPayloadKind::PostgresCustom => {
+                        if reset_schema {
+                            "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" exec pg_restore -h 127.0.0.1 -U \"$1\" -d \"$2\" --no-owner --no-privileges"
+                        } else {
+                            "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" exec pg_restore -h 127.0.0.1 -U \"$1\" -d \"$2\" --no-owner --no-privileges --clean --if-exists"
+                        }
+                    }
+                    ImportPayloadKind::GzipSql | ImportPayloadKind::PlainSql => {
+                        "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" exec psql -h 127.0.0.1 -U \"$1\" -d \"$2\" -X -v ON_ERROR_STOP=1"
+                    }
+                    ImportPayloadKind::SqliteBinary => unreachable!(),
+                };
+                let script = format!("set -eu\n{reset_cmd}{import_cmd}");
+                run_docker_stdin_bytes(
+                    &[
+                        "exec", "-i", container, "sh", "-c", &script, "--", pg_user, pg_db,
+                    ],
+                    effective_payload,
+                )
+                .await
+            }
+        }
+        DatabaseKind::Sqlite => {
+            if payload_kind == ImportPayloadKind::PostgresCustom {
+                Err("PostgreSQL binary (.dump) archives cannot be imported into SQLite. Export as plain .sql instead.".to_string())
+            } else {
+                let db_path = env_vars
+                    .get("SQLITE_DB_PATH")
+                    .or_else(|| env_vars.get("SQLITE_PATH"))
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
+                    .unwrap_or("/data/app.db");
+                let script = if payload_kind == ImportPayloadKind::SqliteBinary {
+                    // Atomic replacement for SQLite binary backup files (.db)
+                    "set -eu\nDB=\"$1\"\nTMP=\"${DB}.hb-import\"\ntrap 'rm -f \"$TMP\"' EXIT\ncat > \"$TMP\"\nrm -f \"${DB}-wal\" \"${DB}-shm\" \"${DB}-journal\"\nmv -f \"$TMP\" \"$DB\"".to_string()
+                } else {
+                    let reset_cmd = if reset_schema {
+                        "rm -f \"$1\" \"$1-wal\" \"$1-shm\" \"$1-journal\"\n"
+                    } else {
+                        ""
+                    };
+                    format!("set -eu\n{reset_cmd}exec sqlite3 \"$1\"")
+                };
+                run_docker_stdin_bytes(
+                    &["exec", "-i", container, "sh", "-c", &script, "--", db_path],
+                    effective_payload,
+                )
+                .await
+            }
+        }
+        DatabaseKind::Redis => unreachable!(),
+    };
+
+    match &exec_result {
+        Ok(out) if payload_kind == ImportPayloadKind::PostgresCustom => {
+            crate::infra::backups::classify_pg_restore_result(out)
+        }
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Err(if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                "Import exited with non-zero status.".to_string()
+            })
+        }
+        Err(err) => Err(err.clone()),
+    }
+}
+
 /// Imports a `.sql`, `.sql.gz`, or PostgreSQL custom-format (`.dump`) file
 /// directly into a running PostgreSQL or SQLite container and returns the
 /// refreshed `DatabaseView` with a status banner.
@@ -2083,126 +2616,14 @@ pub async fn import_database(
         }
     };
 
-    let payload_kind = ImportPayloadKind::detect(payload);
     let start = Instant::now();
-
-    // Decompress `.sql.gz` on the host first with an explicit decompression cap
-    // and exit-status verification so corrupt/truncated archives never succeed
-    // silently behind a POSIX `sh` pipeline (`gzip -dc | psql`).
-    let decompressed_sql: Option<Vec<u8>> = if payload_kind == ImportPayloadKind::GzipSql {
-        match gunzip_bounded(payload, MAX_IMPORT_BYTES * 4).await {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                view.result = Some(QueryResult::from_error(err, start));
-                return view;
-            }
-        }
-    } else {
-        None
-    };
-    let effective_payload: &[u8] = decompressed_sql.as_deref().unwrap_or(payload);
-
-    let exec_result: std::result::Result<std::process::Output, String> = match kind {
-        DatabaseKind::Postgres => {
-            if payload_kind == ImportPayloadKind::SqliteBinary {
-                Err("SQLite binary (.db) snapshots cannot be imported into PostgreSQL. Export as plain .sql instead.".to_string())
-            } else {
-                let pg_user = service
-                    .env_vars
-                    .get("POSTGRES_USER")
-                    .map(String::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("postgres");
-                let pg_db = service
-                    .env_vars
-                    .get("POSTGRES_DB")
-                    .map(String::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(pg_user);
-
-                let reset_cmd = if reset_schema {
-                    "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" psql -h 127.0.0.1 -U \"$1\" -d \"$2\" -X -v ON_ERROR_STOP=1 -c 'DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;'\n"
-                } else {
-                    ""
-                };
-                let import_cmd = match payload_kind {
-                    ImportPayloadKind::PostgresCustom => {
-                        if reset_schema {
-                            "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" exec pg_restore -h 127.0.0.1 -U \"$1\" -d \"$2\" --no-owner --no-privileges"
-                        } else {
-                            "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" exec pg_restore -h 127.0.0.1 -U \"$1\" -d \"$2\" --no-owner --no-privileges --clean --if-exists"
-                        }
-                    }
-                    ImportPayloadKind::GzipSql | ImportPayloadKind::PlainSql => {
-                        "PGPASSWORD=\"${POSTGRES_PASSWORD:-${PGPASSWORD:-}}\" exec psql -h 127.0.0.1 -U \"$1\" -d \"$2\" -X -v ON_ERROR_STOP=1"
-                    }
-                    ImportPayloadKind::SqliteBinary => unreachable!(),
-                };
-                let script = format!("set -eu\n{reset_cmd}{import_cmd}");
-                run_docker_stdin_bytes(
-                    &[
-                        "exec", "-i", &container, "sh", "-c", &script, "--", pg_user, pg_db,
-                    ],
-                    effective_payload,
-                )
-                .await
-            }
-        }
-        DatabaseKind::Sqlite => {
-            if payload_kind == ImportPayloadKind::PostgresCustom {
-                Err("PostgreSQL binary (.dump) archives cannot be imported into SQLite. Export as plain .sql instead.".to_string())
-            } else {
-                let db_path = service
-                    .env_vars
-                    .get("SQLITE_DB_PATH")
-                    .or_else(|| service.env_vars.get("SQLITE_PATH"))
-                    .map(String::as_str)
-                    .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
-                    .unwrap_or("/data/app.db");
-                let script = if payload_kind == ImportPayloadKind::SqliteBinary {
-                    // Atomic replacement for SQLite binary backup files (.db)
-                    "set -eu\nDB=\"$1\"\nTMP=\"${DB}.hb-import\"\ntrap 'rm -f \"$TMP\"' EXIT\ncat > \"$TMP\"\nrm -f \"${DB}-wal\" \"${DB}-shm\" \"${DB}-journal\"\nmv -f \"$TMP\" \"$DB\"".to_string()
-                } else {
-                    let reset_cmd = if reset_schema {
-                        "rm -f \"$1\" \"$1-wal\" \"$1-shm\" \"$1-journal\"\n"
-                    } else {
-                        ""
-                    };
-                    format!("set -eu\n{reset_cmd}exec sqlite3 \"$1\"")
-                };
-                run_docker_stdin_bytes(
-                    &["exec", "-i", &container, "sh", "-c", &script, "--", db_path],
-                    effective_payload,
-                )
-                .await
-            }
-        }
-        DatabaseKind::Redis => unreachable!(),
-    };
+    let import_ok =
+        import_container_bytes(kind, &container, &service.env_vars, payload, reset_schema).await;
 
     let duration_ms = start.elapsed().as_millis() as u64;
     if let Ok(tables) = list_tables(kind, &container, service).await {
         view.tables = tables;
     }
-
-    let import_ok = match &exec_result {
-        Ok(out) if payload_kind == ImportPayloadKind::PostgresCustom => {
-            crate::infra::backups::classify_pg_restore_result(out)
-        }
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            Err(if !stderr.is_empty() {
-                stderr
-            } else if !stdout.is_empty() {
-                stdout
-            } else {
-                "Import exited with non-zero status.".to_string()
-            })
-        }
-        Err(err) => Err(err.clone()),
-    };
 
     match import_ok {
         Ok(()) => {

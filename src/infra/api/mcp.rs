@@ -85,7 +85,14 @@ async fn cli_dump_database(
         query.format.trim().to_ascii_lowercase().as_str(),
         "gz" | "gzip" | "sql.gz"
     );
-    let dump = db_viewer::stream_database_dump(&project, &env, &service, gzip).await?;
+    let dump = db_viewer::stream_database_dump_for_service(
+        state.db.as_ref(),
+        &project,
+        &env,
+        &service,
+        gzip,
+    )
+    .await?;
     let disposition = format!("attachment; filename=\"{}\"", dump.filename);
     Ok((
         [

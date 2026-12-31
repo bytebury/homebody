@@ -337,6 +337,10 @@ impl ServiceBackup {
         self.service_id.is_none()
     }
 
+    pub fn belongs_to_service(&self, service_id: &PrimaryKey) -> bool {
+        self.service_id == Some(*service_id)
+    }
+
     pub fn origin_label(&self) -> String {
         match (
             self.project_name.trim().is_empty(),
@@ -462,6 +466,42 @@ impl ServiceBackup {
              ORDER BY created_at DESC, id DESC
              LIMIT $2
             "#,
+            service_id,
+            limit
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Lists completed snapshots that can be restored into a database service
+    /// of `engine` within `project_id` (this service's own snapshots first,
+    /// followed by compatible same-engine snapshots in the same project,
+    /// including pre-delete/archived snapshots from replaced databases).
+    pub async fn list_restorable_for_database(
+        db: &DbPool,
+        project_id: PrimaryKey,
+        service_id: PrimaryKey,
+        engine: BackupEngine,
+        limit: i64,
+    ) -> Result<Vec<Self>> {
+        let rows = sqlx::query_as!(
+            ServiceBackup,
+            r#"
+            SELECT id, project_id, environment_id, service_id,
+                   project_name, environment_name, service_name,
+                   engine, trigger_kind, status, storage_backend, storage_key,
+                   size_bytes, encrypted, summary, logs, created_at, completed_at
+              FROM service_backups
+             WHERE project_id = $1
+               AND status = 'succeeded'
+               AND storage_key <> ''
+               AND engine = $2
+             ORDER BY (service_id = $3) DESC NULLS LAST, created_at DESC, id DESC
+             LIMIT $4
+            "#,
+            project_id,
+            engine.as_str(),
             service_id,
             limit
         )

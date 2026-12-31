@@ -899,6 +899,221 @@ pub async fn lookup_tunnel_ingress_port(
     None
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CustomHostnameInfo {
+    pub id: String,
+    pub status: String,
+    pub ssl_status: String,
+    pub ownership_txt_name: String,
+    pub ownership_txt_value: String,
+    pub ssl_validation_txt_name: String,
+    pub ssl_validation_txt_value: String,
+    pub verification_errors: Vec<String>,
+}
+
+impl CustomHostnameInfo {
+    pub fn is_active(&self) -> bool {
+        self.status.eq_ignore_ascii_case("active") && self.ssl_status.eq_ignore_ascii_case("active")
+    }
+}
+
+fn parse_custom_hostname_info(item: &Value) -> CustomHostnameInfo {
+    let id = item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let status = item
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ssl_status = item
+        .pointer("/ssl/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ownership_txt_name = item
+        .pointer("/ownership_verification/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let ownership_txt_value = item
+        .pointer("/ownership_verification/value")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let mut ssl_validation_txt_name = String::new();
+    let mut ssl_validation_txt_value = String::new();
+    if let Some(records) = item
+        .pointer("/ssl/validation_records")
+        .and_then(|v| v.as_array())
+    {
+        for rec in records {
+            if let (Some(n), Some(v)) = (
+                rec.get("txt_name").and_then(|x| x.as_str()),
+                rec.get("txt_value").and_then(|x| x.as_str()),
+            ) && !n.trim().is_empty()
+                && !v.trim().is_empty()
+            {
+                ssl_validation_txt_name = n.trim().trim_end_matches('.').to_ascii_lowercase();
+                ssl_validation_txt_value = v.trim().to_string();
+                break;
+            }
+        }
+    }
+    let verification_errors = item
+        .get("verification_errors")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    CustomHostnameInfo {
+        id,
+        status,
+        ssl_status,
+        ownership_txt_name,
+        ownership_txt_value,
+        ssl_validation_txt_name,
+        ssl_validation_txt_value,
+        verification_errors,
+    }
+}
+
+/// Ensures a Cloudflare for SaaS Custom Hostname exists on `zone_id` for
+/// automatic edge TLS. Pass `custom_origin_server: None` for Edge Tunnel
+/// routing so Cloudflare uses the zone's standard Fallback Origin (works on
+/// Cloudflare for SaaS's free 100-hostname tier without Enterprise).
+pub async fn ensure_saas_custom_hostname(
+    config: &CloudflareConfig,
+    zone_id: &str,
+    hostname: &str,
+    custom_origin_server: Option<&str>,
+) -> Result<CustomHostnameInfo> {
+    if zone_id.trim().is_empty() {
+        return Err(AppError::BadRequest("Missing Cloudflare zone ID.".into()));
+    }
+    let client = cf_client()?;
+    let mut payload = json!({
+        "hostname": hostname,
+        "ssl": {
+            "method": "http",
+            "type": "dv",
+            "settings": { "min_tls_version": "1.2" }
+        }
+    });
+    if let Some(origin) = custom_origin_server
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("custom_origin_server".to_string(), json!(origin));
+    }
+
+    let path = format!("/zones/{zone_id}/custom_hostnames");
+    match cf_post(&client, &config.api_token, &path, &payload).await {
+        Ok(resp) => {
+            if let Some(res) = resp.get("result") {
+                return Ok(parse_custom_hostname_info(res));
+            }
+            Ok(CustomHostnameInfo::default())
+        }
+        Err(post_err) => {
+            if let Ok(Some(existing)) =
+                get_saas_custom_hostname(config, zone_id, hostname, None).await
+            {
+                if let Some(origin) = custom_origin_server
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !existing.id.is_empty()
+                {
+                    let patch_path = format!("/zones/{zone_id}/custom_hostnames/{}", existing.id);
+                    let _ = client
+                        .patch(format!("{CF_API_BASE}{patch_path}"))
+                        .bearer_auth(&config.api_token)
+                        .json(&json!({ "custom_origin_server": origin }))
+                        .send()
+                        .await;
+                }
+                return Ok(existing);
+            }
+            Err(post_err)
+        }
+    }
+}
+
+/// Fetches the live Cloudflare for SaaS Custom Hostname status (DCV/SSL).
+pub async fn get_saas_custom_hostname(
+    config: &CloudflareConfig,
+    zone_id: &str,
+    hostname: &str,
+    custom_hostname_id: Option<&str>,
+) -> Result<Option<CustomHostnameInfo>> {
+    if zone_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let client = cf_client()?;
+    if let Some(id) = custom_hostname_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = format!("/zones/{zone_id}/custom_hostnames/{id}");
+        if let Ok(resp) = cf_get(&client, &config.api_token, &path).await
+            && let Some(res) = resp.get("result")
+        {
+            return Ok(Some(parse_custom_hostname_info(res)));
+        }
+    }
+    let lookup_path = format!(
+        "/zones/{zone_id}/custom_hostnames?hostname={}",
+        url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
+    );
+    let existing = cf_get(&client, &config.api_token, &lookup_path).await?;
+    Ok(existing
+        .get("result")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .map(parse_custom_hostname_info))
+}
+
+/// Deletes a Cloudflare for SaaS Custom Hostname by ID or hostname lookup.
+pub async fn delete_saas_custom_hostname(
+    config: &CloudflareConfig,
+    zone_id: &str,
+    hostname: &str,
+    custom_hostname_id: Option<&str>,
+) -> Result<()> {
+    if zone_id.trim().is_empty() {
+        return Ok(());
+    }
+    let client = cf_client()?;
+    if let Some(id) = custom_hostname_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let del_path = format!("/zones/{zone_id}/custom_hostnames/{id}");
+        let _ = cf_delete(&client, &config.api_token, &del_path).await;
+        return Ok(());
+    }
+    let lookup_path = format!(
+        "/zones/{zone_id}/custom_hostnames?hostname={}",
+        url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
+    );
+    if let Ok(existing) = cf_get(&client, &config.api_token, &lookup_path).await
+        && let Some(arr) = existing.get("result").and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                let del_path = format!("/zones/{zone_id}/custom_hostnames/{id}");
+                let _ = cf_delete(&client, &config.api_token, &del_path).await;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Publishes an external user custom domain (e.g. `app.yourdomain.com`) on a
 /// Fleet Cloudflare Tunnel and best-effort registers a Cloudflare for SaaS
 /// Custom Hostname on `zone_id` for automatic edge TLS.
@@ -922,58 +1137,14 @@ pub async fn publish_custom_hostname_on_tunnel(
     let client = cf_client()?;
     upsert_tunnel_ingress(&client, config, tunnel_id, hostname, Some(local_target)).await?;
 
-    // Register or update a Cloudflare for SaaS Custom Hostname on the platform
-    // zone so Cloudflare automatically issues a DV TLS certificate once the
-    // user points a CNAME to `fallback_origin`.
     if !zone_id.trim().is_empty() {
-        let mut payload = json!({
-            "hostname": hostname,
-            "ssl": {
-                "method": "http",
-                "type": "dv",
-                "settings": { "min_tls_version": "1.2" }
-            }
-        });
-        if !fallback_origin.trim().is_empty()
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert(
-                "custom_origin_server".to_string(),
-                json!(fallback_origin.trim()),
+        let origin_opt = (!fallback_origin.trim().is_empty()).then_some(fallback_origin);
+        if let Err(err) = ensure_saas_custom_hostname(config, zone_id, hostname, origin_opt).await {
+            warn!(
+                zone_id,
+                error = %err,
+                "custom hostname registration on Cloudflare for SaaS skipped (tunnel ingress still active)"
             );
-        }
-        let path = format!("/zones/{zone_id}/custom_hostnames");
-        if let Err(err) = cf_post(&client, &config.api_token, &path, &payload).await {
-            // If it already exists on this zone, update its custom_origin_server;
-            // if Cloudflare for SaaS is not enabled on the zone yet, keep the
-            // tunnel ingress active and log a diagnostic warning.
-            let lookup_path = format!(
-                "/zones/{zone_id}/custom_hostnames?hostname={}",
-                url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
-            );
-            if let Ok(existing) = cf_get(&client, &config.api_token, &lookup_path).await
-                && let Some(existing_id) = existing
-                    .get("result")
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|item| item.get("id"))
-                    .and_then(|v| v.as_str())
-                && !fallback_origin.trim().is_empty()
-            {
-                let patch_path = format!("/zones/{zone_id}/custom_hostnames/{existing_id}");
-                let _ = client
-                    .patch(format!("{CF_API_BASE}{patch_path}"))
-                    .bearer_auth(&config.api_token)
-                    .json(&json!({ "custom_origin_server": fallback_origin.trim() }))
-                    .send()
-                    .await;
-            } else {
-                warn!(
-                    zone_id,
-                    error = %err,
-                    "custom hostname registration on Cloudflare for SaaS skipped (tunnel ingress still active)"
-                );
-            }
         }
     }
 
@@ -990,22 +1161,7 @@ pub async fn remove_custom_hostname_on_tunnel(
 ) -> Result<()> {
     let client = cf_client()?;
     let _ = upsert_tunnel_ingress(&client, config, tunnel_id, hostname, None).await;
-    if !zone_id.trim().is_empty() {
-        let lookup_path = format!(
-            "/zones/{zone_id}/custom_hostnames?hostname={}",
-            url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
-        );
-        if let Ok(existing) = cf_get(&client, &config.api_token, &lookup_path).await
-            && let Some(arr) = existing.get("result").and_then(|v| v.as_array())
-        {
-            for item in arr {
-                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                    let del_path = format!("/zones/{zone_id}/custom_hostnames/{id}");
-                    let _ = cf_delete(&client, &config.api_token, &del_path).await;
-                }
-            }
-        }
-    }
+    let _ = delete_saas_custom_hostname(config, zone_id, hostname, None).await;
     Ok(())
 }
 
@@ -1081,6 +1237,19 @@ pub async fn user_has_dns_token(db: &PgPool, user_id: PrimaryKey) -> bool {
     .unwrap_or(false)
 }
 
+/// Loads the active Cloudflare zones cached for `user_id` (returns `None` when
+/// no personal Cloudflare DNS token is connected; never returns the token).
+pub async fn load_user_dns_zones(db: &PgPool, user_id: PrimaryKey) -> Option<Vec<CloudflareZone>> {
+    let zones_json = sqlx::query_scalar!(
+        "SELECT zones_json FROM user_cloudflare_dns WHERE user_id = $1",
+        user_id
+    )
+    .fetch_optional(db)
+    .await
+    .ok()??;
+    Some(serde_json::from_str(&zones_json).unwrap_or_default())
+}
+
 /// Deletes `user_id`'s saved personal Cloudflare DNS token.
 pub async fn disconnect_user_dns_token(db: &PgPool, user_id: PrimaryKey) -> Result<()> {
     sqlx::query!(
@@ -1092,16 +1261,11 @@ pub async fn disconnect_user_dns_token(db: &PgPool, user_id: PrimaryKey) -> Resu
     Ok(())
 }
 
-/// Uses `user_id`'s personal Cloudflare DNS token to create or update a CNAME
-/// record (`hostname -> cname_target`) in 1 click on the matching zone.
-/// Leaves `proxied = false` (DNS-only) so Cloudflare for SaaS DCV / SSL
-/// verification succeeds cleanly across accounts.
-pub async fn set_user_cloudflare_cname(
+async fn load_user_dns_zone(
     db: &PgPool,
     user_id: PrimaryKey,
     hostname: &str,
-    cname_target: &str,
-) -> Result<()> {
+) -> Result<(String, CloudflareZone)> {
     let row = sqlx::query!(
         "SELECT api_token_encrypted, zones_json FROM user_cloudflare_dns WHERE user_id = $1",
         user_id
@@ -1110,12 +1274,16 @@ pub async fn set_user_cloudflare_cname(
     .await?
     .ok_or_else(|| {
         AppError::BadRequest(
-            "Connect your Cloudflare DNS token first to configure CNAME records in 1 click.".into(),
+            "Connect your Cloudflare DNS token first to configure DNS records in 1 click.".into(),
         )
     })?;
     let api_token = encryption::decrypt(&row.api_token_encrypted)?;
     let zones: Vec<CloudflareZone> = serde_json::from_str(&row.zones_json).unwrap_or_default();
-    let host = hostname.trim().trim_matches('.').to_ascii_lowercase();
+    let host = hostname
+        .trim()
+        .trim_start_matches("*.")
+        .trim_matches('.')
+        .to_ascii_lowercase();
     let Some(zone) = zones
         .iter()
         .filter(|z| {
@@ -1123,20 +1291,183 @@ pub async fn set_user_cloudflare_cname(
             host == zn || host.ends_with(&format!(".{zn}"))
         })
         .max_by_key(|z| z.name.len())
+        .cloned()
     else {
         return Err(AppError::BadRequest(format!(
             "No matching Cloudflare zone found for '{host}' on your connected Cloudflare account."
         )));
     };
+    Ok((api_token, zone))
+}
 
+async fn upsert_dns_txt_record(
+    client: &Client,
+    api_token: &str,
+    zone_id: &str,
+    txt_name: &str,
+    txt_value: &str,
+) -> Result<()> {
+    let name = txt_name.trim().trim_matches('.').to_ascii_lowercase();
+    let val = txt_value.trim();
+    if name.is_empty() || val.is_empty() {
+        return Ok(());
+    }
+    let lookup_path = format!(
+        "/zones/{zone_id}/dns_records?type=TXT&name={}",
+        url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>()
+    );
+    let existing = cf_get(client, api_token, &lookup_path).await?;
+    let mut existing_hb_txt_id: Option<String> = None;
+    if let Some(arr) = existing.get("result").and_then(|v| v.as_array()) {
+        for rec in arr {
+            let content = rec
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim_matches('"');
+            if content == val {
+                return Ok(());
+            }
+            if (content.starts_with("hb-verify=")
+                || name.starts_with("_homebody-verify.")
+                || name.starts_with("_cf-custom-hostname."))
+                && existing_hb_txt_id.is_none()
+                && let Some(rec_id) = rec.get("id").and_then(|v| v.as_str())
+            {
+                existing_hb_txt_id = Some(rec_id.to_string());
+            }
+        }
+    }
+    let quoted = format!("\"{}\"", val.trim_matches('"'));
+    let payload = json!({
+        "type": "TXT",
+        "name": name,
+        "content": quoted,
+        "ttl": 1,
+        "comment": "Homebody domain verification"
+    });
+    if let Some(rec_id) = existing_hb_txt_id {
+        let put_path = format!("/zones/{zone_id}/dns_records/{rec_id}");
+        cf_put(client, api_token, &put_path, &payload).await?;
+    } else {
+        let post_path = format!("/zones/{zone_id}/dns_records");
+        cf_post(client, api_token, &post_path, &payload).await?;
+    }
+    Ok(())
+}
+
+/// Uses `user_id`'s personal Cloudflare DNS token (DNS-only, zero tunnels) to
+/// create or update a CNAME record (`hostname -> cname_target`) and optional
+/// ownership TXT record in 1 click on the matching zone.
+/// Leaves `proxied = false` (DNS-only) so Cloudflare for SaaS DCV / SSL
+/// verification succeeds cleanly across accounts.
+pub async fn set_user_cloudflare_custom_domain_records(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    hostname: &str,
+    cname_target: &str,
+    txt_name: Option<&str>,
+    txt_value: Option<&str>,
+) -> Result<()> {
+    let (api_token, zone) = load_user_dns_zone(db, user_id, hostname).await?;
+    let host = hostname.trim().trim_matches('.').to_ascii_lowercase();
     let client = cf_client()?;
+
+    if !cname_target.trim().is_empty() {
+        let lookup_path = format!(
+            "/zones/{}/dns_records?name={}",
+            zone.id,
+            url::form_urlencoded::byte_serialize(host.as_bytes()).collect::<String>()
+        );
+        let existing = cf_get(&client, &api_token, &lookup_path).await?;
+        let mut existing_cname_id: Option<String> = None;
+        if let Some(arr) = existing.get("result").and_then(|v| v.as_array()) {
+            for rec in arr {
+                let rec_type = rec
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                let rec_id = rec
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if rec_id.is_empty() {
+                    continue;
+                }
+                if rec_type == "CNAME" && existing_cname_id.is_none() {
+                    existing_cname_id = Some(rec_id);
+                } else if matches!(rec_type.as_str(), "A" | "AAAA" | "CNAME") {
+                    let del_path = format!("/zones/{}/dns_records/{rec_id}", zone.id);
+                    let _ = cf_delete(&client, &api_token, &del_path).await;
+                }
+            }
+        }
+
+        let dns_payload = json!({
+            "type": "CNAME",
+            "name": host,
+            "content": cname_target.trim().trim_end_matches('.'),
+            "ttl": 1,
+            "proxied": false,
+            "comment": "Managed by Homebody Cloud"
+        });
+        if let Some(rec_id) = existing_cname_id {
+            let put_path = format!("/zones/{}/dns_records/{rec_id}", zone.id);
+            cf_put(&client, &api_token, &put_path, &dns_payload).await?;
+        } else {
+            let post_path = format!("/zones/{}/dns_records", zone.id);
+            cf_post(&client, &api_token, &post_path, &dns_payload).await?;
+        }
+    }
+
+    if let (Some(name), Some(val)) = (txt_name, txt_value)
+        && !name.trim().is_empty()
+        && !val.trim().is_empty()
+    {
+        upsert_dns_txt_record(&client, &api_token, &zone.id, name, val).await?;
+    }
+
+    Ok(())
+}
+
+/// Uses `user_id`'s personal Cloudflare DNS token to set a DNS-only CNAME record.
+pub async fn set_user_cloudflare_cname(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    hostname: &str,
+    cname_target: &str,
+) -> Result<()> {
+    set_user_cloudflare_custom_domain_records(db, user_id, hostname, cname_target, None, None).await
+}
+
+/// Uses `user_id`'s personal Cloudflare DNS token (DNS-only, zero tunnels) to
+/// point `hostname` directly at `ipv4` via an `A` record for standalone
+/// self-hosted reverse-proxy setups.
+pub async fn set_user_cloudflare_a_record(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    hostname: &str,
+    ipv4: &str,
+) -> Result<()> {
+    let ip = ipv4.trim();
+    if ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(AppError::BadRequest(
+            "Could not detect a valid public IPv4 address for this server.".into(),
+        ));
+    }
+    let (api_token, zone) = load_user_dns_zone(db, user_id, hostname).await?;
+    let host = hostname.trim().trim_matches('.').to_ascii_lowercase();
+    let client = cf_client()?;
+
     let lookup_path = format!(
         "/zones/{}/dns_records?name={}",
         zone.id,
         url::form_urlencoded::byte_serialize(host.as_bytes()).collect::<String>()
     );
     let existing = cf_get(&client, &api_token, &lookup_path).await?;
-    let mut existing_cname_id: Option<String> = None;
+    let mut existing_a_id: Option<String> = None;
     if let Some(arr) = existing.get("result").and_then(|v| v.as_array()) {
         for rec in arr {
             let rec_type = rec
@@ -1152,9 +1483,9 @@ pub async fn set_user_cloudflare_cname(
             if rec_id.is_empty() {
                 continue;
             }
-            if rec_type == "CNAME" && existing_cname_id.is_none() {
-                existing_cname_id = Some(rec_id);
-            } else if matches!(rec_type.as_str(), "A" | "AAAA" | "CNAME") {
+            if rec_type == "A" && existing_a_id.is_none() {
+                existing_a_id = Some(rec_id);
+            } else if matches!(rec_type.as_str(), "A" | "CNAME") {
                 let del_path = format!("/zones/{}/dns_records/{rec_id}", zone.id);
                 let _ = cf_delete(&client, &api_token, &del_path).await;
             }
@@ -1162,14 +1493,14 @@ pub async fn set_user_cloudflare_cname(
     }
 
     let dns_payload = json!({
-        "type": "CNAME",
+        "type": "A",
         "name": host,
-        "content": cname_target.trim().trim_end_matches('.'),
+        "content": ip,
         "ttl": 1,
         "proxied": false,
-        "comment": "Managed by Homebody Cloud"
+        "comment": "Managed by Homebody (Direct DNS, no tunnel)"
     });
-    if let Some(rec_id) = existing_cname_id {
+    if let Some(rec_id) = existing_a_id {
         let put_path = format!("/zones/{}/dns_records/{rec_id}", zone.id);
         cf_put(&client, &api_token, &put_path, &dns_payload).await?;
     } else {
@@ -1509,5 +1840,48 @@ mod tests {
         assert!(validate_custom_domain_hostname("*.example.com").is_err());
         assert!(validate_custom_domain_hostname("foo.internal").is_err());
         assert!(validate_custom_domain_hostname("localhost").is_err());
+    }
+
+    #[test]
+    fn parses_cloudflare_saas_custom_hostname_payload() {
+        let pending = json!({
+            "id": "ch_123",
+            "status": "pending",
+            "ssl": {
+                "status": "pending_validation",
+                "validation_records": [
+                    {
+                        "txt_name": "_acme-challenge.schoolapi.org",
+                        "txt_value": "dcv-token-xyz"
+                    }
+                ]
+            },
+            "ownership_verification": {
+                "type": "txt",
+                "name": "_cf-custom-hostname.schoolapi.org",
+                "value": "cf-own-456"
+            },
+            "verification_errors": ["custom hostname does not CNAME to this zone."]
+        });
+        let info = parse_custom_hostname_info(&pending);
+        assert_eq!(info.id, "ch_123");
+        assert!(!info.is_active());
+        assert_eq!(info.status, "pending");
+        assert_eq!(info.ssl_status, "pending_validation");
+        assert_eq!(info.ownership_txt_name, "_cf-custom-hostname.schoolapi.org");
+        assert_eq!(info.ownership_txt_value, "cf-own-456");
+        assert_eq!(
+            info.ssl_validation_txt_name,
+            "_acme-challenge.schoolapi.org"
+        );
+        assert_eq!(info.ssl_validation_txt_value, "dcv-token-xyz");
+        assert_eq!(info.verification_errors.len(), 1);
+
+        let active = json!({
+            "id": "ch_123",
+            "status": "active",
+            "ssl": { "status": "active" }
+        });
+        assert!(parse_custom_hostname_info(&active).is_active());
     }
 }

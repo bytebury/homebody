@@ -130,6 +130,14 @@ pub fn routes() -> Router<SharedState> {
             )),
         )
         .route(
+            "/projects/{id}/services/{service_id}/database/backup",
+            post(backup_service_database),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/database/restore/{backup_id}",
+            post(restore_service_database_backup),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/deployments",
             get(service_deployments_partial),
         )
@@ -370,8 +378,16 @@ pub fn routes() -> Router<SharedState> {
             post(apply_user_cloudflare_cname),
         )
         .route(
+            "/projects/{id}/services/{service_id}/domain/verify",
+            post(verify_service_domain),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/custom-domain",
             post(publish_custom_domain),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/connect-custom-domain",
+            post(publish_connect_custom_domain),
         )
         .route(
             "/projects/{id}/services/{service_id}/direct-domain",
@@ -1802,6 +1818,27 @@ struct ServiceDatabasePartial {
     db: crate::infra::db_viewer::DatabaseView,
     can_write: bool,
     can_dump_import: bool,
+    restorable_backups: Vec<crate::infra::backups::ServiceBackup>,
+    backup_notice: Option<String>,
+    backup_error: Option<String>,
+}
+
+fn db_dump_import_supported() -> bool {
+    let caps = crate::infra::capabilities::current();
+    caps.local_docker_workloads_enabled() || caps.fleet_enabled()
+}
+
+async fn load_restorable_database_backups(
+    db: &sqlx::PgPool,
+    project_id: PrimaryKey,
+    service: &Service,
+) -> Vec<crate::infra::backups::ServiceBackup> {
+    let engine = crate::infra::backups::BackupEngine::detect(service);
+    crate::infra::backups::ServiceBackup::list_restorable_for_database(
+        db, project_id, service.id, engine, 15,
+    )
+    .await
+    .unwrap_or_default()
 }
 
 fn redact_connection_uri_password(raw: &str) -> String {
@@ -1854,15 +1891,17 @@ async fn service_database_partial(
         .is_ok();
     let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
     let selected = (!query.table.trim().is_empty()).then_some(query.table.as_str());
-    let mut db = crate::infra::db_viewer::inspect_database_for_service(
-        state.db.as_ref(),
-        &project,
-        &env,
-        &service,
-        selected,
-        query.page,
-    )
-    .await;
+    let (mut db, restorable_backups) = tokio::join!(
+        crate::infra::db_viewer::inspect_database_for_service(
+            state.db.as_ref(),
+            &project,
+            &env,
+            &service,
+            selected,
+            query.page,
+        ),
+        load_restorable_database_backups(state.db.as_ref(), project.id, &service),
+    );
     if !can_write {
         db.connection_internal = redact_connection_uri_password(&db.connection_internal);
     }
@@ -1871,8 +1910,10 @@ async fn service_database_partial(
         service,
         db,
         can_write,
-        can_dump_import: can_write
-            && crate::infra::capabilities::current().local_docker_workloads_enabled(),
+        can_dump_import: can_write && db_dump_import_supported(),
+        restorable_backups,
+        backup_notice: None,
+        backup_error: None,
     })
 }
 
@@ -1906,22 +1947,27 @@ async fn run_service_database_query(
         ));
     }
     let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
-    let db = crate::infra::db_viewer::run_query_for_service(
-        state.db.as_ref(),
-        &project,
-        &env,
-        &service,
-        &form.sql,
-        false,
-        true,
-    )
-    .await;
+    let (db, restorable_backups) = tokio::join!(
+        crate::infra::db_viewer::run_query_for_service(
+            state.db.as_ref(),
+            &project,
+            &env,
+            &service,
+            &form.sql,
+            false,
+            true,
+        ),
+        load_restorable_database_backups(state.db.as_ref(), project.id, &service),
+    );
     Ok(ServiceDatabasePartial {
         project,
         service,
         db,
         can_write: true,
-        can_dump_import: crate::infra::capabilities::current().local_docker_workloads_enabled(),
+        can_dump_import: db_dump_import_supported(),
+        restorable_backups,
+        backup_notice: None,
+        backup_error: None,
     })
 }
 
@@ -1948,8 +1994,14 @@ async fn dump_service_database(
         query.format.trim().to_ascii_lowercase().as_str(),
         "gz" | "gzip" | "sql.gz"
     );
-    let dump =
-        crate::infra::db_viewer::stream_database_dump(&project, &env, &service, gzip).await?;
+    let dump = crate::infra::db_viewer::stream_database_dump_for_service(
+        state.db.as_ref(),
+        &project,
+        &env,
+        &service,
+        gzip,
+    )
+    .await?;
     let disposition = format!("attachment; filename=\"{}\"", dump.filename);
     Ok((
         [
@@ -2024,22 +2076,137 @@ async fn import_service_database(
         (pasted_sql.into_bytes(), "pasted.sql".to_string())
     };
 
-    let db = crate::infra::db_viewer::import_database(
-        &project,
-        &env,
-        &service,
-        &payload,
-        &label,
-        reset_schema,
-    )
-    .await;
+    let (db, restorable_backups) = tokio::join!(
+        crate::infra::db_viewer::import_database_for_service(
+            state.db.as_ref(),
+            &project,
+            &env,
+            &service,
+            &payload,
+            &label,
+            reset_schema,
+        ),
+        load_restorable_database_backups(state.db.as_ref(), project.id, &service),
+    );
 
     Ok(ServiceDatabasePartial {
         project,
         service,
         db,
         can_write: true,
-        can_dump_import: crate::infra::capabilities::current().local_docker_workloads_enabled(),
+        can_dump_import: db_dump_import_supported(),
+        restorable_backups,
+        backup_notice: None,
+        backup_error: None,
+    })
+}
+
+async fn backup_service_database(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    if crate::infra::db_viewer::DatabaseKind::detect(&service).is_none() {
+        return Err(AppError::BadRequest(
+            "This service is not a supported database.".into(),
+        ));
+    }
+    let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
+
+    let (backup_notice, backup_error) = match state
+        .orchestrator
+        .trigger_service_backup(&user, project.id, service.id, service.id)
+        .await
+    {
+        Ok(bk) => (
+            Some(format!(
+                "Snapshot #{} captured ({}).",
+                bk.id,
+                bk.size_label()
+            )),
+            None,
+        ),
+        Err(err) => (None, Some(err.to_string())),
+    };
+
+    let (db, restorable_backups) = tokio::join!(
+        crate::infra::db_viewer::inspect_database_for_service(
+            state.db.as_ref(),
+            &project,
+            &env,
+            &service,
+            None,
+            0,
+        ),
+        load_restorable_database_backups(state.db.as_ref(), project.id, &service),
+    );
+
+    Ok(ServiceDatabasePartial {
+        project,
+        service,
+        db,
+        can_write: true,
+        can_dump_import: db_dump_import_supported(),
+        restorable_backups,
+        backup_notice,
+        backup_error,
+    })
+}
+
+async fn restore_service_database_backup(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id, backup_id)): Path<(PrimaryKey, PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    if crate::infra::db_viewer::DatabaseKind::detect(&service).is_none() {
+        return Err(AppError::BadRequest(
+            "This service is not a supported database.".into(),
+        ));
+    }
+    let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
+
+    let (backup_notice, backup_error) = match state
+        .orchestrator
+        .restore_service_backup(&user, project.id, service.id, backup_id)
+        .await
+    {
+        Ok(msg) => (Some(msg), None),
+        Err(err) => (None, Some(err.to_string())),
+    };
+
+    let (db, restorable_backups) = tokio::join!(
+        crate::infra::db_viewer::inspect_database_for_service(
+            state.db.as_ref(),
+            &project,
+            &env,
+            &service,
+            None,
+            0,
+        ),
+        load_restorable_database_backups(state.db.as_ref(), project.id, &service),
+    );
+
+    Ok(ServiceDatabasePartial {
+        project,
+        service,
+        db,
+        can_write: true,
+        can_dump_import: db_dump_import_supported(),
+        restorable_backups,
+        backup_notice,
+        backup_error,
     })
 }
 
@@ -2804,6 +2971,10 @@ struct InspectServiceModal {
     connect_domain: String,
     default_subdomain: String,
     fleet_cname_target: String,
+    connect_cname_target: String,
+    server_public_ip: String,
+    homebody_proxy_port: String,
+    has_unverified_domains: bool,
     user_cf_dns_connected: bool,
     service_domains: Vec<crate::domain::service::ServiceDomain>,
     domain_error: Option<String>,
@@ -2814,6 +2985,16 @@ struct InspectServiceModal {
     limits_max_pids: i32,
     limits_effective_summary: String,
     limits_error: Option<String>,
+}
+
+impl InspectServiceModal {
+    fn cname_target_for_domain(&self, dom: &crate::domain::service::ServiceDomain) -> &str {
+        if dom.provider == "fleet_custom" {
+            self.fleet_cname_target.as_str()
+        } else {
+            self.connect_cname_target.as_str()
+        }
+    }
 }
 
 #[derive(Template, WebTemplate)]
@@ -3601,11 +3782,32 @@ async fn load_inspect_modal_ext(
     } else {
         redact_env_values_for_read_only(&service.env_vars)
     };
-    let user_cf_dns_connected = if !local_docker_enabled {
-        cloudflare::user_has_dns_token(state.db.as_ref(), user.id).await
-    } else {
-        false
-    };
+    let has_manual_domains =
+        local_docker_enabled && service_domains.iter().any(|d| d.provider == "manual");
+    let (user_cf_dns_connected, server_public_ip) = tokio::join!(
+        cloudflare::user_has_dns_token(state.db.as_ref(), user.id),
+        async {
+            if has_manual_domains {
+                crate::infra::domain_verify::detect_public_ipv4()
+                    .await
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        }
+    );
+    let homebody_proxy_port = crate::infra::node::host_port();
+    let connect_cname_target = service_domains
+        .iter()
+        .find(|d| d.provider == "connect")
+        .map(|d| d.hostname.clone())
+        .or_else(|| {
+            connect_client
+                .as_ref()
+                .and_then(|hc| cloudflare::hostname_from_url(&hc.dashboard_url))
+        })
+        .unwrap_or_default();
+    let has_unverified_domains = service_domains.iter().any(|d| !d.is_verified());
     let caps = crate::infra::capabilities::current();
     let limits_cloud_mode = caps.cloud_compute_enabled && !user.is_admin();
     let limits_owner_is_pro = if !limits_cloud_mode {
@@ -3776,6 +3978,10 @@ async fn load_inspect_modal_ext(
             .find(|d| d.provider == "fleet")
             .map(|d| d.hostname.clone())
             .unwrap_or_default(),
+        connect_cname_target,
+        server_public_ip,
+        homebody_proxy_port,
+        has_unverified_domains,
         user_cf_dns_connected,
         service_domains,
         domain_error,
@@ -6285,13 +6491,19 @@ async fn publish_direct_domain(
             ))
         } else {
             let https_url = format!("https://{hostname}");
-            Service::upsert_domain(
+            Service::upsert_pending_domain(
                 state.db.as_ref(),
                 service.id,
-                &hostname,
-                &https_url,
-                "manual",
-                "",
+                crate::domain::service::PendingDomainInput {
+                    hostname: &hostname,
+                    url: &https_url,
+                    provider: "manual",
+                    zone_id: "",
+                    verification_token: "",
+                    ownership_txt_name: "",
+                    ownership_txt_value: "",
+                    last_error: "",
+                },
             )
             .await?;
             if service.is_load_balancer_plugin() {
@@ -6321,6 +6533,171 @@ async fn publish_direct_domain(
     } else {
         Some(
             "Enter a valid domain name (e.g. app.example.com, example.com, or *.example.com)."
+                .to_string(),
+        )
+    };
+
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+async fn publish_connect_custom_domain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<PublishCloudCustomDomainForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to attach custom domains.".into(),
+        ));
+    }
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    let use_app_proxy = service.is_load_balancer_plugin()
+        || cloudflare::is_valid_loopback_target(&service.local_url);
+    let telemetry_active = Service::is_service_telemetry_attached(
+        state.db.as_ref(),
+        service.environment_id,
+        service.id,
+    )
+    .await
+    .unwrap_or(false);
+
+    let err = if !use_app_proxy {
+        Some("Deploy this service first before attaching a custom domain.".to_string())
+    } else if let Some(hc) = connect::load_client(state.db.as_ref()).await? {
+        match cloudflare::validate_custom_domain_hostname(&form.hostname) {
+            Err(e) => Some(e.to_string()),
+            Ok(hostname) => {
+                if hc.owns_zone_hostname(&hostname) {
+                    Some(format!(
+                        "Use the Free {} Domain form below for *.{} subdomains.",
+                        hc.domain, hc.domain
+                    ))
+                } else if let Some(owner_id) =
+                    Service::find_domain_owner(state.db.as_ref(), &hostname).await?
+                    && owner_id != service.id
+                {
+                    Some(format!(
+                        "Domain '{hostname}' is already attached to another service."
+                    ))
+                } else {
+                    let https_url = format!("https://{hostname}");
+                    let token = crate::infra::domain_verify::generate_verification_token();
+                    let txt_name = crate::infra::domain_verify::ownership_txt_name(&hostname);
+                    let txt_value = crate::infra::domain_verify::ownership_txt_value(&token);
+                    let dom = Service::upsert_pending_domain(
+                        state.db.as_ref(),
+                        service.id,
+                        crate::domain::service::PendingDomainInput {
+                            hostname: &hostname,
+                            url: &https_url,
+                            provider: "connect_custom",
+                            zone_id: "",
+                            verification_token: &token,
+                            ownership_txt_name: &txt_name,
+                            ownership_txt_value: &txt_value,
+                            last_error: "",
+                        },
+                    )
+                    .await?;
+
+                    // Register local app_proxy route so incoming traffic from
+                    // homebody.cloud's Edge Tunnel forwards cleanly on Host match.
+                    if service.is_load_balancer_plugin() {
+                        crate::infra::load_balancer::sync_environment_routes(
+                            state.db.as_ref(),
+                            service.environment_id,
+                        )
+                        .await;
+                    } else {
+                        let upstreams = crate::infra::app_proxy::resolve_upstreams_for_service(
+                            state.db.as_ref(),
+                            service.id,
+                            &service.local_url,
+                        )
+                        .await;
+                        crate::infra::app_proxy::register_replica_route(
+                            &https_url,
+                            service.id,
+                            project.id,
+                            service.environment_id,
+                            &upstreams,
+                            telemetry_active,
+                        );
+                    }
+
+                    let cname_target = Service::list_domains(state.db.as_ref(), service.id)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|d| d.provider == "connect")
+                        .map(|d| d.hostname)
+                        .or_else(|| cloudflare::hostname_from_url(&hc.dashboard_url))
+                        .unwrap_or_default();
+
+                    if cloudflare::user_has_dns_token(state.db.as_ref(), user.id).await
+                        && !cname_target.is_empty()
+                    {
+                        let _ = cloudflare::set_user_cloudflare_custom_domain_records(
+                            state.db.as_ref(),
+                            user.id,
+                            &hostname,
+                            &cname_target,
+                            Some(&dom.verification_txt_host()),
+                            Some(&dom.verification_txt_value()),
+                        )
+                        .await;
+                    }
+
+                    let proxy_target = crate::infra::app_proxy::proxy_target_url();
+                    if let Ok(res) = connect::verify_custom_domain_route(
+                        state.db.as_ref(),
+                        &hostname,
+                        &proxy_target,
+                        &cname_target,
+                        &dom.verification_txt_host(),
+                        &dom.verification_txt_value(),
+                    )
+                    .await
+                    {
+                        let _ = Service::update_domain_verification(
+                            state.db.as_ref(),
+                            service.id,
+                            &hostname,
+                            crate::domain::service::DomainVerificationUpdate {
+                                verification_status: &res.status,
+                                zone_id: (!res.zone_id.is_empty()).then_some(res.zone_id.as_str()),
+                                cf_custom_hostname_id: (!res.cf_custom_hostname_id.is_empty())
+                                    .then_some(res.cf_custom_hostname_id.as_str()),
+                                ownership_txt_name: None,
+                                ownership_txt_value: None,
+                                ssl_status: &res.ssl_status,
+                                last_error: &res.diagnostic,
+                            },
+                        )
+                        .await;
+                    }
+                    None
+                }
+            }
+        }
+    } else {
+        Some(
+            "Connect this server to Homebody Cloud first to manage custom domain SSL and tunnels automatically."
                 .to_string(),
         )
     };
@@ -6497,8 +6874,8 @@ async fn publish_cloud_custom_domain(
     {
         Ok(url) => {
             // If the user connected their personal Cloudflare DNS token,
-            // auto-configure the CNAME record in the same click when the
-            // domain matches one of their zones.
+            // auto-configure BOTH the CNAME and ownership TXT records in the
+            // same click (DNS-only, zero tunnels) and immediately verify.
             if cloudflare::user_has_dns_token(state.db.as_ref(), user.id).await
                 && let Some(host) = cloudflare::hostname_from_url(&url)
                 && let Ok(domains) = Service::list_domains(state.db.as_ref(), service.id).await
@@ -6507,13 +6884,29 @@ async fn publish_cloud_custom_domain(
                     .find(|d| d.provider == "fleet")
                     .map(|d| d.hostname.as_str())
             {
-                let _ = cloudflare::set_user_cloudflare_cname(
+                let dom_opt = domains.iter().find(|d| {
+                    d.provider == "fleet_custom" && d.hostname.eq_ignore_ascii_case(&host)
+                });
+                let txt_name = dom_opt.map(|d| d.verification_txt_host());
+                let txt_val = dom_opt.map(|d| d.verification_txt_value());
+                if cloudflare::set_user_cloudflare_custom_domain_records(
                     state.db.as_ref(),
                     user.id,
                     &host,
                     cname_target,
+                    txt_name.as_deref(),
+                    txt_val.as_deref(),
                 )
-                .await;
+                .await
+                .is_ok()
+                {
+                    let _ = crate::infra::fleet::verify_fleet_custom_domain(
+                        state.db.as_ref(),
+                        &service,
+                        &host,
+                    )
+                    .await;
+                }
             }
             None
         }
@@ -6598,32 +6991,294 @@ async fn apply_user_cloudflare_cname(
         return Err(AppError::NotFound("Service not found.".into()));
     }
     let domains = Service::list_domains(state.db.as_ref(), service.id).await?;
-    let owns_host = domains
+    let owned = domains
         .iter()
-        .any(|d| d.provider == "fleet_custom" && d.hostname.eq_ignore_ascii_case(&form.hostname));
-    let cname_target = domains
-        .iter()
-        .find(|d| d.provider == "fleet")
-        .map(|d| d.hostname.clone())
-        .unwrap_or_default();
-    let err = if !owns_host {
-        Some("Custom domain not found on this service.".to_string())
-    } else if cname_target.is_empty() {
-        Some("Deploy this service first so its CNAME target is ready.".to_string())
-    } else {
-        cloudflare::set_user_cloudflare_cname(
-            state.db.as_ref(),
-            user.id,
-            &form.hostname,
-            &cname_target,
-        )
-        .await
-        .err()
-        .map(|e| e.to_string())
+        .find(|d| d.hostname.eq_ignore_ascii_case(&form.hostname));
+    let err = match owned {
+        None => Some("Custom domain not found on this service.".to_string()),
+        Some(dom) if dom.provider == "fleet_custom" => {
+            let cname_target = domains
+                .iter()
+                .find(|d| d.provider == "fleet")
+                .map(|d| d.hostname.clone())
+                .unwrap_or_default();
+            if cname_target.is_empty() {
+                Some("Deploy this service first so its CNAME target is ready.".to_string())
+            } else {
+                let txt_name = dom.verification_txt_host();
+                let txt_val = dom.verification_txt_value();
+                match cloudflare::set_user_cloudflare_custom_domain_records(
+                    state.db.as_ref(),
+                    user.id,
+                    &dom.hostname,
+                    &cname_target,
+                    Some(&txt_name),
+                    Some(&txt_val),
+                )
+                .await
+                {
+                    Ok(()) => {
+                        let _ = crate::infra::fleet::verify_fleet_custom_domain(
+                            state.db.as_ref(),
+                            &service,
+                            &dom.hostname,
+                        )
+                        .await;
+                        None
+                    }
+                    Err(e) => Some(e.to_string()),
+                }
+            }
+        }
+        Some(dom) if dom.provider == "connect_custom" => {
+            let cname_target = match domains
+                .iter()
+                .find(|d| d.provider == "connect")
+                .map(|d| d.hostname.clone())
+            {
+                Some(c) => c,
+                None => connect::load_client(state.db.as_ref())
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|hc| cloudflare::hostname_from_url(&hc.dashboard_url))
+                    .unwrap_or_default(),
+            };
+            if cname_target.is_empty() {
+                Some("Connect this server to Homebody Cloud first.".to_string())
+            } else {
+                let txt_name = dom.verification_txt_host();
+                let txt_val = dom.verification_txt_value();
+                match cloudflare::set_user_cloudflare_custom_domain_records(
+                    state.db.as_ref(),
+                    user.id,
+                    &dom.hostname,
+                    &cname_target,
+                    Some(&txt_name),
+                    Some(&txt_val),
+                )
+                .await
+                {
+                    Ok(()) => {
+                        let proxy_target = crate::infra::app_proxy::proxy_target_url();
+                        if let Ok(res) = connect::verify_custom_domain_route(
+                            state.db.as_ref(),
+                            &dom.hostname,
+                            &proxy_target,
+                            &cname_target,
+                            &txt_name,
+                            &txt_val,
+                        )
+                        .await
+                        {
+                            let _ = Service::update_domain_verification(
+                                state.db.as_ref(),
+                                service.id,
+                                &dom.hostname,
+                                crate::domain::service::DomainVerificationUpdate {
+                                    verification_status: &res.status,
+                                    zone_id: (!res.zone_id.is_empty())
+                                        .then_some(res.zone_id.as_str()),
+                                    cf_custom_hostname_id: (!res.cf_custom_hostname_id.is_empty())
+                                        .then_some(res.cf_custom_hostname_id.as_str()),
+                                    ownership_txt_name: None,
+                                    ownership_txt_value: None,
+                                    ssl_status: &res.ssl_status,
+                                    last_error: &res.diagnostic,
+                                },
+                            )
+                            .await;
+                        }
+                        None
+                    }
+                    Err(e) => Some(e.to_string()),
+                }
+            }
+        }
+        Some(dom) if dom.provider == "manual" => {
+            if let Some(ipv4) = crate::infra::domain_verify::detect_public_ipv4().await {
+                match cloudflare::set_user_cloudflare_a_record(
+                    state.db.as_ref(),
+                    user.id,
+                    &dom.hostname,
+                    &ipv4,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        let res = crate::infra::domain_verify::verify_manual_domain(
+                            &dom.hostname,
+                            Some(&ipv4),
+                        )
+                        .await;
+                        let status = if res.verified { "active" } else { "pending" };
+                        let ssl_state = if res.verified { "active" } else { "pending" };
+                        let _ = Service::update_domain_verification(
+                            state.db.as_ref(),
+                            service.id,
+                            &dom.hostname,
+                            crate::domain::service::DomainVerificationUpdate {
+                                verification_status: status,
+                                zone_id: None,
+                                cf_custom_hostname_id: None,
+                                ownership_txt_name: None,
+                                ownership_txt_value: None,
+                                ssl_status: ssl_state,
+                                last_error: &res.diagnostic,
+                            },
+                        )
+                        .await;
+                        None
+                    }
+                    Err(e) => Some(e.to_string()),
+                }
+            } else {
+                Some("Could not auto-detect a public IPv4 address for this server.".to_string())
+            }
+        }
+        Some(_) => Some("1-click DNS setup applies only to custom domains.".to_string()),
     };
     let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
     Ok((
-        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
+async fn verify_service_domain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<ApplyCloudflareCnameForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let clean_host = form.hostname.trim().to_ascii_lowercase();
+    let Some(dom) =
+        Service::find_service_domain(state.db.as_ref(), service.id, &clean_host).await?
+    else {
+        let modal = load_inspect_modal(
+            &state,
+            &user,
+            project,
+            service.id,
+            "networking",
+            Some("Custom domain not found on this service.".to_string()),
+        )
+        .await?;
+        return Ok((
+            [
+                ("HX-Retarget", "#modal"),
+                ("HX-Reswap", "innerHTML"),
+                ("HX-Trigger", "canvasUpdated"),
+            ],
+            modal,
+        ));
+    };
+
+    let err = match dom.provider.as_str() {
+        "fleet_custom" => crate::infra::fleet::verify_fleet_custom_domain(
+            state.db.as_ref(),
+            &service,
+            &dom.hostname,
+        )
+        .await
+        .err()
+        .map(|e| e.to_string()),
+        "connect_custom" => {
+            let domains = Service::list_domains(state.db.as_ref(), service.id)
+                .await
+                .unwrap_or_default();
+            let cname_target = match domains
+                .iter()
+                .find(|d| d.provider == "connect")
+                .map(|d| d.hostname.clone())
+            {
+                Some(c) => c,
+                None => connect::load_client(state.db.as_ref())
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|hc| cloudflare::hostname_from_url(&hc.dashboard_url))
+                    .unwrap_or_default(),
+            };
+            let proxy_target = crate::infra::app_proxy::proxy_target_url();
+            match connect::verify_custom_domain_route(
+                state.db.as_ref(),
+                &dom.hostname,
+                &proxy_target,
+                &cname_target,
+                &dom.verification_txt_host(),
+                &dom.verification_txt_value(),
+            )
+            .await
+            {
+                Ok(res) => {
+                    let _ = Service::update_domain_verification(
+                        state.db.as_ref(),
+                        service.id,
+                        &dom.hostname,
+                        crate::domain::service::DomainVerificationUpdate {
+                            verification_status: &res.status,
+                            zone_id: (!res.zone_id.is_empty()).then_some(res.zone_id.as_str()),
+                            cf_custom_hostname_id: (!res.cf_custom_hostname_id.is_empty())
+                                .then_some(res.cf_custom_hostname_id.as_str()),
+                            ownership_txt_name: None,
+                            ownership_txt_value: None,
+                            ssl_status: &res.ssl_status,
+                            last_error: &res.diagnostic,
+                        },
+                    )
+                    .await;
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            }
+        }
+        "manual" => {
+            let public_ip = crate::infra::domain_verify::detect_public_ipv4().await;
+            let res = crate::infra::domain_verify::verify_manual_domain(
+                &dom.hostname,
+                public_ip.as_deref(),
+            )
+            .await;
+            let status = if res.verified { "active" } else { "pending" };
+            let ssl_state = if res.verified { "active" } else { "pending" };
+            let _ = Service::update_domain_verification(
+                state.db.as_ref(),
+                service.id,
+                &dom.hostname,
+                crate::domain::service::DomainVerificationUpdate {
+                    verification_status: status,
+                    zone_id: None,
+                    cf_custom_hostname_id: None,
+                    ownership_txt_name: None,
+                    ownership_txt_value: None,
+                    ssl_status: ssl_state,
+                    last_error: &res.diagnostic,
+                },
+            )
+            .await;
+            None
+        }
+        _ => None,
+    };
+
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
         modal,
     ))
 }
@@ -6689,8 +7344,13 @@ async fn remove_service_domain(
             ));
         }
 
-        let is_manual = owned_row.is_some_and(|d| d.provider == "manual");
-        if !is_manual {
+        let provider = owned_row.map(|d| d.provider.as_str()).unwrap_or("");
+        if provider == "connect_custom" {
+            if let Err(e) = connect::remove_custom_domain_route(state.db.as_ref(), &hostname).await
+            {
+                err = Some(e.to_string());
+            }
+        } else if provider != "manual" {
             if let Some(hc) = connect::load_client(state.db.as_ref()).await?
                 && hc.owns_zone_hostname(&hostname)
             {

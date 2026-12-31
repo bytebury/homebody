@@ -2725,6 +2725,286 @@ pub async fn relay_remove_node_route(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectCustomDomainStatus {
+    pub status: String,
+    pub ssl_status: String,
+    pub cf_custom_hostname_id: String,
+    pub zone_id: String,
+    pub diagnostic: String,
+}
+
+/// Verifies DNS ownership and provisions automatic Edge Tunnel + Cloudflare for
+/// SaaS TLS on `homebody.cloud` for a custom domain attached to a paired
+/// Homebody Connect home server (zero open router ports, zero user Cloudflare
+/// Tunnel required).
+pub async fn relay_verify_node_custom_domain(
+    db: &PgPool,
+    node: &ConnectNodeRow,
+    raw_hostname: &str,
+    local_target: &str,
+    requested_cname_target: &str,
+    txt_name: &str,
+    txt_value: &str,
+) -> Result<ConnectCustomDomainStatus> {
+    if !cloudflare::is_valid_loopback_target(local_target) {
+        return Err(AppError::BadRequest(
+            "Route target must be a loopback URL (http://127.0.0.1:<port>).".to_string(),
+        ));
+    }
+    let hostname = cloudflare::validate_custom_domain_hostname(raw_hostname)?;
+
+    let cf = cloudflare::load_config(db).await?;
+    let is_platform_zone = hostname.eq_ignore_ascii_case("homebody.nexus")
+        || hostname.ends_with(".homebody.nexus")
+        || hostname.eq_ignore_ascii_case("homebody.cloud")
+        || hostname.ends_with(".homebody.cloud")
+        || cf.as_ref().is_some_and(|c| {
+            c.zones.iter().any(|z| {
+                hostname.eq_ignore_ascii_case(&z.name)
+                    || hostname.ends_with(&format!(".{}", z.name.to_ascii_lowercase()))
+            })
+        });
+    if is_platform_zone {
+        return Err(AppError::BadRequest(
+            "Platform domains cannot be attached as external custom domains.".to_string(),
+        ));
+    }
+
+    let lock = relay_node_lock(node.id);
+    let _guard = lock.lock().await;
+
+    let fresh = sqlx::query!(
+        "SELECT dashboard_hostname, routes_json, local_port, tunnel_id, failover_state FROM connect_nodes WHERE id = $1",
+        node.id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))?;
+
+    let existing_routes: Vec<NodeRoute> =
+        serde_json::from_str(&fresh.routes_json).unwrap_or_default();
+
+    // Only accept a CNAME target that actually belongs to this authenticated
+    // Connect node (prevents spoofing another tenant's `.homebody.nexus` target).
+    let req_cname = requested_cname_target
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let effective_cname = if !req_cname.is_empty()
+        && (req_cname.eq_ignore_ascii_case(&fresh.dashboard_hostname)
+            || existing_routes
+                .iter()
+                .any(|r| r.hostname.eq_ignore_ascii_case(&req_cname)))
+    {
+        req_cname
+    } else {
+        fresh.dashboard_hostname.to_ascii_lowercase()
+    };
+
+    let already_routed_here = existing_routes
+        .iter()
+        .any(|r| r.hostname.eq_ignore_ascii_case(&hostname));
+
+    if !already_routed_here {
+        let check = crate::infra::domain_verify::verify_cloud_domain_ownership(
+            &hostname,
+            txt_name,
+            txt_value,
+            &effective_cname,
+        )
+        .await;
+        if !check.verified {
+            return Ok(ConnectCustomDomainStatus {
+                status: "pending".to_string(),
+                ssl_status: "pending".to_string(),
+                cf_custom_hostname_id: String::new(),
+                zone_id: String::new(),
+                diagnostic: check.diagnostic,
+            });
+        }
+    }
+
+    let mut tx = db.begin().await?;
+    sqlx::query!("SELECT pg_advisory_xact_lock(hashtext($1))", hostname)
+        .execute(&mut *tx)
+        .await?;
+
+    let taken_by_other = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM connect_nodes
+             WHERE id <> $2
+               AND (
+                   LOWER(dashboard_hostname) = LOWER($1)
+                   OR LOWER(routes_json) LIKE '%' || LOWER($1) || '%'
+               )
+        ) AS "exists!"
+        "#,
+        hostname,
+        node.id,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let taken_by_service = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM service_domains
+             WHERE LOWER(hostname) = LOWER($1)
+               AND verification_status IN ('verifying_ssl', 'active')
+        ) AS "exists!"
+        "#,
+        hostname,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if taken_by_other || taken_by_service {
+        return Err(AppError::Conflict(format!(
+            "`{hostname}` is already verified on another server or service."
+        )));
+    }
+
+    let current_routes_json = sqlx::query_scalar!(
+        "SELECT routes_json FROM connect_nodes WHERE id = $1 FOR UPDATE",
+        node.id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))?;
+
+    let mut routes: Vec<NodeRoute> = serde_json::from_str(&current_routes_json).unwrap_or_default();
+    if let Some(existing) = routes
+        .iter_mut()
+        .find(|r| r.hostname.eq_ignore_ascii_case(&hostname))
+    {
+        existing.local_target = local_target.to_string();
+    } else {
+        if routes.len() >= MAX_ROUTES_PER_NODE {
+            return Err(AppError::BadRequest(format!(
+                "Maximum of {MAX_ROUTES_PER_NODE} published app domains per node reached."
+            )));
+        }
+        routes.push(NodeRoute {
+            hostname: hostname.clone(),
+            local_target: local_target.to_string(),
+        });
+    }
+
+    let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query!(
+        "UPDATE connect_nodes SET routes_json = $1, updated_at = NOW(), last_seen_at = NOW() WHERE id = $2",
+        routes_json,
+        node.id,
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    if fresh.failover_state != "active" {
+        crate::infra::edge_tunnel::sync_connect_node_routes(
+            node.id,
+            &fresh.dashboard_hostname,
+            fresh.local_port,
+            &routes,
+        );
+    }
+
+    // Provision or poll Cloudflare for SaaS Custom Hostname on the relay zone
+    // (no custom_origin_server needed for Edge Tunnel -> works on free SaaS tier).
+    if let Some(ref cf_cfg) = cf
+        && !cf_cfg.default_zone_id.is_empty()
+    {
+        let zone_id = cf_cfg.default_zone_id.clone();
+        match cloudflare::ensure_saas_custom_hostname(cf_cfg, &zone_id, &hostname, None).await {
+            Ok(info) => {
+                if info.is_active() {
+                    return Ok(ConnectCustomDomainStatus {
+                        status: "active".to_string(),
+                        ssl_status: "active".to_string(),
+                        cf_custom_hostname_id: info.id,
+                        zone_id,
+                        diagnostic: String::new(),
+                    });
+                }
+                let ssl_state = if info.ssl_status.is_empty() {
+                    "pending_validation".to_string()
+                } else {
+                    info.ssl_status
+                };
+                let diag = if !info.verification_errors.is_empty() {
+                    format!(
+                        "Ownership verified. SSL is pending ({ssl_state}): {}",
+                        info.verification_errors.join("; ")
+                    )
+                } else {
+                    format!(
+                        "Ownership verified. Automatic SSL certificate is provisioning ({ssl_state}). Ensure CNAME points to {effective_cname}."
+                    )
+                };
+                return Ok(ConnectCustomDomainStatus {
+                    status: "verifying_ssl".to_string(),
+                    ssl_status: ssl_state,
+                    cf_custom_hostname_id: info.id,
+                    zone_id,
+                    diagnostic: diag,
+                });
+            }
+            Err(err) => {
+                warn!(
+                    zone_id = %zone_id,
+                    error = %err,
+                    "Connect custom domain SaaS hostname registration failed"
+                );
+            }
+        }
+    }
+
+    match crate::infra::domain_verify::probe_https_endpoint(&hostname).await {
+        crate::infra::domain_verify::HttpsProbeOutcome::Reachable { .. } => {
+            Ok(ConnectCustomDomainStatus {
+                status: "active".to_string(),
+                ssl_status: "active".to_string(),
+                cf_custom_hostname_id: String::new(),
+                zone_id: String::new(),
+                diagnostic: String::new(),
+            })
+        }
+        crate::infra::domain_verify::HttpsProbeOutcome::TlsError(msg)
+        | crate::infra::domain_verify::HttpsProbeOutcome::Unreachable(msg) => {
+            Ok(ConnectCustomDomainStatus {
+                status: "verifying_ssl".to_string(),
+                ssl_status: "pending_validation".to_string(),
+                cf_custom_hostname_id: String::new(),
+                zone_id: String::new(),
+                diagnostic: format!(
+                    "Ownership verified and tunnel route active. {msg} Ensure CNAME points to {effective_cname}."
+                ),
+            })
+        }
+    }
+}
+
+/// Removes an external custom domain from a Connect node's Edge Tunnel routes
+/// and deletes its Cloudflare for SaaS Custom Hostname on the relay zone.
+pub async fn relay_remove_node_custom_domain(
+    db: &PgPool,
+    node: &ConnectNodeRow,
+    hostname: &str,
+) -> Result<()> {
+    let clean = hostname.trim().trim_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    relay_remove_node_route(db, node, &clean).await?;
+    if let Ok(Some(cf)) = cloudflare::load_config(db).await
+        && !cf.default_zone_id.is_empty()
+    {
+        let _ =
+            cloudflare::delete_saas_custom_hostname(&cf, &cf.default_zone_id, &clean, None).await;
+    }
+    Ok(())
+}
+
 pub async fn relay_teardown_node(db: &PgPool, node: &ConnectNodeRow) -> Result<()> {
     let lock = relay_node_lock(node.id);
     let _guard = lock.lock().await;
@@ -3097,7 +3377,25 @@ pub async fn sync_app_route(
     let Some(config) = load_client(db).await? else {
         return Ok(false);
     };
-    if !config.owns_zone_hostname(&hostname) {
+    let is_connect_custom = if config.owns_zone_hostname(&hostname) {
+        false
+    } else {
+        sqlx::query_scalar!(
+            r#"
+            SELECT EXISTS(
+                SELECT 1 FROM service_domains
+                 WHERE LOWER(hostname) = LOWER($1)
+                   AND provider = 'connect_custom'
+                   AND verification_status IN ('verifying_ssl', 'active')
+            ) AS "exists!"
+            "#,
+            hostname
+        )
+        .fetch_one(db)
+        .await
+        .unwrap_or(false)
+    };
+    if !config.owns_zone_hostname(&hostname) && !is_connect_custom {
         return Ok(false);
     }
 
@@ -3363,6 +3661,82 @@ pub async fn remove_app_route(db: &PgPool, hostname: &str) -> Result<()> {
             status,
             &text,
             "Could not remove app domain",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn verify_custom_domain_route(
+    db: &PgPool,
+    hostname: &str,
+    local_target: &str,
+    cname_target: &str,
+    txt_name: &str,
+    txt_value: &str,
+) -> Result<ConnectCustomDomainStatus> {
+    let config = load_client(db).await?.ok_or_else(|| {
+        AppError::BadRequest("Connect this server to Homebody Cloud first.".into())
+    })?;
+    if !cloudflare::is_valid_loopback_target(local_target) {
+        return Err(AppError::BadRequest(
+            "Deploy this service first so it has a running local port.".into(),
+        ));
+    }
+    let client = http_client()?;
+    let resp = client
+        .post(format!(
+            "{}/api/connect/node/custom-domains/verify",
+            config.relay_url
+        ))
+        .bearer_auth(&config.node_token)
+        .json(&json!({
+            "hostname": hostname,
+            "local_target": local_target,
+            "cname_target": cname_target,
+            "txt_name": txt_name,
+            "txt_value": txt_value,
+        }))
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Homebody Connect request failed: {e}")))?;
+
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Could not verify custom domain on Homebody Cloud",
+        ));
+    }
+    serde_json::from_str::<ConnectCustomDomainStatus>(&text).map_err(|_| {
+        AppError::BadRequest("Invalid response from Homebody Connect relay.".to_string())
+    })
+}
+
+pub async fn remove_custom_domain_route(db: &PgPool, hostname: &str) -> Result<()> {
+    let Some(config) = load_client(db).await? else {
+        return Ok(());
+    };
+    let client = http_client()?;
+    let resp = client
+        .delete(format!(
+            "{}/api/connect/node/custom-domains",
+            config.relay_url
+        ))
+        .bearer_auth(&config.node_token)
+        .json(&json!({ "hostname": hostname }))
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Homebody Connect request failed: {e}")))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(parse_relay_error(
+            status,
+            &text,
+            "Could not remove custom domain from Homebody Cloud",
         ));
     }
     Ok(())

@@ -195,6 +195,17 @@ pub struct FleetJobSpec {
     /// standard Homebody Backups snapshot (as opposed to Cloud Failover).
     #[serde(default)]
     pub service_backup_id: Option<PrimaryKey>,
+    /// Non-empty random token when `db_dump` / `db_restore` transfers an
+    /// ephemeral in-browser SQL dump or import payload rather than a persisted
+    /// backup or failover blob.
+    #[serde(default)]
+    pub ephemeral_blob_token: String,
+    /// Output format for ephemeral `db_dump` (`"sql"` | `"sql_gz"`).
+    #[serde(default)]
+    pub db_dump_format: String,
+    /// Whether an ephemeral `db_restore` import should reset the schema first.
+    #[serde(default)]
+    pub db_import_reset_schema: bool,
 }
 
 /// Server-side minimum cadence guard (`(node_id, service_id) -> last_ingested_at`)
@@ -894,12 +905,35 @@ pub async fn cleanup_service_fleet_routes(db: &PgPool, service_id: PrimaryKey) {
                     );
                 }
             }
-            if node.tunnel_provider != "cloudflare" || !node.has_tunnel() {
-                continue;
-            }
             let Some(ref cf) = cf else {
                 continue;
             };
+            if node.tunnel_provider == "edge" {
+                for dom in &domains {
+                    if dom.provider == "fleet_custom" {
+                        let zone_id = if !dom.zone_id.is_empty() && dom.zone_id != "edge" {
+                            dom.zone_id.as_str()
+                        } else if !cf.default_zone_id.is_empty() {
+                            cf.default_zone_id.as_str()
+                        } else {
+                            node.tunnel_zone_id.as_str()
+                        };
+                        let ch_id = (!dom.cf_custom_hostname_id.is_empty())
+                            .then_some(dom.cf_custom_hostname_id.as_str());
+                        let _ = cloudflare::delete_saas_custom_hostname(
+                            cf,
+                            zone_id,
+                            &dom.hostname,
+                            ch_id,
+                        )
+                        .await;
+                    }
+                }
+                continue;
+            }
+            if node.tunnel_provider != "cloudflare" || !node.has_tunnel() {
+                continue;
+            }
             for dom in &domains {
                 match dom.provider.as_str() {
                     "fleet_named" => {
@@ -911,10 +945,15 @@ pub async fn cleanup_service_fleet_routes(db: &PgPool, service_id: PrimaryKey) {
                         .await;
                     }
                     "fleet_custom" => {
+                        let zone_id = if !dom.zone_id.is_empty() && dom.zone_id != "edge" {
+                            dom.zone_id.as_str()
+                        } else {
+                            node.tunnel_zone_id.as_str()
+                        };
                         let _ = cloudflare::remove_custom_hostname_on_tunnel(
                             cf,
                             &node.tunnel_id,
-                            &node.tunnel_zone_id,
+                            zone_id,
                             &dom.hostname,
                         )
                         .await;
@@ -1229,61 +1268,364 @@ pub async fn publish_custom_fleet_external_domain(
         )));
     }
 
-    if node.tunnel_provider == "edge" {
-        let https_url = format!("https://{hostname}");
-        Service::upsert_domain(
-            db,
-            service.id,
-            &hostname,
-            &https_url,
-            "fleet_custom",
-            "edge",
+    let https_url = format!("https://{hostname}");
+    let zone_id = if node.tunnel_provider == "edge" {
+        cf.as_ref()
+            .map(|c| c.default_zone_id.as_str())
+            .filter(|z| !z.is_empty())
+            .unwrap_or("edge")
+    } else {
+        let cf_ref = cf
+            .as_ref()
+            .ok_or_else(|| AppError::Conflict("Cloud routing is not configured yet.".into()))?;
+        if node.tunnel_provider != "cloudflare" {
+            return Err(AppError::Conflict(
+                "Custom external domains require a Cloudflare or Edge-backed compute server."
+                    .into(),
+            ));
+        }
+        if cf_ref.default_zone_id.is_empty() {
+            node.tunnel_zone_id.as_str()
+        } else {
+            cf_ref.default_zone_id.as_str()
+        }
+    };
+
+    // Create the claim in `pending` state first so an unverified user can never
+    // hijack `EDGE_ROUTES` or squat a domain before proving DNS ownership.
+    let token = crate::infra::domain_verify::generate_verification_token();
+    let txt_name = crate::infra::domain_verify::ownership_txt_name(&hostname);
+    let txt_value = crate::infra::domain_verify::ownership_txt_value(&token);
+    let _ = local_port;
+    let _ = target;
+    Service::upsert_pending_domain(
+        db,
+        service.id,
+        crate::domain::service::PendingDomainInput {
+            hostname: &hostname,
+            url: &https_url,
+            provider: "fleet_custom",
+            zone_id,
+            verification_token: &token,
+            ownership_txt_name: &txt_name,
+            ownership_txt_value: &txt_value,
+            last_error: "",
+        },
+    )
+    .await?;
+
+    // Best-effort immediate check in case DNS records were already configured.
+    let _ = verify_fleet_custom_domain(db, service, &hostname).await;
+
+    Ok(https_url)
+}
+
+/// Verifies DNS ownership and provisions/polls automatic edge SSL for a
+/// `fleet_custom` domain on Homebody Cloud.
+pub async fn verify_fleet_custom_domain(
+    db: &PgPool,
+    service: &Service,
+    hostname: &str,
+) -> Result<crate::domain::service::ServiceDomain> {
+    let clean_host = hostname.trim().to_ascii_lowercase();
+    let Some(dom) = Service::find_service_domain(db, service.id, &clean_host).await? else {
+        return Err(AppError::NotFound(
+            "Custom domain not found on this service.".into(),
+        ));
+    };
+    if dom.provider != "fleet_custom" {
+        return Err(AppError::BadRequest(
+            "Only custom domains require DNS verification.".into(),
+        ));
+    }
+
+    let (target, node, local_port) = resolve_service_fleet_route_context(db, service.id).await?;
+    let cname_target = cloudflare::hostname_from_url(&target.public_url).unwrap_or_default();
+    let txt_name = dom.verification_txt_host();
+    let txt_value = dom.verification_txt_value();
+
+    // Step 1: Verify DNS ownership before activating any route or TLS cert.
+    if !dom.is_routing_active() {
+        let check = crate::infra::domain_verify::verify_cloud_domain_ownership(
+            &dom.hostname,
+            &txt_name,
+            &txt_value,
+            &cname_target,
         )
-        .await?;
+        .await;
+        if !check.verified {
+            Service::update_domain_verification(
+                db,
+                service.id,
+                &dom.hostname,
+                crate::domain::service::DomainVerificationUpdate {
+                    verification_status: "pending",
+                    zone_id: None,
+                    cf_custom_hostname_id: None,
+                    ownership_txt_name: None,
+                    ownership_txt_value: None,
+                    ssl_status: "pending",
+                    last_error: &check.diagnostic,
+                },
+            )
+            .await?;
+            return Service::find_service_domain(db, service.id, &dom.hostname)
+                .await?
+                .ok_or_else(|| AppError::NotFound("Custom domain not found.".into()));
+        }
+    }
+
+    // Step 2: Ownership is verified! Activate routing and ensure automatic TLS.
+    let cf = cloudflare::load_config(db).await?;
+    let resolved_zone_id = if !dom.zone_id.is_empty() && dom.zone_id != "edge" {
+        dom.zone_id.clone()
+    } else if let Some(ref c) = cf
+        && !c.default_zone_id.is_empty()
+    {
+        c.default_zone_id.clone()
+    } else {
+        node.tunnel_zone_id.clone()
+    };
+
+    if node.tunnel_provider == "edge" {
         crate::infra::edge_tunnel::set_route_target(
-            &hostname,
+            &dom.hostname,
             crate::infra::edge_tunnel::EdgeRouteTarget {
                 tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
                 local_port,
                 service_id: Some(service.id),
             },
         );
-        return Ok(https_url);
-    }
-    let cf = cf.ok_or_else(|| AppError::Conflict("Cloud routing is not configured yet.".into()))?;
-    if node.tunnel_provider != "cloudflare" {
-        return Err(AppError::Conflict(
-            "Custom external domains require a Cloudflare-backed compute server.".into(),
-        ));
-    }
-    let local_target = format!("http://127.0.0.1:{local_port}");
-    let fallback_origin = cloudflare::hostname_from_url(&target.public_url).unwrap_or_default();
-    let zone_id = if cf.default_zone_id.is_empty() {
-        node.tunnel_zone_id.as_str()
-    } else {
-        cf.default_zone_id.as_str()
-    };
 
-    let https_url = cloudflare::publish_custom_hostname_on_tunnel(
-        &cf,
-        &node.tunnel_id,
-        zone_id,
-        &hostname,
-        &local_target,
-        &fallback_origin,
-    )
-    .await?;
+        if let Some(ref cf_cfg) = cf
+            && !resolved_zone_id.is_empty()
+            && resolved_zone_id != "edge"
+        {
+            let ch_res = if !dom.cf_custom_hostname_id.is_empty() {
+                match cloudflare::get_saas_custom_hostname(
+                    cf_cfg,
+                    &resolved_zone_id,
+                    &dom.hostname,
+                    Some(&dom.cf_custom_hostname_id),
+                )
+                .await
+                {
+                    Ok(Some(info)) => Ok(info),
+                    _ => {
+                        cloudflare::ensure_saas_custom_hostname(
+                            cf_cfg,
+                            &resolved_zone_id,
+                            &dom.hostname,
+                            None,
+                        )
+                        .await
+                    }
+                }
+            } else {
+                cloudflare::ensure_saas_custom_hostname(
+                    cf_cfg,
+                    &resolved_zone_id,
+                    &dom.hostname,
+                    None,
+                )
+                .await
+            };
 
-    Service::upsert_domain(
-        db,
-        service.id,
-        &hostname,
-        &https_url,
-        "fleet_custom",
-        zone_id,
-    )
-    .await?;
-    Ok(https_url)
+            match ch_res {
+                Ok(info) => {
+                    if info.is_active() {
+                        Service::update_domain_verification(
+                            db,
+                            service.id,
+                            &dom.hostname,
+                            crate::domain::service::DomainVerificationUpdate {
+                                verification_status: "active",
+                                zone_id: Some(&resolved_zone_id),
+                                cf_custom_hostname_id: Some(&info.id),
+                                ownership_txt_name: None,
+                                ownership_txt_value: None,
+                                ssl_status: "active",
+                                last_error: "",
+                            },
+                        )
+                        .await?;
+                    } else {
+                        let ssl_state = if info.ssl_status.is_empty() {
+                            "pending_validation"
+                        } else {
+                            info.ssl_status.as_str()
+                        };
+                        let diag = if !info.verification_errors.is_empty() {
+                            format!(
+                                "Ownership verified. SSL is pending ({}): {}",
+                                ssl_state,
+                                info.verification_errors.join("; ")
+                            )
+                        } else {
+                            format!(
+                                "Ownership verified. Automatic SSL certificate is provisioning ({ssl_state}) and usually finishes within 60 seconds. Ensure CNAME points to {cname_target}."
+                            )
+                        };
+                        Service::update_domain_verification(
+                            db,
+                            service.id,
+                            &dom.hostname,
+                            crate::domain::service::DomainVerificationUpdate {
+                                verification_status: "verifying_ssl",
+                                zone_id: Some(&resolved_zone_id),
+                                cf_custom_hostname_id: Some(&info.id),
+                                ownership_txt_name: None,
+                                ownership_txt_value: None,
+                                ssl_status: ssl_state,
+                                last_error: &diag,
+                            },
+                        )
+                        .await?;
+                    }
+                    return Service::find_service_domain(db, service.id, &dom.hostname)
+                        .await?
+                        .ok_or_else(|| AppError::NotFound("Custom domain not found.".into()));
+                }
+                Err(err) => {
+                    warn!(
+                        zone_id = %resolved_zone_id,
+                        error = %err,
+                        "Cloudflare for SaaS custom hostname registration failed; falling back to direct HTTPS probe"
+                    );
+                }
+            }
+        }
+
+        // Fallback when platform Cloudflare for SaaS is not configured (e.g.
+        // self-managed hub behind Caddy/Nginx): probe HTTPS directly.
+        match crate::infra::domain_verify::probe_https_endpoint(&dom.hostname).await {
+            crate::infra::domain_verify::HttpsProbeOutcome::Reachable { .. } => {
+                Service::update_domain_verification(
+                    db,
+                    service.id,
+                    &dom.hostname,
+                    crate::domain::service::DomainVerificationUpdate {
+                        verification_status: "active",
+                        zone_id: Some(&resolved_zone_id),
+                        cf_custom_hostname_id: None,
+                        ownership_txt_name: None,
+                        ownership_txt_value: None,
+                        ssl_status: "active",
+                        last_error: "",
+                    },
+                )
+                .await?;
+            }
+            crate::infra::domain_verify::HttpsProbeOutcome::TlsError(msg)
+            | crate::infra::domain_verify::HttpsProbeOutcome::Unreachable(msg) => {
+                let diag = format!(
+                    "Ownership verified and route activated. {msg} Ensure your CNAME points to {cname_target}."
+                );
+                Service::update_domain_verification(
+                    db,
+                    service.id,
+                    &dom.hostname,
+                    crate::domain::service::DomainVerificationUpdate {
+                        verification_status: "verifying_ssl",
+                        zone_id: Some(&resolved_zone_id),
+                        cf_custom_hostname_id: None,
+                        ownership_txt_name: None,
+                        ownership_txt_value: None,
+                        ssl_status: "pending_validation",
+                        last_error: &diag,
+                    },
+                )
+                .await?;
+            }
+        }
+    } else if node.tunnel_provider == "cloudflare" {
+        let cf_cfg =
+            cf.ok_or_else(|| AppError::Conflict("Cloud routing is not configured yet.".into()))?;
+        let local_target = format!("http://127.0.0.1:{local_port}");
+        cloudflare::publish_custom_hostname_on_tunnel(
+            &cf_cfg,
+            &node.tunnel_id,
+            &resolved_zone_id,
+            &dom.hostname,
+            &local_target,
+            &cname_target,
+        )
+        .await?;
+
+        let info = cloudflare::get_saas_custom_hostname(
+            &cf_cfg,
+            &resolved_zone_id,
+            &dom.hostname,
+            (!dom.cf_custom_hostname_id.is_empty()).then_some(dom.cf_custom_hostname_id.as_str()),
+        )
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(ch) = info {
+            if ch.is_active() {
+                Service::update_domain_verification(
+                    db,
+                    service.id,
+                    &dom.hostname,
+                    crate::domain::service::DomainVerificationUpdate {
+                        verification_status: "active",
+                        zone_id: Some(&resolved_zone_id),
+                        cf_custom_hostname_id: Some(&ch.id),
+                        ownership_txt_name: None,
+                        ownership_txt_value: None,
+                        ssl_status: "active",
+                        last_error: "",
+                    },
+                )
+                .await?;
+            } else {
+                let ssl_state = if ch.ssl_status.is_empty() {
+                    "pending_validation"
+                } else {
+                    ch.ssl_status.as_str()
+                };
+                let diag = format!(
+                    "Ownership verified. SSL certificate is provisioning ({ssl_state}). Ensure CNAME points to {cname_target}."
+                );
+                Service::update_domain_verification(
+                    db,
+                    service.id,
+                    &dom.hostname,
+                    crate::domain::service::DomainVerificationUpdate {
+                        verification_status: "verifying_ssl",
+                        zone_id: Some(&resolved_zone_id),
+                        cf_custom_hostname_id: Some(&ch.id),
+                        ownership_txt_name: None,
+                        ownership_txt_value: None,
+                        ssl_status: ssl_state,
+                        last_error: &diag,
+                    },
+                )
+                .await?;
+            }
+        } else {
+            Service::update_domain_verification(
+                db,
+                service.id,
+                &dom.hostname,
+                crate::domain::service::DomainVerificationUpdate {
+                    verification_status: "active",
+                    zone_id: Some(&resolved_zone_id),
+                    cf_custom_hostname_id: None,
+                    ownership_txt_name: None,
+                    ownership_txt_value: None,
+                    ssl_status: "active",
+                    last_error: "",
+                },
+            )
+            .await?;
+        }
+    }
+
+    Service::find_service_domain(db, service.id, &dom.hostname)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Custom domain not found.".into()))
 }
 
 /// Removes a user-added Cloud Compute domain (`fleet_named` or `fleet_custom`)
@@ -1319,6 +1661,17 @@ pub async fn remove_fleet_service_domain(
         );
     }
     if let Ok(Some(cf)) = cloudflare::load_config(db).await {
+        if dom.provider == "fleet_custom" {
+            let zone_id = if !dom.zone_id.is_empty() && dom.zone_id != "edge" {
+                dom.zone_id.as_str()
+            } else {
+                cf.default_zone_id.as_str()
+            };
+            let ch_id = (!dom.cf_custom_hostname_id.is_empty())
+                .then_some(dom.cf_custom_hostname_id.as_str());
+            let _ =
+                cloudflare::delete_saas_custom_hostname(&cf, zone_id, &dom.hostname, ch_id).await;
+        }
         for target in &targets {
             let Some(node) = all_nodes.iter().find(|n| n.id == target.fleet_node_id) else {
                 continue;
@@ -1327,7 +1680,7 @@ pub async fn remove_fleet_service_domain(
                 continue;
             }
             if dom.provider == "fleet_custom" {
-                let zone_id = if !dom.zone_id.is_empty() {
+                let zone_id = if !dom.zone_id.is_empty() && dom.zone_id != "edge" {
                     dom.zone_id.as_str()
                 } else {
                     node.tunnel_zone_id.as_str()
@@ -1367,7 +1720,9 @@ async fn sync_extra_fleet_domains_for_service(
     };
     let extra: Vec<_> = domains
         .into_iter()
-        .filter(|d| matches!(d.provider.as_str(), "fleet_named" | "fleet_custom"))
+        .filter(|d| {
+            d.provider == "fleet_named" || (d.provider == "fleet_custom" && d.is_routing_active())
+        })
         .collect();
     if extra.is_empty() {
         return;
@@ -2435,13 +2790,203 @@ pub async fn run_remote_service_backup_restore(
     Ok(())
 }
 
-/// Streams a standby failover DB snapshot or Homebody Backups snapshot to an
-/// authenticated Fleet node agent actively executing a `db_restore` job.
+/// Ephemeral, process-local blob transfer slot for in-browser SQL dumps and
+/// imports over Fleet. Backed by an immediately-unlinked `0o600` temp file so
+/// large transfers never sit in Postgres or linger on disk after drop.
+struct EphemeralFleetBlobSlot {
+    file: std::fs::File,
+    transferred: bool,
+}
+
+static EPHEMERAL_FLEET_BLOBS: LazyLock<
+    Mutex<HashMap<(PrimaryKey, String), EphemeralFleetBlobSlot>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct EphemeralBlobGuard {
+    key: (PrimaryKey, String),
+}
+
+impl Drop for EphemeralBlobGuard {
+    fn drop(&mut self) {
+        EPHEMERAL_FLEET_BLOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+fn create_unlinked_private_tempfile(prefix: &str) -> Result<std::fs::File> {
+    let tmp_path = std::env::temp_dir().join(format!("{prefix}-{}.tmp", uuid::Uuid::new_v4()));
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| AppError::Internal(format!("Failed creating temporary transfer file: {e}")))?;
+    let _ = std::fs::remove_file(&tmp_path);
+    Ok(file)
+}
+
+/// Captures a portable SQL dump (`.sql` or `.sql.gz`) from a running database
+/// container on a paired Fleet compute node and returns an unlinked temp file
+/// positioned at byte 0 ready to stream to the caller.
+pub async fn run_remote_db_sql_dump(
+    db: &PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    kind: crate::infra::db_viewer::DatabaseKind,
+    gzip: bool,
+) -> Result<tokio::fs::File> {
+    let (node_id, target_ref) = find_active_fleet_target_for_service(db, service.id).await?;
+    let (p_slug, e_slug, s_slug) = namespaced_fleet_slugs(project, env, service);
+    let runtime_ref = if !target_ref.trim().is_empty() {
+        target_ref
+    } else {
+        service.runtime_id.clone()
+    };
+
+    let blob_token = uuid::Uuid::new_v4().to_string();
+    let file = create_unlinked_private_tempfile("hb-fleet-dump")?;
+    let key = (service.id, blob_token.clone());
+    EPHEMERAL_FLEET_BLOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key.clone(),
+            EphemeralFleetBlobSlot {
+                file,
+                transferred: false,
+            },
+        );
+    let _guard = EphemeralBlobGuard { key: key.clone() };
+
+    let spec = FleetJobSpec {
+        project_id: project.id,
+        environment_id: env.id,
+        service_id: service.id,
+        project_slug: p_slug,
+        env_slug: e_slug,
+        service_slug: s_slug,
+        service_name: service.name.clone(),
+        runtime_ref,
+        env_vars: non_secret_db_hints(service),
+        db_kind: kind.as_str().to_string(),
+        backup_engine: kind.as_str().to_string(),
+        ephemeral_blob_token: blob_token,
+        db_dump_format: if gzip { "sql_gz" } else { "sql" }.to_string(),
+        ..Default::default()
+    };
+
+    let _ = dispatch_ephemeral_fleet_job(
+        db,
+        node_id,
+        service.id,
+        "db_dump",
+        &spec,
+        Duration::from_secs(180),
+    )
+    .await?;
+
+    let slot = EPHEMERAL_FLEET_BLOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key)
+        .ok_or_else(|| AppError::Internal("Database dump transfer slot disappeared.".into()))?;
+    if !slot.transferred {
+        return Err(AppError::Internal(
+            "Fleet node completed the dump job without uploading dump data.".into(),
+        ));
+    }
+
+    let mut async_file = tokio::fs::File::from_std(slot.file);
+    tokio::io::AsyncSeekExt::seek(&mut async_file, std::io::SeekFrom::Start(0))
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed seeking dump transfer file: {e}")))?;
+    Ok(async_file)
+}
+
+/// Imports a `.sql`, `.sql.gz`, `.dump`, or `.db` payload into a running
+/// database container hosted on a paired Fleet compute node.
+pub async fn run_remote_db_import(
+    db: &PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    kind: crate::infra::db_viewer::DatabaseKind,
+    payload: &[u8],
+    reset_schema: bool,
+) -> Result<()> {
+    use std::io::Write;
+
+    let (node_id, target_ref) = find_active_fleet_target_for_service(db, service.id).await?;
+    let (p_slug, e_slug, s_slug) = namespaced_fleet_slugs(project, env, service);
+    let runtime_ref = if !target_ref.trim().is_empty() {
+        target_ref
+    } else {
+        service.runtime_id.clone()
+    };
+
+    let blob_token = uuid::Uuid::new_v4().to_string();
+    let mut file = create_unlinked_private_tempfile("hb-fleet-import")?;
+    file.write_all(payload)
+        .map_err(|e| AppError::Internal(format!("Failed staging import payload: {e}")))?;
+    let key = (service.id, blob_token.clone());
+    EPHEMERAL_FLEET_BLOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key.clone(),
+            EphemeralFleetBlobSlot {
+                file,
+                transferred: false,
+            },
+        );
+    let _guard = EphemeralBlobGuard { key };
+
+    let spec = FleetJobSpec {
+        project_id: project.id,
+        environment_id: env.id,
+        service_id: service.id,
+        project_slug: p_slug,
+        env_slug: e_slug,
+        service_slug: s_slug,
+        service_name: service.name.clone(),
+        runtime_ref,
+        env_vars: non_secret_db_hints(service),
+        db_kind: kind.as_str().to_string(),
+        backup_engine: kind.as_str().to_string(),
+        ephemeral_blob_token: blob_token,
+        db_import_reset_schema: reset_schema,
+        ..Default::default()
+    };
+
+    let _ = dispatch_ephemeral_fleet_job(
+        db,
+        node_id,
+        service.id,
+        "db_restore",
+        &spec,
+        Duration::from_secs(240),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Streams a standby failover DB snapshot, Homebody Backups snapshot, or
+/// ephemeral in-browser import payload to an authenticated Fleet node agent
+/// actively executing a `db_restore` job.
 pub async fn fetch_job_failover_blob(
     db: &PgPool,
     node: &FleetNode,
     job_id: PrimaryKey,
 ) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
     let Some(job) = FleetDeployJob::find_by_id(db, job_id).await? else {
         return Err(AppError::NotFound("Fleet job not found.".into()));
     };
@@ -2453,11 +2998,43 @@ pub async fn fetch_job_failover_blob(
     let raw = encryption::decrypt(&job.spec_json_encrypted)?;
     let spec: FleetJobSpec = serde_json::from_str(&raw)
         .map_err(|_| AppError::Internal("Invalid Fleet job spec.".into()))?;
+    if !spec.ephemeral_blob_token.is_empty() {
+        let key = (job.service_id, spec.ephemeral_blob_token);
+        let mut guard = EPHEMERAL_FLEET_BLOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = guard.get_mut(&key) else {
+            return Err(AppError::NotFound(
+                "Ephemeral import payload is no longer available.".into(),
+            ));
+        };
+        if slot.transferred {
+            return Err(AppError::Forbidden(
+                "Ephemeral import payload was already fetched.".into(),
+            ));
+        }
+        slot.transferred = true;
+        let mut cloned = slot
+            .file
+            .try_clone()
+            .map_err(|e| AppError::Internal(format!("Failed reading import payload: {e}")))?;
+        drop(guard);
+        cloned
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| AppError::Internal(format!("Failed seeking import payload: {e}")))?;
+        let mut buf = Vec::new();
+        cloned
+            .read_to_end(&mut buf)
+            .map_err(|e| AppError::Internal(format!("Failed reading import payload: {e}")))?;
+        return Ok(buf);
+    }
     if let Some(backup_id) = spec.service_backup_id {
         let backup = crate::infra::backups::ServiceBackup::find_by_id(db, backup_id).await?;
-        if backup.service_id != Some(job.service_id)
-            || backup.project_id != Some(spec.project_id)
+        let engine_matches = crate::infra::backups::BackupEngine::parse(&backup.engine)
+            == crate::infra::backups::BackupEngine::parse(&spec.backup_engine);
+        if backup.project_id != Some(spec.project_id)
             || backup.status != "succeeded"
+            || (backup.service_id != Some(job.service_id) && !engine_matches)
         {
             return Err(AppError::Forbidden(
                 "Backup snapshot does not belong to this active restore job.".into(),
@@ -2506,6 +3083,33 @@ pub async fn store_job_failback_blob(
     let raw = encryption::decrypt(&job.spec_json_encrypted)?;
     let spec: FleetJobSpec = serde_json::from_str(&raw)
         .map_err(|_| AppError::Internal("Invalid Fleet job spec.".into()))?;
+    if !spec.ephemeral_blob_token.is_empty() {
+        use std::io::Write;
+        let key = (job.service_id, spec.ephemeral_blob_token);
+        let mut guard = EPHEMERAL_FLEET_BLOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = guard.get_mut(&key) else {
+            return Err(AppError::NotFound(
+                "Ephemeral dump transfer slot is no longer active.".into(),
+            ));
+        };
+        if slot.transferred {
+            return Err(AppError::Forbidden(
+                "Ephemeral dump blob was already uploaded.".into(),
+            ));
+        }
+        slot.transferred = true;
+        let mut cloned = slot
+            .file
+            .try_clone()
+            .map_err(|e| AppError::Internal(format!("Failed writing dump blob: {e}")))?;
+        drop(guard);
+        cloned
+            .write_all(bytes)
+            .map_err(|e| AppError::Internal(format!("Failed writing dump blob: {e}")))?;
+        return Ok(());
+    }
     if let Some(backup_id) = spec.service_backup_id {
         let engine = crate::infra::backups::BackupEngine::parse(&spec.backup_engine);
         return crate::infra::backups::store_remote_service_backup_bytes(
@@ -4467,6 +5071,53 @@ async fn execute_claimed_job(
                 };
             }
         };
+        if !job.spec.ephemeral_blob_token.is_empty() {
+            let Some(kind) = crate::infra::db_viewer::DatabaseKind::parse(&job.spec.db_kind) else {
+                return AgentCompleteRequest {
+                    succeeded: false,
+                    logs: String::new(),
+                    runtime_ref: container,
+                    access_url: String::new(),
+                    local_port: 0,
+                    error_message: "Unsupported database kind for import.".to_string(),
+                    build_secs: 0,
+                    preserve_existing_on_failure: false,
+                };
+            };
+            return match crate::infra::db_viewer::import_container_bytes(
+                kind,
+                &container,
+                &job.spec.env_vars,
+                &bytes,
+                job.spec.db_import_reset_schema,
+            )
+            .await
+            {
+                Ok(()) => AgentCompleteRequest {
+                    succeeded: true,
+                    logs: format!(
+                        "[homebody] imported database dump ({} bytes)\n",
+                        bytes.len()
+                    ),
+                    runtime_ref: container,
+                    access_url: String::new(),
+                    local_port: 0,
+                    error_message: String::new(),
+                    build_secs: 0,
+                    preserve_existing_on_failure: false,
+                },
+                Err(err) => AgentCompleteRequest {
+                    succeeded: false,
+                    logs: String::new(),
+                    runtime_ref: container,
+                    access_url: String::new(),
+                    local_port: 0,
+                    error_message: err,
+                    build_secs: 0,
+                    preserve_existing_on_failure: false,
+                },
+            };
+        }
         return match crate::infra::backups::restore_container_bytes_for_failover(
             engine,
             &container,
@@ -4521,28 +5172,68 @@ async fn execute_claimed_job(
                 preserve_existing_on_failure: false,
             };
         };
-        let bytes = match crate::infra::backups::dump_container_bytes_for_failover(
-            engine,
-            &container,
-            &job.spec.env_vars,
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(err) => {
+        let bytes = if !job.spec.ephemeral_blob_token.is_empty() {
+            let Some(kind) = crate::infra::db_viewer::DatabaseKind::parse(&job.spec.db_kind) else {
                 return AgentCompleteRequest {
                     succeeded: false,
                     logs: String::new(),
                     runtime_ref: container,
                     access_url: String::new(),
                     local_port: 0,
-                    error_message: err.to_string(),
+                    error_message: "Unsupported database kind for SQL dump.".to_string(),
                     build_secs: 0,
                     preserve_existing_on_failure: false,
                 };
+            };
+            let gzip = job.spec.db_dump_format == "sql_gz";
+            match crate::infra::db_viewer::dump_container_sql_bytes(
+                kind,
+                &container,
+                &job.spec.env_vars,
+                gzip,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    return AgentCompleteRequest {
+                        succeeded: false,
+                        logs: String::new(),
+                        runtime_ref: container,
+                        access_url: String::new(),
+                        local_port: 0,
+                        error_message: err.to_string(),
+                        build_secs: 0,
+                        preserve_existing_on_failure: false,
+                    };
+                }
+            }
+        } else {
+            match crate::infra::backups::dump_container_bytes_for_failover(
+                engine,
+                &container,
+                &job.spec.env_vars,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    return AgentCompleteRequest {
+                        succeeded: false,
+                        logs: String::new(),
+                        runtime_ref: container,
+                        access_url: String::new(),
+                        local_port: 0,
+                        error_message: err.to_string(),
+                        build_secs: 0,
+                        preserve_existing_on_failure: false,
+                    };
+                }
             }
         };
-        let dump_label = if job.spec.service_backup_id.is_some() {
+        let dump_label = if !job.spec.ephemeral_blob_token.is_empty() {
+            "SQL dump"
+        } else if job.spec.service_backup_id.is_some() {
             "backup snapshot"
         } else {
             "failback dump"
@@ -6236,5 +6927,245 @@ mod tests {
         crate::infra::backups::delete_backup(&pool, &backup)
             .await
             .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn remote_fleet_ephemeral_sql_dump_and_import_roundtrip(pool: sqlx::PgPool) {
+        use crate::domain::environment::Environment;
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::service::{CreateService, Service};
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
+        use crate::domain::value_objects::slug::Slug;
+        use crate::test_support::insert_user;
+        use tokio::io::AsyncReadExt;
+
+        let owner = insert_user(&pool, "fleet-dump@example.com", Role::Free, "127.0.0.1").await;
+        let project = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: owner.id,
+                team_id: None,
+                name: "Dump App".into(),
+                slug: Slug::parse("dump-app").unwrap(),
+                description: String::new(),
+                logo: "rocket".into(),
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let env = Environment::create(
+            &pool,
+            project.id,
+            "Production",
+            &Slug::parse("production").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert("POSTGRES_USER".to_string(), "app".to_string());
+        env_vars.insert("POSTGRES_DB".to_string(), "appdb".to_string());
+        env_vars.insert("POSTGRES_PASSWORD".to_string(), "top-secret-pw".to_string());
+
+        let svc = Service::create(
+            &pool,
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                plugin_id: None,
+                plugin_version: String::new(),
+                auto_upgrade: AutoUpgradePolicy::Manual,
+                name: "PostgreSQL 18".into(),
+                slug: Slug::parse("postgresql-18").unwrap(),
+                source_kind: ServiceSourceKind::Image,
+                image: "postgres:18-alpine".into(),
+                git_repo: String::new(),
+                git_branch: "main".into(),
+                start_command: String::new(),
+                internal_port: 5432,
+                public_domain: String::new(),
+                env_vars,
+                plugin_config_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let node = FleetNode::create(&pool, "dump-node", "us-east", "", "hash-dump", "hbf_dump")
+            .await
+            .unwrap();
+        let rogue_node = FleetNode::create(
+            &pool,
+            "rogue-dump-node",
+            "us-east",
+            "",
+            "hash-rogue-dump",
+            "hbf_rgdp",
+        )
+        .await
+        .unwrap();
+        FleetNode::update_heartbeat(
+            &pool,
+            node.id,
+            crate::domain::fleet::FleetHeartbeatInput {
+                hostname: "dump-node",
+                arch: "x86_64",
+                cpu_cores: 4,
+                ram_mib: 8192,
+                docker_version: "29.0",
+                reported_public_url: None,
+                provider: "aws",
+                availability_zone: "us-east-2a",
+                free_ram_mib: 4096,
+                free_disk_mib: 40_000,
+                active_containers: 1,
+                container_runtime: "runsc",
+                strict_isolation: true,
+            },
+        )
+        .await
+        .unwrap();
+        ServiceFleetTarget::replace_for_service(&pool, svc.id, &[node.id], 1)
+            .await
+            .unwrap();
+
+        let expected_sql = b"-- PostgreSQL dump\nCREATE TABLE widgets (id INT);\n".to_vec();
+        let import_sql = b"INSERT INTO widgets VALUES (1);\n".to_vec();
+
+        let agent_pool = pool.clone();
+        let agent_node = node.clone();
+        let agent_sql = expected_sql.clone();
+        let agent_import = import_sql.clone();
+        let agent = tokio::spawn(async move {
+            for step in 0..2 {
+                let claimed = loop {
+                    if let Some(job) = poll_next_job(
+                        &agent_pool,
+                        &agent_node,
+                        &AgentPollRequest {
+                            hostname: "dump-node".into(),
+                            arch: "x86_64".into(),
+                            cpu_cores: 4,
+                            ram_mib: 8192,
+                            docker_version: "29.0".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    {
+                        break job;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                };
+                assert!(!claimed.spec.env_vars.contains_key("POSTGRES_PASSWORD"));
+                assert!(!claimed.spec.ephemeral_blob_token.is_empty());
+
+                if step == 0 {
+                    assert_eq!(claimed.action, "db_dump");
+                    assert_eq!(claimed.spec.db_dump_format, "sql");
+                    // Cross-node upload must be rejected.
+                    assert!(
+                        store_job_failback_blob(&agent_pool, &rogue_node, claimed.id, &agent_sql)
+                            .await
+                            .is_err()
+                    );
+                    store_job_failback_blob(&agent_pool, &agent_node, claimed.id, &agent_sql)
+                        .await
+                        .unwrap();
+                    // Replay upload must be rejected.
+                    assert!(
+                        store_job_failback_blob(&agent_pool, &agent_node, claimed.id, &agent_sql)
+                            .await
+                            .is_err()
+                    );
+                    complete_job(
+                        &agent_pool,
+                        &agent_node,
+                        claimed.id,
+                        &AgentCompleteRequest {
+                            succeeded: true,
+                            logs: "[homebody] uploaded SQL dump\n".into(),
+                            runtime_ref: "hb-dump-app-production-postgresql-18".into(),
+                            access_url: String::new(),
+                            local_port: 0,
+                            error_message: String::new(),
+                            build_secs: 0,
+                            preserve_existing_on_failure: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    assert_eq!(claimed.action, "db_restore");
+                    assert!(claimed.spec.db_import_reset_schema);
+                    assert!(
+                        fetch_job_failover_blob(&agent_pool, &rogue_node, claimed.id)
+                            .await
+                            .is_err()
+                    );
+                    let fetched = fetch_job_failover_blob(&agent_pool, &agent_node, claimed.id)
+                        .await
+                        .unwrap();
+                    assert_eq!(fetched, agent_import);
+                    // Replay download must be rejected.
+                    assert!(
+                        fetch_job_failover_blob(&agent_pool, &agent_node, claimed.id)
+                            .await
+                            .is_err()
+                    );
+                    complete_job(
+                        &agent_pool,
+                        &agent_node,
+                        claimed.id,
+                        &AgentCompleteRequest {
+                            succeeded: true,
+                            logs: "[homebody] imported database dump\n".into(),
+                            runtime_ref: "hb-dump-app-production-postgresql-18".into(),
+                            access_url: String::new(),
+                            local_port: 0,
+                            error_message: String::new(),
+                            build_secs: 0,
+                            preserve_existing_on_failure: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let mut dump_file = run_remote_db_sql_dump(
+            &pool,
+            &project,
+            &env,
+            &svc,
+            crate::infra::db_viewer::DatabaseKind::Postgres,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut dump_bytes = Vec::new();
+        dump_file.read_to_end(&mut dump_bytes).await.unwrap();
+        assert_eq!(dump_bytes, expected_sql);
+
+        run_remote_db_import(
+            &pool,
+            &project,
+            &env,
+            &svc,
+            crate::infra::db_viewer::DatabaseKind::Postgres,
+            &import_sql,
+            true,
+        )
+        .await
+        .unwrap();
+
+        agent.await.unwrap();
     }
 }

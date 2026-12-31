@@ -262,18 +262,46 @@ impl OrchestratorUseCases {
     ) -> Result<String> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
         Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
-        let backup = self
-            .load_verified_backup_for_service(project.id, service_id, backup_id)
-            .await?;
-        let target_id = backup.service_id.ok_or_else(|| {
-            AppError::BadRequest(
-                "The original service was deleted. Download this backup file and import it into a new database instead.".into(),
-            )
-        })?;
-        let target = Service::find_by_id(self.db.as_ref(), target_id).await?;
-        if target.project_id != project.id {
-            return Err(AppError::NotFound("Backup not found.".into()));
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        if service.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
         }
+
+        let (target, backup) = if service.is_backups_plugin() {
+            let backup = self
+                .load_verified_backup_for_service(project.id, service_id, backup_id)
+                .await?;
+            let target_id = backup.service_id.ok_or_else(|| {
+                AppError::BadRequest(
+                    "The original service was deleted. Open your target database's Database tab to restore this snapshot directly into it."
+                        .into(),
+                )
+            })?;
+            let target = Service::find_by_id(self.db.as_ref(), target_id).await?;
+            if target.project_id != project.id {
+                return Err(AppError::NotFound("Backup not found.".into()));
+            }
+            (target, backup)
+        } else {
+            let backup =
+                crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id)
+                    .await?;
+            if backup.project_id != Some(project.id) {
+                return Err(AppError::NotFound("Backup not found.".into()));
+            }
+            let backup_engine = crate::infra::backups::BackupEngine::parse(&backup.engine);
+            let target_engine = crate::infra::backups::BackupEngine::detect(&service);
+            if backup.service_id != Some(service.id) && backup_engine != target_engine {
+                return Err(AppError::BadRequest(format!(
+                    "Snapshot #{} is a {} backup and cannot be restored into a {} service.",
+                    backup.id,
+                    backup_engine.label(),
+                    target_engine.label()
+                )));
+            }
+            (service, backup)
+        };
+
         let env = Environment::find_by_id(self.db.as_ref(), target.environment_id).await?;
         crate::infra::backups::restore_service_backup(
             self.db.as_ref(),
@@ -309,9 +337,28 @@ impl OrchestratorUseCases {
     ) -> Result<(String, Vec<u8>)> {
         let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
         Project::ensure_user_can_read(self.db.as_ref(), user, &project).await?;
-        let backup = self
-            .load_verified_backup_for_service(project.id, service_id, backup_id)
-            .await?;
+        let service = Service::find_by_id(self.db.as_ref(), service_id).await?;
+        if service.project_id != project.id {
+            return Err(AppError::NotFound("Service not found.".into()));
+        }
+        let backup =
+            crate::infra::backups::ServiceBackup::find_by_id(self.db.as_ref(), backup_id).await?;
+        if backup.project_id != Some(project.id) {
+            return Err(AppError::NotFound("Backup not found.".into()));
+        }
+        if service.is_backups_plugin() {
+            if backup.environment_id.is_some()
+                && backup.environment_id != Some(service.environment_id)
+            {
+                return Err(AppError::NotFound("Backup not found.".into()));
+            }
+        } else if backup.service_id != Some(service.id) {
+            let backup_engine = crate::infra::backups::BackupEngine::parse(&backup.engine);
+            let target_engine = crate::infra::backups::BackupEngine::detect(&service);
+            if backup_engine != target_engine {
+                return Err(AppError::NotFound("Backup not found.".into()));
+            }
+        }
         crate::infra::backups::download_backup_bytes(self.db.as_ref(), &backup).await
     }
 }
