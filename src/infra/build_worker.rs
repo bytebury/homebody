@@ -719,7 +719,8 @@ pub async fn append_job_logs(
         }
         return Ok(());
     }
-    let clipped: String = chunk.chars().take(32_768).collect();
+    let clipped_raw: String = chunk.chars().take(32_768).collect();
+    let clipped = crate::infra::log_format::scrub_internal_infra_refs(&clipped_raw);
     let updated = sqlx::query!(
         r#"
         UPDATE homebody_build_jobs

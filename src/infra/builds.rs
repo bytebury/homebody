@@ -1658,7 +1658,7 @@ async fn aws_codebuild_rpc(
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("AWS CodeBuild request failed: {}", e.without_url()))?;
+        .map_err(|e| format!("Build service request failed: {}", e.without_url()))?;
 
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
@@ -1672,10 +1672,9 @@ async fn aws_codebuild_rpc(
                     .map(str::to_string)
             })
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        return Err(format!("AWS CodeBuild {action} failed: {msg}"));
+        return Err(format!("Build service error: {msg}"));
     }
-    serde_json::from_str::<Value>(&text)
-        .map_err(|e| format!("Invalid JSON from AWS CodeBuild {action}: {e}"))
+    serde_json::from_str::<Value>(&text).map_err(|e| format!("Invalid build service response: {e}"))
 }
 
 /// Verifies AWS credentials, region, and that the configured CodeBuild project

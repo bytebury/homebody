@@ -3222,7 +3222,7 @@ async fn execute_claimed_job(
             .await;
         return AgentCompleteRequest {
             succeeded: true,
-            logs: "[fleet-agent] stopped all local replica slots\n".to_string(),
+            logs: "[homebody] stopped service containers\n".to_string(),
             runtime_ref: String::new(),
             access_url: String::new(),
             local_port: 0,
@@ -3298,7 +3298,7 @@ async fn execute_claimed_job(
         }
         Err(err) => AgentCompleteRequest {
             succeeded: false,
-            logs: format!("[fleet-agent] error: {err}\n"),
+            logs: format!("[homebody] deploy error: {err}\n"),
             runtime_ref: String::new(),
             access_url: String::new(),
             local_port: 0,

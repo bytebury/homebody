@@ -703,21 +703,33 @@ impl DockerDriver {
     ) -> std::result::Result<(), String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < deadline {
-            let running = tokio::time::timeout(
+            let state = tokio::time::timeout(
                 Duration::from_secs(3),
                 Self::command()
-                    .args(["inspect", "--format", "{{.State.Running}}", container])
+                    .args([
+                        "inspect",
+                        "--format",
+                        "{{.State.Running}}|{{.State.Restarting}}|{{.RestartCount}}",
+                        container,
+                    ])
                     .output(),
             )
             .await
             .ok()
             .and_then(|r| r.ok())
-            .is_some_and(|out| {
-                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
-            });
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
 
-            if !running {
+            let Some(state_str) = state else {
                 return Err("Container exited during startup before becoming ready.".to_string());
+            };
+            let mut parts = state_str.split('|');
+            let running = parts.next() == Some("true");
+            let restarting = parts.next() == Some("true");
+            let restart_count: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+
+            if !running || restarting || restart_count > 0 {
+                return Err("Container crashed during startup before becoming ready.".to_string());
             }
 
             if let Some((ref host, port)) = probe_addr {

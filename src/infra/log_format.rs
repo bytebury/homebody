@@ -136,6 +136,109 @@ fn classify_line(line: &str) -> &'static str {
     }
 }
 
+/// Scrubs internal cloud provider hostnames, ECR repository URIs, EC2 instance
+/// IDs, and internal runner names from user-facing deployment & build logs so
+/// neither current nor older remote workers can leak AWS/ECR details.
+pub fn scrub_internal_infra_refs(input: &str) -> String {
+    if !input.contains("amazonaws.com")
+        && !input.contains("dkr.ecr.")
+        && !input.contains("aws-i-")
+        && !input.contains("CodeBuild")
+        && !input.contains("[fleet-agent]")
+        && !input.contains("[fleet:")
+    {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    for segment in input.split_inclusive('\n') {
+        let (line, nl) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        out.push_str(&scrub_infra_line(line));
+        out.push_str(nl);
+    }
+    out
+}
+
+fn scrub_infra_line(line: &str) -> String {
+    let mut cleaned = line
+        .replace("AWS CodeBuild", "Homebody Cloud Builds")
+        .replace("[fleet-agent]", "[homebody]");
+
+    // Rewrite legacy `[fleet:<region>:aws-i-<id>]` prefix to `[homebody:<region>]`.
+    if let Some(start) = cleaned.find("[fleet:")
+        && let Some(rel_end) = cleaned[start..].find(']')
+    {
+        let end = start + rel_end;
+        let inner = &cleaned[start + "[fleet:".len()..end];
+        let region = inner.split(':').next().unwrap_or("").trim();
+        let replacement = if region.is_empty() {
+            "[homebody]".to_string()
+        } else {
+            format!("[homebody:{region}]")
+        };
+        cleaned.replace_range(start..=end, &replacement);
+    }
+
+    if !cleaned.contains("amazonaws.com")
+        && !cleaned.contains("dkr.ecr.")
+        && !cleaned.contains("aws-i-")
+    {
+        return cleaned;
+    }
+
+    let mut result = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
+    while !rest.is_empty() {
+        let ws_len = rest
+            .find(|c: char| !c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        if ws_len > 0 {
+            result.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
+            continue;
+        }
+        let tok_len = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let token = &rest[..tok_len];
+        rest = &rest[tok_len..];
+
+        let lower = token.to_ascii_lowercase();
+        if (lower.contains(".dkr.ecr.") && lower.contains(".amazonaws.com"))
+            || lower.contains("amazonaws.com")
+        {
+            let lead = token
+                .chars()
+                .take_while(|c| matches!(c, '\'' | '"' | '(' | '[' | '`'))
+                .collect::<String>();
+            let trail = token
+                .chars()
+                .rev()
+                .take_while(|c| matches!(c, '\'' | '"' | ')' | ']' | '`' | ',' | ';' | ':' | '.'))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>();
+            let replacement = if lower.contains(".dkr.ecr.") {
+                "built image"
+            } else {
+                "cloud service"
+            };
+            result.push_str(&lead);
+            result.push_str(replacement);
+            result.push_str(&trail);
+        } else if lower.contains("aws-i-") {
+            result.push_str("compute-node");
+        } else {
+            result.push_str(token);
+        }
+    }
+    result
+}
+
 /// Prefixes each non-empty line in `chunk` that does not already begin with an
 /// RFC3339 timestamp with the current UTC timestamp so deployment & build logs
 /// always carry exact per-line timestamps.
@@ -143,9 +246,10 @@ pub fn stamp_log_lines(chunk: &str) -> String {
     if chunk.is_empty() {
         return String::new();
     }
+    let scrubbed = scrub_internal_infra_refs(chunk);
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut out = String::with_capacity(chunk.len() + 32);
-    for segment in chunk.split_inclusive('\n') {
+    let mut out = String::with_capacity(scrubbed.len() + 32);
+    for segment in scrubbed.split_inclusive('\n') {
         let (line, nl) = match segment.strip_suffix('\n') {
             Some(l) => (l, "\n"),
             None => (segment, ""),
@@ -174,7 +278,7 @@ pub fn format_log_lines_with_fallback(
     raw: &str,
     fallback_ts: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Vec<FormattedLogLine> {
-    let clean = strip_ansi(raw);
+    let clean = scrub_internal_infra_refs(&strip_ansi(raw));
     let fallback_rfc = fallback_ts.map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     let mut last_ts: Option<String> = None;
     let mut lines: Vec<FormattedLogLine> = Vec::new();
@@ -274,5 +378,23 @@ mod tests {
         assert_eq!(stamped_rows.len(), 2);
         assert!(stamped_rows[0].timestamp_utc.is_some());
         assert!(stamped_rows[1].timestamp_utc.is_some());
+    }
+
+    #[test]
+    fn scrubs_ecr_urls_aws_hosts_and_ec2_instance_ids_from_logs() {
+        let raw = concat!(
+            "[worker] ✓ pushed 978355607776.dkr.ecr.us-east-2.amazonaws.com/homebody/release:app-template-s5-hb-1798684497-bf48\n",
+            "[fleet:us-east:aws-i-0799100ca9e9e632] deploy failed: timeout\n",
+            "AWS CodeBuild error talking to codebuild.us-east-2.amazonaws.com.\n",
+        );
+        let scrubbed = scrub_internal_infra_refs(raw);
+        assert!(!scrubbed.contains("978355607776"));
+        assert!(!scrubbed.contains("amazonaws.com"));
+        assert!(!scrubbed.contains("dkr.ecr"));
+        assert!(!scrubbed.contains("aws-i-"));
+        assert!(!scrubbed.contains("AWS CodeBuild"));
+        assert!(scrubbed.contains("[worker] ✓ pushed built image"));
+        assert!(scrubbed.contains("[homebody:us-east] deploy failed: timeout"));
+        assert!(scrubbed.contains("Homebody Cloud Builds error talking to cloud service."));
     }
 }

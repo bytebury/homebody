@@ -2825,9 +2825,13 @@ async fn load_inspect_modal_ext(
         Vec::new()
     };
     let builds_cfg = builds_cfg_res.unwrap_or_default();
-    let builds_backend_label = builds_cfg.backend.label().to_string();
     let builds_is_aws_codebuild =
         builds_cfg.backend == crate::infra::builds::BuildsBackend::AwsCodeBuild;
+    let builds_backend_label = if builds_is_aws_codebuild && !user.is_admin() {
+        "Homebody Cloud Builds".to_string()
+    } else {
+        builds_cfg.backend.label().to_string()
+    };
     let builds_default_compute_label = builds_cfg.aws_compute_short_label().to_string();
     let builds_allow_high_tier_runner =
         user.is_admin() || !crate::infra::capabilities::current().cloud_compute_enabled;

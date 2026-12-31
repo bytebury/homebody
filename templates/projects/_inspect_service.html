@@ -121,7 +121,7 @@
                       <select
                         name="build_compute_type"
                         aria-label="Build runner size for {{ target.name }}"
-                        data-tooltip="AWS CodeBuild runner size override for this service"
+                        data-tooltip="Build runner size override for this service"
                         class="input w-auto py-1 font-mono text-[11px]"
                       >
                         <option value="" {% if target.build_compute_type.is_empty() %}selected{% endif %}>Default ({{ builds_default_compute_label }})</option>
@@ -1970,10 +1970,13 @@
         </div>
         <div class="flex flex-wrap gap-1.5">
           {% for link in active_links %}
-            <div class="inline-flex items-center gap-1.5 border border-zinc-800 bg-[#111116] px-2 py-1 font-mono text-[11px]">
+            <div class="inline-flex items-center gap-1.5 border {% if link.is_resolved %}border-zinc-800{% else %}border-rose-500/40{% endif %} bg-[#111116] px-2 py-1 font-mono text-[11px]">
               <span class="font-semibold text-zinc-100">{{ link.target_key }}</span>
               <span class="text-zinc-500">&larr;</span>
-              <span class="text-emerald-400">{{ link.source_slug }}.{{ link.source_key }}</span>
+              <span class="{% if link.is_resolved %}text-emerald-400{% else %}text-rose-400{% endif %}">{{ link.source_slug }}.{{ link.source_key }}</span>
+              {% if !link.is_resolved %}
+                <span class="badge-danger text-[9px]">missing</span>
+              {% endif %}
               {% if can_write %}
                 <form
                   hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/unlink"
@@ -2776,7 +2779,7 @@
               <select
                 name="build_compute_type"
                 aria-label="Build runner size for {{ service.name }}"
-                data-tooltip="AWS CodeBuild runner size override for this service"
+                data-tooltip="Build runner size override for this service"
                 class="input w-auto py-1 font-mono text-xs"
               >
                 <option value="" {% if service.build_compute_type.is_empty() %}selected{% endif %}>Runner: Default ({{ builds_default_compute_label }})</option>

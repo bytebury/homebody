@@ -348,7 +348,7 @@ impl OrchestratorUseCases {
         }
         if !resolved_env.unresolved.is_empty() {
             initial_logs.push_str(&format!(
-                "[homebody] warning: unresolved env reference(s): {}\n",
+                "[homebody] warning: unresolved linked variable(s): {} (open the Variables tab to relink to an active service)\n",
                 resolved_env.unresolved.join(", ")
             ));
         }
@@ -1329,7 +1329,7 @@ impl OrchestratorUseCases {
                 .await;
                 if fleet_queued > 0 {
                     full_logs.push_str(&format!(
-                        "[fleet] queued rolling deploy to {fleet_queued} regional fleet server(s)\n"
+                        "[homebody] queued rolling deploy to {fleet_queued} regional server(s)\n"
                     ));
                 }
             }
