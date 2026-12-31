@@ -2798,6 +2798,7 @@ pub async fn instant_client_connect(
     let tunnel_warning = if crate::infra::edge_tunnel::is_edge_tunnel_token(&reg.tunnel_token) {
         // Built-in Homebody Edge Tunnel supervisor maintains the outbound WSS
         // connection directly with zero `cloudflared` sidecar container.
+        crate::infra::edge_tunnel::notify_connect_client_supervisor();
         None
     } else {
         match node::execute_action(
@@ -2841,6 +2842,7 @@ pub async fn restart_client_tunnel(db: &PgPool) -> Result<()> {
         .await?
         .ok_or_else(|| AppError::BadRequest("Homebody Connect is not connected yet.".into()))?;
     if crate::infra::edge_tunnel::is_edge_tunnel_token(&config.tunnel_token) {
+        crate::infra::edge_tunnel::notify_connect_client_supervisor();
         return Ok(());
     }
     match node::execute_action(

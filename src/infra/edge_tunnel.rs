@@ -180,8 +180,16 @@ pub fn parse_loopback_port(target: &str) -> Option<u16> {
     (port > 0).then_some(port)
 }
 
+static CONNECT_CLIENT_WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
 pub fn is_connect_client_connected() -> bool {
     CONNECT_CLIENT_CONNECTED.load(Ordering::Acquire)
+}
+
+/// Wakes the Connect Edge Tunnel supervisor immediately after pairing or
+/// clicking Restart Tunnel instead of waiting for the next poll interval.
+pub fn notify_connect_client_supervisor() {
+    CONNECT_CLIENT_WAKE.notify_one();
 }
 
 pub fn is_tunnel_connected(key: TunnelKey) -> bool {
@@ -1205,14 +1213,20 @@ pub fn start_connect_client_supervisor(db: Arc<PgPool>) {
                 Ok(Some(cfg)) if cfg.is_edge_tunnel() => cfg,
                 _ => {
                     CONNECT_CLIENT_CONNECTED.store(false, Ordering::Release);
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        () = CONNECT_CLIENT_WAKE.notified() => {}
+                    }
                     backoff_secs = 2;
                     continue;
                 }
             };
             let Ok(ws_url) = build_tunnel_ws_url(&client_cfg.relay_url, "/api/connect/node/tunnel")
             else {
-                tokio::time::sleep(Duration::from_secs(15)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(15)) => {}
+                    () = CONNECT_CLIENT_WAKE.notified() => {}
+                }
                 continue;
             };
             let started = Instant::now();
@@ -1234,7 +1248,10 @@ pub fn start_connect_client_supervisor(db: Arc<PgPool>) {
             } else {
                 backoff_secs = (backoff_secs * 2).min(20);
             }
-            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                () = CONNECT_CLIENT_WAKE.notified() => {}
+            }
         }
     });
 }
