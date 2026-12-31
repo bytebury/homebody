@@ -13,6 +13,7 @@ use crate::infra::api::extract::image_upload::AvatarUpload;
 use crate::infra::auth::local_auth;
 use crate::infra::build_worker::{self, BuildWorkerInfo, CreatedWorkerPairing};
 use crate::infra::channel_oauth;
+use crate::infra::cloudflare::{self, CloudflareZone};
 use crate::infra::connect;
 use crate::infra::images::MAX_IMAGE_BYTES;
 use crate::infra::origin;
@@ -103,6 +104,10 @@ pub fn routes() -> Router<SharedState> {
             post(update_personal_builder_concurrency),
         )
         .route("/settings/builders/{id}", delete(delete_personal_builder))
+        .route(
+            "/settings/integrations/cloudflare",
+            post(connect_cloudflare_integration).delete(disconnect_cloudflare_integration),
+        )
 }
 
 #[derive(Deserialize, Default)]
@@ -136,6 +141,10 @@ struct SettingsTemplate {
     channel_error: Option<String>,
     github_notice: Option<String>,
     github_error: Option<String>,
+    cloudflare_connected: bool,
+    cloudflare_zones: Vec<CloudflareZone>,
+    cloudflare_notice: Option<String>,
+    cloudflare_error: Option<String>,
     recent_alerts: Vec<NotificationEvent>,
     unread_alert_count: usize,
     api_tokens: Vec<ApiToken>,
@@ -167,6 +176,7 @@ async fn settings_page(
         recent_alerts,
         api_tokens,
         personal_builders,
+        cloudflare_zones_opt,
         shared_base,
     ) = tokio::join!(
         PushSubscription::list_for_user(db, user.id),
@@ -187,8 +197,11 @@ async fn settings_page(
                 .unwrap_or_default()
         },
         build_worker::list_workers_for_user(db, user.id),
+        cloudflare::load_user_dns_zones(db, user.id),
         SharedContext::new(&state),
     );
+    let cloudflare_connected = cloudflare_zones_opt.is_some();
+    let cloudflare_zones = cloudflare_zones_opt.unwrap_or_default();
     let push_subscriptions = push_res?;
     let (notification_groups, active_notification_count) = prefs_res?;
     let enabled_channel_count = notification_channels.iter().filter(|c| c.enabled).count();
@@ -204,7 +217,7 @@ async fn settings_page(
         "rules" | "events" => "rules",
         "history" | "alerts" => "history",
         "api" | "mcp" | "tokens" => "api",
-        "github" | "integrations" if shared.can_use_projects() => "github",
+        "github" | "integrations" | "cloudflare" if shared.can_use_projects() => "integrations",
         "builders" | "builds" if shared.can_use_projects() => "builders",
         _ => "profile",
     };
@@ -253,6 +266,10 @@ async fn settings_page(
         channel_error,
         github_notice,
         github_error,
+        cloudflare_connected,
+        cloudflare_zones,
+        cloudflare_notice: None,
+        cloudflare_error: None,
         recent_alerts,
         unread_alert_count,
         api_tokens,
@@ -1095,5 +1112,76 @@ async fn delete_personal_builder(
         builder_notice,
         builder_error,
         cloud_compute_enabled: crate::infra::capabilities::current().cloud_compute_enabled,
+    })
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "settings/_cloudflare_card.html")]
+struct CloudflareCardTemplate {
+    cloudflare_connected: bool,
+    cloudflare_zones: Vec<CloudflareZone>,
+    cloudflare_notice: Option<String>,
+    cloudflare_error: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ConnectCloudflareIntegrationForm {
+    #[serde(default)]
+    api_token: String,
+}
+
+async fn connect_cloudflare_integration(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Form(form): Form<ConnectCloudflareIntegrationForm>,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_projects_access(&user)?;
+    let (cloudflare_notice, cloudflare_error) = match cloudflare::save_user_dns_token(
+        state.db.as_ref(),
+        user.id,
+        &form.api_token,
+    )
+    .await
+    {
+        Ok(zones) => {
+            let word = if zones.len() == 1 { "zone" } else { "zones" };
+            (
+                Some(format!(
+                    "Connected Cloudflare DNS ({} active {word}). 1-click custom domain setup is ready.",
+                    zones.len()
+                )),
+                None,
+            )
+        }
+        Err(err) => (None, Some(err.to_string())),
+    };
+    let zones_opt = cloudflare::load_user_dns_zones(state.db.as_ref(), user.id).await;
+    Ok(CloudflareCardTemplate {
+        cloudflare_connected: zones_opt.is_some(),
+        cloudflare_zones: zones_opt.unwrap_or_default(),
+        cloudflare_notice,
+        cloudflare_error,
+    })
+}
+
+async fn disconnect_cloudflare_integration(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_projects_access(&user)?;
+    let (cloudflare_notice, cloudflare_error) =
+        match cloudflare::disconnect_user_dns_token(state.db.as_ref(), user.id).await {
+            Ok(()) => (
+                Some("Disconnected Cloudflare DNS integration.".into()),
+                None,
+            ),
+            Err(err) => (None, Some(err.to_string())),
+        };
+    let zones_opt = cloudflare::load_user_dns_zones(state.db.as_ref(), user.id).await;
+    Ok(CloudflareCardTemplate {
+        cloudflare_connected: zones_opt.is_some(),
+        cloudflare_zones: zones_opt.unwrap_or_default(),
+        cloudflare_notice,
+        cloudflare_error,
     })
 }

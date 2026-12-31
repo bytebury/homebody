@@ -442,6 +442,7 @@ pub async fn hydrate_routes_from_db(db: &PgPool) {
             SELECT service_id, hostname
               FROM service_domains
              WHERE provider IN ('fleet_named', 'fleet_custom', 'edge')
+               AND verification_status IN ('verifying_ssl', 'active')
             "#
         )
         .fetch_all(db)

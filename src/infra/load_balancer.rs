@@ -284,16 +284,30 @@ async fn sync_environment_routes_with_ports(
     let proxy_target = app_proxy::proxy_target_url();
 
     for lb_svc in lb_services {
-        let mut urls: Vec<String> = domains_by_service
+        let mut entries: Vec<(String, bool)> = domains_by_service
             .get(&lb_svc.id)
-            .map(|list| list.iter().map(|d| d.url.clone()).collect())
+            .map(|list| {
+                list.iter()
+                    .map(|d| {
+                        (
+                            d.url.clone(),
+                            matches!(
+                                d.provider.as_str(),
+                                "cloudflare" | "connect" | "connect_custom"
+                            ),
+                        )
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        if lb_svc.public_domain.starts_with("https://") && !urls.contains(&lb_svc.public_domain) {
-            urls.push(lb_svc.public_domain.clone());
+        if lb_svc.public_domain.starts_with("https://")
+            && !entries.iter().any(|(u, _)| u == &lb_svc.public_domain)
+        {
+            entries.push((lb_svc.public_domain.clone(), true));
         }
 
         if lb_svc.status != ServiceStatus::Running {
-            for url in &urls {
+            for (url, _) in &entries {
                 app_proxy::remove_route(url);
             }
             continue;
@@ -316,7 +330,7 @@ async fn sync_environment_routes_with_ports(
         .await;
 
         let telemetry_enabled = telemetry_attached.contains(&lb_svc.id);
-        for url in &urls {
+        for (url, sync_tunnel) in &entries {
             if rules.is_empty() {
                 app_proxy::remove_route(url);
                 continue;
@@ -332,7 +346,7 @@ async fn sync_environment_routes_with_ports(
                 rules: rules.clone(),
                 telemetry_enabled,
             });
-            if !crate::infra::connect::is_relay_enabled() {
+            if *sync_tunnel && !crate::infra::connect::is_relay_enabled() {
                 let _ = cloudflare::sync_hostname_target(db, url, &proxy_target).await;
             }
         }

@@ -1098,18 +1098,23 @@ pub async fn init_from_db(db: &PgPool) {
 
     let Ok(rows) = sqlx::query!(
         r#"
-        SELECT s.id, s.project_id, s.environment_id, d.url AS domain_url, s.local_url
+        SELECT s.id, s.project_id, s.environment_id, d.url AS domain_url, s.local_url, d.provider
           FROM service_domains d
           JOIN services s ON s.id = d.service_id
          WHERE d.url LIKE 'https://%'
            AND s.local_url LIKE 'http://127.0.0.1:%'
            AND s.scheduled_delete_at IS NULL
         UNION
-        SELECT id, project_id, environment_id, public_domain AS domain_url, local_url
+        SELECT id, project_id, environment_id, public_domain AS domain_url, local_url, 'legacy' AS provider
           FROM services
          WHERE public_domain LIKE 'https://%'
            AND local_url LIKE 'http://127.0.0.1:%'
            AND scheduled_delete_at IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM service_domains d2
+                WHERE d2.service_id = services.id
+                  AND d2.url = services.public_domain
+           )
         "#
     )
     .fetch_all(db)
@@ -1118,7 +1123,7 @@ pub async fn init_from_db(db: &PgPool) {
         return;
     };
 
-    let mut domains = Vec::with_capacity(rows.len());
+    let mut tunnel_sync_domains = Vec::new();
     for row in rows {
         let Some(service_id) = row.id else { continue };
         let Some(project_id) = row.project_id else {
@@ -1133,6 +1138,7 @@ pub async fn init_from_db(db: &PgPool) {
         let Some(local_url) = row.local_url else {
             continue;
         };
+        let provider = row.provider.as_deref().unwrap_or("");
         let upstreams = resolve_upstreams_for_service(db, service_id, &local_url).await;
         register_replica_route(
             &domain_url,
@@ -1142,7 +1148,13 @@ pub async fn init_from_db(db: &PgPool) {
             &upstreams,
             telemetry_attached.contains(&service_id),
         );
-        domains.push(domain_url);
+        // Never push BYO reverse-proxy (`manual`) domains into Cloudflare Tunnel.
+        if matches!(
+            provider,
+            "cloudflare" | "connect" | "connect_custom" | "legacy"
+        ) {
+            tunnel_sync_domains.push(domain_url);
+        }
     }
 
     // Hydrate all active native Load Balancer plugin routes after service
@@ -1152,11 +1164,11 @@ pub async fn init_from_db(db: &PgPool) {
     // Hydrate active WORM audit HTTP mutation capture configs.
     sync_worm_http_configs(db).await;
 
-    if !domains.is_empty() && !crate::infra::connect::is_relay_enabled() {
+    if !tunnel_sync_domains.is_empty() && !crate::infra::connect::is_relay_enabled() {
         let db = db.clone();
         let target = proxy_target_url();
         tokio::spawn(async move {
-            for domain in domains {
+            for domain in tunnel_sync_domains {
                 let _ = cloudflare::sync_hostname_target(&db, &domain, &target).await;
             }
         });
@@ -1185,18 +1197,32 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
         if !cloudflare::is_valid_loopback_target(&svc.local_url) {
             continue;
         }
-        let mut urls: Vec<String> = domains_by_service
+        let mut entries: Vec<(String, bool)> = domains_by_service
             .get(&svc.id)
-            .map(|list| list.iter().map(|d| d.url.clone()).collect())
+            .map(|list| {
+                list.iter()
+                    .map(|d| {
+                        (
+                            d.url.clone(),
+                            matches!(
+                                d.provider.as_str(),
+                                "cloudflare" | "connect" | "connect_custom"
+                            ),
+                        )
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        if svc.public_domain.starts_with("https://") && !urls.contains(&svc.public_domain) {
-            urls.push(svc.public_domain.clone());
+        if svc.public_domain.starts_with("https://")
+            && !entries.iter().any(|(u, _)| u == &svc.public_domain)
+        {
+            entries.push((svc.public_domain.clone(), true));
         }
-        if urls.is_empty() {
+        if entries.is_empty() {
             continue;
         }
         let upstreams = resolve_upstreams_for_service(db, svc.id, &svc.local_url).await;
-        for url in urls {
+        for (url, sync_tunnel) in entries {
             register_replica_route(
                 &url,
                 svc.id,
@@ -1205,7 +1231,9 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
                 &upstreams,
                 attached.contains(&svc.id),
             );
-            let _ = cloudflare::sync_hostname_target(db, &url, &proxy_target).await;
+            if sync_tunnel {
+                let _ = cloudflare::sync_hostname_target(db, &url, &proxy_target).await;
+            }
         }
     }
 

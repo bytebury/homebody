@@ -84,6 +84,14 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/routes", put(api_upsert_route))
         .route("/api/connect/node/routes/sync", post(api_sync_route))
         .route("/api/connect/node/routes", delete(api_remove_route))
+        .route(
+            "/api/connect/node/custom-domains/verify",
+            post(api_verify_custom_domain),
+        )
+        .route(
+            "/api/connect/node/custom-domains",
+            delete(api_remove_custom_domain),
+        )
         .route("/api/connect/node/subdomain", put(api_rename_node))
         .route("/api/connect/node/claim/start", post(api_start_claim))
         .route("/api/connect/node/status", get(api_node_status))
@@ -332,6 +340,68 @@ async fn api_remove_route(
         Err(err) => return json_err(err),
     };
     match connect::relay_remove_node_route(state.db.as_ref(), &node, &payload.hostname).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "removed": true }))).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct VerifyCustomDomainRequest {
+    hostname: String,
+    local_target: String,
+    #[serde(default)]
+    cname_target: String,
+    #[serde(default)]
+    txt_name: String,
+    #[serde(default)]
+    txt_value: String,
+}
+
+async fn api_verify_custom_domain(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(payload): Json<VerifyCustomDomainRequest>,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_verify_node_custom_domain(
+        state.db.as_ref(),
+        &node,
+        &payload.hostname,
+        &payload.local_target,
+        &payload.cname_target,
+        &payload.txt_name,
+        &payload.txt_value,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+async fn api_remove_custom_domain(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(payload): Json<RemoveRouteRequest>,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match connect::relay_remove_node_custom_domain(state.db.as_ref(), &node, &payload.hostname)
+        .await
+    {
         Ok(()) => (StatusCode::OK, Json(json!({ "removed": true }))).into_response(),
         Err(err) => json_err(err),
     }

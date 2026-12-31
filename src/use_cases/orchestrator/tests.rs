@@ -1230,3 +1230,233 @@ async fn service_security_and_lifecycle_regressions(pool: sqlx::PgPool) {
     let deploy_err = uc.deploy_service(&owner, svc.id).await.unwrap_err();
     assert!(matches!(deploy_err, AppError::BadRequest(_)));
 }
+
+#[sqlx::test]
+async fn custom_domain_verification_prevents_squatting_and_preserves_primary_url(
+    pool: sqlx::PgPool,
+) {
+    let squatter = insert_user(&pool, "squatter@example.com", Role::Free, "127.0.0.1").await;
+    let real_owner = insert_user(&pool, "real-owner@example.com", Role::Free, "127.0.0.2").await;
+    let third_user = insert_user(&pool, "third@example.com", Role::Free, "127.0.0.3").await;
+    let uc = OrchestratorUseCases::new(Arc::new(pool.clone()));
+
+    let proj_a = uc
+        .create_project(&squatter, "Squatter App", "")
+        .await
+        .unwrap();
+    let env_a = Environment::list_for_project(&pool, proj_a.id)
+        .await
+        .unwrap()[0]
+        .id;
+    let svc_a = uc
+        .create_service(
+            &squatter,
+            proj_a.id,
+            env_a,
+            "API A",
+            ServiceSourceKind::Image,
+            "nginx:alpine",
+            "",
+            "main",
+            "",
+            8080,
+            "",
+            "",
+        )
+        .await
+        .unwrap();
+
+    let proj_b = uc
+        .create_project(&real_owner, "Real App", "")
+        .await
+        .unwrap();
+    let env_b = Environment::list_for_project(&pool, proj_b.id)
+        .await
+        .unwrap()[0]
+        .id;
+    let svc_b = uc
+        .create_service(
+            &real_owner,
+            proj_b.id,
+            env_b,
+            "School API",
+            ServiceSourceKind::Image,
+            "nginx:alpine",
+            "",
+            "main",
+            "",
+            8080,
+            "",
+            "",
+        )
+        .await
+        .unwrap();
+
+    let proj_c = uc
+        .create_project(&third_user, "Third App", "")
+        .await
+        .unwrap();
+    let env_c = Environment::list_for_project(&pool, proj_c.id)
+        .await
+        .unwrap()[0]
+        .id;
+    let svc_c = uc
+        .create_service(
+            &third_user,
+            proj_c.id,
+            env_c,
+            "API C",
+            ServiceSourceKind::Image,
+            "nginx:alpine",
+            "",
+            "main",
+            "",
+            8080,
+            "",
+            "",
+        )
+        .await
+        .unwrap();
+
+    // Real owner's service already has a working managed *.homebody.nexus domain.
+    Service::upsert_domain(
+        &pool,
+        svc_b.id,
+        "school-api-b.homebody.nexus",
+        "https://school-api-b.homebody.nexus",
+        "fleet",
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        Service::find_by_id(&pool, svc_b.id)
+            .await
+            .unwrap()
+            .public_domain,
+        "https://school-api-b.homebody.nexus"
+    );
+
+    // 1. Squatter adds pending claim for schoolapi.org first.
+    let pending_a = Service::upsert_pending_domain(
+        &pool,
+        svc_a.id,
+        crate::domain::service::PendingDomainInput {
+            hostname: "schoolapi.org",
+            url: "https://schoolapi.org",
+            provider: "fleet_custom",
+            zone_id: "edge",
+            verification_token: "token-squatter",
+            ownership_txt_name: "_homebody-verify.schoolapi.org",
+            ownership_txt_value: "hb-verify=token-squatter",
+            last_error: "",
+        },
+    )
+    .await
+    .unwrap();
+    assert!(pending_a.is_pending());
+    assert!(
+        Service::find_domain_owner(&pool, "schoolapi.org")
+            .await
+            .unwrap()
+            .is_none(),
+        "pending claims must never lock out real domain owners"
+    );
+
+    // 2. Real owner can STILL add their own pending claim with their own token,
+    //    and their primary working URL remains https://school-api-b.homebody.nexus.
+    let pending_b = Service::upsert_pending_domain(
+        &pool,
+        svc_b.id,
+        crate::domain::service::PendingDomainInput {
+            hostname: "schoolapi.org",
+            url: "https://schoolapi.org",
+            provider: "fleet_custom",
+            zone_id: "edge",
+            verification_token: "token-real-owner",
+            ownership_txt_name: "_homebody-verify.schoolapi.org",
+            ownership_txt_value: "hb-verify=token-real-owner",
+            last_error: "",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending_b.verification_token, "token-real-owner");
+    assert_eq!(
+        Service::find_by_id(&pool, svc_b.id)
+            .await
+            .unwrap()
+            .public_domain,
+        "https://school-api-b.homebody.nexus",
+        "pending custom domain must not hijack the working Open App URL"
+    );
+
+    // 3. Real owner verifies ownership -> activates schoolapi.org, evicts squatter's
+    //    pending claim, promotes primary URL, and blocks any third service.
+    Service::update_domain_verification(
+        &pool,
+        svc_b.id,
+        "schoolapi.org",
+        crate::domain::service::DomainVerificationUpdate {
+            verification_status: "active",
+            zone_id: Some("zone-nexus"),
+            cf_custom_hostname_id: Some("ch_real"),
+            ownership_txt_name: None,
+            ownership_txt_value: None,
+            ssl_status: "active",
+            last_error: "",
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        Service::find_domain_owner(&pool, "schoolapi.org")
+            .await
+            .unwrap(),
+        Some(svc_b.id)
+    );
+    assert!(
+        Service::find_service_domain(&pool, svc_a.id, "schoolapi.org")
+            .await
+            .unwrap()
+            .is_none(),
+        "squatter's unverified claim must be evicted when real owner verifies"
+    );
+    assert_eq!(
+        Service::find_by_id(&pool, svc_b.id)
+            .await
+            .unwrap()
+            .public_domain,
+        "https://schoolapi.org"
+    );
+
+    let hijack = Service::upsert_pending_domain(
+        &pool,
+        svc_c.id,
+        crate::domain::service::PendingDomainInput {
+            hostname: "schoolapi.org",
+            url: "https://schoolapi.org",
+            provider: "fleet_custom",
+            zone_id: "edge",
+            verification_token: "token-c",
+            ownership_txt_name: "_homebody-verify.schoolapi.org",
+            ownership_txt_value: "hb-verify=token-c",
+            last_error: "",
+        },
+    )
+    .await;
+    assert!(matches!(hijack, Err(AppError::Conflict(_))));
+
+    // 4. Removing the custom domain restores the fallback *.homebody.nexus URL.
+    Service::remove_domain(&pool, svc_b.id, "schoolapi.org")
+        .await
+        .unwrap();
+    assert_eq!(
+        Service::find_by_id(&pool, svc_b.id)
+            .await
+            .unwrap()
+            .public_domain,
+        "https://school-api-b.homebody.nexus"
+    );
+}

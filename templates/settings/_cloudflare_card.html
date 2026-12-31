@@ -1,0 +1,126 @@
+<section id="cloudflare-integration" class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Cloudflare</h2>
+      <p class="card-subtitle">
+        Connect a DNS-only Cloudflare API token for 1-click custom domain records across your projects.
+      </p>
+    </div>
+    {% if cloudflare_connected %}
+      <span class="badge-success">connected</span>
+    {% else %}
+      <span class="badge-neutral">1-click DNS</span>
+    {% endif %}
+  </div>
+  <div class="card-body space-y-3">
+    {% if let Some(notice) = cloudflare_notice %}
+      <div role="status" class="border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 font-mono text-xs text-emerald-300">
+        {{ notice }}
+      </div>
+    {% endif %}
+    {% if let Some(err) = cloudflare_error %}
+      <div role="alert" class="border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200">
+        {{ err }}
+      </div>
+    {% endif %}
+
+    {% if cloudflare_connected %}
+      <div class="flex flex-wrap items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] px-3.5 py-3">
+        <div class="min-w-0 space-y-1.5">
+          <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-emerald-300">
+            <span class="led led-running" aria-hidden="true"></span>
+            <span>Cloudflare 1-click DNS active</span>
+          </div>
+          {% if !cloudflare_zones.is_empty() %}
+            <div class="flex flex-wrap items-center gap-1.5">
+              {% for zone in &cloudflare_zones %}
+                <span class="badge-neutral font-mono text-[10px]">{{ zone.name }}</span>
+              {% endfor %}
+            </div>
+          {% endif %}
+        </div>
+        <button
+          type="button"
+          hx-delete="/settings/integrations/cloudflare"
+          hx-target="#cloudflare-integration"
+          hx-swap="outerHTML"
+          hx-disabled-elt="this"
+          hx-confirm="Disconnect your Cloudflare DNS token? Existing DNS records stay intact, but 1-click domain setup will be disabled."
+          class="btn-danger shrink-0 px-2.5 py-1 text-xs"
+        >
+          Disconnect
+        </button>
+      </div>
+
+      <details class="border border-zinc-800 bg-[#0d0d11]">
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
+          <span>Rotate or refresh API token</span>
+          <span class="text-[10px] text-zinc-500">Zone: DNS Edit &middot; Zone: Read</span>
+        </summary>
+        <form
+          hx-post="/settings/integrations/cloudflare"
+          hx-target="#cloudflare-integration"
+          hx-swap="outerHTML"
+          hx-disabled-elt="find button"
+          class="space-y-2.5 border-t border-zinc-800/80 p-3"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <a
+              href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%5D&amp;accountId=%2A&amp;zoneId=all&amp;name=Homebody%20DNS"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn-secondary shrink-0 px-2.5 py-1.5 text-xs"
+            >
+              1. Create Token &nearr;
+            </a>
+            <input
+              name="api_token"
+              type="password"
+              required
+              autocomplete="off"
+              placeholder="2. Paste new Cloudflare DNS token..."
+              class="input min-w-0 flex-1 font-mono text-xs"
+            />
+            <button type="submit" class="btn-primary shrink-0 px-3 py-1.5 text-xs">Update</button>
+          </div>
+        </form>
+      </details>
+    {% else %}
+      <p class="text-xs leading-relaxed text-zinc-400">
+        Authorize a scoped DNS-only Cloudflare token (no Tunnel permissions required) so Homebody automatically sets CNAME, A, and verification TXT records when you attach custom domains to any service. Your token is encrypted at rest with AES-256-GCM.
+      </p>
+      <form
+        hx-post="/settings/integrations/cloudflare"
+        hx-target="#cloudflare-integration"
+        hx-swap="outerHTML"
+        hx-disabled-elt="find button"
+        class="space-y-2.5"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <a
+            href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%5D&amp;accountId=%2A&amp;zoneId=all&amp;name=Homebody%20DNS"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn-secondary shrink-0 px-2.5 py-1.5 text-xs"
+          >
+            1. Authorize Cloudflare &nearr;
+          </a>
+          <input
+            name="api_token"
+            type="password"
+            required
+            autocomplete="off"
+            placeholder="2. Paste Cloudflare DNS token..."
+            class="input min-w-0 flex-1 font-mono text-xs"
+          />
+          <button type="submit" class="btn-primary shrink-0 px-3 py-1.5 text-xs">
+            Connect Cloudflare
+          </button>
+        </div>
+        <p class="font-mono text-[10px] text-zinc-500">
+          Permissions requested: Zone &rarr; DNS &rarr; Edit, Zone &rarr; Zone &rarr; Read.
+        </p>
+      </form>
+    {% endif %}
+  </div>
+</section>

@@ -76,16 +76,16 @@
     </a>
     {% if shared.can_use_projects() %}
       <a
-        href="/settings?tab=github"
+        href="/settings?tab=integrations"
         role="tab"
-        data-page-tab="github"
-        aria-selected="{% if active_tab == "github" %}true{% else %}false{% endif %}"
-        class="modal-tab {% if active_tab == "github" %}modal-tab-active{% endif %}"
+        data-page-tab="integrations"
+        aria-selected="{% if active_tab == "integrations" %}true{% else %}false{% endif %}"
+        class="modal-tab {% if active_tab == "integrations" %}modal-tab-active{% endif %}"
       >
         <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
-          <path fill="currentColor" d="M2 1h3v3H4v3h4V5H7V2h3v3H9v3H4v2h1v1H2V8h1V4H2V1z" />
+          <path fill="currentColor" d="M3 1h2v3H3V1zm4 0h2v3H7V1zM2 4h8v3H8v2H7v2H5V9H4V7H2V4z" />
         </svg>
-        <span>GitHub</span>
+        <span>Integrations</span>
       </a>
       <a
         href="/settings?tab=builders"
@@ -485,11 +485,14 @@
   </div>
 
   {% if shared.can_use_projects() %}
-    {# TAB 6: GitHub Account (per-user connection) #}
-    <div class="space-y-4" data-page-panel="github" {% if active_tab != "github" %}hidden{% endif %}>
+    {# TAB 6: Integrations (GitHub & Cloudflare) #}
+    <div class="space-y-4" data-page-panel="integrations" {% if active_tab != "integrations" %}hidden{% endif %}>
       <section id="github-account" class="card">
         <div class="card-header">
-          <h2 class="card-title">GitHub Account</h2>
+          <div>
+            <h2 class="card-title">GitHub</h2>
+            <p class="card-subtitle">Deploy personal &amp; org repositories with automatic push-to-deploy webhooks.</p>
+          </div>
           <span class="badge-neutral">personal &amp; org repos</span>
         </div>
         <div class="card-body space-y-3">
@@ -510,7 +513,7 @@
             data-github-picker-slot
             data-readonly-picker="1"
             hx-get="/projects/github/repos"
-            hx-trigger="{% if active_tab == "github" %}load{% else %}hb-tab-activated once{% endif %}"
+            hx-trigger="{% if active_tab == "integrations" %}load{% else %}hb-tab-activated once{% endif %}"
             hx-swap="innerHTML"
           >
             <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-3 font-mono text-xs text-zinc-500">
@@ -519,6 +522,8 @@
           </div>
         </div>
       </section>
+
+      {% include "settings/_cloudflare_card.html" %}
     </div>
 
     {# TAB 7: Personal Build Machines (BYO Builders) #}

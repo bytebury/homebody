@@ -181,7 +181,100 @@
       </details>
       {% endif %}
     {% endif %}
+
+    {% if can_dump_import %}
+      <details class="w-full min-w-0 border border-zinc-800 bg-[#0d0d11] md:min-w-[210px] md:flex-1">
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
+          <span class="shrink-0">Backups &amp; Restore</span>
+          <span class="truncate text-[10px] text-zinc-500">
+            {% if restorable_backups.is_empty() %}
+              no snapshots
+            {% else if restorable_backups.len() == 1 %}
+              1 snapshot
+            {% else %}
+              {{ restorable_backups.len() }} snapshots
+            {% endif %}
+          </span>
+        </summary>
+        <div class="space-y-3 border-t border-zinc-800/80 p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-mono text-[11px] text-zinc-400">Encrypted {{ db.kind.label() }} snapshots in this project</span>
+            {% if service.status.as_str() == "running" %}
+              <form
+                hx-post="/projects/{{ project.id }}/services/{{ service.id }}/database/backup"
+                hx-target="#service-database-panel"
+                hx-swap="outerHTML"
+                hx-disabled-elt="find button"
+              >
+                <button type="submit" class="btn-secondary px-2.5 py-1 font-mono text-[11px]">
+                  <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
+                    <path fill="currentColor" d="M1 2h10v2H1V2zm1 3h8v5H2V5zm2 1v1h4V6H4z" />
+                  </svg>
+                  <span>Back Up Now</span>
+                </button>
+              </form>
+            {% endif %}
+          </div>
+
+          {% if restorable_backups.is_empty() %}
+            <p class="font-mono text-[11px] text-zinc-500">
+              No completed {{ db.kind.label() }} snapshots in this project yet. Click <strong class="text-zinc-300">Back Up Now</strong> above or enable scheduled snapshots under <strong class="text-zinc-300">Settings</strong>.
+            </p>
+          {% else %}
+            <div class="max-h-56 divide-y divide-zinc-800/80 overflow-y-auto border border-zinc-800 bg-[#111116]">
+              {% for bk in &restorable_backups %}
+                <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                  <div class="flex min-w-0 flex-wrap items-center gap-1.5 font-mono">
+                    <span class="text-zinc-200">#{{ bk.id }}</span>
+                    {% if !bk.belongs_to_service(self.service.id) %}
+                      <span class="truncate text-zinc-400">{{ bk.service_name }}</span>
+                    {% endif %}
+                    {% if bk.is_service_deleted() %}
+                      <span class="badge-warning text-[9px]">deleted</span>
+                    {% endif %}
+                    {% if bk.size_bytes > 0 %}
+                      <span class="text-emerald-400">{{ bk.size_label() }}</span>
+                    {% endif %}
+                    <span class="text-zinc-500"><time data-utc="{{ bk.created_at }}"></time></span>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/database/restore/{{ bk.id }}"
+                      hx-target="#service-database-panel"
+                      hx-swap="outerHTML"
+                      hx-disabled-elt="this"
+                      hx-confirm="Restore snapshot #{{ bk.id }} into {{ service.name }}? Current data in {{ service.name }} will be overwritten."
+                      class="btn-mint px-2 py-0.5 text-[10px]"
+                    >
+                      Restore
+                    </button>
+                    <a
+                      href="/projects/{{ project.id }}/services/{{ service.id }}/backups/{{ bk.id }}/download"
+                      class="btn-secondary px-2 py-0.5 text-[10px]"
+                    >
+                      Download
+                    </a>
+                  </div>
+                </div>
+              {% endfor %}
+            </div>
+          {% endif %}
+        </div>
+      </details>
+    {% endif %}
   </div>
+
+  {% if let Some(msg) = backup_notice %}
+    <div class="border border-emerald-500/30 bg-emerald-950/20 px-3.5 py-2.5 font-mono text-xs text-emerald-300" role="status">
+      {{ msg }}
+    </div>
+  {% endif %}
+  {% if let Some(err) = backup_error %}
+    <div class="border border-rose-500/40 bg-rose-950/35 px-3.5 py-2.5 font-mono text-xs text-rose-200" role="alert">
+      {{ err }}
+    </div>
+  {% endif %}
 
   {# Interactive SQL / Command Query Bar #}
   {% if can_write %}
@@ -313,7 +406,7 @@
         {% if db.kind.as_str() == "redis" %}
           No keys found in Redis yet. Run a command above or connect an app to populate keys.
         {% else %}
-          No tables yet. Use <strong class="text-zinc-300">+ New Table</strong> above or run a migration from your app.
+          No tables yet. Use <strong class="text-zinc-300">+ New Table</strong>{% if can_dump_import %}, <strong class="text-zinc-300">Dump &amp; Import</strong>, or <strong class="text-zinc-300">Backups &amp; Restore</strong>{% endif %} above, or run a migration from your app.
         {% endif %}
       </div>
     {% else %}
