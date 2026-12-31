@@ -592,7 +592,10 @@ pub fn is_safe_read_only_query(kind: DatabaseKind, query: &str) -> bool {
             if without_trailing_semi.contains(';') {
                 return false;
             }
-            let upper = without_trailing_semi.to_ascii_uppercase();
+            let Some(stripped) = strip_sql_comments(without_trailing_semi) else {
+                return false;
+            };
+            let upper = stripped.to_ascii_uppercase();
             let first = upper.split_whitespace().next().unwrap_or("");
             if !matches!(first, "SELECT" | "SHOW" | "EXPLAIN" | "WITH" | "VALUES") {
                 return false;
@@ -619,6 +622,8 @@ pub fn is_safe_read_only_query(kind: DatabaseKind, query: &str) -> bool {
                 "DISCARD",
                 "LISTEN",
                 "NOTIFY",
+                "INTO",
+                "SETVAL",
                 "PG_READ_FILE",
                 "PG_READ_BINARY_FILE",
                 "PG_LS_DIR",
@@ -627,6 +632,10 @@ pub fn is_safe_read_only_query(kind: DatabaseKind, query: &str) -> bool {
                 "PG_CANCEL_BACKEND",
                 "PG_RELOAD_CONF",
                 "PG_ROTATE_LOGFILE",
+                "PG_SWITCH_WAL",
+                "PG_CREATE_RESTORE_POINT",
+                "PG_PROMOTE",
+                "PG_LOG_BACKEND_MEMORY_CONTEXTS",
                 "LO_IMPORT",
                 "LO_EXPORT",
                 "LO_UNLINK",
@@ -637,12 +646,23 @@ pub fn is_safe_read_only_query(kind: DatabaseKind, query: &str) -> bool {
                 "DBLINK",
                 "DBLINK_EXEC",
             ];
-            for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-                if forbidden.contains(&token) {
+            let tokens: Vec<&str> = upper
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|t| !t.is_empty())
+                .collect();
+            for token in &tokens {
+                if forbidden.contains(token)
+                    || token.starts_with("PG_ADVISORY_")
+                    || token.starts_with("PG_TRY_ADVISORY_")
+                    || *token == "PG_SLEEP"
+                    || token.starts_with("PG_SLEEP_")
+                {
                     return false;
                 }
             }
-            true
+            // Block row-locking clauses without false-positives on columns named `share`.
+            !(tokens.windows(2).any(|w| w == ["FOR", "SHARE"])
+                || tokens.windows(3).any(|w| w == ["FOR", "KEY", "SHARE"]))
         }
         DatabaseKind::Sqlite => {
             // Reject any SQLite CLI dot-command on any line (.shell, .system, .output, etc.).
@@ -691,6 +711,96 @@ pub fn is_safe_read_only_query(kind: DatabaseKind, query: &str) -> bool {
             true
         }
     }
+}
+
+/// Strips SQL `--` line comments and nested `/* ... */` block comments outside
+/// quoted literals/identifiers, replacing each with a space so adjacent tokens
+/// never merge. Returns `None` on unterminated comments or quotes (fail-closed).
+fn strip_sql_comments(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut block_depth: usize = 0;
+
+    while i < len {
+        if block_depth > 0 {
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if in_single {
+            let ch = sql[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '\'' {
+                if i < len && bytes[i] == b'\'' {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+
+        if in_double {
+            let ch = sql[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '"' {
+                if i < len && bytes[i] == b'"' {
+                    out.push('"');
+                    i += 1;
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+
+        let ch = sql[i..].chars().next()?;
+        if ch == '\'' {
+            in_single = true;
+        } else if ch == '"' {
+            in_double = true;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if block_depth > 0 || in_single || in_double {
+        return None;
+    }
+    Some(out)
 }
 
 fn tokenize_redis_command(line: &str) -> std::result::Result<Vec<String>, String> {
@@ -2860,6 +2970,59 @@ mod tests {
         assert!(!is_safe_read_only_query(
             DatabaseKind::Postgres,
             "SELECT pg_read_file('/etc/passwd')"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT * INTO new_users FROM users"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT * INTO TEMP t FROM users"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT * FROM users FOR SHARE"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT * FROM users FOR KEY SHARE"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT * FROM users FOR /* bypass */ SHARE"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "EXPLAIN ANALYZE SELECT pg_advisory_lock(42)"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT pg_advisory_unlock_all()"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT pg_try_advisory_xact_lock(1)"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT pg_sleep(5)"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT pg_sleep_for('5 seconds')"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT setval('users_id_seq', 1)"
+        ));
+        assert!(!is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT /* unclosed comment"
+        ));
+        // Legitimate column named `share` remains allowed.
+        assert!(is_safe_read_only_query(
+            DatabaseKind::Postgres,
+            "SELECT id, share FROM revenue ORDER BY id LIMIT 10"
         ));
     }
 }

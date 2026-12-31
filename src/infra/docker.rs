@@ -1058,8 +1058,11 @@ impl DockerDriver {
                 emit(logs, log_tx, "[git] using authenticated GitHub credentials");
             }
 
-            // Resolve Git URL host against public-only IPs before cloning to
-            // prevent DNS-rebinding SSRF to loopback, RFC1918, or IMDS endpoints.
+            // Pre-resolve the Git URL host and reject loopback, RFC1918, and
+            // IMDS addresses before cloning. Note: `git` re-resolves the host
+            // via libcurl on connect (inherent DNS-rebinding TOCTOU limitation
+            // because git cannot pin resolved IPs without breaking HTTPS SNI /
+            // certificate verification), so redirects are also disabled below.
             if (repo.starts_with("https://") || repo.starts_with("http://"))
                 && let Ok(parsed) = url::Url::parse(repo)
                 && let Some(host_str) = parsed.host_str()

@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "homebody-server"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2024"
 rust-version = "1.95"
 license-file = "LICENSE"
@@ -65,4 +65,5 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
+# Keep default `panic = "unwind"` so a panic in a request handler or spawned
+# background task is isolated by Tokio instead of aborting the whole server.
