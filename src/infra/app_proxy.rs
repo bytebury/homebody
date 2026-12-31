@@ -1320,6 +1320,23 @@ pub async fn middleware(request: Request, next: Next) -> Response {
         }
     };
     let Some(target) = lookup_target(&host) else {
+        if let Some(edge_targets) = crate::infra::edge_tunnel::lookup_route(&host) {
+            if has_valid_loop_guard(request.headers()) {
+                return (
+                    StatusCode::LOOP_DETECTED,
+                    "Proxy loop detected for this service domain.",
+                )
+                    .into_response();
+            }
+            return Box::pin(crate::infra::edge_tunnel::proxy_edge_request(
+                request,
+                host,
+                edge_targets,
+                LOOP_GUARD_HEADER,
+                &LOOP_GUARD_TOKEN,
+            ))
+            .await;
+        }
         return next.run(request).await;
     };
 
@@ -2507,8 +2524,13 @@ async fn check_and_heal_tunnels(
         custom_health.reset();
     }
 
-    // 2. Homebody Connect tunnel (`homebody-cloudflared`)
-    if connect_cfg.is_none() {
+    // 2. Homebody Connect tunnel (`homebody-cloudflared` for legacy tunnels;
+    //    Edge Tunnel clients are supervised by `edge_tunnel::start_connect_client_supervisor`).
+    let Some(connect_cfg) = connect_cfg else {
+        connect_health.reset();
+        return;
+    };
+    if connect_cfg.is_edge_tunnel() {
         connect_health.reset();
         return;
     }

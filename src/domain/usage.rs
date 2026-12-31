@@ -205,41 +205,18 @@ pub struct ProjectUsagePeriodRow {
     pub sample_count: i64,
 }
 
-impl ProjectUsagePeriodRow {
-    pub fn has_usage(&self) -> bool {
-        self.sample_count > 0 || self.build_seconds > 0 || self.egress_bytes > 0
-    }
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectUsageRowCost {
+    pub row: ProjectUsagePeriodRow,
+    pub cost: crate::domain::billing::UsageCostBreakdown,
+    pub share_pct: u32,
+    pub bar_width: u32,
+    pub share_display: String,
+}
 
-    pub fn vcpu_hours(&self) -> f64 {
-        self.vcpu_millis_seconds.max(0) as f64 / 3_600_000.0
-    }
-
-    pub fn memory_gib_hours(&self) -> f64 {
-        self.memory_mib_seconds.max(0) as f64 / (1024.0 * 3600.0)
-    }
-
-    pub fn disk_gib_hours(&self) -> f64 {
-        self.disk_mib_seconds.max(0) as f64 / (1024.0 * 3600.0)
-    }
-
-    pub fn vcpu_hours_display(&self) -> String {
-        format_resource_hours(self.vcpu_hours(), "vCPU-hr")
-    }
-
-    pub fn memory_gib_hours_display(&self) -> String {
-        format_resource_hours(self.memory_gib_hours(), "GiB-hr")
-    }
-
-    pub fn disk_gib_hours_display(&self) -> String {
-        format_resource_hours(self.disk_gib_hours(), "GiB-hr")
-    }
-
-    pub fn egress_human(&self) -> String {
-        format_usage_bytes(self.egress_bytes.max(0) as u64)
-    }
-
-    pub fn build_minutes_display(&self) -> String {
-        format_build_duration(self.build_seconds.max(0))
+impl ProjectUsageRowCost {
+    pub fn has_cost(&self) -> bool {
+        self.cost.total_microdollars > 0
     }
 }
 
@@ -297,6 +274,88 @@ impl AccountUsageSummary {
     pub fn build_minutes_display(&self) -> String {
         format_build_duration(self.build_seconds.max(0))
     }
+
+    /// Projects annotated with estimated cloud cost and relative share, sorted
+    /// by highest dollar impact first so the most expensive (or highest-savings)
+    /// projects appear at the top.
+    pub fn projects_with_cost(
+        &self,
+        pricing: &crate::domain::billing::BillingPricingConfig,
+    ) -> Vec<ProjectUsageRowCost> {
+        let mut items: Vec<(
+            ProjectUsagePeriodRow,
+            crate::domain::billing::UsageCostBreakdown,
+            f64,
+        )> = self
+            .projects
+            .iter()
+            .cloned()
+            .map(|row| {
+                let cost = pricing.estimate_cost(
+                    row.vcpu_millis_seconds,
+                    row.memory_mib_seconds,
+                    row.disk_mib_seconds,
+                    row.egress_bytes,
+                    row.build_seconds,
+                );
+                let (wc, wm, wd, we, wb) = resource_weight_units(
+                    row.vcpu_millis_seconds,
+                    row.memory_mib_seconds,
+                    row.disk_mib_seconds,
+                    row.egress_bytes,
+                    row.build_seconds,
+                );
+                (row, cost, wc + wm + wd + we + wb)
+            })
+            .collect();
+
+        items.sort_by(|a, b| {
+            b.1.total_microdollars
+                .cmp(&a.1.total_microdollars)
+                .then_with(|| b.0.vcpu_millis_seconds.cmp(&a.0.vcpu_millis_seconds))
+                .then_with(|| b.0.memory_mib_seconds.cmp(&a.0.memory_mib_seconds))
+                .then_with(|| b.0.build_seconds.cmp(&a.0.build_seconds))
+                .then_with(|| a.0.project_name.cmp(&b.0.project_name))
+        });
+
+        let total_cost_micro: i128 = items
+            .iter()
+            .map(|(_, c, _)| i128::from(c.total_microdollars.max(0)))
+            .sum();
+        let total_weight: f64 = items.iter().map(|(_, _, w)| *w).sum();
+
+        items
+            .into_iter()
+            .map(|(row, cost, w)| {
+                let share = if total_cost_micro > 0 {
+                    (cost.total_microdollars.max(0) as f64 / total_cost_micro as f64) * 100.0
+                } else if total_weight > 0.0 {
+                    (w / total_weight) * 100.0
+                } else {
+                    0.0
+                };
+                let share_pct = share.round().clamp(0.0, 100.0) as u32;
+                let has_share = if total_cost_micro > 0 {
+                    cost.total_microdollars > 0
+                } else {
+                    w > 0.0
+                };
+                let bar_width = if has_share { share_pct.max(2) } else { 0 };
+                let share_display = if has_share && share < 1.0 {
+                    "<1%".to_string()
+                } else {
+                    format!("{share_pct}%")
+                };
+                ProjectUsageRowCost {
+                    row,
+                    cost,
+                    share_pct,
+                    bar_width,
+                    share_display,
+                }
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -320,6 +379,7 @@ pub struct DailyUsageBar {
 pub struct ResourceMixSegment {
     pub label: &'static str,
     pub value_display: String,
+    pub cost_display: String,
     pub pct_display: String,
     pub color: &'static str,
     pub x: String,
@@ -336,7 +396,9 @@ pub struct ProjectServiceBreakdownRow {
     pub disk_mib_seconds: i64,
     pub egress_bytes: i64,
     pub build_seconds: i64,
+    pub cost: crate::domain::billing::UsageCostBreakdown,
     pub share_pct: u32,
+    pub share_display: String,
     pub bar_width: u32,
 }
 
@@ -381,6 +443,15 @@ pub struct ProjectUsageDetail {
     pub project_name: String,
     pub period_label: String,
     pub has_data: bool,
+    pub vcpu_millis_seconds: i64,
+    pub memory_mib_seconds: i64,
+    pub disk_mib_seconds: i64,
+    pub egress_bytes: i64,
+    pub ingress_bytes: i64,
+    pub build_seconds: i64,
+    pub cost: crate::domain::billing::UsageCostBreakdown,
+    pub build_is_free: bool,
+    pub mix_by_cost: bool,
     pub first_day_label: String,
     pub last_day_label: String,
     pub peak_compute_label: String,
@@ -388,6 +459,41 @@ pub struct ProjectUsageDetail {
     pub daily_bars: Vec<DailyUsageBar>,
     pub mix_segments: Vec<ResourceMixSegment>,
     pub services: Vec<ProjectServiceBreakdownRow>,
+}
+
+impl ProjectUsageDetail {
+    pub fn vcpu_hours_display(&self) -> String {
+        format_resource_hours(
+            self.vcpu_millis_seconds.max(0) as f64 / 3_600_000.0,
+            "vCPU-hr",
+        )
+    }
+
+    pub fn memory_gib_hours_display(&self) -> String {
+        format_resource_hours(
+            self.memory_mib_seconds.max(0) as f64 / (1024.0 * 3600.0),
+            "GiB-hr",
+        )
+    }
+
+    pub fn disk_gib_hours_display(&self) -> String {
+        format_resource_hours(
+            self.disk_mib_seconds.max(0) as f64 / (1024.0 * 3600.0),
+            "GiB-hr",
+        )
+    }
+
+    pub fn egress_human(&self) -> String {
+        format_usage_bytes(self.egress_bytes.max(0) as u64)
+    }
+
+    pub fn ingress_human(&self) -> String {
+        format_usage_bytes(self.ingress_bytes.max(0) as u64)
+    }
+
+    pub fn build_minutes_display(&self) -> String {
+        format_build_duration(self.build_seconds.max(0))
+    }
 }
 
 /// Relative resource-unit weighting (approximates cloud compute/RAM/disk/egress/build
@@ -1027,6 +1133,7 @@ impl UsageBucket {
         since: DateTime<Utc>,
         until: DateTime<Utc>,
         period_label: impl Into<String>,
+        pricing: &crate::domain::billing::BillingPricingConfig,
     ) -> Result<ProjectUsageDetail> {
         let (daily_rows, service_rows) = tokio::join!(
             sqlx::query!(
@@ -1034,6 +1141,7 @@ impl UsageBucket {
                 SELECT DATE_TRUNC('day', bucket_hour, 'UTC') AS "day!",
                        COALESCE(SUM(vcpu_millis_seconds), 0)::BIGINT AS "vcpu_millis_seconds!",
                        COALESCE(SUM(memory_mib_seconds), 0)::BIGINT AS "memory_mib_seconds!",
+                       COALESCE(SUM(disk_mib_seconds), 0)::BIGINT AS "disk_mib_seconds!",
                        COALESCE(SUM(egress_bytes), 0)::BIGINT AS "egress_bytes!",
                        COALESCE(SUM(build_seconds), 0)::BIGINT AS "build_seconds!"
                   FROM usage_buckets
@@ -1057,6 +1165,7 @@ impl UsageBucket {
                        COALESCE(SUM(ub.memory_mib_seconds), 0)::BIGINT AS "memory_mib_seconds!",
                        COALESCE(SUM(ub.disk_mib_seconds), 0)::BIGINT AS "disk_mib_seconds!",
                        COALESCE(SUM(ub.egress_bytes), 0)::BIGINT AS "egress_bytes!",
+                       COALESCE(SUM(ub.ingress_bytes), 0)::BIGINT AS "ingress_bytes!",
                        COALESCE(SUM(ub.build_seconds), 0)::BIGINT AS "build_seconds!"
                   FROM usage_buckets ub
                   LEFT JOIN environments e ON e.id = ub.environment_id
@@ -1081,7 +1190,7 @@ impl UsageBucket {
 
         // Index daily rows by UTC calendar date (NaiveDate) so every day in the
         // selected period gets a bar slot on the timeline.
-        let mut by_day: std::collections::HashMap<chrono::NaiveDate, (i64, i64, i64, i64)> =
+        let mut by_day: std::collections::HashMap<chrono::NaiveDate, (i64, i64, i64, i64, i64)> =
             std::collections::HashMap::with_capacity(daily_rows.len());
         for r in daily_rows {
             by_day.insert(
@@ -1089,6 +1198,7 @@ impl UsageBucket {
                 (
                     r.vcpu_millis_seconds,
                     r.memory_mib_seconds,
+                    r.disk_mib_seconds,
                     r.egress_bytes,
                     r.build_seconds,
                 ),
@@ -1113,7 +1223,7 @@ impl UsageBucket {
         let mut peak_build_secs = 0i64;
         let mut peak_mem_gib_hr = 0.0f64;
         for d in &days {
-            if let Some(&(vcpu_ms, mem_ms, _egress, builds)) = by_day.get(d) {
+            if let Some(&(vcpu_ms, mem_ms, _disk_ms, _egress, builds)) = by_day.get(d) {
                 let vcpu_hr = vcpu_ms.max(0) as f64 / 3_600_000.0;
                 // Give build seconds small visual weight if a day only ran builds so
                 // build-only projects still render visible bars.
@@ -1144,10 +1254,12 @@ impl UsageBucket {
 
         let mut daily_bars = Vec::with_capacity(days.len());
         for (idx, d) in days.iter().enumerate() {
-            let (vcpu_ms, mem_ms, egress, builds) = by_day.get(d).copied().unwrap_or((0, 0, 0, 0));
+            let (vcpu_ms, mem_ms, disk_ms, egress, builds) =
+                by_day.get(d).copied().unwrap_or((0, 0, 0, 0, 0));
             let vcpu_hr = vcpu_ms.max(0) as f64 / 3_600_000.0;
             let mem_hr = mem_ms.max(0) as f64 / (1024.0 * 3600.0);
             let compute_score = vcpu_hr + (builds.max(0) as f64 / 3600.0);
+            let day_cost = pricing.estimate_cost(vcpu_ms, mem_ms, disk_ms, egress, builds);
 
             let has_compute = vcpu_ms > 0 || builds > 0;
             let compute_h = if has_compute && peak_compute_score > 0.0 {
@@ -1165,24 +1277,39 @@ impl UsageBucket {
             let date_label = d.format("%b %-d").to_string();
             let compute_tooltip = if builds > 0 {
                 format!(
-                    "{date_label}: {} · {} builds",
+                    "{date_label}: {} ({}) · {} builds · {} day total",
                     format_resource_hours(vcpu_hr, "vCPU-hr"),
+                    day_cost.compute_display(),
                     format_build_duration(builds),
+                    day_cost.total_precise_display(),
+                )
+            } else if day_cost.total_microdollars > 0 {
+                format!(
+                    "{date_label}: {} ({}) · {} day total",
+                    format_resource_hours(vcpu_hr, "vCPU-hr"),
+                    day_cost.compute_display(),
+                    day_cost.total_precise_display(),
                 )
             } else {
                 format!(
-                    "{date_label}: {}",
+                    "{date_label}: {} ($0.00)",
                     format_resource_hours(vcpu_hr, "vCPU-hr")
                 )
             };
             let memory_tooltip = if egress > 0 {
                 format!(
-                    "{date_label}: {} · {} egress",
+                    "{date_label}: {} ({}) · {} egress ({})",
                     format_resource_hours(mem_hr, "GiB-hr"),
+                    day_cost.memory_display(),
                     format_usage_bytes(egress.max(0) as u64),
+                    day_cost.egress_display(),
                 )
             } else {
-                format!("{date_label}: {}", format_resource_hours(mem_hr, "GiB-hr"))
+                format!(
+                    "{date_label}: {} ({})",
+                    format_resource_hours(mem_hr, "GiB-hr"),
+                    day_cost.memory_display(),
+                )
             };
 
             let hit_x = idx as f64 * slot_w;
@@ -1203,11 +1330,12 @@ impl UsageBucket {
             });
         }
 
-        // Compute per-service shares and project-wide resource mix.
+        // Compute per-service costs/shares and project-wide resource/cost mix.
         let mut tot_vcpu = 0i64;
         let mut tot_mem = 0i64;
         let mut tot_disk = 0i64;
         let mut tot_egress = 0i64;
+        let mut tot_ingress = 0i64;
         let mut tot_builds = 0i64;
         let mut scored_services = Vec::with_capacity(service_rows.len());
         let mut total_weight = 0.0f64;
@@ -1217,8 +1345,16 @@ impl UsageBucket {
             tot_mem = tot_mem.saturating_add(r.memory_mib_seconds);
             tot_disk = tot_disk.saturating_add(r.disk_mib_seconds);
             tot_egress = tot_egress.saturating_add(r.egress_bytes);
+            tot_ingress = tot_ingress.saturating_add(r.ingress_bytes);
             tot_builds = tot_builds.saturating_add(r.build_seconds);
 
+            let svc_cost = pricing.estimate_cost(
+                r.vcpu_millis_seconds,
+                r.memory_mib_seconds,
+                r.disk_mib_seconds,
+                r.egress_bytes,
+                r.build_seconds,
+            );
             let (wc, wm, wd, we, wb) = resource_weight_units(
                 r.vcpu_millis_seconds,
                 r.memory_mib_seconds,
@@ -1228,23 +1364,51 @@ impl UsageBucket {
             );
             let w = wc + wm + wd + we + wb;
             total_weight += w;
-            scored_services.push((r, w));
+            scored_services.push((r, svc_cost, w));
         }
 
+        let project_cost =
+            pricing.estimate_cost(tot_vcpu, tot_mem, tot_disk, tot_egress, tot_builds);
+        let total_svc_cost_micro: i128 = scored_services
+            .iter()
+            .map(|(_, c, _)| i128::from(c.total_microdollars.max(0)))
+            .sum();
+        let use_cost_shares = total_svc_cost_micro > 0;
+
         scored_services.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.service_name.cmp(&b.0.service_name))
+            if use_cost_shares {
+                b.1.total_microdollars
+                    .cmp(&a.1.total_microdollars)
+                    .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| a.0.service_name.cmp(&b.0.service_name))
+            } else {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.service_name.cmp(&b.0.service_name))
+            }
         });
 
         let mut services = Vec::with_capacity(scored_services.len());
-        for (r, w) in scored_services {
-            let pct = if total_weight > 0.0 {
-                ((w / total_weight) * 100.0).round().clamp(0.0, 100.0) as u32
+        for (r, svc_cost, w) in scored_services {
+            let share = if use_cost_shares {
+                (svc_cost.total_microdollars.max(0) as f64 / total_svc_cost_micro as f64) * 100.0
+            } else if total_weight > 0.0 {
+                (w / total_weight) * 100.0
             } else {
-                0
+                0.0
             };
-            let bar_width = if w > 0.0 { pct.max(2) } else { 0 };
+            let pct = share.round().clamp(0.0, 100.0) as u32;
+            let has_share = if use_cost_shares {
+                svc_cost.total_microdollars > 0
+            } else {
+                w > 0.0
+            };
+            let bar_width = if has_share { pct.max(2) } else { 0 };
+            let share_display = if has_share && share < 1.0 {
+                "<1%".to_string()
+            } else {
+                format!("{pct}%")
+            };
             services.push(ProjectServiceBreakdownRow {
                 environment_name: r.environment_name,
                 service_id: r.service_id,
@@ -1254,43 +1418,66 @@ impl UsageBucket {
                 disk_mib_seconds: r.disk_mib_seconds,
                 egress_bytes: r.egress_bytes,
                 build_seconds: r.build_seconds,
+                cost: svc_cost,
                 share_pct: pct,
+                share_display,
                 bar_width,
             });
         }
 
-        // Resource mix proportional bar across the 5 billable dimensions.
-        let (wc, wm, wd, we, wb) =
-            resource_weight_units(tot_vcpu, tot_mem, tot_disk, tot_egress, tot_builds);
+        // Proportional bar across the 5 metered dimensions weighted by real dollar
+        // cost when non-zero (falling back to resource weights for free-build-only
+        // projects so they still show a meaningful breakdown).
+        let mix_by_cost = project_cost.total_microdollars > 0;
+        let (wc, wm, wd, we, wb) = if mix_by_cost {
+            (
+                project_cost.compute_microdollars.max(0) as f64,
+                project_cost.memory_microdollars.max(0) as f64,
+                project_cost.disk_microdollars.max(0) as f64,
+                project_cost.egress_microdollars.max(0) as f64,
+                project_cost.build_microdollars.max(0) as f64,
+            )
+        } else {
+            resource_weight_units(tot_vcpu, tot_mem, tot_disk, tot_egress, tot_builds)
+        };
         let mix_total = wc + wm + wd + we + wb;
         let raw_mix = [
             (
                 "Compute",
                 format_resource_hours(tot_vcpu.max(0) as f64 / 3_600_000.0, "vCPU-hr"),
+                project_cost.compute_display(),
                 "var(--hb-success)",
                 wc,
             ),
             (
                 "Memory",
                 format_resource_hours(tot_mem.max(0) as f64 / (1024.0 * 3600.0), "GiB-hr"),
+                project_cost.memory_display(),
                 "var(--hb-info)",
                 wm,
             ),
             (
                 "Disk",
                 format_resource_hours(tot_disk.max(0) as f64 / (1024.0 * 3600.0), "GiB-hr"),
+                project_cost.disk_display(),
                 "var(--hb-amber)",
                 wd,
             ),
             (
                 "Egress",
                 format_usage_bytes(tot_egress.max(0) as u64),
+                project_cost.egress_display(),
                 "var(--hb-accent)",
                 we,
             ),
             (
                 "Builds",
                 format_build_duration(tot_builds),
+                if pricing.build_microdollars_per_min == 0 {
+                    "Free".to_string()
+                } else {
+                    project_cost.build_display()
+                },
                 "var(--hb-sleep)",
                 wb,
             ),
@@ -1298,7 +1485,7 @@ impl UsageBucket {
         let mut mix_segments = Vec::new();
         if mix_total > 0.0 {
             let mut cursor_x = 0.0f64;
-            for (label, value_display, color, w) in raw_mix {
+            for (label, value_display, cost_display, color, w) in raw_mix {
                 if w <= 0.0 {
                     continue;
                 }
@@ -1316,6 +1503,7 @@ impl UsageBucket {
                 mix_segments.push(ResourceMixSegment {
                     label,
                     value_display,
+                    cost_display,
                     pct_display,
                     color,
                     x: format!("{cursor_x:.2}"),
@@ -1333,12 +1521,27 @@ impl UsageBucket {
             "0 vCPU-hr".to_string()
         };
         let peak_memory_label = format_resource_hours(peak_mem_gib_hr, "GiB-hr");
+        let has_data = mix_total > 0.0
+            || tot_vcpu > 0
+            || tot_mem > 0
+            || tot_disk > 0
+            || tot_egress > 0
+            || tot_builds > 0;
 
         Ok(ProjectUsageDetail {
             project_id: project.id,
             project_name: project.name.clone(),
             period_label: period_label.into(),
-            has_data: mix_total > 0.0,
+            has_data,
+            vcpu_millis_seconds: tot_vcpu,
+            memory_mib_seconds: tot_mem,
+            disk_mib_seconds: tot_disk,
+            egress_bytes: tot_egress,
+            ingress_bytes: tot_ingress,
+            build_seconds: tot_builds,
+            cost: project_cost,
+            build_is_free: pricing.build_microdollars_per_min == 0,
+            mix_by_cost,
             first_day_label: days
                 .first()
                 .map(|d| d.format("%b %-d").to_string())
@@ -1377,6 +1580,59 @@ mod tests {
     use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
     use crate::domain::value_objects::slug::Slug;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn projects_with_cost_sorts_by_dollar_impact_and_computes_shares() {
+        let pricing = crate::domain::billing::BillingPricingConfig::default();
+        let summary = AccountUsageSummary {
+            projects: vec![
+                ProjectUsagePeriodRow {
+                    project_id: 1,
+                    project_name: "idle-app".to_string(),
+                    project_slug: "idle-app".to_string(),
+                    ..Default::default()
+                },
+                ProjectUsagePeriodRow {
+                    project_id: 2,
+                    project_name: "cpu-light-mem-heavy".to_string(),
+                    project_slug: "cpu-light-mem-heavy".to_string(),
+                    vcpu_millis_seconds: 3_600_000 / 10, // 0.1 vCPU-hr ($0.0025)
+                    memory_mib_seconds: 3_686_400 * 6,   // 6 GiB-hr ($0.0750)
+                    ..Default::default()
+                },
+                ProjectUsagePeriodRow {
+                    project_id: 3,
+                    project_name: "cpu-heavier-mem-light".to_string(),
+                    project_slug: "cpu-heavier-mem-light".to_string(),
+                    vcpu_millis_seconds: 3_600_000, // 1.0 vCPU-hr ($0.0250)
+                    memory_mib_seconds: 3_686_400,  // 1 GiB-hr ($0.0125)
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let rows = summary.projects_with_cost(&pricing);
+        assert_eq!(rows.len(), 3);
+        // Sorted by dollar cost descending ($0.0775 > $0.0375 > $0.00)
+        assert_eq!(rows[0].row.project_name, "cpu-light-mem-heavy");
+        assert_eq!(rows[1].row.project_name, "cpu-heavier-mem-light");
+        assert_eq!(rows[2].row.project_name, "idle-app");
+
+        assert!(rows[0].has_cost());
+        assert_eq!(rows[0].cost.total_precise_display(), "$0.08");
+        assert_eq!(rows[0].share_pct, 67);
+        assert_eq!(rows[0].share_display, "67%");
+
+        assert!(rows[1].has_cost());
+        assert_eq!(rows[1].cost.total_precise_display(), "$0.04");
+        assert_eq!(rows[1].share_pct, 33);
+
+        assert!(!rows[2].has_cost());
+        assert_eq!(rows[2].cost.total_precise_display(), "$0.00");
+        assert_eq!(rows[2].share_pct, 0);
+        assert_eq!(rows[2].bar_width, 0);
+    }
 
     #[test]
     fn formats_usage_units_cleanly() {
@@ -1547,15 +1803,27 @@ mod tests {
         assert_eq!(acct_sum.projects.len(), 1);
         assert_eq!(acct_sum.projects[0].project_id, project.id);
 
-        // Expandable project detail produces daily bars, mix segments, and 100% service share
-        let detail = UsageBucket::detail_for_project(&db, &project, since, until, &label)
+        // Expandable project detail produces daily bars, mix segments, cost breakdown, and 100% service share
+        let pricing = crate::domain::billing::BillingPricingConfig::default();
+        let cost_rows = acct_sum.projects_with_cost(&pricing);
+        assert_eq!(cost_rows.len(), 1);
+        assert!(cost_rows[0].has_cost());
+        assert_eq!(cost_rows[0].share_pct, 100);
+        assert_eq!(cost_rows[0].cost.total_precise_display(), "<$0.01");
+
+        let detail = UsageBucket::detail_for_project(&db, &project, since, until, &label, &pricing)
             .await
             .unwrap();
         assert!(detail.has_data);
+        assert!(detail.mix_by_cost);
+        assert!(detail.cost.total_microdollars > 0);
+        assert_eq!(detail.vcpu_millis_seconds, 60_000);
+        assert_eq!(detail.build_seconds, 42);
         assert!(!detail.daily_bars.is_empty());
         assert!(!detail.mix_segments.is_empty());
         assert_eq!(detail.services.len(), 1);
         assert_eq!(detail.services[0].share_pct, 100);
+        assert!(detail.services[0].cost.total_microdollars > 0);
         assert!(detail.services[0].is_deleted());
     }
 

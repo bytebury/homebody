@@ -18,6 +18,7 @@ pub mod db;
 pub mod db_viewer;
 pub mod docker;
 pub mod docs;
+pub mod edge_tunnel;
 pub mod email;
 pub mod encryption;
 pub mod encryption_rotation;

@@ -90,6 +90,10 @@ impl UsageCostBreakdown {
         format_cents(self.total_cents)
     }
 
+    pub fn total_precise_display(&self) -> String {
+        format_microdollars(self.total_microdollars)
+    }
+
     pub fn compute_display(&self) -> String {
         format_microdollars(self.compute_microdollars)
     }
@@ -1811,6 +1815,12 @@ mod tests {
         assert_eq!(cost.total_microdollars, 82_710);
         assert_eq!(cost.total_cents, 8);
         assert_eq!(cost.total_display(), "$0.08");
+        assert_eq!(cost.total_precise_display(), "$0.08");
+
+        let tiny = pricing.estimate_cost(10_000, 0, 0, 0, 0);
+        assert!(tiny.total_microdollars > 0);
+        assert_eq!(tiny.total_display(), "$0.00");
+        assert_eq!(tiny.total_precise_display(), "<$0.01");
     }
 
     #[test]

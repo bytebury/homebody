@@ -1486,6 +1486,7 @@ struct UsagePeriodQuery {
 struct AccountUsageTemplate {
     shared: SharedContext,
     usage: crate::domain::usage::AccountUsageSummary,
+    project_usage: Vec<crate::domain::usage::ProjectUsageRowCost>,
     pricing: crate::domain::billing::BillingPricingConfig,
     period_cost: crate::domain::billing::UsageCostBreakdown,
     billing: crate::domain::billing::AccountBillingOverview,
@@ -1534,6 +1535,7 @@ async fn account_usage_page(
         usage.egress_bytes,
         usage.build_seconds,
     );
+    let project_usage = usage.projects_with_cost(&pricing);
 
     let shared = shared_base
         .with_user(Some(user))
@@ -1543,6 +1545,7 @@ async fn account_usage_page(
     Ok(AccountUsageTemplate {
         shared,
         usage,
+        project_usage,
         pricing,
         period_cost,
         billing,
@@ -1583,6 +1586,8 @@ async fn update_spend_limits_handler(
 #[template(path = "usage/_project_detail.html")]
 struct AccountUsageProjectDetailPartial {
     detail: crate::domain::usage::ProjectUsageDetail,
+    pricing: crate::domain::billing::BillingPricingConfig,
+    cloud_compute_enabled: bool,
 }
 
 async fn account_usage_project_detail(
@@ -1591,8 +1596,13 @@ async fn account_usage_project_detail(
     Path(id): Path<PrimaryKey>,
     Query(query): Query<UsagePeriodQuery>,
 ) -> Result<impl IntoResponse> {
-    let project = Project::find_by_id(state.db.as_ref(), id).await?;
+    let (project_res, pricing_res) = tokio::join!(
+        Project::find_by_id(state.db.as_ref(), id),
+        crate::domain::billing::BillingPricingConfig::load(state.db.as_ref()),
+    );
+    let project = project_res?;
     Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
+    let pricing = pricing_res.unwrap_or_default();
     let (_key, since, until, period_label) =
         crate::domain::usage::usage_period_window(&query.period, Utc::now());
     let detail = crate::domain::usage::UsageBucket::detail_for_project(
@@ -1601,9 +1611,15 @@ async fn account_usage_project_detail(
         since,
         until,
         period_label,
+        &pricing,
     )
     .await?;
-    Ok(AccountUsageProjectDetailPartial { detail })
+    let cloud_compute_enabled = crate::infra::capabilities::current().cloud_compute_enabled;
+    Ok(AccountUsageProjectDetailPartial {
+        detail,
+        pricing,
+        cloud_compute_enabled,
+    })
 }
 
 #[derive(Template, WebTemplate)]

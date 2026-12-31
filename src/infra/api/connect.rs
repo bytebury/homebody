@@ -20,6 +20,7 @@ use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Json;
 use axum::Router;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -56,6 +57,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/unlink", post(api_unlink_node))
         .route("/api/connect/node", delete(api_disconnect_node))
         .route("/api/connect/node/heartbeat", post(api_node_heartbeat))
+        .route("/api/connect/node/tunnel", get(api_node_tunnel_ws))
         .route(
             "/api/connect/node/failover/manifest",
             put(api_upload_failover_manifest)
@@ -130,6 +132,8 @@ struct DeviceStartRequest {
     node_name: String,
     #[serde(default = "default_local_port")]
     local_port: i32,
+    #[serde(default)]
+    edge_tunnel: bool,
 }
 
 fn default_local_port() -> i32 {
@@ -144,12 +148,30 @@ async fn api_register_instant(
         state.db.as_ref(),
         &payload.node_name,
         payload.local_port,
+        payload.edge_tunnel,
     )
     .await
     {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => json_err(err),
     }
+}
+
+async fn api_node_tunnel_ws(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    let key = crate::infra::edge_tunnel::TunnelKey::Connect(node.id);
+    ws.on_upgrade(move |socket| crate::infra::edge_tunnel::handle_hub_tunnel_ws(key, socket))
 }
 
 async fn api_device_start(

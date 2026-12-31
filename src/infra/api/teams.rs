@@ -297,11 +297,6 @@ struct TeamShowQuery {
     period: String,
 }
 
-struct TeamProjectUsageView {
-    row: crate::domain::usage::ProjectUsagePeriodRow,
-    cost_display: String,
-}
-
 #[derive(Template, WebTemplate)]
 #[template(path = "teams/show.html")]
 struct TeamShowTemplate {
@@ -310,7 +305,7 @@ struct TeamShowTemplate {
     members: Vec<TeamMember>,
     projects: Vec<Project>,
     team_usage: crate::domain::usage::AccountUsageSummary,
-    team_project_usage: Vec<TeamProjectUsageView>,
+    team_project_usage: Vec<crate::domain::usage::ProjectUsageRowCost>,
     team_cost: crate::domain::billing::UsageCostBreakdown,
     pricing: crate::domain::billing::BillingPricingConfig,
     cloud_compute_enabled: bool,
@@ -355,7 +350,7 @@ async fn show_team(
     let pricing = pricing_res.unwrap_or_default();
     let (period_key, since, until, period_label) =
         crate::domain::usage::usage_period_window(&query.period, Utc::now());
-    let mut team_usage = crate::domain::usage::UsageBucket::summarize_for_team(
+    let team_usage = crate::domain::usage::UsageBucket::summarize_for_team(
         db,
         team.id,
         &projects,
@@ -372,22 +367,7 @@ async fn show_team(
         team_usage.egress_bytes,
         team_usage.build_seconds,
     );
-    let team_project_usage: Vec<TeamProjectUsageView> = std::mem::take(&mut team_usage.projects)
-        .into_iter()
-        .map(|row| {
-            let c = pricing.estimate_cost(
-                row.vcpu_millis_seconds,
-                row.memory_mib_seconds,
-                row.disk_mib_seconds,
-                row.egress_bytes,
-                row.build_seconds,
-            );
-            TeamProjectUsageView {
-                row,
-                cost_display: c.total_display(),
-            }
-        })
-        .collect();
+    let team_project_usage = team_usage.projects_with_cost(&pricing);
 
     let is_owner = member_role == Some("owner");
     let can_manage = matches!(member_role, Some("owner" | "admin"));
