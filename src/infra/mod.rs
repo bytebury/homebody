@@ -22,6 +22,7 @@ pub mod edge_tunnel;
 pub mod email;
 pub mod encryption;
 pub mod encryption_rotation;
+pub mod error_page;
 pub mod failover;
 pub mod fleet;
 pub mod geolocation;

@@ -4,8 +4,8 @@ use homebody_server::infra::connect;
 use homebody_server::infra::db::Database;
 use homebody_server::infra::encryption::Encryption;
 use homebody_server::infra::{
-    alerts, api, app_proxy, assets, bytebury, csrf, monitoring, node, origin, scheduler, security,
-    self_update, theme,
+    alerts, api, app_proxy, assets, bytebury, csrf, error_page, monitoring, node, origin,
+    scheduler, security, self_update, theme,
 };
 use homebody_server::{AppError, AppState};
 use std::net::SocketAddr;
@@ -384,6 +384,10 @@ async fn run_server() {
         .merge(serve_static)
         .fallback(not_found_handler)
         .layer(axum::middleware::from_fn(csrf::protect))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            error_page::render,
+        ))
         .layer(axum::middleware::from_fn(security::headers))
         .layer(axum::middleware::from_fn(origin::capture_request_origin))
         .layer(axum::middleware::from_fn(theme::capture_request_theme))
