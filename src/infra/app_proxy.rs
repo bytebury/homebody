@@ -876,6 +876,36 @@ pub fn register_route(
     );
 }
 
+/// Normalizes a proxy hostname or single-level wildcard (`*.example.com`) from
+/// either a bare hostname or an `http(s)://...` URL. Rejects bare TLDs
+/// (`*.com`), nested wildcards (`*.*.example.com`), and loopback hosts.
+pub fn normalize_proxy_hostname(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().strip_prefix("http://"))
+        .unwrap_or(raw.trim());
+    let host = stripped
+        .split('/')
+        .next()?
+        .split(':')
+        .next()?
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() || matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return None;
+    }
+    if let Some(rest) = host.strip_prefix("*.") {
+        if rest.starts_with('*') || !rest.contains('.') {
+            return None;
+        }
+        let valid_parent = cloudflare::hostname_from_url(rest)?;
+        return Some(format!("*.{valid_parent}"));
+    }
+    cloudflare::hostname_from_url(&host)
+}
+
 /// Registers or updates a published multi-replica service route in memory with
 /// automatic round-robin pooling across all live replicas.
 pub fn register_replica_route(
@@ -886,7 +916,7 @@ pub fn register_replica_route(
     upstream_urls: &[String],
     telemetry_enabled: bool,
 ) {
-    let Some(host) = cloudflare::hostname_from_url(public_domain) else {
+    let Some(host) = normalize_proxy_hostname(public_domain) else {
         return;
     };
     let self_proxy = proxy_target_url();
@@ -951,7 +981,7 @@ pub struct LoadBalancerRouteRegistration<'a> {
 /// path-prefix rules, weighted/least-connections/IP-hash balancing, sticky
 /// sessions, and active-passive failover.
 pub fn register_load_balancer_route(reg: LoadBalancerRouteRegistration<'_>) {
-    let Some(host) = cloudflare::hostname_from_url(reg.public_domain) else {
+    let Some(host) = normalize_proxy_hostname(reg.public_domain) else {
         return;
     };
     let self_proxy = proxy_target_url();
@@ -1007,7 +1037,7 @@ pub fn register_load_balancer_route(reg: LoadBalancerRouteRegistration<'_>) {
 
 /// Removes a published service route from memory.
 pub fn remove_route(public_domain: &str) {
-    let Some(host) = cloudflare::hostname_from_url(public_domain) else {
+    let Some(host) = normalize_proxy_hostname(public_domain) else {
         return;
     };
     let mut map = ROUTES.write().unwrap_or_else(|e| e.into_inner());
@@ -1181,7 +1211,18 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
 
 fn lookup_target(host: &str) -> Option<Arc<ProxyTarget>> {
     let map = ROUTES.read().unwrap_or_else(|e| e.into_inner());
-    map.get(host).cloned()
+    if let Some(exact) = map.get(host) {
+        return Some(exact.clone());
+    }
+    if let Some((_, parent)) = host.split_once('.')
+        && parent.contains('.')
+    {
+        let wildcard = format!("*.{parent}");
+        if let Some(found) = map.get(&wildcard) {
+            return Some(found.clone());
+        }
+    }
+    None
 }
 
 fn normalize_host_candidate(raw: &str) -> Option<String> {
@@ -3020,5 +3061,52 @@ mod tests {
             "app_session=ok; Path=/; HttpOnly",
             "lb.example.com"
         ));
+    }
+
+    #[test]
+    fn supports_direct_wildcard_routes_with_exact_host_precedence() {
+        assert_eq!(
+            normalize_proxy_hostname("https://*.Homebody.Nexus/").as_deref(),
+            Some("*.homebody.nexus")
+        );
+        assert_eq!(
+            normalize_proxy_hostname("homebody.cloud").as_deref(),
+            Some("homebody.cloud")
+        );
+        assert_eq!(normalize_proxy_hostname("*.com"), None);
+        assert_eq!(normalize_proxy_hostname("*.*.homebody.nexus"), None);
+        assert_eq!(normalize_proxy_hostname("localhost"), None);
+
+        register_route(
+            "https://*.wildcard-test.homebody.test",
+            701,
+            1,
+            1,
+            "http://127.0.0.1:49101",
+            false,
+        );
+        register_route(
+            "https://exact.wildcard-test.homebody.test",
+            702,
+            1,
+            1,
+            "http://127.0.0.1:49102",
+            false,
+        );
+
+        let matched_wild = lookup_target("any-app.wildcard-test.homebody.test").unwrap();
+        assert_eq!(matched_wild.service_id, 701);
+        assert_eq!(matched_wild.upstream_url, "http://127.0.0.1:49101");
+
+        let matched_exact = lookup_target("exact.wildcard-test.homebody.test").unwrap();
+        assert_eq!(matched_exact.service_id, 702);
+        assert_eq!(matched_exact.upstream_url, "http://127.0.0.1:49102");
+
+        // Apex does not match `*.wildcard-test.homebody.test`.
+        assert!(lookup_target("wildcard-test.homebody.test").is_none());
+
+        remove_route("https://*.wildcard-test.homebody.test");
+        remove_route("https://exact.wildcard-test.homebody.test");
+        assert!(lookup_target("any-app.wildcard-test.homebody.test").is_none());
     }
 }

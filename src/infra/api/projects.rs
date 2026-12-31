@@ -374,6 +374,10 @@ pub fn routes() -> Router<SharedState> {
             post(publish_custom_domain),
         )
         .route(
+            "/projects/{id}/services/{service_id}/direct-domain",
+            post(publish_direct_domain),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/domain/remove",
             post(remove_service_domain),
         )
@@ -6108,6 +6112,105 @@ async fn publish_custom_domain(
     ))
 }
 
+async fn publish_direct_domain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<PublishCloudCustomDomainForm>,
+) -> Result<impl IntoResponse> {
+    if !user.is_admin() {
+        return Err(AppError::Forbidden(
+            "Admin privileges are required to attach custom domains.".into(),
+        ));
+    }
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    let telemetry_active = Service::is_service_telemetry_attached(
+        state.db.as_ref(),
+        service.environment_id,
+        service.id,
+    )
+    .await
+    .unwrap_or(false);
+    let use_app_proxy = service.is_load_balancer_plugin()
+        || cloudflare::is_valid_loopback_target(&service.local_url);
+
+    let err = if !use_app_proxy {
+        Some("Deploy this service first before attaching a custom domain.".to_string())
+    } else if let Some(hostname) = crate::infra::app_proxy::normalize_proxy_hostname(&form.hostname)
+    {
+        if let Some(owner_id) = Service::find_domain_owner(state.db.as_ref(), &hostname).await?
+            && owner_id != service.id
+        {
+            Some(format!(
+                "Domain '{hostname}' is already attached to another service."
+            ))
+        } else if connect::load_client(state.db.as_ref())
+            .await?
+            .and_then(|hc| cloudflare::hostname_from_url(&hc.dashboard_url))
+            .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
+        {
+            Some(format!(
+                "Domain '{hostname}' is reserved for the Homebody dashboard."
+            ))
+        } else {
+            let https_url = format!("https://{hostname}");
+            Service::upsert_domain(
+                state.db.as_ref(),
+                service.id,
+                &hostname,
+                &https_url,
+                "manual",
+                "",
+            )
+            .await?;
+            if service.is_load_balancer_plugin() {
+                crate::infra::load_balancer::sync_environment_routes(
+                    state.db.as_ref(),
+                    service.environment_id,
+                )
+                .await;
+            } else {
+                let upstreams = crate::infra::app_proxy::resolve_upstreams_for_service(
+                    state.db.as_ref(),
+                    service.id,
+                    &service.local_url,
+                )
+                .await;
+                crate::infra::app_proxy::register_replica_route(
+                    &https_url,
+                    service.id,
+                    project.id,
+                    service.environment_id,
+                    &upstreams,
+                    telemetry_active,
+                );
+            }
+            None
+        }
+    } else {
+        Some(
+            "Enter a valid domain name (e.g. app.example.com, example.com, or *.example.com)."
+                .to_string(),
+        )
+    };
+
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
 async fn publish_service_domain(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
@@ -6420,9 +6523,9 @@ async fn remove_service_domain(
     }
 
     let target_hostname = if !form.hostname.trim().is_empty() {
-        cloudflare::hostname_from_url(&form.hostname)
+        crate::infra::app_proxy::normalize_proxy_hostname(&form.hostname)
     } else {
-        cloudflare::hostname_from_url(&service.public_domain)
+        crate::infra::app_proxy::normalize_proxy_hostname(&service.public_domain)
     };
 
     if !local_docker {
@@ -6449,10 +6552,11 @@ async fn remove_service_domain(
     let mut err = None;
     if let Some(hostname) = target_hostname {
         let owned_domains = Service::list_domains(state.db.as_ref(), service.id).await?;
-        let owns_target = owned_domains
+        let owned_row = owned_domains
             .iter()
-            .any(|d| d.hostname.eq_ignore_ascii_case(&hostname))
-            || cloudflare::hostname_from_url(&service.public_domain)
+            .find(|d| d.hostname.eq_ignore_ascii_case(&hostname));
+        let owns_target = owned_row.is_some()
+            || crate::infra::app_proxy::normalize_proxy_hostname(&service.public_domain)
                 .is_some_and(|h| h.eq_ignore_ascii_case(&hostname));
         if !owns_target {
             return Err(AppError::NotFound(
@@ -6460,16 +6564,19 @@ async fn remove_service_domain(
             ));
         }
 
-        if let Some(hc) = connect::load_client(state.db.as_ref()).await?
-            && hc.owns_zone_hostname(&hostname)
-        {
-            if let Err(e) = connect::remove_app_route(state.db.as_ref(), &hostname).await {
+        let is_manual = owned_row.is_some_and(|d| d.provider == "manual");
+        if !is_manual {
+            if let Some(hc) = connect::load_client(state.db.as_ref()).await?
+                && hc.owns_zone_hostname(&hostname)
+            {
+                if let Err(e) = connect::remove_app_route(state.db.as_ref(), &hostname).await {
+                    err = Some(e.to_string());
+                }
+            } else if let Some(cf) = cloudflare::load_config(state.db.as_ref()).await?
+                && let Err(e) = cloudflare::remove_hostname(&cf, &hostname).await
+            {
                 err = Some(e.to_string());
             }
-        } else if let Some(cf) = cloudflare::load_config(state.db.as_ref()).await?
-            && let Err(e) = cloudflare::remove_hostname(&cf, &hostname).await
-        {
-            err = Some(e.to_string());
         }
         if err.is_none() {
             let full_url = format!("https://{hostname}");
