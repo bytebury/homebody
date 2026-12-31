@@ -3125,7 +3125,7 @@ async fn load_inspect_modal_ext(
         Some(hc) => hc.default_app_subdomain(service.slug.as_str()),
         None => service.slug.to_string(),
     };
-    let service_domains = service_domains_res.unwrap_or_default();
+    let mut service_domains = service_domains_res.unwrap_or_default();
     let telemetry_targets: Vec<TelemetryTargetOption> = if service.is_telemetry_plugin() {
         let attached_set: std::collections::HashSet<PrimaryKey> =
             service.telemetry_attached_ids().into_iter().collect();
@@ -3797,6 +3797,27 @@ async fn load_inspect_modal_ext(
         }
     );
     let homebody_proxy_port = crate::infra::node::host_port();
+    let mut fleet_cname_target = service_domains
+        .iter()
+        .find(|d| d.provider == "fleet")
+        .or_else(|| service_domains.iter().find(|d| d.provider == "fleet_named"))
+        .map(|d| d.hostname.clone())
+        .unwrap_or_default();
+    if fleet_cname_target.is_empty()
+        && !local_docker_enabled
+        && service.source_kind != ServiceSourceKind::Plugin
+        && (service.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
+            || service_domains.iter().any(|d| d.provider == "fleet_custom"))
+    {
+        fleet_cname_target =
+            crate::infra::fleet::resolve_or_ensure_fleet_cname_target(state.db.as_ref(), &service)
+                .await;
+        if !fleet_cname_target.is_empty()
+            && let Ok(refreshed) = Service::list_domains(state.db.as_ref(), service.id).await
+        {
+            service_domains = refreshed;
+        }
+    }
     let connect_cname_target = service_domains
         .iter()
         .find(|d| d.provider == "connect")
@@ -3973,11 +3994,7 @@ async fn load_inspect_modal_ext(
         connect_client,
         connect_domain,
         default_subdomain,
-        fleet_cname_target: service_domains
-            .iter()
-            .find(|d| d.provider == "fleet")
-            .map(|d| d.hostname.clone())
-            .unwrap_or_default(),
+        fleet_cname_target,
         connect_cname_target,
         server_public_ip,
         homebody_proxy_port,
@@ -6879,33 +6896,46 @@ async fn publish_cloud_custom_domain(
             if cloudflare::user_has_dns_token(state.db.as_ref(), user.id).await
                 && let Some(host) = cloudflare::hostname_from_url(&url)
                 && let Ok(domains) = Service::list_domains(state.db.as_ref(), service.id).await
-                && let Some(cname_target) = domains
+            {
+                let cname_target = match domains
                     .iter()
                     .find(|d| d.provider == "fleet")
-                    .map(|d| d.hostname.as_str())
-            {
-                let dom_opt = domains.iter().find(|d| {
-                    d.provider == "fleet_custom" && d.hostname.eq_ignore_ascii_case(&host)
-                });
-                let txt_name = dom_opt.map(|d| d.verification_txt_host());
-                let txt_val = dom_opt.map(|d| d.verification_txt_value());
-                if cloudflare::set_user_cloudflare_custom_domain_records(
-                    state.db.as_ref(),
-                    user.id,
-                    &host,
-                    cname_target,
-                    txt_name.as_deref(),
-                    txt_val.as_deref(),
-                )
-                .await
-                .is_ok()
+                    .or_else(|| domains.iter().find(|d| d.provider == "fleet_named"))
+                    .map(|d| d.hostname.clone())
                 {
-                    let _ = crate::infra::fleet::verify_fleet_custom_domain(
+                    Some(c) => c,
+                    None => {
+                        crate::infra::fleet::resolve_or_ensure_fleet_cname_target(
+                            state.db.as_ref(),
+                            &service,
+                        )
+                        .await
+                    }
+                };
+                if !cname_target.is_empty() {
+                    let dom_opt = domains.iter().find(|d| {
+                        d.provider == "fleet_custom" && d.hostname.eq_ignore_ascii_case(&host)
+                    });
+                    let txt_name = dom_opt.map(|d| d.verification_txt_host());
+                    let txt_val = dom_opt.map(|d| d.verification_txt_value());
+                    if cloudflare::set_user_cloudflare_custom_domain_records(
                         state.db.as_ref(),
-                        &service,
+                        user.id,
                         &host,
+                        &cname_target,
+                        txt_name.as_deref(),
+                        txt_val.as_deref(),
                     )
-                    .await;
+                    .await
+                    .is_ok()
+                    {
+                        let _ = crate::infra::fleet::verify_fleet_custom_domain(
+                            state.db.as_ref(),
+                            &service,
+                            &host,
+                        )
+                        .await;
+                    }
                 }
             }
             None
@@ -6997,11 +7027,21 @@ async fn apply_user_cloudflare_cname(
     let err = match owned {
         None => Some("Custom domain not found on this service.".to_string()),
         Some(dom) if dom.provider == "fleet_custom" => {
-            let cname_target = domains
+            let cname_target = match domains
                 .iter()
                 .find(|d| d.provider == "fleet")
+                .or_else(|| domains.iter().find(|d| d.provider == "fleet_named"))
                 .map(|d| d.hostname.clone())
-                .unwrap_or_default();
+            {
+                Some(c) => c,
+                None => {
+                    crate::infra::fleet::resolve_or_ensure_fleet_cname_target(
+                        state.db.as_ref(),
+                        &service,
+                    )
+                    .await
+                }
+            };
             if cname_target.is_empty() {
                 Some("Deploy this service first so its CNAME target is ready.".to_string())
             } else {

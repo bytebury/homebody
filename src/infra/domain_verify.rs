@@ -305,12 +305,20 @@ pub async fn verify_cloud_domain_ownership(
     let routing_matched = cname_matched || ip_overlap;
     let verified = txt_matched || cname_matched;
 
+    let current_note = if !cname_records.is_empty() {
+        format!(" (currently CNAME -> {})", cname_records.join(", "))
+    } else if !host_ips.is_empty() {
+        format!(" (currently resolves to {})", host_ips.join(", "))
+    } else {
+        String::new()
+    };
+
     let diagnostic = if verified && routing_matched {
         String::new()
     } else if verified && !routing_matched {
         if host_ips.is_empty() && cname_records.is_empty() {
             format!(
-                "Ownership verified, but {clean_host} does not point to {clean_cname} yet. Add the CNAME record above."
+                "Ownership verified, but {clean_host} does not point to {clean_cname} yet. Add the CNAME record below."
             )
         } else {
             let current = if !cname_records.is_empty() {
@@ -323,15 +331,12 @@ pub async fn verify_cloud_domain_ownership(
             )
         }
     } else if !clean_cname.is_empty() && !clean_txt_name.is_empty() {
-        let current_note = if !cname_records.is_empty() {
-            format!(" (currently CNAME -> {})", cname_records.join(", "))
-        } else if !host_ips.is_empty() {
-            format!(" (currently resolves to {})", host_ips.join(", "))
-        } else {
-            String::new()
-        };
         format!(
-            "DNS not verified yet{current_note}. Add the CNAME record to {clean_cname} and TXT record at {clean_txt_name}, then click Verify."
+            "DNS not verified yet{current_note}. Add the CNAME record pointing to {clean_cname} and TXT record at {clean_txt_name}, then click Verify DNS & SSL."
+        )
+    } else if !clean_txt_name.is_empty() {
+        format!(
+            "TXT verification record not found yet at {clean_txt_name}{current_note}. Add the TXT record below and ensure this service is deployed for its CNAME target, then click Verify DNS & SSL."
         )
     } else {
         format!("DNS verification record not found yet for {clean_host}.")

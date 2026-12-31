@@ -79,8 +79,41 @@ fn cf_error_message(body: &Value, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Returns `true` when Cloudflare says a tunnel has no saved remote
+/// configuration yet (normal for a freshly created tunnel before its first
+/// `PUT /configurations` call).
+fn is_tunnel_config_not_found_error(err: &AppError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("configuration for tunnel not found")
+        || lower.contains("tunnel configuration not found")
+}
+
+/// Returns `true` when Cloudflare rejected a tunnel API call because the stored
+/// tunnel ID no longer exists in the Cloudflare account (e.g. deleted tunnel or
+/// rotated account/token) or cannot be remotely configured.
+pub fn is_tunnel_not_found_error(err: &AppError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("tunnel not found")
+        || lower.contains("tunnel was not found")
+        || lower.contains("tunnel does not exist")
+        || lower.contains("could not find tunnel")
+        || lower.contains("cannot be configured remotely")
+        || lower.contains("locally managed")
+}
+
+fn is_tunnel_name_conflict_error(err: &AppError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("already have a tunnel")
+        || lower.contains("already exists")
+        || lower.contains("duplicate")
+}
+
 async fn cf_get(client: &Client, token: &str, path: &str) -> Result<Value> {
-    let url = format!("{CF_API_BASE}{path}");
+    cf_get_at(client, CF_API_BASE, token, path).await
+}
+
+async fn cf_get_at(client: &Client, api_base: &str, token: &str, path: &str) -> Result<Value> {
+    let url = format!("{api_base}{path}");
     let resp = client
         .get(&url)
         .bearer_auth(token)
@@ -101,7 +134,17 @@ async fn cf_get(client: &Client, token: &str, path: &str) -> Result<Value> {
 }
 
 async fn cf_post(client: &Client, token: &str, path: &str, payload: &Value) -> Result<Value> {
-    let url = format!("{CF_API_BASE}{path}");
+    cf_post_at(client, CF_API_BASE, token, path, payload).await
+}
+
+async fn cf_post_at(
+    client: &Client,
+    api_base: &str,
+    token: &str,
+    path: &str,
+    payload: &Value,
+) -> Result<Value> {
+    let url = format!("{api_base}{path}");
     let resp = client
         .post(&url)
         .bearer_auth(token)
@@ -123,7 +166,17 @@ async fn cf_post(client: &Client, token: &str, path: &str, payload: &Value) -> R
 }
 
 async fn cf_put(client: &Client, token: &str, path: &str, payload: &Value) -> Result<Value> {
-    let url = format!("{CF_API_BASE}{path}");
+    cf_put_at(client, CF_API_BASE, token, path, payload).await
+}
+
+async fn cf_put_at(
+    client: &Client,
+    api_base: &str,
+    token: &str,
+    path: &str,
+    payload: &Value,
+) -> Result<Value> {
+    let url = format!("{api_base}{path}");
     let resp = client
         .put(&url)
         .bearer_auth(token)
@@ -482,11 +535,23 @@ pub async fn connect_with_api_token(db: &PgPool, raw_token: &str) -> Result<Clou
         let res = created.get("result").ok_or_else(|| {
             AppError::BadRequest("Cloudflare did not return a tunnel ID.".to_string())
         })?;
+        let tid = res
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if !tid.is_empty() {
+            let cfg_path = format!("/accounts/{account_id}/cfd_tunnel/{tid}/configurations");
+            let _ = cf_put(
+                &client,
+                token,
+                &cfg_path,
+                &json!({ "config": { "ingress": [{ "service": "http_status:404" }] } }),
+            )
+            .await;
+        }
         (
-            res.get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
+            tid,
             res.get("name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("homebody")
@@ -655,6 +720,16 @@ pub async fn create_fleet_tunnel(
     region: &str,
 ) -> Result<(String, String)> {
     let client = cf_client()?;
+    create_fleet_tunnel_at(&client, CF_API_BASE, config, node_id, region).await
+}
+
+async fn create_fleet_tunnel_at(
+    client: &Client,
+    api_base: &str,
+    config: &CloudflareConfig,
+    node_id: PrimaryKey,
+    region: &str,
+) -> Result<(String, String)> {
     let clean_region: String = region
         .chars()
         .map(|c| {
@@ -667,8 +742,9 @@ pub async fn create_fleet_tunnel(
         .collect();
     let tunnel_name = format!("homebody-fleet-{node_id}-{clean_region}");
     let create_path = format!("/accounts/{}/cfd_tunnel", config.account_id);
-    let created = cf_post(
-        &client,
+    let created = match cf_post_at(
+        client,
+        api_base,
         &config.api_token,
         &create_path,
         &json!({
@@ -676,7 +752,26 @@ pub async fn create_fleet_tunnel(
             "config_src": "cloudflare"
         }),
     )
-    .await?;
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) if is_tunnel_name_conflict_error(&err) => {
+            let suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
+            let unique_name = format!("{tunnel_name}-{suffix}");
+            cf_post_at(
+                client,
+                api_base,
+                &config.api_token,
+                &create_path,
+                &json!({
+                    "name": unique_name,
+                    "config_src": "cloudflare"
+                }),
+            )
+            .await?
+        }
+        Err(err) => return Err(err),
+    };
     let tunnel_id = created
         .get("result")
         .and_then(|r| r.get("id"))
@@ -688,11 +783,27 @@ pub async fn create_fleet_tunnel(
         })?
         .to_string();
 
+    // Initialize an empty catch-all remote ingress configuration immediately so
+    // subsequent GET /configurations calls don't hit Cloudflare's 404
+    // "Configuration for tunnel not found" state on freshly created tunnels.
+    let cfg_path = format!(
+        "/accounts/{}/cfd_tunnel/{tunnel_id}/configurations",
+        config.account_id
+    );
+    let _ = cf_put_at(
+        client,
+        api_base,
+        &config.api_token,
+        &cfg_path,
+        &json!({ "config": { "ingress": [{ "service": "http_status:404" }] } }),
+    )
+    .await;
+
     let tok_path = format!(
         "/accounts/{}/cfd_tunnel/{tunnel_id}/token",
         config.account_id
     );
-    let tok_resp = cf_get(&client, &config.api_token, &tok_path).await?;
+    let tok_resp = cf_get_at(client, api_base, &config.api_token, &tok_path).await?;
     let run_token = tok_resp
         .get("result")
         .and_then(|v| v.as_str())
@@ -1624,6 +1735,35 @@ pub async fn remove_hostname_on_tunnel(
     Ok(())
 }
 
+/// Deletes any leftover CNAME records in `zone_id` pointing at a deleted
+/// `<tunnel_id>.cfargotunnel.com` target so wildcard Edge Tunnel DNS records
+/// (e.g. `*.homebody.nexus`) are no longer shadowed by dead per-app CNAMEs.
+pub async fn delete_stale_tunnel_cnames(config: &CloudflareConfig, zone_id: &str, tunnel_id: &str) {
+    let clean_zone = zone_id.trim();
+    let clean_tid = tunnel_id.trim();
+    if clean_zone.is_empty() || clean_zone == "edge" || clean_tid.is_empty() {
+        return;
+    }
+    let Ok(client) = cf_client() else {
+        return;
+    };
+    let cname_target = format!("{clean_tid}.cfargotunnel.com");
+    let lookup_path = format!(
+        "/zones/{clean_zone}/dns_records?type=CNAME&content={}&per_page=100",
+        url::form_urlencoded::byte_serialize(cname_target.as_bytes()).collect::<String>()
+    );
+    if let Ok(records) = cf_get(&client, &config.api_token, &lookup_path).await
+        && let Some(arr) = records.get("result").and_then(|v| v.as_array())
+    {
+        for rec in arr {
+            if let Some(rec_id) = rec.get("id").and_then(|v| v.as_str()) {
+                let del_path = format!("/zones/{clean_zone}/dns_records/{rec_id}");
+                let _ = cf_delete(&client, &config.api_token, &del_path).await;
+            }
+        }
+    }
+}
+
 /// Restarts `homebody-cloudflared-custom` using the stored BYO Cloudflare config's
 /// tunnel connector token when the container has stopped or needs an upgrade.
 pub async fn restart_configured_tunnel(db: &PgPool) -> Result<bool> {
@@ -1691,6 +1831,25 @@ async fn upsert_tunnel_ingress(
     hostname: &str,
     target_service: Option<&str>,
 ) -> Result<()> {
+    upsert_tunnel_ingress_at(
+        client,
+        CF_API_BASE,
+        config,
+        tunnel_id,
+        hostname,
+        target_service,
+    )
+    .await
+}
+
+async fn upsert_tunnel_ingress_at(
+    client: &Client,
+    api_base: &str,
+    config: &CloudflareConfig,
+    tunnel_id: &str,
+    hostname: &str,
+    target_service: Option<&str>,
+) -> Result<()> {
     // Serialize GET -> modify -> PUT so concurrent deploys or domain publishes
     // cannot overwrite each other's ingress rules.
     let _guard = TUNNEL_INGRESS_LOCK.lock().await;
@@ -1698,7 +1857,15 @@ async fn upsert_tunnel_ingress(
         "/accounts/{}/cfd_tunnel/{tunnel_id}/configurations",
         config.account_id
     );
-    let current = cf_get(client, &config.api_token, &cfg_path).await?;
+    // Fresh Cloudflare Tunnels have no configuration object yet and return 404
+    // ("Configuration for tunnel not found") on GET until the first PUT writes
+    // version 1. Treat that as an empty initial config so PUT initializes it
+    // (or returns a real tunnel-not-found error if the tunnel itself is gone).
+    let current = match cf_get_at(client, api_base, &config.api_token, &cfg_path).await {
+        Ok(val) => val,
+        Err(err) if is_tunnel_config_not_found_error(&err) => json!({}),
+        Err(err) => return Err(err),
+    };
     let mut cfg_obj = current
         .get("result")
         .and_then(|r| r.get("config"))
@@ -1757,8 +1924,9 @@ async fn upsert_tunnel_ingress(
     rules.push(catch_all.unwrap_or_else(|| json!({ "service": "http_status:404" })));
     cfg_obj.insert("ingress".to_string(), Value::Array(rules));
 
-    cf_put(
+    cf_put_at(
         client,
+        api_base,
         &config.api_token,
         &cfg_path,
         &json!({ "config": Value::Object(cfg_obj) }),
@@ -1883,5 +2051,226 @@ mod tests {
             "ssl": { "status": "active" }
         });
         assert!(parse_custom_hostname_info(&active).is_active());
+    }
+
+    #[test]
+    fn detects_cloudflare_tunnel_not_found_errors() {
+        assert!(is_tunnel_config_not_found_error(&AppError::BadRequest(
+            "Configuration for tunnel not found".into()
+        )));
+        assert!(!is_tunnel_config_not_found_error(&AppError::BadRequest(
+            "Tunnel not found".into()
+        )));
+        assert!(is_tunnel_not_found_error(&AppError::BadRequest(
+            "Tunnel not found".into()
+        )));
+        assert!(is_tunnel_not_found_error(&AppError::BadRequest(
+            "Configuration for tunnel not found".into()
+        )));
+        assert!(is_tunnel_not_found_error(&AppError::BadRequest(
+            "The requested tunnel does not exist.".into()
+        )));
+        assert!(is_tunnel_not_found_error(&AppError::BadRequest(
+            "This tunnel is locally managed and cannot be configured remotely.".into()
+        )));
+        assert!(!is_tunnel_not_found_error(&AppError::BadRequest(
+            "Authentication error".into()
+        )));
+    }
+
+    fn test_cloudflare_config() -> CloudflareConfig {
+        CloudflareConfig {
+            account_id: "acct-test".into(),
+            account_name: "Test".into(),
+            tunnel_id: "tun-initial".into(),
+            tunnel_name: "homebody".into(),
+            default_zone_id: "zone-test".into(),
+            default_zone_name: "homebody.nexus".into(),
+            zones: vec![CloudflareZone {
+                id: "zone-test".into(),
+                name: "homebody.nexus".into(),
+            }],
+            dashboard_url: String::new(),
+            api_token: "test-token".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_tunnel_ingress_initializes_unconfigured_tunnel() {
+        use axum::{Json, Router, routing::get};
+        use std::sync::{Arc, Mutex};
+
+        let saved_config: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let saved_for_get = Arc::clone(&saved_config);
+        let saved_for_put = Arc::clone(&saved_config);
+
+        let app = Router::new().route(
+            "/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
+            get(move || {
+                let state = Arc::clone(&saved_for_get);
+                async move {
+                    if let Some(cfg) = state.lock().unwrap().clone() {
+                        Json(json!({ "success": true, "result": { "config": cfg } }))
+                    } else {
+                        Json(json!({
+                            "success": false,
+                            "errors": [{ "code": 1003, "message": "Configuration for tunnel not found" }]
+                        }))
+                    }
+                }
+            })
+            .put(move |Json(payload): Json<Value>| {
+                let state = Arc::clone(&saved_for_put);
+                async move {
+                    *state.lock().unwrap() = payload.get("config").cloned();
+                    Json(json!({ "success": true, "result": payload }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api_base = format!("http://{addr}");
+        let client = cf_client().unwrap();
+        let cfg = test_cloudflare_config();
+
+        // Removing a hostname on an unconfigured tunnel is a clean no-op (no PUT).
+        upsert_tunnel_ingress_at(
+            &client,
+            &api_base,
+            &cfg,
+            "tun-new",
+            "bibby.homebody.nexus",
+            None,
+        )
+        .await
+        .expect("removing missing route on unconfigured tunnel should succeed");
+        assert!(saved_config.lock().unwrap().is_none());
+
+        // Publishing a hostname on an unconfigured tunnel falls back to empty
+        // config on GET 404 and initializes it via PUT with the new rule + 404.
+        upsert_tunnel_ingress_at(
+            &client,
+            &api_base,
+            &cfg,
+            "tun-new",
+            "bibby.homebody.nexus",
+            Some("http://127.0.0.1:32123"),
+        )
+        .await
+        .expect("publishing on unconfigured tunnel should initialize config via PUT");
+
+        let stored = saved_config
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("PUT should have saved tunnel config");
+        let ingress = stored
+            .get("ingress")
+            .and_then(|v| v.as_array())
+            .expect("ingress array");
+        assert_eq!(ingress.len(), 2);
+        assert_eq!(
+            ingress[0].get("hostname").and_then(|v| v.as_str()),
+            Some("bibby.homebody.nexus")
+        );
+        assert_eq!(
+            ingress[0].get("service").and_then(|v| v.as_str()),
+            Some("http://127.0.0.1:32123")
+        );
+        assert_eq!(
+            ingress[1].get("service").and_then(|v| v.as_str()),
+            Some("http_status:404")
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn create_fleet_tunnel_retries_duplicate_name_and_initializes_config() {
+        use axum::{
+            Json, Router,
+            routing::{get, post, put},
+        };
+        use std::sync::{Arc, Mutex};
+
+        let created_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let config_initialized: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let names_for_post = Arc::clone(&created_names);
+        let init_for_put = Arc::clone(&config_initialized);
+
+        let app = Router::new()
+            .route(
+                "/accounts/{account_id}/cfd_tunnel",
+                post(move |Json(payload): Json<Value>| {
+                    let names = Arc::clone(&names_for_post);
+                    async move {
+                        let name = payload
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let mut guard = names.lock().unwrap();
+                        guard.push(name.clone());
+                        if guard.len() == 1 {
+                            Json(json!({
+                                "success": false,
+                                "errors": [{ "code": 1013, "message": "You already have a tunnel with this name" }]
+                            }))
+                        } else {
+                            Json(json!({
+                                "success": true,
+                                "result": { "id": "tun-fresh-42", "name": name }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
+                put(move |Json(payload): Json<Value>| {
+                    let init = Arc::clone(&init_for_put);
+                    async move {
+                        if payload.pointer("/config/ingress").is_some() {
+                            *init.lock().unwrap() = true;
+                        }
+                        Json(json!({ "success": true, "result": payload }))
+                    }
+                }),
+            )
+            .route(
+                "/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token",
+                get(|| async {
+                    Json(json!({ "success": true, "result": "eyJ_mock_connector_token" }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api_base = format!("http://{addr}");
+        let client = cf_client().unwrap();
+        let cfg = test_cloudflare_config();
+
+        let (tid, tok) = create_fleet_tunnel_at(&client, &api_base, &cfg, 7, "us-east-1")
+            .await
+            .expect("should retry with unique name and initialize config");
+        assert_eq!(tid, "tun-fresh-42");
+        assert_eq!(tok, "eyJ_mock_connector_token");
+        assert!(*config_initialized.lock().unwrap());
+
+        let names = created_names.lock().unwrap().clone();
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0], "homebody-fleet-7-us-east-1");
+        assert!(names[1].starts_with("homebody-fleet-7-us-east-1-"));
+
+        server.abort();
     }
 }
