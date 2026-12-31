@@ -9,11 +9,36 @@ use crate::prelude::*;
 use askama::Template;
 use askama_web::WebTemplate;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, VARY};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use std::sync::{LazyLock, RwLock};
+
+static LLMS_TXT_CACHE: LazyLock<RwLock<Option<(String, Bytes)>>> =
+    LazyLock::new(|| RwLock::new(None));
+static LLMS_FULL_TXT_CACHE: LazyLock<RwLock<Option<(String, Bytes)>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+fn cached_llms_doc(
+    cache: &RwLock<Option<(String, Bytes)>>,
+    site_url: &str,
+    render: fn(&str) -> String,
+) -> Bytes {
+    if let Ok(guard) = cache.read()
+        && let Some((cached_url, body)) = guard.as_ref()
+        && cached_url == site_url
+    {
+        return body.clone();
+    }
+    let body = Bytes::from(render(site_url));
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((site_url.to_string(), body.clone()));
+    }
+    body
+}
 
 pub fn routes() -> Router<SharedState> {
     Router::new()
@@ -117,7 +142,7 @@ async fn render_doc_response(
 
 async fn llms_txt(headers: HeaderMap) -> impl IntoResponse {
     let site_url = origin::resolve(Some(&headers));
-    let body = docs::render_llms_txt(&site_url);
+    let body = cached_llms_doc(&LLMS_TXT_CACHE, &site_url, docs::render_llms_txt);
     let cache_control = if origin::configured().is_some() {
         "public, max-age=3600"
     } else {
@@ -135,7 +160,7 @@ async fn llms_txt(headers: HeaderMap) -> impl IntoResponse {
 
 async fn llms_full_txt(headers: HeaderMap) -> impl IntoResponse {
     let site_url = origin::resolve(Some(&headers));
-    let body = docs::render_llms_full_txt(&site_url);
+    let body = cached_llms_doc(&LLMS_FULL_TXT_CACHE, &site_url, docs::render_llms_full_txt);
     let cache_control = if origin::configured().is_some() {
         "public, max-age=3600"
     } else {

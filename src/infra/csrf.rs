@@ -107,17 +107,81 @@ pub async fn protect(request: Request, next: Next) -> Response {
 }
 
 fn is_exempt_path(path: &str) -> bool {
-    path == "/stripe"
-        || path == "/mcp"
-        || path.starts_with("/auth/test/")
-        || path.starts_with("/api/connect/")
-        || path.starts_with("/api/webhooks/")
-        || path.starts_with("/api/worm/")
-        || path.starts_with("/api/builds/worker/")
-        || path == "/api/builds/worker.sh"
-        || path == "/api/fleet/enroll"
-        || path.starts_with("/api/fleet/agent/")
-        || path == "/api/fleet/agent.sh"
+    if matches!(
+        path,
+        "/stripe"
+            | "/mcp"
+            | "/auth/test/sign-in"
+            | "/auth/test/sign-in-code"
+            | "/api/connect/register"
+            | "/api/connect/device/start"
+            | "/api/connect/device/poll"
+            | "/api/connect/node/resolve"
+            | "/api/connect/sso/verify"
+            | "/api/connect/node/routes"
+            | "/api/connect/node/routes/sync"
+            | "/api/connect/node/custom-domains/verify"
+            | "/api/connect/node/custom-domains"
+            | "/api/connect/node/subdomain"
+            | "/api/connect/node/claim/start"
+            | "/api/connect/node/unlink"
+            | "/api/connect/node"
+            | "/api/connect/node/heartbeat"
+            | "/api/connect/node/failover/manifest"
+            | "/api/connect/node/failover/snapshots"
+            | "/api/connect/node/failover/failback/ack"
+            | "/api/builds/worker/claim"
+            | "/api/fleet/enroll"
+            | "/api/fleet/agent/poll"
+            | "/api/fleet/agent/heartbeat"
+    ) {
+        return true;
+    }
+
+    // Parameterized server-to-server endpoints authenticated by HMAC signature
+    // or scoped bearer token rather than browser cookies.
+    let Some(rest) = path.strip_prefix("/api/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let segs = [
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ];
+    if parts.next().is_some() {
+        return false;
+    }
+    matches!(
+        segs,
+        // /api/webhooks/github/{id} and /api/webhooks/builds/{service_id}
+        [Some("webhooks"), Some("github" | "builds"), Some(id), None, None, None, None]
+            if !id.is_empty()
+    ) || matches!(
+        segs,
+        // /api/worm/{vault_slug}/events
+        [Some("worm"), Some(slug), Some("events"), None, None, None, None]
+            if !slug.is_empty()
+    ) || matches!(
+        segs,
+        // /api/builds/worker/jobs/{id}/{logs|complete}
+        [Some("builds"), Some("worker"), Some("jobs"), Some(id), Some("logs" | "complete"), None, None]
+            if !id.is_empty()
+    ) || matches!(
+        segs,
+        // /api/builds/worker/jobs/{id}/artifact/{part}
+        [Some("builds"), Some("worker"), Some("jobs"), Some(id), Some("artifact"), Some(part), None]
+            if !id.is_empty() && !part.is_empty()
+    ) || matches!(
+        segs,
+        // /api/fleet/agent/jobs/{job_id}/{complete|blob}
+        [Some("fleet"), Some("agent"), Some("jobs"), Some(id), Some("complete" | "blob"), None, None]
+            if !id.is_empty()
+    )
 }
 
 fn generate_token() -> String {
@@ -404,13 +468,36 @@ mod tests {
     #[test]
     fn exempts_only_signed_server_to_server_routes() {
         assert!(is_exempt_path("/stripe"));
-        assert!(is_exempt_path("/api/fleet/enroll"));
-        assert!(is_exempt_path("/api/fleet/agent/poll"));
+        assert!(is_exempt_path("/mcp"));
         assert!(is_exempt_path("/auth/test/sign-in"));
         assert!(is_exempt_path("/auth/test/sign-in-code"));
+        assert!(is_exempt_path("/api/connect/register"));
+        assert!(is_exempt_path("/api/connect/node/routes"));
+        assert!(is_exempt_path("/api/connect/node/failover/failback/ack"));
+        assert!(is_exempt_path("/api/webhooks/github/42"));
+        assert!(is_exempt_path("/api/webhooks/builds/99"));
+        assert!(is_exempt_path("/api/worm/legal-vault/events"));
+        assert!(is_exempt_path("/api/builds/worker/claim"));
+        assert!(is_exempt_path("/api/builds/worker/jobs/7/logs"));
+        assert!(is_exempt_path("/api/builds/worker/jobs/7/complete"));
+        assert!(is_exempt_path("/api/builds/worker/jobs/7/artifact/0"));
+        assert!(is_exempt_path("/api/fleet/enroll"));
+        assert!(is_exempt_path("/api/fleet/agent/poll"));
+        assert!(is_exempt_path("/api/fleet/agent/heartbeat"));
+        assert!(is_exempt_path("/api/fleet/agent/jobs/12/complete"));
+        assert!(is_exempt_path("/api/fleet/agent/jobs/12/blob"));
+
+        // Non-exempt paths and unenumerated siblings under exempted prefixes
         assert!(!is_exempt_path("/sign-in/code/verify"));
         assert!(!is_exempt_path("/settings"));
         assert!(!is_exempt_path("/stripe/extra"));
+        assert!(!is_exempt_path("/auth/test/other"));
+        assert!(!is_exempt_path("/api/connect/unknown"));
+        assert!(!is_exempt_path("/api/webhooks/other/42"));
+        assert!(!is_exempt_path("/api/webhooks/github/42/extra"));
+        assert!(!is_exempt_path("/api/worm/legal-vault/other"));
+        assert!(!is_exempt_path("/api/builds/worker/unknown"));
         assert!(!is_exempt_path("/api/fleet/enroll/extra"));
+        assert!(!is_exempt_path("/api/fleet/agent/unknown"));
     }
 }
