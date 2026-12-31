@@ -768,7 +768,7 @@ pub async fn run_service_backup(
     }
     if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
         return Err(AppError::Forbidden(
-            "On-demand local Docker backups are not yet available on Cloud Compute nodes.".into(),
+            "On-demand snapshots are not available for this hosted service yet.".into(),
         ));
     }
 
@@ -1214,7 +1214,7 @@ async fn resolve_running_container(
 ) -> Result<String> {
     if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
         return Err(AppError::Forbidden(
-            "Local Docker backup/restore exec is disabled on Cloud Compute control planes.".into(),
+            "On-demand snapshots are not available for this hosted service yet.".into(),
         ));
     }
     let mut candidates = Vec::new();

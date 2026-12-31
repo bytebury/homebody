@@ -1724,13 +1724,13 @@ async fn run_aws_codebuild_build(
     };
 
     if !config.is_aws_configured() {
-        let msg = "AWS CodeBuild is selected, but region, project, registry prefix, or AWS credentials are missing.".to_string();
+        let msg = "Remote builder is not fully configured yet.".to_string();
         emit(&format!("[homebody:builds] {msg}"));
         return Err(msg);
     }
     let repo_url = spec.git_repo.trim();
     if !repo_url.starts_with("https://") {
-        let msg = "AWS CodeBuild requires an HTTPS Git repository URL.".to_string();
+        let msg = "Remote builds require an HTTPS Git repository URL.".to_string();
         emit(&format!("[homebody:builds] {msg}"));
         return Err(msg);
     }
@@ -1811,7 +1811,7 @@ async fn run_aws_codebuild_build(
         &config.aws_compute_type,
     );
     emit(&format!(
-        "[homebody:builds] starting cloud build runner (runner={})...",
+        "[homebody:builds] starting remote build runner (runner={})...",
         effective_compute.short_label()
     ));
 
@@ -1829,15 +1829,15 @@ async fn run_aws_codebuild_build(
     let build_id = started
         .pointer("/build/id")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "Cloud build runner did not return a build ID.".to_string())?
+        .ok_or_else(|| "Remote build runner did not return a build ID.".to_string())?
         .to_string();
-    emit("[homebody:builds] cloud build queued...");
+    emit("[homebody:builds] build queued...");
 
     let deadline = std::time::Instant::now() + BUILD_MAX_WAIT;
     let mut last_phase = String::new();
     loop {
         if std::time::Instant::now() > deadline {
-            let msg = "Cloud build timed out waiting for completion.".to_string();
+            let msg = "Remote build timed out waiting for completion.".to_string();
             emit(&format!("[homebody:builds] {msg}"));
             return Err(msg);
         }
@@ -1868,7 +1868,7 @@ async fn run_aws_codebuild_build(
 
         if phase != last_phase {
             last_phase = phase.to_string();
-            emit(&format!("[homebody:builds] cloud build phase: {phase}"));
+            emit(&format!("[homebody:builds] build phase: {phase}"));
         }
 
         match status {
@@ -1891,7 +1891,7 @@ async fn run_aws_codebuild_build(
                         })
                     })
                     .unwrap_or("build runner returned an error");
-                let msg = format!("Cloud build finished with status {other}: {reason}");
+                let msg = format!("Remote build finished with status {other}: {reason}");
                 emit(&format!("[homebody:builds] {msg}"));
                 return Err(msg);
             }

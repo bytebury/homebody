@@ -2421,11 +2421,13 @@ struct FormattedDeployment {
 fn infer_builder_label(logs: &str) -> String {
     if logs.contains("Build Machine") || logs.contains("[worker]") {
         "Build Machine".to_string()
-    } else if logs.contains("cloud build runner")
+    } else if logs.contains("remote build runner")
+        || logs.contains("build phase:")
+        || logs.contains("cloud build runner")
         || logs.contains("cloud build phase")
         || logs.contains("AWS CodeBuild")
     {
-        "Cloud Build".to_string()
+        "Remote Build".to_string()
     } else if logs.contains("GitHub Actions") || logs.contains("[serverless]") {
         "GitHub Cloud".to_string()
     } else if logs.contains("remote Docker/BuildKit") {

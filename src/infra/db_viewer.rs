@@ -986,8 +986,7 @@ async fn resolve_running_container(
 ) -> Result<String> {
     if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
         return Err(AppError::Forbidden(
-            "In-browser local Docker database exec is disabled on Cloud Compute control planes."
-                .into(),
+            "In-browser dump and import are not available for this hosted database yet.".into(),
         ));
     }
     let mut candidates = Vec::new();

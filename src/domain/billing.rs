@@ -950,7 +950,7 @@ pub(crate) async fn check_cloud_compute_deploy_allowed_tx_inner(
 
     if acct.cloud_compute_suspended {
         let reason = if acct.suspended_reason.is_empty() {
-            "Cloud Compute is currently suspended for this account."
+            "Deployments are currently suspended for this account."
         } else {
             &acct.suspended_reason
         };
@@ -969,7 +969,7 @@ pub(crate) async fn check_cloud_compute_deploy_allowed_tx_inner(
     let remaining_credits = acct.credit_balance_cents.saturating_sub(unbilled_cents);
     if pricing.require_payment_method_for_cloud && !is_paid && remaining_credits <= 0 {
         return Err(AppError::Forbidden(
-            "Cloud Compute requires an active Professional plan or available starter credits. Visit /upgrade to add a payment method."
+            "Deployments require an active Professional plan or available starter credits. Visit /upgrade to add a payment method."
                 .into(),
         ));
     }
@@ -1009,7 +1009,7 @@ pub(crate) async fn check_cloud_compute_deploy_allowed_tx_inner(
     .unwrap_or(0);
     if active_count >= i64::from(max_services) {
         return Err(AppError::Forbidden(format!(
-            "Active Cloud Compute service limit reached ({active_count}/{max_services}). Stop an unused service or upgrade on /upgrade."
+            "Active service limit reached ({active_count}/{max_services}). Stop an unused service or upgrade on /upgrade."
         )));
     }
 
@@ -1299,8 +1299,8 @@ pub(crate) async fn enforce_budgets_and_sync_billing_inner(db: &PgPool, run_sett
                     db,
                     r.owner_user_id,
                     AlertEvent::BudgetExceeded,
-                    "Cloud Compute spend limit reached",
-                    &format!("{reason} Stopped {stopped} running cloud service(s)."),
+                    "Spend limit reached",
+                    &format!("{reason} Stopped {stopped} running service(s)."),
                     "/usage",
                     &format!("budget-hard-{}-{ym}", r.owner_user_id),
                 )
@@ -1334,9 +1334,9 @@ pub(crate) async fn enforce_budgets_and_sync_billing_inner(db: &PgPool, run_sett
                 db,
                 r.owner_user_id,
                 AlertEvent::BudgetWarning,
-                "Cloud Compute spend warning",
+                "Spend warning",
                 &format!(
-                    "Your Cloud Compute usage reached {} (warning threshold: {}, hard cap: {}).",
+                    "Your usage reached {} (warning threshold: {}, hard cap: {}).",
                     format_cents(tracked_spend),
                     format_cents(warn_threshold),
                     format_cents(hard_limit)

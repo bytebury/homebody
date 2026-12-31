@@ -425,13 +425,28 @@ impl OrchestratorUseCases {
             }
 
             if !cloud_service.build_only {
-                let existing_targets = crate::domain::fleet::ServiceFleetTarget::list_for_service(
-                    self.db.as_ref(),
-                    cloud_service.id,
-                )
-                .await
-                .unwrap_or_default();
-                if existing_targets.is_empty() {
+                let (existing_targets, all_nodes) = tokio::join!(
+                    async {
+                        crate::domain::fleet::ServiceFleetTarget::list_for_service(
+                            self.db.as_ref(),
+                            cloud_service.id,
+                        )
+                        .await
+                        .unwrap_or_default()
+                    },
+                    async {
+                        crate::domain::fleet::FleetNode::list_all(self.db.as_ref())
+                            .await
+                            .unwrap_or_default()
+                    },
+                );
+                let live_target_node = existing_targets.iter().find_map(|t| {
+                    all_nodes
+                        .iter()
+                        .find(|n| n.id == t.fleet_node_id && n.is_online() && n.accepts_workloads)
+                });
+                if existing_targets.is_empty() || live_target_node.is_none() {
+                    let was_reassigned = !existing_targets.is_empty();
                     let effective = caps.effective_limits(cloud_service.resource_limits());
                     let required_ram = i64::from(effective.memory_limit_mb.unwrap_or(512));
                     match crate::domain::fleet::FleetNode::select_best_node_for_environment(
@@ -451,28 +466,26 @@ impl OrchestratorUseCases {
                                 cloud_service.effective_replicas(),
                             )
                             .await;
-                            let _ = Deployment::append_log(
-                                self.db.as_ref(),
-                                deployment.id,
-                                &format!(
-                                    "[cloud] auto-scheduled onto compute node '{}' ({}, runtime={})\n",
-                                    node.name, node.region, node.container_runtime
-                                ),
-                            )
-                            .await;
+                            let line = if was_reassigned {
+                                format!("[homebody] rescheduling deployment ({})...\n", node.region)
+                            } else {
+                                format!("[homebody] scheduling deployment ({})...\n", node.region)
+                            };
+                            let _ = Deployment::append_log(self.db.as_ref(), deployment.id, &line)
+                                .await;
                         }
                         None => {
                             let msg = if user.is_admin() {
-                                "No healthy hardened Fleet compute nodes have enough capacity. Scale or resume compute servers on /admin/cloud or /node."
+                                "No compute servers are online yet. Check your server capacity or retry in a minute."
                             } else {
-                                "Cloud Compute capacity is currently scaling up. Please retry your deploy in about 60 seconds."
+                                "Compute capacity is scaling up. Please retry your deploy in about a minute."
                             };
                             let _ = Deployment::finish(
                                 self.db.as_ref(),
                                 deployment.id,
                                 DeploymentStatus::Failed,
                                 msg,
-                                &format!("[cloud] {msg}\n"),
+                                &format!("[homebody] {msg}\n"),
                                 "",
                             )
                             .await;
@@ -487,6 +500,13 @@ impl OrchestratorUseCases {
                             return Err(AppError::Conflict(msg.to_string()));
                         }
                     }
+                } else if let Some(node) = live_target_node {
+                    let _ = Deployment::append_log(
+                        self.db.as_ref(),
+                        deployment.id,
+                        &format!("[homebody] starting deployment ({})...\n", node.region),
+                    )
+                    .await;
                 }
             }
 
@@ -655,7 +675,7 @@ impl OrchestratorUseCases {
                                     dep_id,
                                     DeploymentStatus::Failed,
                                     "Service was removed while building.",
-                                    "[cloud] build finished, but service was deleted.\n",
+                                    "[homebody] build finished, but service was deleted.\n",
                                     "",
                                 )
                                 .await;
@@ -669,7 +689,7 @@ impl OrchestratorUseCases {
                                     dep_id,
                                     DeploymentStatus::Failed,
                                     "Deployment cancelled because service was stopped or deleted.",
-                                    "[cloud] cancelled rollout: service was stopped or deleted mid-build.\n",
+                                    "[homebody] cancelled rollout: service was stopped or deleted mid-build.\n",
                                     "",
                                 )
                                 .await;
@@ -682,7 +702,7 @@ impl OrchestratorUseCases {
                                     dep_id,
                                     DeploymentStatus::Succeeded,
                                     msg,
-                                    "[cloud] Image built and ready.\n",
+                                    "[homebody] image built and ready.\n",
                                     &outcome.image,
                                 )
                                 .await;
@@ -709,7 +729,7 @@ impl OrchestratorUseCases {
                             )
                             .await;
                             if queued == 0 {
-                                let msg = "Built image cleanly, but failed to enqueue on Fleet compute nodes.";
+                                let msg = "Built image cleanly, but could not start deployment. Please retry.";
                                 let _ = Deployment::finish(
                                     bg_db.as_ref(),
                                     dep_id,
@@ -760,7 +780,7 @@ impl OrchestratorUseCases {
                     deployment.id,
                     DeploymentStatus::Succeeded,
                     msg,
-                    "[cloud] Image ready.\n",
+                    "[homebody] image ready.\n",
                     &cloud_service.image,
                 )
                 .await;
@@ -789,13 +809,13 @@ impl OrchestratorUseCases {
             )
             .await;
             if queued == 0 {
-                let msg = "Failed to enqueue deployment onto Fleet compute nodes.";
+                let msg = "Could not start deployment. Please retry shortly.";
                 let _ = Deployment::finish(
                     self.db.as_ref(),
                     deployment.id,
                     DeploymentStatus::Failed,
                     msg,
-                    &format!("[cloud] {msg}\n"),
+                    &format!("[homebody] {msg}\n"),
                     "",
                 )
                 .await;
