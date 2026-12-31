@@ -253,7 +253,124 @@ pub struct GitHubAuthScopes {
     pub account: Option<String>,
     pub has_workflow_scope: bool,
     pub has_packages_scope: bool,
+    pub has_write_packages_scope: bool,
     pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GhcrPushTokenCheck {
+    pub valid: bool,
+    pub can_push_packages: bool,
+    pub login: Option<String>,
+}
+
+type GhcrCheckCache = std::collections::HashMap<[u8; 32], (std::time::Instant, GhcrPushTokenCheck)>;
+
+static GITHUB_GHCR_CHECK_CACHE: LazyLock<tokio::sync::Mutex<GhcrCheckCache>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn parse_oauth_scopes_header(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn scopes_allow_ghcr_push(raw_scopes_header: Option<&str>) -> bool {
+    match raw_scopes_header {
+        // Fine-grained PATs and GitHub App tokens omit `X-OAuth-Scopes`; allow attempt.
+        None => true,
+        Some(raw) => parse_oauth_scopes_header(raw)
+            .iter()
+            .any(|s| s == "write:packages"),
+    }
+}
+
+/// Verifies whether `token` is accepted by GitHub and includes the
+/// `write:packages` scope required to `docker push` to `ghcr.io`.
+/// Cached for 120s keyed by SHA-256(token).
+pub async fn inspect_token_for_ghcr_push(token: &str) -> GhcrPushTokenCheck {
+    use sha2::{Digest, Sha256};
+
+    let token = token.trim();
+    if token.is_empty() {
+        return GhcrPushTokenCheck {
+            valid: false,
+            can_push_packages: false,
+            login: None,
+        };
+    }
+
+    let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    {
+        let cache = GITHUB_GHCR_CHECK_CACHE.lock().await;
+        if let Some((at, info)) = cache.get(&key)
+            && at.elapsed() < GITHUB_SCOPES_TTL
+        {
+            return info.clone();
+        }
+    }
+
+    let optimistic = GhcrPushTokenCheck {
+        valid: true,
+        can_push_packages: true,
+        login: None,
+    };
+
+    let Ok(resp) = GITHUB_HTTP_CLIENT
+        .get("https://api.github.com/user")
+        .timeout(Duration::from_secs(4))
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    else {
+        return optimistic;
+    };
+
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let info = GhcrPushTokenCheck {
+            valid: false,
+            can_push_packages: false,
+            login: None,
+        };
+        let mut cache = GITHUB_GHCR_CHECK_CACHE.lock().await;
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, (std::time::Instant::now(), info.clone()));
+        return info;
+    }
+
+    if !resp.status().is_success() {
+        return optimistic;
+    }
+
+    let raw_scopes = resp
+        .headers()
+        .get("x-oauth-scopes")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let can_push_packages = scopes_allow_ghcr_push(raw_scopes.as_deref());
+    let login = resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+        v.get("login")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+
+    let info = GhcrPushTokenCheck {
+        valid: true,
+        can_push_packages,
+        login,
+    };
+    let mut cache = GITHUB_GHCR_CHECK_CACHE.lock().await;
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(key, (std::time::Instant::now(), info.clone()));
+    info
 }
 
 static GITHUB_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
@@ -311,20 +428,17 @@ pub async fn inspect_github_scopes(db: &PgPool) -> GitHubAuthScopes {
             .get("x-oauth-scopes")
             .and_then(|v| v.to_str().ok())
         {
-            let scopes: Vec<String> = raw_scopes
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
+            let scopes = parse_oauth_scopes_header(raw_scopes);
             info.has_workflow_scope = scopes.iter().any(|s| s == "workflow");
-            info.has_packages_scope = scopes
-                .iter()
-                .any(|s| s == "read:packages" || s == "write:packages");
+            info.has_write_packages_scope = scopes.iter().any(|s| s == "write:packages");
+            info.has_packages_scope =
+                info.has_write_packages_scope || scopes.iter().any(|s| s == "read:packages");
             info.scopes = scopes;
         } else {
             // Fine-grained PATs omit X-OAuth-Scopes; optimistically allow attempt.
             info.has_workflow_scope = true;
             info.has_packages_scope = true;
+            info.has_write_packages_scope = true;
         }
         if info.account.is_none()
             && let Ok(v) = resp.json::<serde_json::Value>().await
@@ -1045,7 +1159,7 @@ pub async fn start_github_device_login(db: PgPool) -> Result<GitHubLoginChalleng
             "--web",
             "--insecure-storage",
             "--scopes",
-            "repo,admin:repo_hook,read:org,read:packages,workflow",
+            "repo,admin:repo_hook,read:org,read:packages,write:packages,workflow",
         ])
         .env("GH_CONFIG_DIR", &tmp_config_dir)
         .env("BROWSER", "true")
@@ -1746,6 +1860,19 @@ github.com
     fn detects_rust_project_in_workspace() {
         let tags = detect_project_tags(Path::new(env!("CARGO_MANIFEST_DIR")));
         assert!(tags.contains(&"Rust"));
+    }
+
+    #[test]
+    fn scopes_allow_ghcr_push_requires_write_packages_when_header_present() {
+        assert!(!scopes_allow_ghcr_push(Some(
+            "repo, admin:repo_hook, read:org, read:packages"
+        )));
+        assert!(scopes_allow_ghcr_push(Some(
+            "repo, admin:repo_hook, read:org, read:packages, write:packages"
+        )));
+        assert!(scopes_allow_ghcr_push(Some("WRITE:PACKAGES")));
+        // Fine-grained PATs omit X-OAuth-Scopes; optimistically allow attempt.
+        assert!(scopes_allow_ghcr_push(None));
     }
 
     #[sqlx::test]

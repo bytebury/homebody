@@ -123,6 +123,16 @@ impl PushSubscription {
         row.decrypt()
     }
 
+    pub async fn exists_for_user(db: &DbPool, user_id: PrimaryKey) -> Result<bool> {
+        let exists = sqlx::query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM push_subscriptions WHERE user_id = $1) AS "exists!""#,
+            user_id,
+        )
+        .fetch_one(db)
+        .await?;
+        Ok(exists)
+    }
+
     pub async fn list_for_user(db: &DbPool, user_id: PrimaryKey) -> Result<Vec<Self>> {
         let rows = sqlx::query_as!(
             PushSubscriptionRow,

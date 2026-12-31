@@ -1,3 +1,4 @@
+use crate::domain::push_subscription::PushSubscription;
 use crate::infra::api::SharedContext;
 use crate::infra::api::extract::current_user::CurrentUser;
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
@@ -118,6 +119,7 @@ struct NodeIndexTemplate {
     update_status: UpdateStatus,
     port: String,
     is_admin: bool,
+    has_push_alerts: bool,
 }
 
 #[derive(Template, WebTemplate)]
@@ -202,9 +204,10 @@ async fn node_page(
         backups_status,
         cloudflare,
         connect_client,
+        has_push_alerts,
         meta,
     ) = match &user {
-        Some(_) => {
+        Some(u) => {
             connect::maybe_sync_client_link_status_bg(state.db.clone());
             let (
                 shared,
@@ -214,6 +217,7 @@ async fn node_page(
                 backups_status,
                 cloudflare_cfg,
                 connect_cfg,
+                push_enabled,
             ) = tokio::join!(
                 SharedContext::new(&state),
                 node::inspect_node(),
@@ -222,6 +226,7 @@ async fn node_page(
                 backups::inspect_status(state.db.as_ref(), None, None),
                 cloudflare::load_config(state.db.as_ref()),
                 connect::load_client(state.db.as_ref()),
+                PushSubscription::exists_for_user(state.db.as_ref(), u.id),
             );
             (
                 shared,
@@ -231,6 +236,7 @@ async fn node_page(
                 Some(backups_status),
                 cloudflare_cfg.ok().flatten(),
                 connect_cfg.ok().flatten(),
+                push_enabled.unwrap_or(false),
                 PageMeta::private("Node & Security"),
             )
         }
@@ -242,6 +248,7 @@ async fn node_page(
             None,
             None,
             None,
+            false,
             PageMeta::new().title("Home Server Setup & Security").description(
                 "Zero-exposure home server defaults: loopback-only binding, UFW + DOCKER-USER firewall lockdown, systemd auto-start on boot, and $0 pluggable remote access (Homebody Connect, WireGuard QR, Cloudflare Tunnel, or Tailscale).",
             ),
@@ -285,6 +292,7 @@ async fn node_page(
         update_status: self_update::cached_status(),
         port,
         is_admin,
+        has_push_alerts,
     })
 }
 

@@ -3291,8 +3291,15 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
         drop(ptx);
 
         let registry_host = job.registry_server.as_deref().unwrap_or("");
+        let mut saw_scope_error = false;
         let push_status = tokio::time::timeout(Duration::from_secs(600), async {
             while let Some(line) = prx.recv().await {
+                let lower = line.to_ascii_lowercase();
+                if lower.contains("does not match expected scopes")
+                    || lower.contains("permission_denied")
+                {
+                    saw_scope_error = true;
+                }
                 if !line.contains(&job.image_tag)
                     && (registry_host.is_empty() || !line.contains(registry_host))
                     && !line.contains(".dkr.ecr.")
@@ -3307,6 +3314,11 @@ async fn run_job_steps_in_dir<F: Fn(&str)>(
         .map_err(|e| format!("docker push wait error: {e}"))?;
 
         if !push_status.success() {
+            if saw_scope_error && registry_host == "ghcr.io" {
+                emit(
+                    "[worker] hint: GHCR rejected the GitHub token scopes. Reconnect GitHub in Settings -> Integrations to grant write:packages.",
+                );
+            }
             return Err("docker push failed on Build Machine (see logs)".to_string());
         }
         emit("[worker] ✓ built image pushed");

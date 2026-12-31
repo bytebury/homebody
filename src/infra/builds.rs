@@ -1060,18 +1060,36 @@ async fn resolve_platform_registry_push(
     })
 }
 
+enum PersonalGhcrPush {
+    Ready(build_worker::RegistryPushConfig),
+    MissingWritePackagesScope,
+    NotConfigured,
+}
+
 async fn resolve_personal_ghcr_push(
     db: &PgPool,
     owner_user_id: PrimaryKey,
     service: &Service,
     spec: &DeploySpec,
-) -> Option<build_worker::RegistryPushConfig> {
-    let (owner, repo) = parse_github_owner_repo(&spec.git_repo)?;
-    let token = spec
+) -> PersonalGhcrPush {
+    let Some((owner, repo)) = parse_github_owner_repo(&spec.git_repo) else {
+        return PersonalGhcrPush::NotConfigured;
+    };
+    let Some(token) = spec
         .git_auth_token
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .or(source_picker::resolve_github_token_for_user(db, owner_user_id, false).await)?;
+        .or(source_picker::resolve_github_token_for_user(db, owner_user_id, false).await)
+    else {
+        return PersonalGhcrPush::NotConfigured;
+    };
+    let check = source_picker::inspect_token_for_ghcr_push(&token).await;
+    if !check.valid {
+        return PersonalGhcrPush::NotConfigured;
+    }
+    if !check.can_push_packages {
+        return PersonalGhcrPush::MissingWritePackagesScope;
+    }
     let suffix: u16 = rand::rng().random();
     let tag = format!(
         "{}-hb-{}-{suffix:04x}",
@@ -1079,10 +1097,10 @@ async fn resolve_personal_ghcr_push(
         Utc::now().timestamp()
     );
     let image_tag = format!("{}:{tag}", expected_ghcr_repo(&owner, &repo));
-    Some(build_worker::RegistryPushConfig {
+    PersonalGhcrPush::Ready(build_worker::RegistryPushConfig {
         image_tag,
         server: "ghcr.io".to_string(),
-        username: "x-access-token".to_string(),
+        username: check.login.unwrap_or_else(|| "x-access-token".to_string()),
         password: token,
     })
 }
@@ -1223,35 +1241,43 @@ pub async fn run_offloaded_build(
                 logs: full_logs,
                 used_personal_builder: true,
             });
-        } else if let Some(push_cfg) =
-            resolve_personal_ghcr_push(db, owner_user_id, service, spec).await
-        {
-            emit(&format!(
-                "[homebody:builds] using your personal Build Machine (target_platform={platform}, $0 build fee)"
-            ));
-            let image = build_worker::run_paired_worker_build_with_options(
-                db,
-                service,
-                spec,
-                &platform,
-                build_worker::PairedBuildOptions {
-                    owner_user_id: Some(owner_user_id),
-                    registry_push: Some(push_cfg),
-                },
-                &mut full_logs,
-                log_tx,
-            )
-            .await?;
-            record_last_built_image(db, service.id, &image).await;
-            return Ok(OffloadBuildOutcome {
-                image,
-                logs: full_logs,
-                used_personal_builder: true,
-            });
         } else {
-            emit(
-                "[homebody:builds] personal Build Machine is online, but pushing to GHCR on Homebody Cloud requires a GitHub repo + connected GitHub account (Settings -> GitHub); falling back to platform build...",
-            );
+            match resolve_personal_ghcr_push(db, owner_user_id, service, spec).await {
+                PersonalGhcrPush::Ready(push_cfg) => {
+                    emit(&format!(
+                        "[homebody:builds] using your personal Build Machine (target_platform={platform}, $0 build fee)"
+                    ));
+                    let image = build_worker::run_paired_worker_build_with_options(
+                        db,
+                        service,
+                        spec,
+                        &platform,
+                        build_worker::PairedBuildOptions {
+                            owner_user_id: Some(owner_user_id),
+                            registry_push: Some(push_cfg),
+                        },
+                        &mut full_logs,
+                        log_tx,
+                    )
+                    .await?;
+                    record_last_built_image(db, service.id, &image).await;
+                    return Ok(OffloadBuildOutcome {
+                        image,
+                        logs: full_logs,
+                        used_personal_builder: true,
+                    });
+                }
+                PersonalGhcrPush::MissingWritePackagesScope => {
+                    emit(
+                        "[homebody:builds] personal Build Machine is online, but your GitHub token is missing the write:packages scope needed to push to GHCR. Reconnect GitHub in Settings -> Integrations to grant write:packages; falling back to platform build...",
+                    );
+                }
+                PersonalGhcrPush::NotConfigured => {
+                    emit(
+                        "[homebody:builds] personal Build Machine is online, but pushing to GHCR on Homebody Cloud requires a GitHub repo + connected GitHub account (Settings -> Integrations); falling back to platform build...",
+                    );
+                }
+            }
         }
     }
 

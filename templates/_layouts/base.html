@@ -38,6 +38,7 @@
     <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"attributesToSettle":["class","width","height"]}' />
     <script type="application/ld+json">{{ shared.structured_data_json()|safe }}</script>
     <link rel="stylesheet" href="{{ shared.asset("/assets/styles.css") }}" />
+    <link rel="expect" blocking="render" href="#main" />
     {% include "_partials/scripts.html" %}
     {% if shared.web_app.service_worker_enabled %}
       <script src="{{ shared.asset("/assets/scripts/service_worker.js") }}" defer></script>
