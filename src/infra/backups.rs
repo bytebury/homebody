@@ -1422,14 +1422,20 @@ async fn dump_postgres(
     service: &Service,
     logs: &mut Vec<String>,
 ) -> Result<Vec<u8>> {
-    let pg_user = service
-        .env_vars
+    dump_postgres_env(container, &service.env_vars, logs).await
+}
+
+async fn dump_postgres_env(
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    logs: &mut Vec<String>,
+) -> Result<Vec<u8>> {
+    let pg_user = env_vars
         .get("POSTGRES_USER")
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("postgres");
-    let pg_db = service
-        .env_vars
+    let pg_db = env_vars
         .get("POSTGRES_DB")
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
@@ -1457,14 +1463,20 @@ async fn dump_postgres(
 }
 
 async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8]) -> Result<()> {
-    let pg_user = service
-        .env_vars
+    restore_postgres_env(container, &service.env_vars, dump_bytes).await
+}
+
+async fn restore_postgres_env(
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    dump_bytes: &[u8],
+) -> Result<()> {
+    let pg_user = env_vars
         .get("POSTGRES_USER")
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("postgres");
-    let pg_db = service
-        .env_vars
+    let pg_db = env_vars
         .get("POSTGRES_DB")
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
@@ -1497,10 +1509,17 @@ async fn dump_sqlite(
     service: &Service,
     logs: &mut Vec<String>,
 ) -> Result<Vec<u8>> {
-    let db_path = service
-        .env_vars
+    dump_sqlite_env(container, &service.env_vars, logs).await
+}
+
+async fn dump_sqlite_env(
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    logs: &mut Vec<String>,
+) -> Result<Vec<u8>> {
+    let db_path = env_vars
         .get("SQLITE_DB_PATH")
-        .or_else(|| service.env_vars.get("SQLITE_PATH"))
+        .or_else(|| env_vars.get("SQLITE_PATH"))
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
         .unwrap_or("/data/app.db");
@@ -1533,10 +1552,17 @@ fi
 }
 
 async fn restore_sqlite(container: &str, service: &Service, db_bytes: &[u8]) -> Result<()> {
-    let db_path = service
-        .env_vars
+    restore_sqlite_env(container, &service.env_vars, db_bytes).await
+}
+
+async fn restore_sqlite_env(
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    db_bytes: &[u8],
+) -> Result<()> {
+    let db_path = env_vars
         .get("SQLITE_DB_PATH")
-        .or_else(|| service.env_vars.get("SQLITE_PATH"))
+        .or_else(|| env_vars.get("SQLITE_PATH"))
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
         .unwrap_or("/data/app.db");
@@ -1573,6 +1599,10 @@ async fn dump_redis(
     _service: &Service,
     logs: &mut Vec<String>,
 ) -> Result<Vec<u8>> {
+    dump_redis_container(container, logs).await
+}
+
+async fn dump_redis_container(container: &str, logs: &mut Vec<String>) -> Result<Vec<u8>> {
     logs.push("[homebody:backups] triggering Redis SAVE and capturing /data/dump.rdb".into());
 
     let save_out = tokio::time::timeout(
@@ -2065,6 +2095,72 @@ async fn delete_stored_backup(
             Ok(())
         }
     }
+}
+
+/// Dumps a running database/stateful container's raw bytes for Cloud Failover
+/// standby sync or failback resync, reusing the native backup engine.
+pub(crate) async fn dump_container_bytes_for_failover(
+    engine: BackupEngine,
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
+    let mut logs = Vec::new();
+    match engine {
+        BackupEngine::Postgres => dump_postgres_env(container, env_vars, &mut logs).await,
+        BackupEngine::Sqlite => dump_sqlite_env(container, env_vars, &mut logs).await,
+        BackupEngine::Redis => dump_redis_container(container, &mut logs).await,
+        BackupEngine::Volume => dump_volume(container, &mut logs).await,
+    }
+}
+
+/// Restores raw backup bytes into a running database/stateful container during
+/// Cloud Failover activation or failback resync.
+pub(crate) async fn restore_container_bytes_for_failover(
+    engine: BackupEngine,
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    raw_bytes: &[u8],
+) -> Result<()> {
+    match engine {
+        BackupEngine::Postgres => restore_postgres_env(container, env_vars, raw_bytes).await,
+        BackupEngine::Sqlite => restore_sqlite_env(container, env_vars, raw_bytes).await,
+        BackupEngine::Redis => restore_redis(container, raw_bytes).await,
+        BackupEngine::Volume => restore_volume(container, raw_bytes).await,
+    }
+}
+
+/// Encrypts and writes a Cloud Failover snapshot blob using the server's
+/// configured backup storage backend (S3/R2 when configured, otherwise local
+/// encrypted disk).
+pub(crate) async fn write_failover_blob(
+    db: &DbPool,
+    key: &str,
+    raw_bytes: &[u8],
+) -> Result<(BackupStorageBackend, String)> {
+    let cfg = load_config(db).await.unwrap_or_default();
+    let encrypted = encryption::encrypt_bytes(raw_bytes)?;
+    write_encrypted_backup(&cfg, key, &encrypted).await?;
+    Ok((cfg.backend, key.to_string()))
+}
+
+/// Reads and decrypts a Cloud Failover snapshot blob.
+pub(crate) async fn read_failover_blob(
+    db: &DbPool,
+    backend: BackupStorageBackend,
+    key: &str,
+) -> Result<Vec<u8>> {
+    let cfg = load_config(db).await.unwrap_or_default();
+    read_decrypted_backup(&cfg, backend, key).await
+}
+
+/// Deletes a Cloud Failover snapshot blob (best-effort idempotent).
+pub(crate) async fn delete_failover_blob(
+    db: &DbPool,
+    backend: BackupStorageBackend,
+    key: &str,
+) -> Result<()> {
+    let cfg = load_config(db).await.unwrap_or_default();
+    delete_stored_backup(&cfg, backend, key).await
 }
 
 fn safe_local_path(key: &str) -> Result<PathBuf> {

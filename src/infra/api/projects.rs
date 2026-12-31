@@ -358,6 +358,18 @@ pub fn routes() -> Router<SharedState> {
             post(publish_cloud_custom_domain),
         )
         .route(
+            "/projects/{id}/services/{service_id}/domain/cloudflare-token",
+            post(connect_user_cloudflare_dns_token),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/domain/cloudflare-token/disconnect",
+            post(disconnect_user_cloudflare_dns_token),
+        )
+        .route(
+            "/projects/{id}/services/{service_id}/domain/cloudflare-cname",
+            post(apply_user_cloudflare_cname),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/custom-domain",
             post(publish_custom_domain),
         )
@@ -2680,6 +2692,7 @@ struct InspectServiceModal {
     connect_domain: String,
     default_subdomain: String,
     fleet_cname_target: String,
+    user_cf_dns_connected: bool,
     service_domains: Vec<crate::domain::service::ServiceDomain>,
     domain_error: Option<String>,
 }
@@ -3460,6 +3473,11 @@ async fn load_inspect_modal_ext(
         Vec::new()
     };
     let env_text = service.env_vars_text();
+    let user_cf_dns_connected = if !local_docker_enabled {
+        cloudflare::user_has_dns_token(state.db.as_ref(), user.id).await
+    } else {
+        false
+    };
     Ok(InspectServiceModal {
         project,
         service,
@@ -3561,6 +3579,7 @@ async fn load_inspect_modal_ext(
             .find(|d| d.provider == "fleet")
             .map(|d| d.hostname.clone())
             .unwrap_or_default(),
+        user_cf_dns_connected,
         service_domains,
         domain_error,
     })
@@ -6115,15 +6134,38 @@ async fn publish_cloud_custom_domain(
         return Err(AppError::NotFound("Service not found.".into()));
     }
 
-    let err = crate::infra::fleet::publish_custom_fleet_external_domain(
+    let err = match crate::infra::fleet::publish_custom_fleet_external_domain(
         state.db.as_ref(),
         user.is_admin(),
         &service,
         &form.hostname,
     )
     .await
-    .err()
-    .map(|e| e.to_string());
+    {
+        Ok(url) => {
+            // If the user connected their personal Cloudflare DNS token,
+            // auto-configure the CNAME record in the same click when the
+            // domain matches one of their zones.
+            if cloudflare::user_has_dns_token(state.db.as_ref(), user.id).await
+                && let Some(host) = cloudflare::hostname_from_url(&url)
+                && let Ok(domains) = Service::list_domains(state.db.as_ref(), service.id).await
+                && let Some(cname_target) = domains
+                    .iter()
+                    .find(|d| d.provider == "fleet")
+                    .map(|d| d.hostname.as_str())
+            {
+                let _ = cloudflare::set_user_cloudflare_cname(
+                    state.db.as_ref(),
+                    user.id,
+                    &host,
+                    cname_target,
+                )
+                .await;
+            }
+            None
+        }
+        Err(e) => Some(e.to_string()),
+    };
 
     let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
     Ok((
@@ -6132,6 +6174,103 @@ async fn publish_cloud_custom_domain(
             ("HX-Reswap", "innerHTML"),
             ("HX-Trigger", "canvasUpdated"),
         ],
+        modal,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct UserCloudflareTokenForm {
+    #[serde(default)]
+    api_token: String,
+}
+
+async fn connect_user_cloudflare_dns_token(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<UserCloudflareTokenForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let err = cloudflare::save_user_dns_token(state.db.as_ref(), user.id, &form.api_token)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+async fn disconnect_user_cloudflare_dns_token(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let _ = cloudflare::disconnect_user_dns_token(state.db.as_ref(), user.id).await;
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", None).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
+        modal,
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct ApplyCloudflareCnameForm {
+    #[serde(default)]
+    hostname: String,
+}
+
+async fn apply_user_cloudflare_cname(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    axum::Form(form): axum::Form<ApplyCloudflareCnameForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+    let domains = Service::list_domains(state.db.as_ref(), service.id).await?;
+    let owns_host = domains
+        .iter()
+        .any(|d| d.provider == "fleet_custom" && d.hostname.eq_ignore_ascii_case(&form.hostname));
+    let cname_target = domains
+        .iter()
+        .find(|d| d.provider == "fleet")
+        .map(|d| d.hostname.clone())
+        .unwrap_or_default();
+    let err = if !owns_host {
+        Some("Custom domain not found on this service.".to_string())
+    } else if cname_target.is_empty() {
+        Some("Deploy this service first so its CNAME target is ready.".to_string())
+    } else {
+        cloudflare::set_user_cloudflare_cname(
+            state.db.as_ref(),
+            user.id,
+            &form.hostname,
+            &cname_target,
+        )
+        .await
+        .err()
+        .map(|e| e.to_string())
+    };
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+    Ok((
+        [("HX-Retarget", "#modal"), ("HX-Reswap", "innerHTML")],
         modal,
     ))
 }

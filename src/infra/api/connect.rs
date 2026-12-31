@@ -55,9 +55,40 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/connect/node/teams", get(api_node_teams))
         .route("/api/connect/node/unlink", post(api_unlink_node))
         .route("/api/connect/node", delete(api_disconnect_node))
+        .route("/api/connect/node/heartbeat", post(api_node_heartbeat))
+        .route(
+            "/api/connect/node/failover/manifest",
+            put(api_upload_failover_manifest)
+                .layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
+            "/api/connect/node/failover/snapshots",
+            put(api_upload_failover_snapshot)
+                .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route(
+            "/api/connect/node/failover/failback/{snapshot_id}",
+            get(api_download_failback_snapshot),
+        )
+        .route(
+            "/api/connect/node/failover/failback/ack",
+            post(api_ack_failback),
+        )
         .route("/connect", get(connect_dashboard))
         .route("/connect/nodes/{id}/rename", post(rename_node_from_web))
         .route("/connect/nodes/{id}/team", post(update_node_team))
+        .route(
+            "/connect/nodes/{id}/failover",
+            post(update_node_failover_from_web),
+        )
+        .route(
+            "/connect/nodes/{id}/failover/activate",
+            post(trigger_node_failover_from_web),
+        )
+        .route(
+            "/connect/nodes/{id}/failover/failback",
+            post(trigger_node_failback_from_web),
+        )
         .route("/connect/nodes/{id}/unlink", post(unlink_node_from_web))
         .route(
             "/connect/nodes/{id}/disconnect",
@@ -411,6 +442,7 @@ struct ConnectDashboardTemplate {
     shared: SharedContext,
     relay_enabled: bool,
     cloud_compute_enabled: bool,
+    can_use_failover: bool,
     domain: String,
     nodes: Vec<ConnectNodeSummary>,
     user_teams: Vec<Team>,
@@ -463,6 +495,7 @@ async fn connect_dashboard(
             )
     };
 
+    let can_use_failover = user.as_ref().is_some_and(|u| u.is_pro() || u.is_admin());
     Ok(ConnectDashboardTemplate {
         shared: shared
             .with_user(user)
@@ -470,6 +503,7 @@ async fn connect_dashboard(
             .with_meta(meta),
         relay_enabled,
         cloud_compute_enabled,
+        can_use_failover,
         domain,
         nodes,
         user_teams,
@@ -1014,5 +1048,199 @@ async fn disconnect_node_from_web(
         ));
     }
     connect::relay_teardown_node(state.db.as_ref(), &node).await?;
+    Ok(refresh!(&headers))
+}
+
+// ============================================================================
+// Cloud Failover Relay API + Pro User Controls
+// ============================================================================
+
+async fn api_node_heartbeat(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match crate::infra::failover::handle_node_heartbeat(state.db.as_ref(), node.id).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+async fn api_upload_failover_manifest(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(manifest): Json<crate::domain::failover::FailoverManifest>,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match crate::infra::failover::handle_manifest_upload(state.db.as_ref(), node.id, manifest).await
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadFailoverSnapshotQuery {
+    service_key: String,
+    #[serde(default)]
+    engine: String,
+}
+
+async fn api_upload_failover_snapshot(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(query): Query<UploadFailoverSnapshotQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match crate::infra::failover::handle_standby_snapshot_upload(
+        state.db.as_ref(),
+        node.id,
+        &query.service_key,
+        &query.engine,
+        &body,
+    )
+    .await
+    {
+        Ok(snap) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "id": snap.id, "size_bytes": snap.size_bytes })),
+        )
+            .into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+async fn api_download_failback_snapshot(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(snapshot_id): Path<PrimaryKey>,
+) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match crate::infra::failover::handle_failback_snapshot_download(
+        state.db.as_ref(),
+        node.id,
+        snapshot_id,
+    )
+    .await
+    {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+async fn api_ack_failback(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let token = match extract_bearer(&headers) {
+        Ok(t) => t,
+        Err(err) => return json_err(err),
+    };
+    let node = match connect::relay_authenticate_node(state.db.as_ref(), token).await {
+        Ok(n) => n,
+        Err(err) => return json_err(err),
+    };
+    match crate::infra::failover::handle_failback_ack(state.db.as_ref(), node.id).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(err) => json_err(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateFailoverForm {
+    #[serde(default)]
+    enabled: Option<String>,
+    #[serde(default = "default_grace_secs")]
+    grace_secs: i32,
+    #[serde(default = "default_snapshot_interval_mins")]
+    snapshot_interval_mins: i32,
+    #[serde(default)]
+    auto_failback: Option<String>,
+}
+
+fn default_grace_secs() -> i32 {
+    120
+}
+
+fn default_snapshot_interval_mins() -> i32 {
+    15
+}
+
+async fn update_node_failover_from_web(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<UpdateFailoverForm>,
+) -> Result<impl IntoResponse> {
+    let enabled = form
+        .enabled
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+    let auto_failback = form
+        .auto_failback
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+    crate::infra::failover::update_node_failover_settings(
+        state.db.as_ref(),
+        &user,
+        id,
+        enabled,
+        form.grace_secs,
+        form.snapshot_interval_mins,
+        auto_failback,
+    )
+    .await?;
+    Ok(refresh!(&headers))
+}
+
+async fn trigger_node_failover_from_web(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    crate::infra::failover::trigger_manual_failover(&state.db, &user, id).await?;
+    Ok(refresh!(&headers))
+}
+
+async fn trigger_node_failback_from_web(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path(id): Path<PrimaryKey>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    crate::infra::failover::trigger_manual_failback(&state.db, &user, id).await?;
     Ok(refresh!(&headers))
 }

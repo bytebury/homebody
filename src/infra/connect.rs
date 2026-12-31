@@ -143,6 +143,7 @@ impl ConnectNodeRow {
             can_manage,
             last_seen_at: self.last_seen_at,
             created_at: self.created_at,
+            failover: crate::domain::failover::NodeFailoverSummary::default(),
         }
     }
 }
@@ -166,6 +167,8 @@ pub struct ConnectNodeSummary {
     pub can_manage: bool,
     pub last_seen_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub failover: crate::domain::failover::NodeFailoverSummary,
 }
 
 impl ConnectNodeSummary {
@@ -280,7 +283,7 @@ pub struct ConnectClientConfig {
     pub node_slug: String,
     pub dashboard_url: String,
     pub linked_account_email: String,
-    node_token: String,
+    pub(crate) node_token: String,
     tunnel_token: String,
 }
 
@@ -1691,6 +1694,10 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
         SELECT
             n.id, n.user_id, n.team_id, n.slug, n.name, n.tunnel_id, n.tunnel_name,
             n.dashboard_hostname, n.routes_json, n.local_port, n.last_seen_at, n.created_at,
+            n.failover_enabled, n.failover_grace_secs, n.failover_snapshot_interval_mins,
+            n.failover_auto_failback, n.failover_state, n.failover_status_message,
+            n.failover_last_error, n.failover_manifest_encrypted,
+            n.failover_manifest_synced_at, n.failover_activated_at,
             t.name AS "team_name?",
             CASE WHEN t.cloud_team_id IS NULL THEN t.owner_user_id ELSE NULL END AS "team_owner_user_id?",
             BOOL_OR(
@@ -1714,6 +1721,12 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
     .fetch_all(db)
     .await?;
 
+    let node_ids: Vec<PrimaryKey> = rows.iter().map(|r| r.id).collect();
+    let snap_stats =
+        crate::domain::failover::FailoverSnapshot::standby_stats_for_nodes(db, &node_ids)
+            .await
+            .unwrap_or_default();
+
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let is_owner = r.user_id == Some(user.id);
@@ -1721,6 +1734,34 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
             || user.is_admin()
             || r.team_owner_user_id == Some(user.id)
             || r.is_team_manager.unwrap_or(false);
+        let (synced_service_count, synced_db_count) =
+            if !r.failover_manifest_encrypted.trim().is_empty() {
+                let manifest = crate::domain::failover::FailoverManifest::decrypt(
+                    &r.failover_manifest_encrypted,
+                )
+                .unwrap_or_default();
+                let dbs = manifest.services.iter().filter(|s| s.is_database).count();
+                (manifest.services.len(), dbs)
+            } else {
+                (0, 0)
+            };
+        let (snapshot_count, snapshot_total_bytes) =
+            snap_stats.get(&r.id).copied().unwrap_or((0, 0));
+        let failover = crate::domain::failover::NodeFailoverSummary {
+            enabled: r.failover_enabled,
+            grace_secs: r.failover_grace_secs,
+            snapshot_interval_mins: r.failover_snapshot_interval_mins,
+            auto_failback: r.failover_auto_failback,
+            state: crate::domain::failover::FailoverState::parse(&r.failover_state),
+            status_message: r.failover_status_message,
+            last_error: r.failover_last_error,
+            synced_service_count,
+            synced_db_count,
+            snapshot_count,
+            snapshot_total_bytes,
+            manifest_synced_at: r.failover_manifest_synced_at,
+            activated_at: r.failover_activated_at,
+        };
         let node = ConnectNodeRow {
             id: r.id,
             user_id: r.user_id,
@@ -1735,7 +1776,9 @@ pub async fn relay_list_user_nodes(db: &PgPool, user: &User) -> Result<Vec<Conne
             last_seen_at: r.last_seen_at,
             created_at: r.created_at,
         };
-        out.push(node.summary_for(is_owner, can_manage, r.team_name));
+        let mut summary = node.summary_for(is_owner, can_manage, r.team_name);
+        summary.failover = failover;
+        out.push(summary);
     }
     Ok(out)
 }

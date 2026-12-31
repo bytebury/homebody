@@ -44,6 +44,12 @@ pub fn routes() -> Router<SharedState> {
             "/api/fleet/agent/jobs/{job_id}/complete",
             post(agent_complete_job).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
+        .route(
+            "/api/fleet/agent/jobs/{job_id}/blob",
+            get(agent_download_job_blob)
+                .post(agent_upload_job_blob)
+                .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
 }
 
 async fn agent_install_script() -> impl IntoResponse {
@@ -157,5 +163,35 @@ async fn agent_complete_job(
 ) -> Result<impl IntoResponse> {
     let node = authenticate_agent(&state, &client_ip, &headers).await?;
     fleet::complete_job(state.db.as_ref(), &node, job_id, &payload).await?;
+    Ok((StatusCode::OK, Json(json!({ "ok": true }))))
+}
+
+async fn agent_download_job_blob(
+    State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
+    headers: HeaderMap,
+    Path(job_id): Path<PrimaryKey>,
+) -> Result<impl IntoResponse> {
+    let node = authenticate_agent(&state, &client_ip, &headers).await?;
+    let bytes = fleet::fetch_job_failover_blob(state.db.as_ref(), &node, job_id).await?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    ))
+}
+
+async fn agent_upload_job_blob(
+    State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
+    headers: HeaderMap,
+    Path(job_id): Path<PrimaryKey>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse> {
+    let node = authenticate_agent(&state, &client_ip, &headers).await?;
+    fleet::store_job_failback_blob(state.db.as_ref(), &node, job_id, &body).await?;
     Ok((StatusCode::OK, Json(json!({ "ok": true }))))
 }

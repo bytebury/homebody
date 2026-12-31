@@ -7,6 +7,7 @@ pub mod country;
 pub mod cron_job;
 pub mod deployment;
 pub mod environment;
+pub mod failover;
 pub mod feature_toggle;
 pub mod fleet;
 pub mod load_balancer;

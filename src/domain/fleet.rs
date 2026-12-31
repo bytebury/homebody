@@ -1345,7 +1345,7 @@ impl FleetDeployJob {
                    error_message = ''
              WHERE id = $1
                 OR (
-                    action IN ('logs', 'db_query')
+                    action IN ('logs', 'db_query', 'db_dump', 'db_restore')
                     AND (logs <> '' OR error_message <> '')
                     AND updated_at < NOW() - INTERVAL '2 minutes'
                 )
