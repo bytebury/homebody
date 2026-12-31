@@ -22,18 +22,21 @@ const SETTLEMENT_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BillingPricingConfig {
-    /// Micro-dollars ($0.000001) per vCPU-hour (default 27,800 = $0.0278/vCPU-hr).
+    /// Micro-dollars ($0.000001) per vCPU-hour (default 25,000 = $0.0250/vCPU-hr = $18/mo).
     pub vcpu_microdollars_per_hr: i64,
-    /// Micro-dollars per GiB-hour of RAM (default 13,900 = $0.0139/GiB-hr).
+    /// Micro-dollars per GiB-hour of RAM (default 12,500 = $0.0125/GiB-hr = $9/mo).
     pub memory_microdollars_per_gib_hr: i64,
-    /// Micro-dollars per GiB-hour of writable disk (default 350 = $0.00035/GiB-hr).
+    /// Micro-dollars per GiB-hour of writable disk (default 210 = $0.00021/GiB-hr = $0.15/mo).
     pub disk_microdollars_per_gib_hr: i64,
-    /// Micro-dollars per GiB of outbound egress (default 50,000 = $0.05/GiB).
+    /// Micro-dollars per GiB of outbound egress (default 45,000 = $0.045/GiB).
     pub egress_microdollars_per_gib: i64,
-    /// Micro-dollars per build minute (default 5,000 = $0.005/min).
+    /// Micro-dollars per build minute (default 0 = free builds, rate-limited by deploys/hr).
     pub build_microdollars_per_min: i64,
     /// Default one-time starter credit balance in cents (default 500 = $5.00).
     pub free_trial_credit_cents: i64,
+    /// Monthly included Cloud Compute usage credit for Professional plans in
+    /// cents (default 500 = $5.00/mo, resets each UTC month).
+    pub pro_monthly_credit_cents: i64,
     /// Default monthly soft spend warning limit in cents (default 2500 = $25.00).
     pub default_soft_limit_cents: i64,
     /// Default monthly hard spend cap in cents (default 5000 = $50.00).
@@ -52,12 +55,13 @@ pub struct BillingPricingConfig {
 impl Default for BillingPricingConfig {
     fn default() -> Self {
         Self {
-            vcpu_microdollars_per_hr: 27_800,
-            memory_microdollars_per_gib_hr: 13_900,
-            disk_microdollars_per_gib_hr: 350,
-            egress_microdollars_per_gib: 50_000,
-            build_microdollars_per_min: 5_000,
+            vcpu_microdollars_per_hr: 25_000,
+            memory_microdollars_per_gib_hr: 12_500,
+            disk_microdollars_per_gib_hr: 210,
+            egress_microdollars_per_gib: 45_000,
+            build_microdollars_per_min: 0,
             free_trial_credit_cents: 500,
+            pro_monthly_credit_cents: 500,
             default_soft_limit_cents: 2_500,
             default_hard_limit_cents: 5_000,
             require_payment_method_for_cloud: true,
@@ -224,6 +228,10 @@ impl BillingPricingConfig {
         format_whole_or_cents(self.free_trial_credit_cents)
     }
 
+    pub fn pro_monthly_credit_display(&self) -> String {
+        format_whole_or_cents(self.pro_monthly_credit_cents)
+    }
+
     pub fn default_soft_limit_display(&self) -> String {
         format_whole_or_cents(self.default_soft_limit_cents)
     }
@@ -244,6 +252,7 @@ impl BillingPricingConfig {
                    egress_microdollars_per_gib,
                    build_microdollars_per_min,
                    free_trial_credit_cents,
+                   pro_monthly_credit_cents,
                    default_soft_limit_cents,
                    default_hard_limit_cents,
                    require_payment_method_for_cloud,
@@ -267,6 +276,7 @@ impl BillingPricingConfig {
                 egress_microdollars_per_gib: r.egress_microdollars_per_gib,
                 build_microdollars_per_min: r.build_microdollars_per_min,
                 free_trial_credit_cents: r.free_trial_credit_cents,
+                pro_monthly_credit_cents: r.pro_monthly_credit_cents,
                 default_soft_limit_cents: r.default_soft_limit_cents,
                 default_hard_limit_cents: r.default_hard_limit_cents,
                 require_payment_method_for_cloud: r.require_payment_method_for_cloud,
@@ -303,6 +313,7 @@ impl BillingPricingConfig {
                 egress_microdollars_per_gib,
                 build_microdollars_per_min,
                 free_trial_credit_cents,
+                pro_monthly_credit_cents,
                 default_soft_limit_cents,
                 default_hard_limit_cents,
                 require_payment_method_for_cloud,
@@ -313,7 +324,7 @@ impl BillingPricingConfig {
                 stripe_meter_event_name,
                 updated_at
             )
-            VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+            VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
             ON CONFLICT (id) DO UPDATE SET
                 vcpu_microdollars_per_hr = EXCLUDED.vcpu_microdollars_per_hr,
                 memory_microdollars_per_gib_hr = EXCLUDED.memory_microdollars_per_gib_hr,
@@ -321,6 +332,7 @@ impl BillingPricingConfig {
                 egress_microdollars_per_gib = EXCLUDED.egress_microdollars_per_gib,
                 build_microdollars_per_min = EXCLUDED.build_microdollars_per_min,
                 free_trial_credit_cents = EXCLUDED.free_trial_credit_cents,
+                pro_monthly_credit_cents = EXCLUDED.pro_monthly_credit_cents,
                 default_soft_limit_cents = EXCLUDED.default_soft_limit_cents,
                 default_hard_limit_cents = EXCLUDED.default_hard_limit_cents,
                 require_payment_method_for_cloud = EXCLUDED.require_payment_method_for_cloud,
@@ -337,6 +349,7 @@ impl BillingPricingConfig {
             self.egress_microdollars_per_gib.clamp(0, 10_000_000),
             self.build_microdollars_per_min.clamp(0, 10_000_000),
             self.free_trial_credit_cents.clamp(0, 100_000_000),
+            self.pro_monthly_credit_cents.clamp(0, 100_000_000),
             self.default_soft_limit_cents.clamp(100, 100_000_000),
             self.default_hard_limit_cents.clamp(100, 100_000_000),
             self.require_payment_method_for_cloud,
@@ -356,6 +369,8 @@ impl BillingPricingConfig {
 pub struct UserBillingAccount {
     pub user_id: PrimaryKey,
     pub credit_balance_cents: i64,
+    pub pro_credit_month: String,
+    pub pro_credit_used_cents: i64,
     pub soft_spend_limit_cents: Option<i64>,
     pub hard_spend_limit_cents: Option<i64>,
     pub cloud_compute_suspended: bool,
@@ -369,6 +384,8 @@ impl UserBillingAccount {
         Self {
             user_id,
             credit_balance_cents: pricing.free_trial_credit_cents,
+            pro_credit_month: String::new(),
+            pro_credit_used_cents: 0,
             soft_spend_limit_cents: None,
             hard_spend_limit_cents: None,
             cloud_compute_suspended: false,
@@ -376,6 +393,26 @@ impl UserBillingAccount {
             alert_soft_sent_month: String::new(),
             alert_hard_sent_month: String::new(),
         }
+    }
+
+    /// Remaining monthly included Pro credit for UTC month `ym` (`YYYY-MM`).
+    /// Non-Pro accounts receive 0; Pro accounts automatically receive a fresh
+    /// monthly allowance on month rollover without hoarding unused credits.
+    pub fn remaining_pro_monthly_credit_cents(
+        &self,
+        role: &Role,
+        pricing: &BillingPricingConfig,
+        ym: &str,
+    ) -> i64 {
+        if *role != Role::Professional || pricing.pro_monthly_credit_cents <= 0 {
+            return 0;
+        }
+        let used = if self.pro_credit_month == ym {
+            self.pro_credit_used_cents.max(0)
+        } else {
+            0
+        };
+        pricing.pro_monthly_credit_cents.saturating_sub(used).max(0)
     }
 
     pub fn effective_soft_limit_cents(&self, pricing: &BillingPricingConfig) -> i64 {
@@ -436,6 +473,8 @@ impl UserBillingAccount {
             r#"
             SELECT user_id,
                    credit_balance_cents,
+                   pro_credit_month,
+                   pro_credit_used_cents,
                    soft_spend_limit_cents,
                    hard_spend_limit_cents,
                    cloud_compute_suspended,
@@ -453,6 +492,8 @@ impl UserBillingAccount {
         Ok(row.map(|r| Self {
             user_id: r.user_id,
             credit_balance_cents: r.credit_balance_cents,
+            pro_credit_month: r.pro_credit_month,
+            pro_credit_used_cents: r.pro_credit_used_cents,
             soft_spend_limit_cents: r.soft_spend_limit_cents,
             hard_spend_limit_cents: r.hard_spend_limit_cents,
             cloud_compute_suspended: r.cloud_compute_suspended,
@@ -814,6 +855,8 @@ pub struct AccountBillingOverview {
     pub period_label: String,
     pub cost: UsageCostBreakdown,
     pub credit_balance_cents: i64,
+    pub pro_monthly_credit_total_cents: i64,
+    pub pro_monthly_credit_remaining_cents: i64,
     pub remaining_credit_cents: i64,
     pub net_due_cents: i64,
     pub soft_limit_cents: i64,
@@ -826,6 +869,14 @@ pub struct AccountBillingOverview {
 impl AccountBillingOverview {
     pub fn credit_display(&self) -> String {
         format_cents(self.credit_balance_cents)
+    }
+
+    pub fn pro_monthly_credit_total_display(&self) -> String {
+        format_whole_or_cents(self.pro_monthly_credit_total_cents)
+    }
+
+    pub fn pro_monthly_credit_remaining_display(&self) -> String {
+        format_cents(self.pro_monthly_credit_remaining_cents)
     }
 
     pub fn remaining_credit_display(&self) -> String {
@@ -859,10 +910,13 @@ impl AccountBillingOverview {
 pub async fn load_account_billing_overview(
     db: &PgPool,
     user_id: PrimaryKey,
+    role: &Role,
     pricing: &BillingPricingConfig,
     ensure_account: bool,
 ) -> Result<AccountBillingOverview> {
-    let (month_start, _, period_label) = current_month_window(Utc::now());
+    let now = Utc::now();
+    let (month_start, _, period_label) = current_month_window(now);
+    let ym = now.format("%Y-%m").to_string();
     let (acct_res, usage_res, unbilled_res, settled_res, ledger_res) = tokio::join!(
         async {
             if ensure_account {
@@ -894,12 +948,23 @@ pub async fn load_account_billing_overview(
     let unbilled_cents = unbilled_res?;
     let settled_this_month_cents = settled_res.unwrap_or(0).max(0);
     let cost = pricing.estimate_cost(vcpu, mem, disk, egress, builds);
-    let remaining_credit_cents = acct
+    let pro_monthly_credit_total_cents = if *role == Role::Professional {
+        pricing.pro_monthly_credit_cents.max(0)
+    } else {
+        0
+    };
+    let pro_monthly_avail = acct.remaining_pro_monthly_credit_cents(role, pricing, &ym);
+    let unbilled_after_pro = unbilled_cents.saturating_sub(pro_monthly_avail).max(0);
+    let pro_monthly_credit_remaining_cents =
+        pro_monthly_avail.saturating_sub(unbilled_cents).max(0);
+    let persistent_remaining_cents = acct
         .credit_balance_cents
-        .saturating_sub(unbilled_cents)
+        .saturating_sub(unbilled_after_pro)
         .max(0);
+    let remaining_credit_cents =
+        pro_monthly_credit_remaining_cents.saturating_add(persistent_remaining_cents);
     let net_due_cents = settled_this_month_cents.saturating_add(
-        unbilled_cents
+        unbilled_after_pro
             .saturating_sub(acct.credit_balance_cents)
             .max(0),
     );
@@ -910,6 +975,8 @@ pub async fn load_account_billing_overview(
         period_label,
         cost,
         credit_balance_cents: acct.credit_balance_cents,
+        pro_monthly_credit_total_cents,
+        pro_monthly_credit_remaining_cents,
         remaining_credit_cents,
         net_due_cents,
         soft_limit_cents,
@@ -1515,6 +1582,7 @@ async fn settle_closed_hours_and_sync_stripe(
         .to_string();
     let stripe_ready = !meter_event.is_empty() && !stripe_key.is_empty();
     let client = crate::infra::plugins::hooks::trusted_http_client();
+    let ym = Utc::now().format("%Y-%m").to_string();
     let mut settled = 0usize;
 
     for r in rows {
@@ -1526,8 +1594,13 @@ async fn settle_closed_hours_and_sync_stripe(
         }
 
         let acct = UserBillingAccount::ensure_for_user(db, r.owner_user_id).await?;
-        let applied_credit = acct.credit_balance_cents.min(cost.total_cents).max(0);
-        let billable_cents = cost.total_cents.saturating_sub(applied_credit);
+        // Consume expiring monthly included Pro credit first, then persistent
+        // starter/bonus credits, then bill only net overage to Stripe.
+        let avail_pro_monthly = acct.remaining_pro_monthly_credit_cents(&r.role, pricing, &ym);
+        let applied_pro_monthly = avail_pro_monthly.min(cost.total_cents).max(0);
+        let after_pro_monthly = cost.total_cents.saturating_sub(applied_pro_monthly).max(0);
+        let applied_credit = acct.credit_balance_cents.min(after_pro_monthly).max(0);
+        let billable_cents = after_pro_monthly.saturating_sub(applied_credit).max(0);
         let window_ts = r.max_hour.timestamp();
         let identifier = format!("hb-u{}-thru-{window_ts}", r.owner_user_id);
 
@@ -1589,41 +1662,99 @@ async fn settle_closed_hours_and_sync_stripe(
         // Atomically deduct applied credits, record ledger entries, and mark
         // closed buckets `billed_at = NOW()` inside one transaction.
         let mut tx = db.begin().await?;
-        if applied_credit > 0 {
-            let cur_bal: i64 = sqlx::query_scalar!(
-                "SELECT credit_balance_cents FROM user_billing_accounts WHERE user_id = $1 FOR UPDATE",
+        if applied_pro_monthly > 0 || applied_credit > 0 {
+            let locked = sqlx::query!(
+                r#"
+                SELECT credit_balance_cents, pro_credit_month, pro_credit_used_cents
+                  FROM user_billing_accounts
+                 WHERE user_id = $1
+                   FOR UPDATE
+                "#,
                 r.owner_user_id,
             )
             .fetch_one(&mut *tx)
             .await?;
-            let actual_deduct = cur_bal.min(applied_credit).max(0);
-            if actual_deduct > 0 {
-                sqlx::query!(
-                    "UPDATE user_billing_accounts SET credit_balance_cents = $2, updated_at = NOW() WHERE user_id = $1",
-                    r.owner_user_id,
-                    cur_bal - actual_deduct,
-                )
-                .execute(&mut *tx)
-                .await?;
-                let credit_ref = format!("{identifier}-credit");
-                let desc = format!(
-                    "Applied credits to cloud usage through {}",
-                    r.max_hour.format("%Y-%m-%d %H:00 UTC")
-                );
-                sqlx::query!(
-                    r#"
-                    INSERT INTO billing_ledger (user_id, kind, amount_cents, description, reference_key)
-                    VALUES ($1, 'credit_applied', $2, $3, $4)
-                    ON CONFLICT (reference_key) WHERE reference_key <> '' DO NOTHING
-                    "#,
-                    r.owner_user_id,
-                    -actual_deduct,
-                    desc,
-                    credit_ref,
-                )
-                .execute(&mut *tx)
-                .await?;
+
+            let mut new_credit_balance = locked.credit_balance_cents;
+            let mut new_pro_month = locked.pro_credit_month;
+            let mut new_pro_used = locked.pro_credit_used_cents;
+
+            if applied_pro_monthly > 0 && r.role == Role::Professional {
+                let base_used = if new_pro_month == ym {
+                    new_pro_used.max(0)
+                } else {
+                    0
+                };
+                let fresh_avail = pricing
+                    .pro_monthly_credit_cents
+                    .saturating_sub(base_used)
+                    .max(0);
+                let actual_pro = fresh_avail.min(applied_pro_monthly).max(0);
+                if actual_pro > 0 {
+                    new_pro_month = ym.clone();
+                    new_pro_used = base_used.saturating_add(actual_pro);
+                    let pro_ref = format!("{identifier}-pro-credit");
+                    let desc = format!(
+                        "Applied Pro included monthly credit through {}",
+                        r.max_hour.format("%Y-%m-%d %H:00 UTC")
+                    );
+                    sqlx::query!(
+                        r#"
+                        INSERT INTO billing_ledger (user_id, kind, amount_cents, description, reference_key)
+                        VALUES ($1, 'pro_credit_applied', $2, $3, $4)
+                        ON CONFLICT (reference_key) WHERE reference_key <> '' DO NOTHING
+                        "#,
+                        r.owner_user_id,
+                        -actual_pro,
+                        desc,
+                        pro_ref,
+                    )
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
+
+            if applied_credit > 0 {
+                let actual_deduct = new_credit_balance.min(applied_credit).max(0);
+                if actual_deduct > 0 {
+                    new_credit_balance -= actual_deduct;
+                    let credit_ref = format!("{identifier}-credit");
+                    let desc = format!(
+                        "Applied credits to cloud usage through {}",
+                        r.max_hour.format("%Y-%m-%d %H:00 UTC")
+                    );
+                    sqlx::query!(
+                        r#"
+                        INSERT INTO billing_ledger (user_id, kind, amount_cents, description, reference_key)
+                        VALUES ($1, 'credit_applied', $2, $3, $4)
+                        ON CONFLICT (reference_key) WHERE reference_key <> '' DO NOTHING
+                        "#,
+                        r.owner_user_id,
+                        -actual_deduct,
+                        desc,
+                        credit_ref,
+                    )
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+
+            sqlx::query!(
+                r#"
+                UPDATE user_billing_accounts
+                   SET credit_balance_cents = $2,
+                       pro_credit_month = $3,
+                       pro_credit_used_cents = $4,
+                       updated_at = NOW()
+                 WHERE user_id = $1
+                "#,
+                r.owner_user_id,
+                new_credit_balance,
+                new_pro_month,
+                new_pro_used,
+            )
+            .execute(&mut *tx)
+            .await?;
         }
         if billable_cents > 0 && r.role == Role::Professional && stripe_ready {
             let desc = format!(
@@ -1672,14 +1803,14 @@ mod tests {
     fn computes_exact_integer_microdollar_costs_with_zero_float_drift() {
         let pricing = BillingPricingConfig::default();
         let cost = pricing.estimate_cost(3_600_000, 3_686_400, 3_686_400, 1_073_741_824, 600);
-        assert_eq!(cost.compute_microdollars, 27_800);
-        assert_eq!(cost.memory_microdollars, 13_900);
-        assert_eq!(cost.disk_microdollars, 350);
-        assert_eq!(cost.egress_microdollars, 50_000);
-        assert_eq!(cost.build_microdollars, 50_000);
-        assert_eq!(cost.total_microdollars, 142_050);
-        assert_eq!(cost.total_cents, 14);
-        assert_eq!(cost.total_display(), "$0.14");
+        assert_eq!(cost.compute_microdollars, 25_000);
+        assert_eq!(cost.memory_microdollars, 12_500);
+        assert_eq!(cost.disk_microdollars, 210);
+        assert_eq!(cost.egress_microdollars, 45_000);
+        assert_eq!(cost.build_microdollars, 0);
+        assert_eq!(cost.total_microdollars, 82_710);
+        assert_eq!(cost.total_cents, 8);
+        assert_eq!(cost.total_display(), "$0.08");
     }
 
     #[test]
@@ -2023,7 +2154,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Give free_user $5.50 worth of closed usage (110 GiB egress @ $0.05/GiB) -> exceeds $5.00 starter credit.
+        // Give free_user $5.40 worth of closed usage (120 GiB egress @ $0.045/GiB) -> exceeds $5.00 starter credit.
         let closed_hour = truncate_to_hour(Utc::now() - chrono::Duration::hours(2));
         UsageBucket::record_samples(
             &pool,
@@ -2038,7 +2169,7 @@ mod tests {
                 vcpu_millis_seconds: 0,
                 memory_mib_seconds: 0,
                 disk_mib_seconds: 0,
-                egress_bytes: 110 * 1_073_741_824,
+                egress_bytes: 120 * 1_073_741_824,
                 ingress_bytes: 0,
                 build_seconds: 0,
                 sample_count: 1,
@@ -2048,7 +2179,7 @@ mod tests {
         .unwrap();
 
         // Give subcent_user 3 separate closed hours each worth $0.004 (total $0.012 -> 1 cent when accumulated!).
-        // 1 GiB egress = $0.05 = 50,000 microdollars -> 85,899,346 bytes ~= 4,000 microdollars ($0.004).
+        // 1 GiB egress = $0.045 = 45,000 microdollars -> 95,443,718 bytes ~= 4,000 microdollars ($0.004).
         let sub_samples: Vec<UsageSample> = (2..=4)
             .map(|hrs_ago| UsageSample {
                 owner_user_id: subcent_user.id,
@@ -2061,7 +2192,7 @@ mod tests {
                 vcpu_millis_seconds: 0,
                 memory_mib_seconds: 0,
                 disk_mib_seconds: 0,
-                egress_bytes: 85_899_346,
+                egress_bytes: 95_443_718,
                 ingress_bytes: 0,
                 build_seconds: 0,
                 sample_count: 1,
@@ -2132,7 +2263,137 @@ mod tests {
 
         let cfg = BillingPricingConfig::default();
         assert_eq!(cfg.free_trial_credit_display(), "$5");
+        assert_eq!(cfg.pro_monthly_credit_display(), "$5");
         assert_eq!(cfg.default_soft_limit_display(), "$25");
         assert_eq!(cfg.default_hard_limit_display(), "$50");
+    }
+
+    #[sqlx::test]
+    async fn pro_monthly_credit_covers_usage_resets_monthly_and_excludes_free_users(pool: PgPool) {
+        use crate::domain::usage::{UsageBucket, UsageSample};
+        use crate::test_support::insert_user;
+
+        let pro_user = insert_user(
+            &pool,
+            "pro-monthly@example.com",
+            Role::Professional,
+            "127.0.0.1",
+        )
+        .await;
+        let free_user =
+            insert_user(&pool, "free-monthly@example.com", Role::Free, "127.0.0.1").await;
+
+        let pricing = BillingPricingConfig::load(&pool).await.unwrap();
+        assert_eq!(pricing.pro_monthly_credit_cents, 500);
+
+        // Drain pro_user's one-time starter credit so only the $5/mo Pro included credit remains.
+        UserBillingAccount::ensure_for_user(&pool, pro_user.id)
+            .await
+            .unwrap();
+        UserBillingAccount::adjust_credits(&pool, pro_user.id, -500, "Starter credit used")
+            .await
+            .unwrap();
+
+        let (p_id, e_id, svc) = seed_service(&pool, &pro_user, "pro-credit-svc", "running").await;
+
+        // Record $3.60 of closed usage (80 GiB egress @ $0.045/GiB).
+        let h1 = truncate_to_hour(Utc::now() - chrono::Duration::hours(3));
+        UsageBucket::record_samples(
+            &pool,
+            &[UsageSample {
+                owner_user_id: pro_user.id,
+                team_id: None,
+                project_id: p_id,
+                environment_id: e_id,
+                service_id: svc.id,
+                service_name: "pro-credit-svc".to_string(),
+                bucket_hour: h1,
+                vcpu_millis_seconds: 0,
+                memory_mib_seconds: 0,
+                disk_mib_seconds: 0,
+                egress_bytes: 80 * 1_073_741_824,
+                ingress_bytes: 0,
+                build_seconds: 0,
+                sample_count: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        // Pre-settlement overview: $1.40 monthly Pro credit left, $0.00 net due.
+        let before =
+            load_account_billing_overview(&pool, pro_user.id, &Role::Professional, &pricing, false)
+                .await
+                .unwrap();
+        assert_eq!(before.pro_monthly_credit_total_cents, 500);
+        assert_eq!(before.pro_monthly_credit_remaining_cents, 140);
+        assert_eq!(before.remaining_credit_cents, 140);
+        assert_eq!(before.net_due_cents, 0);
+
+        // Settle closed hour: consumes $3.60 from monthly Pro credit without requiring Stripe.
+        enforce_budgets_and_sync_billing_inner(&pool, true).await;
+
+        let after =
+            load_account_billing_overview(&pool, pro_user.id, &Role::Professional, &pricing, false)
+                .await
+                .unwrap();
+        assert_eq!(after.pro_monthly_credit_remaining_cents, 140);
+        assert_eq!(after.remaining_credit_cents, 140);
+        assert_eq!(after.net_due_cents, 0);
+        assert!(
+            after
+                .ledger
+                .iter()
+                .any(|e| e.kind == "pro_credit_applied" && e.amount_cents == -360)
+        );
+
+        // Add $2.25 more usage (50 GiB egress): exhausts remaining $1.40 Pro credit and leaves $0.85 net due.
+        let h2 = truncate_to_hour(Utc::now() - chrono::Duration::hours(2));
+        UsageBucket::record_samples(
+            &pool,
+            &[UsageSample {
+                owner_user_id: pro_user.id,
+                team_id: None,
+                project_id: p_id,
+                environment_id: e_id,
+                service_id: svc.id,
+                service_name: "pro-credit-svc".to_string(),
+                bucket_hour: h2,
+                vcpu_millis_seconds: 0,
+                memory_mib_seconds: 0,
+                disk_mib_seconds: 0,
+                egress_bytes: 50 * 1_073_741_824,
+                ingress_bytes: 0,
+                build_seconds: 0,
+                sample_count: 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let overage =
+            load_account_billing_overview(&pool, pro_user.id, &Role::Professional, &pricing, false)
+                .await
+                .unwrap();
+        assert_eq!(overage.pro_monthly_credit_remaining_cents, 0);
+        assert_eq!(overage.net_due_cents, 85);
+
+        // Month rollover resets monthly Pro credit cleanly to $5.00 (no hoarding).
+        let acct = UserBillingAccount::find_for_user(&pool, pro_user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            acct.remaining_pro_monthly_credit_cents(&Role::Professional, &pricing, "2099-01"),
+            500
+        );
+        // Free accounts never receive monthly Pro credit.
+        let free_acct = UserBillingAccount::ensure_for_user(&pool, free_user.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            free_acct.remaining_pro_monthly_credit_cents(&Role::Free, &pricing, "2099-01"),
+            0
+        );
     }
 }

@@ -119,7 +119,11 @@
             $48<span class="text-sm font-normal cozy-muted">/year ($4/mo)</span>
           </p>
           {% if cloud_compute_enabled %}
-            <p class="mt-1 font-mono text-[11px] cozy-muted">Plus pay-as-you-go cloud usage below (self-hosted nodes stay $0)</p>
+            {% if pricing.pro_monthly_credit_cents > 0 %}
+              <p class="mt-1 font-mono text-[11px] cozy-muted">Includes {{ pricing.pro_monthly_credit_display() }}/month in Cloud Compute usage (self-hosted nodes stay $0)</p>
+            {% else %}
+              <p class="mt-1 font-mono text-[11px] cozy-muted">Plus pay-as-you-go cloud usage below (self-hosted nodes stay $0)</p>
+            {% endif %}
           {% endif %}
         </div>
 
@@ -131,6 +135,16 @@
             <span>Everything in Free</span>
           </li>
           {% if cloud_compute_enabled %}
+            {% if pricing.pro_monthly_credit_cents > 0 %}
+              <li class="flex items-start gap-2.5">
+                <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+                  <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
+                </svg>
+                <span>
+                  <strong class="text-zinc-100">{{ pricing.pro_monthly_credit_display() }}/month Cloud Compute credit</strong> included (resets monthly; only pay for usage above {{ pricing.pro_monthly_credit_display() }})
+                </span>
+              </li>
+            {% endif %}
             <li class="flex items-start gap-2.5">
               <svg viewBox="0 0 8 8" class="pixel-art mt-1 h-3.5 w-3.5 shrink-0 cozy-accent" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
                 <rect x="6" y="1" width="1" height="1"/><rect x="5" y="2" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="3" y="4" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="2" y="5" width="1" height="1"/>
@@ -224,8 +238,13 @@
           </div>
           <div class="col-span-2 rounded-md border border-zinc-800/80 bg-zinc-950/60 p-3 sm:col-span-1">
             <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Cloud Builds</div>
-            <div class="mt-1 font-mono text-base font-semibold text-zinc-100">${{ pricing.build_rate_dollars_display() }}</div>
-            <div class="font-mono text-[10px] cozy-muted">per build minute</div>
+            {% if pricing.build_microdollars_per_min == 0 %}
+              <div class="mt-1 font-mono text-base font-semibold text-zinc-100">Free</div>
+              <div class="font-mono text-[10px] cozy-muted">included on all plans</div>
+            {% else %}
+              <div class="mt-1 font-mono text-base font-semibold text-zinc-100">${{ pricing.build_rate_dollars_display() }}</div>
+              <div class="font-mono text-[10px] cozy-muted">per build minute</div>
+            {% endif %}
           </div>
         </div>
 

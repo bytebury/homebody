@@ -505,7 +505,7 @@
           <div>
             <h2 class="card-title">Usage Pricing, Credits &amp; Anti-Abuse Guardrails</h2>
             <p class="mt-0.5 text-xs cozy-muted">
-              Smart defaults active: ${{ pricing.vcpu_rate_dollars_display() }}/vCPU-hr, ${{ pricing.memory_rate_dollars_display() }}/GiB-hr RAM, ${{ pricing.free_trial_credit_cents / 100 }} starter credit, {% if pricing.require_payment_method_for_cloud %}paid/credit gate ON{% else %}open free tier{% endif %}.
+              Smart defaults active: ${{ pricing.vcpu_rate_dollars_display() }}/vCPU-hr, ${{ pricing.memory_rate_dollars_display() }}/GiB-hr RAM, {{ pricing.pro_monthly_credit_display() }}/mo Pro credit, ${{ pricing.free_trial_credit_cents / 100 }} starter credit, {% if pricing.require_payment_method_for_cloud %}paid/credit gate ON{% else %}open free tier{% endif %}.
             </p>
           </div>
           <span class="badge-neutral shrink-0 font-mono text-[10px]">Configure</span>
@@ -540,10 +540,14 @@
             </label>
           </div>
 
-          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-5">
             <label class="block space-y-1">
               <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Starter Credit ($)</span>
               <input type="number" min="0" max="10000" name="free_trial_credit_dollars" value="{{ pricing.free_trial_credit_cents / 100 }}" class="input py-1.5 font-mono text-xs" required />
+            </label>
+            <label class="block space-y-1">
+              <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Pro Monthly Credit ($)</span>
+              <input type="number" min="0" max="10000" name="pro_monthly_credit_dollars" value="{{ pricing.pro_monthly_credit_cents / 100 }}" class="input py-1.5 font-mono text-xs" required />
             </label>
             <label class="block space-y-1">
               <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Default Soft Cap ($)</span>
@@ -553,7 +557,7 @@
               <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Default Hard Cap ($)</span>
               <input type="number" min="1" max="100000" name="default_hard_limit_dollars" value="{{ pricing.default_hard_limit_cents / 100 }}" class="input py-1.5 font-mono text-xs" required />
             </label>
-            <label class="block space-y-1">
+            <label class="col-span-2 block space-y-1 sm:col-span-1">
               <span class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Stripe Meter Event</span>
               <input type="text" name="stripe_meter_event_name" value="{{ pricing.stripe_meter_event_name }}" placeholder="homebody_cloud_usage" class="input py-1.5 font-mono text-xs" />
             </label>

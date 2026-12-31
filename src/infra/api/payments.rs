@@ -68,11 +68,23 @@ async fn upgrade_page(
     );
 
     let pricing = pricing_res.unwrap_or_default();
-    let credit_cents = account_res
-        .ok()
-        .flatten()
+    let ym = Utc::now().format("%Y-%m").to_string();
+    let acct = account_res.ok().flatten();
+    let persistent_cents = acct
+        .as_ref()
         .map(|a| a.credit_balance_cents)
         .unwrap_or(pricing.free_trial_credit_cents);
+    let pro_monthly_cents = acct
+        .as_ref()
+        .map(|a| a.remaining_pro_monthly_credit_cents(&user.role, &pricing, &ym))
+        .unwrap_or_else(|| {
+            if user.role == crate::domain::user::Role::Professional {
+                pricing.pro_monthly_credit_cents.max(0)
+            } else {
+                0
+            }
+        });
+    let credit_cents = persistent_cents.saturating_add(pro_monthly_cents);
 
     let shared = shared
         .with_user(Some(user))
@@ -136,10 +148,18 @@ async fn checkout_success(
 
     let mut features = Vec::new();
     if caps.cloud_compute_enabled {
+        let credit_note = if pricing.pro_monthly_credit_cents > 0 {
+            format!(
+                "Includes {}/month in Cloud Compute usage credit, plus ",
+                pricing.pro_monthly_credit_display()
+            )
+        } else {
+            String::new()
+        };
         features.push((
             "Cloud Compute unlocked".to_string(),
             format!(
-                "Run up to {} active cloud services (up to 4 replicas each) and {} cloud builds/hr with pay-as-you-go billing and custom spend caps.",
+                "{credit_note}up to {} active cloud services (up to 4 replicas each) and {} cloud builds/hr with pay-as-you-go billing and custom spend caps.",
                 pricing.max_cloud_services_pro, pricing.max_builds_per_hour_pro
             ),
         ));
