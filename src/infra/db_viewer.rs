@@ -1133,7 +1133,9 @@ fn validate_db_cli_arg(value: &str, label: &str) -> std::result::Result<(), Stri
     if value.is_empty()
         || value.len() > 128
         || value.starts_with('-')
-        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'$'))
     {
         return Err(format!("Invalid {label} value."));
     }
@@ -1144,11 +1146,84 @@ fn validate_sqlite_db_path(path: &str) -> std::result::Result<(), &'static str> 
     if !path.starts_with('/')
         || path.len() > 512
         || path.contains("..")
-        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
     {
         return Err("Invalid SQLite database path.");
     }
     Ok(())
+}
+
+const MAX_QUERY_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QUERY_STDERR_BYTES: usize = 64 * 1024;
+
+struct BoundedQueryOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+}
+
+async fn run_bounded_docker_query(
+    mut cmd: Command,
+    sql: &str,
+    tool_label: &str,
+    timeout_msg: &str,
+) -> std::result::Result<BoundedQueryOutput, String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start {tool_label}: {e}"))?;
+    let mut stdin = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let exec_res = tokio::time::timeout(QUERY_TIMEOUT, async {
+        let write_fut = async {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(sql.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        };
+        let read_out_fut = async {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(out) = stdout_pipe {
+                let mut limited = out.take((MAX_QUERY_STDOUT_BYTES + 1) as u64);
+                let _ = limited.read_to_end(&mut buf).await;
+                if buf.len() > MAX_QUERY_STDOUT_BYTES {
+                    buf.truncate(MAX_QUERY_STDOUT_BYTES);
+                    truncated = true;
+                }
+            }
+            (buf, truncated)
+        };
+        let read_err_fut = async {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
+            if let Some(err) = stderr_pipe {
+                let mut limited = err.take(MAX_QUERY_STDERR_BYTES as u64);
+                let _ = limited.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (_, (stdout, truncated), stderr) = tokio::join!(write_fut, read_out_fut, read_err_fut);
+        if truncated {
+            let _ = child.kill().await;
+        }
+        let status = child.wait().await;
+        (status, stdout, stderr, truncated)
+    })
+    .await;
+
+    let (status_res, stdout, stderr, truncated) = exec_res.map_err(|_| timeout_msg.to_string())?;
+    let status = status_res.map_err(|e| format!("{tool_label} execution failed: {e}"))?;
+    Ok(BoundedQueryOutput {
+        status,
+        stdout,
+        stderr,
+        truncated,
+    })
 }
 
 async fn run_postgres_sql_env(
@@ -1197,74 +1272,21 @@ PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec psql -h 127.0.0.1 -U "$1
         "exec", "-i", container, "sh", "-c", script, "--", pg_user, pg_db,
     ]);
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return QueryResult::from_error(format!("Failed to start psql: {e}"), start),
-    };
-    let mut stdin = child.stdin.take();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    const MAX_QUERY_STDOUT_BYTES: usize = 4 * 1024 * 1024;
-    const MAX_QUERY_STDERR_BYTES: usize = 64 * 1024;
-    let exec_res = tokio::time::timeout(QUERY_TIMEOUT, async {
-        let write_fut = async {
-            if let Some(mut s) = stdin.take() {
-                let _ = s.write_all(sql.as_bytes()).await;
-                let _ = s.shutdown().await;
-            }
-        };
-        let read_out_fut = async {
-            use tokio::io::AsyncReadExt;
-            let mut buf = Vec::new();
-            let mut truncated = false;
-            if let Some(out) = stdout_pipe {
-                let mut limited = out.take((MAX_QUERY_STDOUT_BYTES + 1) as u64);
-                let _ = limited.read_to_end(&mut buf).await;
-                if buf.len() > MAX_QUERY_STDOUT_BYTES {
-                    buf.truncate(MAX_QUERY_STDOUT_BYTES);
-                    truncated = true;
-                }
-            }
-            (buf, truncated)
-        };
-        let read_err_fut = async {
-            use tokio::io::AsyncReadExt;
-            let mut buf = Vec::new();
-            if let Some(err) = stderr_pipe {
-                let mut limited = err.take(MAX_QUERY_STDERR_BYTES as u64);
-                let _ = limited.read_to_end(&mut buf).await;
-            }
-            buf
-        };
-        let (_, (stdout_bytes, out_truncated), stderr_bytes) =
-            tokio::join!(write_fut, read_out_fut, read_err_fut);
-        if out_truncated {
-            let _ = child.kill().await;
-        }
-        let status = child.wait().await;
-        (status, stdout_bytes, stderr_bytes, out_truncated)
-    })
-    .await;
-
-    let (status_res, stdout_bytes, stderr_bytes, out_truncated) = match exec_res {
-        Ok(tuple) => tuple,
-        Err(_) => {
-            return QueryResult::from_error(
-                "Query timed out after 15 seconds (try adding a LIMIT).".to_string(),
-                start,
-            );
-        }
-    };
-    let status = match status_res {
-        Ok(s) => s,
-        Err(e) => {
-            return QueryResult::from_error(format!("psql execution failed: {e}"), start);
-        }
+    let output = match run_bounded_docker_query(
+        cmd,
+        sql,
+        "psql",
+        "Query timed out after 15 seconds (try adding a LIMIT).",
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(msg) => return QueryResult::from_error(msg, start),
     };
 
     let duration_ms = start.elapsed().as_millis() as u64;
-    if !out_truncated && !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    if !output.truncated && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -1280,9 +1302,9 @@ PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec psql -h 127.0.0.1 -U "$1
         };
     }
 
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let mut parsed = parse_psql_csv_output(&stdout, duration_ms);
-    if out_truncated {
+    if output.truncated {
         parsed.truncated = true;
     }
     parsed
@@ -1332,6 +1354,9 @@ async fn run_sqlite_sql_env(
         .stdin(Stdio::piped())
         .kill_on_drop(true);
 
+    // Always execute non-interactively with `--safe` so dot-commands and
+    // host-accessing SQL functions (`readfile`, `writefile`, `edit`) stay
+    // disabled even in write mode.
     let script = if read_only {
         r#"
 set -e
@@ -1347,47 +1372,26 @@ exec sqlite3 --safe -readonly -header -csv -nullvalue NULL "$DB" "$SQL"
         r#"
 set -e
 DB="$1"
+SQL=$(cat)
 if ! command -v sqlite3 >/dev/null 2>&1; then
   echo "sqlite3 CLI is not installed in this container image." >&2
   exit 1
 fi
-exec sqlite3 -header -csv -nullvalue NULL "$DB"
+exec sqlite3 --safe -header -csv -nullvalue NULL "$DB" "$SQL"
 "#
     };
     cmd.args(["exec", "-i", container, "sh", "-c", script, "--", db_path]);
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return QueryResult::from_error(format!("Failed to start sqlite3: {e}"), start);
-        }
-    };
-    let mut stdin = child.stdin.take();
-    let (wait_res, _) = match tokio::time::timeout(QUERY_TIMEOUT, async {
-        let write_fut = async {
-            if let Some(mut s) = stdin.take() {
-                let _ = s.write_all(sql.as_bytes()).await;
-                if !read_only {
-                    let _ = s.write_all(b"\n").await;
-                }
-                let _ = s.shutdown().await;
-            }
+
+    let output =
+        match run_bounded_docker_query(cmd, sql, "sqlite3", "Query timed out after 15 seconds.")
+            .await
+        {
+            Ok(out) => out,
+            Err(msg) => return QueryResult::from_error(msg, start),
         };
-        tokio::join!(child.wait_with_output(), write_fut)
-    })
-    .await
-    {
-        Ok(pair) => pair,
-        Err(_) => {
-            return QueryResult::from_error("Query timed out after 15 seconds.".to_string(), start);
-        }
-    };
-    let output = match wait_res {
-        Ok(out) => out,
-        Err(e) => return QueryResult::from_error(format!("sqlite3 failed: {e}"), start),
-    };
 
     let duration_ms = start.elapsed().as_millis() as u64;
-    if !output.status.success() {
+    if !output.truncated && !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return QueryResult {
             columns: Vec::new(),
@@ -1405,7 +1409,11 @@ exec sqlite3 -header -csv -nullvalue NULL "$DB"
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_psql_csv_output(&stdout, duration_ms)
+    let mut parsed = parse_psql_csv_output(&stdout, duration_ms);
+    if output.truncated {
+        parsed.truncated = true;
+    }
+    parsed
 }
 
 async fn list_redis_keys(container: &str) -> Result<Vec<TableInfo>> {

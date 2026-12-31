@@ -165,7 +165,7 @@ impl SearchUseCase {
             .clamp(1, crate::infra::pagination::MAX_PAGE_SIZE as usize);
         let sql = format!("SELECT * FROM user_details {base_where} LIMIT $1 OFFSET $2");
 
-        let mut data = Vec::with_capacity(want);
+        let mut data = Vec::new();
         let mut total: usize = 0;
         let mut sql_offset: i64 = 0;
         loop {

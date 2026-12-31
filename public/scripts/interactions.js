@@ -1054,12 +1054,11 @@ initCooldowns();
         const labelEl = picker.querySelector("[data-region-label]");
         const flagEl = picker.querySelector("img[data-region-flag]");
         const region = option.getAttribute("data-region-option") || "";
-        const flagSrc = option.getAttribute("data-region-flag-src") || "";
-        const flagMatch = /^\/assets\/images\/flags\/([a-z0-9-]+)\.svg$/.exec(flagSrc);
+        const flagCode = option.getAttribute("data-region-flag-code") || "";
         if (valueInput) valueInput.value = region;
         if (labelEl) labelEl.textContent = region;
-        if (flagEl instanceof HTMLImageElement && flagMatch) {
-            flagEl.src = "/assets/images/flags/" + encodeURIComponent(flagMatch[1]) + ".svg";
+        if (flagEl instanceof HTMLImageElement && /^[a-z0-9-]+$/.test(flagCode)) {
+            flagEl.setAttribute("src", "/assets/images/flags/" + flagCode + ".svg");
         }
     });
 
