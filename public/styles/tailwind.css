@@ -2221,6 +2221,49 @@
         34%, 100% { background-color: transparent; border-left-color: transparent; }
     }
 
+    /* Demo 1: Homebody Insurance state machine (driven by home_demos.js) */
+    .demo-insurance-stage [data-insurance-view="failover"],
+    .demo-insurance-stage [data-insurance-view="handoff"] {
+        display: none;
+    }
+    .demo-insurance-stage[data-demo-phase="failover"] [data-insurance-view="standby"],
+    .demo-insurance-stage[data-demo-phase="failover"] [data-insurance-view="handoff"] {
+        display: none;
+    }
+    .demo-insurance-stage[data-demo-phase="failover"] [data-insurance-view="failover"] {
+        display: flex;
+    }
+    .demo-insurance-stage[data-demo-phase="handoff"] [data-insurance-view="standby"],
+    .demo-insurance-stage[data-demo-phase="handoff"] [data-insurance-view="failover"] {
+        display: none;
+    }
+    .demo-insurance-stage[data-demo-phase="handoff"] [data-insurance-view="handoff"] {
+        display: flex;
+    }
+
+    .demo-insurance-bar-fill {
+        transition: width 420ms cubic-bezier(0.22, 1, 0.36, 1), background-color 300ms ease;
+    }
+    .demo-insurance-stage[data-demo-phase="standby"] .demo-insurance-bar-fill {
+        width: 34%;
+        background-color: var(--hb-success);
+    }
+    .demo-insurance-stage[data-demo-phase="failover"] .demo-insurance-bar-fill {
+        width: 68%;
+        background-color: var(--hb-amber);
+    }
+    .demo-insurance-stage[data-demo-phase="handoff"] .demo-insurance-bar-fill {
+        width: 100%;
+        background-color: var(--hb-success);
+    }
+    .demo-insurance-stage[data-demo-phase="standby"] .demo-step-pill[data-step="standby"],
+    .demo-insurance-stage[data-demo-phase="failover"] .demo-step-pill[data-step="failover"],
+    .demo-insurance-stage[data-demo-phase="handoff"] .demo-step-pill[data-step="handoff"] {
+        background-color: var(--hb-accent-soft);
+        border-color: var(--hb-accent);
+        color: var(--hb-accent);
+    }
+
     /* Demo 2: Serverless Sleep <-> Wake state machine (driven by home_demos.js) */
     .demo-sleep-stage [data-sleep-view="waking"],
     .demo-sleep-stage [data-sleep-view="awake"] {

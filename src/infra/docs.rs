@@ -46,6 +46,14 @@ pub const DOC_PAGES: &[DocPage] = &[
         markdown: include_str!("../../docs/networking-and-security.md"),
     },
     DocPage {
+        slug: "homebody-insurance",
+        title: "Homebody Insurance (Cloud Failover)",
+        short_title: "Homebody Insurance",
+        section: "Core Platform",
+        description: "Automatic cloud failover for self-hosted servers: encrypted DB snapshots, instant cloud takeover after an outage, and smooth DB hand-off back home.",
+        markdown: include_str!("../../docs/homebody-insurance.md"),
+    },
+    DocPage {
         slug: "notifications",
         title: "Alerts & Notification Channels",
         short_title: "Alerts & Channels",

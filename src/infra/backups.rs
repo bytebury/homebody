@@ -1834,6 +1834,69 @@ async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8])
     restore_postgres_env(container, &service.env_vars, dump_bytes).await
 }
 
+async fn wait_for_postgres_ready(
+    container: &str,
+    pg_user: &str,
+    pg_db: &str,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let ok = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Command::new("docker")
+                .args([
+                    "exec",
+                    container,
+                    "pg_isready",
+                    "-h",
+                    "127.0.0.1",
+                    "-U",
+                    pg_user,
+                    "-d",
+                    pg_db,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some_and(|s| s.success());
+        if ok {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AppError::Internal(format!(
+                "Timed out waiting for PostgreSQL container '{container}' to accept connections."
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+async fn terminate_postgres_sessions(container: &str, pg_user: &str, pg_db: &str) {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Command::new("docker")
+            .args([
+                "exec",
+                container,
+                "sh",
+                "-c",
+                r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec psql -h 127.0.0.1 -U "$1" -d "$2" -v ON_ERROR_STOP=0 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid();""#,
+                "--",
+                pg_user,
+                pg_db,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
+}
+
 async fn restore_postgres_env(
     container: &str,
     env_vars: &std::collections::BTreeMap<String, String>,
@@ -1849,6 +1912,18 @@ async fn restore_postgres_env(
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(pg_user);
+
+    // Wait for freshly booted Postgres containers (Cloud failover or home-box
+    // reboot) to finish initdb/recovery, then close competing app connections
+    // so `--clean --if-exists` never deadlocks on active sessions.
+    wait_for_postgres_ready(
+        container,
+        pg_user,
+        pg_db,
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+    terminate_postgres_sessions(container, pg_user, pg_db).await;
 
     let out = run_docker_stdin_with_timeout(
         &[

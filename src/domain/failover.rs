@@ -1,5 +1,5 @@
-//! Domain models and queries for **Cloud Failover** (Pro opt-in power-outage
-//! shield for linked self-hosted Homebody servers).
+//! Domain models and queries for **Homebody Insurance** (Pro automatic
+//! cloud failover and seamless DB hand-off for linked self-hosted servers).
 //!
 //! Models own their own SQL (no repository layer). All synced service
 //! manifests (including resolved env vars) are encrypted at rest with
@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 pub const MIN_FAILOVER_GRACE_SECS: i32 = 60;
 pub const MAX_FAILOVER_GRACE_SECS: i32 = 900;
-pub const MIN_SNAPSHOT_INTERVAL_MINS: i32 = 5;
+pub const MIN_SNAPSHOT_INTERVAL_MINS: i32 = 1;
 pub const MAX_SNAPSHOT_INTERVAL_MINS: i32 = 1440;
 /// Seconds a recovered home server must send steady heartbeats before
 /// transitioning from `active` to `node_recovered`.
@@ -59,9 +59,9 @@ impl FailoverState {
             Self::Standby => "Standby",
             Self::FailingOver => "Failing Over...",
             Self::Active => "Active on Cloud",
-            Self::NodeRecovered => "Home Server Back Online",
-            Self::FailingBack => "Failing Back...",
-            Self::Error => "Failover Error",
+            Self::NodeRecovered => "Home Back Online",
+            Self::FailingBack => "Handing Off DB...",
+            Self::Error => "Insurance Error",
         }
     }
 

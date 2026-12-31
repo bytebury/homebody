@@ -200,25 +200,31 @@
                 <div class="space-y-3 border-t border-zinc-800/80 pt-3">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex flex-wrap items-center gap-2">
-                      <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-400">Cloud Failover</span>
+                      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art cozy-accent shrink-0" aria-hidden="true">
+                        <path fill="currentColor" d="M6 1l4 2v4c0 2-2 3-4 4-2-1-4-2-4-4V3l4-2zm0 2L4 4v3l2 1 2-1V4L6 3z" />
+                      </svg>
+                      <span class="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-200">Homebody Insurance</span>
                       <span class="badge-info text-[10px]">Pro</span>
                       {% if node.failover.enabled || node.failover.state.is_cloud_active() %}
                         <span class="{{ node.failover.state.badge_class() }} text-[10px]">{{ node.failover.state.label() }}</span>
                       {% endif %}
                     </div>
-                    {% if node.failover.enabled && node.failover.synced_service_count > 0 %}
-                      <span class="font-mono text-[10px] text-zinc-500">
-                        {{ node.failover.synced_service_count }} svc synced{% if node.failover.snapshot_count > 0 %} &middot; {{ node.failover.snapshot_count }} DB snapshot ({{ node.failover.snapshot_size_label() }}){% endif %}
-                      </span>
-                    {% endif %}
+                    <div class="flex flex-wrap items-center gap-2.5 font-mono text-[10px] text-zinc-500">
+                      {% if node.failover.enabled && node.failover.synced_service_count > 0 %}
+                        <span>
+                          {{ node.failover.synced_service_count }} svc synced{% if node.failover.snapshot_count > 0 %} &middot; {{ node.failover.snapshot_count }} DB snapshot ({{ node.failover.snapshot_size_label() }}){% endif %}
+                        </span>
+                      {% endif %}
+                      <a href="/docs/homebody-insurance" class="cozy-accent hover:underline">How it works &rarr;</a>
+                    </div>
                   </div>
 
                   {% if !can_use_failover %}
                     <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800/80 bg-[#0d0d11] px-3 py-2.5 text-xs">
                       <p class="text-zinc-400">
-                        Automatic outage shield: if your home server loses power or internet, Homebody Cloud spins up your apps &amp; restores your latest encrypted DB snapshot, then fails back when power returns.
+                        Automatic cloud backup for your home server: if power or internet drops, Homebody Cloud spins up your apps with your latest encrypted DB snapshot, then imports new data back home seamlessly when you recover.
                       </p>
-                      <a href="/upgrade" class="btn-primary shrink-0 px-3 py-1 text-[11px]">Upgrade to Pro &rarr;</a>
+                      <a href="/upgrade" class="btn-primary shrink-0 px-3 py-1 text-[11px]">Get Homebody Insurance &rarr;</a>
                     </div>
                   {% else %}
                     {% if !node.failover.status_message.is_empty() %}
@@ -246,7 +252,7 @@
                           {% if node.failover.enabled %}checked{% endif %}
                           class="h-3.5 w-3.5 accent-emerald-500"
                         />
-                        <span>Enable Auto-Failover</span>
+                        <span>Enable Homebody Insurance</span>
                       </label>
 
                       <label class="block">
@@ -262,13 +268,14 @@
                       <label class="block">
                         <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">DB Snapshot Sync</span>
                         <select name="snapshot_interval_mins" class="input mt-1 py-1 font-mono text-xs">
+                          <option value="1" {% if node.failover.snapshot_interval_mins == 1 %}selected{% endif %}>Every 1 min</option>
                           <option value="5" {% if node.failover.snapshot_interval_mins == 5 %}selected{% endif %}>Every 5 mins</option>
                           <option value="15" {% if node.failover.snapshot_interval_mins == 15 %}selected{% endif %}>Every 15 mins</option>
                           <option value="60" {% if node.failover.snapshot_interval_mins == 60 %}selected{% endif %}>Every 60 mins</option>
                         </select>
                       </label>
 
-                      <label class="flex cursor-pointer items-center gap-2 text-xs text-zinc-300" data-tooltip="Automatically dump Cloud DBs back to your home server once steady for 90s">
+                      <label class="flex cursor-pointer items-center gap-2 text-xs text-zinc-300" data-tooltip="Automatically freeze Cloud writes, dump Cloud DBs, and import them back into your home server once steady for 90s">
                         <input
                           type="checkbox"
                           name="auto_failback"
@@ -276,7 +283,7 @@
                           {% if node.failover.auto_failback %}checked{% endif %}
                           class="h-3.5 w-3.5 accent-emerald-500"
                         />
-                        <span>Auto-failback DBs</span>
+                        <span>Auto hand-off DBs</span>
                       </label>
 
                       <button type="submit" class="btn-secondary ml-auto px-3 py-1.5 text-xs">Save</button>
@@ -298,10 +305,10 @@
                               hx-post="/connect/nodes/{{ node.id }}/failover/failback"
                               hx-swap="none"
                               hx-disabled-elt="this"
-                              hx-confirm="Fail back '{{ node.name }}' to your home server? If databases ran on Cloud, Homebody will briefly pause writes to sync them back cleanly."
+                              hx-confirm="Hand '{{ node.name }}' back to your home server? Homebody will freeze Cloud writes, import the latest Cloud database back into your home server, and flip traffic home."
                               class="btn-mint px-2.5 py-1 text-[11px]"
                             >
-                              {% if node.failover.synced_db_count > 0 %}Fail Back &amp; Sync DB{% else %}Fail Back to Home Server{% endif %}
+                              {% if node.failover.synced_db_count > 0 %}Hand Off &amp; Sync DB Home{% else %}Hand Off to Home Server{% endif %}
                             </button>
                           {% else if node.failover.synced_service_count > 0 %}
                             <button
@@ -309,7 +316,7 @@
                               hx-post="/connect/nodes/{{ node.id }}/failover/activate"
                               hx-swap="none"
                               hx-disabled-elt="this"
-                              hx-confirm="Test Cloud Failover for '{{ node.name }}' now? Homebody will spin up standby services on Homebody Cloud and switch traffic until you fail back."
+                              hx-confirm="Test Homebody Insurance for '{{ node.name }}' now? Homebody will spin up standby services with your latest DB snapshot on Homebody Cloud and switch traffic until you hand back."
                               class="btn-ghost border border-zinc-800 px-2.5 py-1 text-[11px]"
                             >
                               Test Failover

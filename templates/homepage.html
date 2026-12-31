@@ -20,7 +20,7 @@
     </h1>
 
     <p class="cozy-muted mt-4 max-w-xl text-base leading-relaxed">
-      A self-hosted Railway alternative in a single Rust binary. Git deploys, instant HTTPS, a built-in database browser, serverless sleep, and encrypted backups on your own hardware.
+      A self-hosted Railway alternative in a single Rust binary. Git deploys, instant HTTPS, a built-in database browser, encrypted backups, and Homebody Insurance to fail over to the cloud automatically if your home box ever goes down.
     </p>
 
     <div class="mt-6 flex flex-wrap items-center justify-center gap-3">
@@ -268,10 +268,103 @@
 
   {# 3. Scroll-Triggered Animated Feature Demos #}
   <section class="space-y-8" aria-label="Feature walkthrough">
-    {# Demo 01: Built-in Database Viewer & Encrypted Backups #}
+    {# Demo 01: Homebody Insurance (Automatic Cloud Failover + Smooth DB Hand-Off) #}
     <article data-demo-reveal class="demo-reveal cozy-card grid items-center gap-6 p-6 lg:grid-cols-12">
-      <div class="space-y-2.5 lg:col-span-5">
-        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">01 &middot; Data &amp; Backups</div>
+      <div class="space-y-3 lg:col-span-5">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">01 &middot; Homebody Insurance</span>
+          <span class="badge-accent text-[10px]">New</span>
+        </div>
+        <h2 class="font-display text-2xl font-bold leading-snug">
+          Your home server goes down. Your apps stay up.
+        </h2>
+        <p class="cozy-muted text-sm leading-relaxed">
+          Self-host at $0 every day with Homebody Insurance standing by. If power or internet drops past your grace window, Homebody Cloud spins up your apps with your latest encrypted database snapshot. When your home box comes back, new cloud data imports straight back home automatically.
+        </p>
+        <div class="flex flex-wrap items-center gap-3 pt-1">
+          <a href="/docs/homebody-insurance" class="btn-link">How Homebody Insurance works &rarr;</a>
+          {% if shared.payments_enabled() %}
+            <a href="/upgrade" class="font-mono text-xs cozy-muted hover:underline">Included in Pro</a>
+          {% endif %}
+        </div>
+      </div>
+
+      <div
+        data-insurance-demo
+        data-demo-phase="standby"
+        class="demo-insurance-stage cozy-subcard space-y-3.5 p-4 lg:col-span-7"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
+          <span class="flex items-center gap-2 font-medium">
+            <svg width="13" height="13" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art cozy-accent shrink-0" aria-hidden="true">
+              <path fill="currentColor" d="M6 1l4 2v4c0 2-2 3-4 4-2-1-4-2-4-4V3l4-2zm0 2L4 4v3l2 1 2-1V4L6 3z" />
+            </svg>
+            <span>app.homebody.nexus</span>
+          </span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" data-insurance-trigger="standby" data-step="standby" class="demo-step-pill cursor-pointer rounded-md px-2 py-0.5 text-[10px]">
+              Home Online
+            </button>
+            <button type="button" data-insurance-trigger="failover" data-step="failover" class="demo-step-pill cursor-pointer rounded-md px-2 py-0.5 text-[10px]">
+              Outage &rarr; Cloud
+            </button>
+            <button type="button" data-insurance-trigger="handoff" data-step="handoff" class="demo-step-pill cursor-pointer rounded-md px-2 py-0.5 text-[10px]">
+              Smooth Hand-Off
+            </button>
+          </div>
+        </div>
+
+        <div data-insurance-view="standby" class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-zinc-800 px-3 py-2.5 font-mono text-xs">
+          <span class="flex items-center gap-2">
+            <span class="led led-running" aria-hidden="true"></span>
+            <span>pi-5-home live &middot; encrypted DB snapshot synced</span>
+          </span>
+          <span class="badge-success">$0 standby</span>
+        </div>
+
+        <div data-insurance-view="failover" class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-zinc-800 px-3 py-2.5 font-mono text-xs">
+          <span class="flex items-center gap-2">
+            <span class="led led-deploying" aria-hidden="true"></span>
+            <span>Power lost &rarr; Cloud booted with latest DB snapshot</span>
+          </span>
+          <span class="badge-warning">200 OK on Cloud</span>
+        </div>
+
+        <div data-insurance-view="handoff" class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-zinc-800 px-3 py-2.5 font-mono text-xs">
+          <span class="flex items-center gap-2">
+            <span class="led led-running" aria-hidden="true"></span>
+            <span>Home back &rarr; Cloud DB imported &amp; traffic home</span>
+          </span>
+          <span class="badge-success">0 rows lost</span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5 font-mono text-[11px]">
+          <div class="rounded-md border border-zinc-800 px-3 py-2">
+            <div class="cozy-dim text-[10px] uppercase tracking-wider">Home Box</div>
+            <div class="mt-0.5 font-medium" data-insurance-home-label>Serving traffic &middot; syncing DB</div>
+          </div>
+          <div class="rounded-md border border-zinc-800 px-3 py-2">
+            <div class="cozy-dim text-[10px] uppercase tracking-wider">Homebody Cloud</div>
+            <div class="mt-0.5 font-medium" data-insurance-cloud-label>Encrypted standby &middot; $0</div>
+          </div>
+        </div>
+
+        <div class="space-y-1">
+          <div class="cozy-dim flex items-center justify-between font-mono text-[10px]">
+            <span>AES-256-GCM snapshots &middot; SHA-256 verified hand-off</span>
+            <span>Postgres &middot; SQLite &middot; Redis</span>
+          </div>
+          <div class="demo-meter-track">
+            <div class="demo-insurance-bar-fill h-full rounded-full"></div>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    {# Demo 02: Built-in Database Viewer & Encrypted Backups #}
+    <article data-demo-reveal class="demo-reveal cozy-card grid items-center gap-6 p-6 lg:grid-cols-12">
+      <div class="space-y-2.5 lg:order-2 lg:col-span-5">
+        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">02 &middot; Data &amp; Backups</div>
         <h2 class="font-display text-2xl font-bold leading-snug">
           Browse tables &amp; restore backups in one click.
         </h2>
@@ -280,7 +373,7 @@
         </p>
       </div>
 
-      <div class="cozy-subcard overflow-hidden lg:col-span-7">
+      <div class="cozy-subcard overflow-hidden lg:order-1 lg:col-span-7">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-3.5 py-2 font-mono text-[11px]">
           <div class="flex items-center gap-2">
             <span class="led led-running" aria-hidden="true"></span>
@@ -314,10 +407,10 @@
       </div>
     </article>
 
-    {# Demo 02: Instant HTTPS, Custom Domains & Serverless Sleep #}
+    {# Demo 03: Instant HTTPS, Custom Domains & Serverless Sleep #}
     <article data-demo-reveal class="demo-reveal cozy-card grid items-center gap-6 p-6 lg:grid-cols-12">
-      <div class="space-y-2.5 lg:order-2 lg:col-span-5">
-        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">02 &middot; HTTPS &amp; Serverless</div>
+      <div class="space-y-2.5 lg:col-span-5">
+        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">03 &middot; HTTPS &amp; Serverless</div>
         <h2 class="font-display text-2xl font-bold leading-snug">
           Instant domains. Zero-CPU sleep when idle.
         </h2>
@@ -329,7 +422,7 @@
       <div
         data-sleep-demo
         data-demo-phase="sleeping"
-        class="demo-sleep-stage cozy-subcard space-y-3.5 p-4 lg:order-1 lg:col-span-7"
+        class="demo-sleep-stage cozy-subcard space-y-3.5 p-4 lg:col-span-7"
       >
         <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
           <span class="font-medium">https://api.yourdomain.com</span>
@@ -382,10 +475,10 @@
       </div>
     </article>
 
-    {# Demo 03: Tiny-Box Telemetry, Remote Builds & Team Alerts #}
+    {# Demo 04: Tiny-Box Telemetry, Remote Builds & Team Alerts #}
     <article data-demo-reveal class="demo-reveal cozy-card grid items-center gap-6 p-6 lg:grid-cols-12">
-      <div class="space-y-2.5 lg:col-span-5">
-        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">03 &middot; Built for Small Boxes</div>
+      <div class="space-y-2.5 lg:order-2 lg:col-span-5">
+        <div class="cozy-accent font-mono text-[11px] font-medium uppercase tracking-wider">04 &middot; Built for Small Boxes</div>
         <h2 class="font-display text-2xl font-bold leading-snug">
           Live health, remote builds, and team alerts.
         </h2>
@@ -394,7 +487,7 @@
         </p>
       </div>
 
-      <div class="cozy-subcard space-y-3.5 p-4 lg:col-span-7">
+      <div class="cozy-subcard space-y-3.5 p-4 lg:order-1 lg:col-span-7">
         <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
           <span class="font-medium">pi-5-home &middot; arm64</span>
           <span class="badge-success">42&deg;C &middot; healthy</span>
