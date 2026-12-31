@@ -2617,6 +2617,85 @@
       </form>
     {% endif %}
 
+    {% if can_write && service.supports_resource_limits() %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/limits"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button"
+        class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="text-xs font-medium text-zinc-100">Container Resource Limits</div>
+            <p class="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+              {% if limits_cloud_mode && !limits_owner_is_pro %}
+                Free plan caps each container at {{ limits_max_cpu_label }} vCPU, {{ limits_max_memory_mb }} MiB RAM, and {{ limits_max_pids }} PIDs. <a href="/upgrade" class="text-emerald-400 hover:underline">Upgrade to Pro</a> for up to 4 vCPU and 4 GiB RAM.
+              {% else if limits_cloud_mode %}
+                Pro plan allows up to {{ limits_max_cpu_label }} vCPU, {{ limits_max_memory_mb }} MiB RAM, and {{ limits_max_pids }} PIDs per container. Leave blank for platform defaults.
+              {% else %}
+                Hard Linux cgroup caps for CPU, memory (no swap), and PIDs. Leave blank for host defaults.
+              {% endif %}
+            </p>
+          </div>
+          <span class="{% if service.has_resource_limits() %}badge-info{% else %}badge-neutral{% endif %} shrink-0 font-mono text-[10px]">
+            {{ limits_effective_summary }}
+          </span>
+        </div>
+
+        {% if let Some(err) = limits_error %}
+          <div role="alert" class="border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-300">
+            {{ err }}
+          </div>
+        {% endif %}
+
+        <div class="grid gap-2.5 border-t border-zinc-800/80 pt-3 sm:grid-cols-3">
+          <div>
+            <label for="service-cpu-limit" class="label">CPU (vCPU, max {{ limits_max_cpu_label }})</label>
+            <input
+              id="service-cpu-limit"
+              type="text"
+              name="cpu_cores"
+              value="{{ service.cpu_limit_input_value() }}"
+              placeholder="0.5"
+              class="input mt-1 w-full py-1.5 font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label for="service-mem-limit" class="label">RAM (MiB, max {{ limits_max_memory_mb }})</label>
+            <input
+              id="service-mem-limit"
+              type="text"
+              name="memory_mb"
+              value="{{ service.memory_limit_input_value() }}"
+              placeholder="512"
+              class="input mt-1 w-full py-1.5 font-mono text-xs"
+            />
+          </div>
+          <div>
+            <label for="service-pids-limit" class="label">PIDs (max {{ limits_max_pids }})</label>
+            <input
+              id="service-pids-limit"
+              type="text"
+              name="pids_limit"
+              value="{{ service.pids_limit_input_value() }}"
+              placeholder="256"
+              class="input mt-1 w-full py-1.5 font-mono text-xs"
+            />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-mono text-[10px] text-zinc-500">
+            Logs auto-rotate at 30 MiB (3 x 10m) per container.
+          </span>
+          <button type="submit" class="btn-secondary px-3 py-1 text-xs">
+            {% if service.status.as_str() == "running" %}Apply &amp; Roll Out{% else %}Save Limits{% endif %}
+          </button>
+        </div>
+      </form>
+    {% endif %}
+
     {% if service.supports_replicas() && can_manage_fleet %}
       <form
         hx-post="/projects/{{ project.id }}/services/{{ service.id }}/fleet"

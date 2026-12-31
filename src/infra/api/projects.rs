@@ -2695,6 +2695,13 @@ struct InspectServiceModal {
     user_cf_dns_connected: bool,
     service_domains: Vec<crate::domain::service::ServiceDomain>,
     domain_error: Option<String>,
+    limits_cloud_mode: bool,
+    limits_owner_is_pro: bool,
+    limits_max_cpu_label: String,
+    limits_max_memory_mb: i32,
+    limits_max_pids: i32,
+    limits_effective_summary: String,
+    limits_error: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -3478,6 +3485,75 @@ async fn load_inspect_modal_ext(
     } else {
         false
     };
+    let caps = crate::infra::capabilities::current();
+    let limits_cloud_mode = caps.cloud_compute_enabled && !user.is_admin();
+    let limits_owner_is_pro = if !limits_cloud_mode {
+        true
+    } else if user.id == project.user_id {
+        user.is_pro() || user.is_admin()
+    } else {
+        crate::domain::user::User::find_by_id(state.db.as_ref(), project.user_id)
+            .await
+            .map(|o| o.is_pro() || o.is_admin())
+            .unwrap_or(false)
+    };
+    let (limits_max_cpu_mc, limits_max_memory_mb, limits_max_pids) = if limits_cloud_mode {
+        let c = caps.cloud_ceilings_for_plan(limits_owner_is_pro);
+        (
+            c.cpu_limit_millicores
+                .unwrap_or(crate::infra::capabilities::FREE_CLOUD_MAX_CPU_MILLICORES),
+            c.memory_limit_mb
+                .unwrap_or(crate::infra::capabilities::FREE_CLOUD_MAX_MEMORY_MB),
+            c.pids_limit
+                .unwrap_or(crate::infra::capabilities::FREE_CLOUD_MAX_PIDS_LIMIT),
+        )
+    } else {
+        (
+            crate::domain::service::MAX_CPU_MILLICORES,
+            crate::domain::service::MAX_MEMORY_LIMIT_MB,
+            crate::domain::service::MAX_PIDS_LIMIT,
+        )
+    };
+    let limits_max_cpu_label = if limits_max_cpu_mc % 1000 == 0 {
+        (limits_max_cpu_mc / 1000).to_string()
+    } else {
+        format!("{:.2}", f64::from(limits_max_cpu_mc) / 1000.0)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    };
+    let limits_effective_summary = if caps.strict_isolation {
+        let eff = caps.effective_limits_for_plan(service.resource_limits(), limits_owner_is_pro);
+        let mut parts = Vec::new();
+        if let Some(mc) = eff.cpu_limit_millicores {
+            let cpu_s = if mc % 1000 == 0 {
+                (mc / 1000).to_string()
+            } else {
+                format!("{:.2}", f64::from(mc) / 1000.0)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string()
+            };
+            parts.push(format!("{cpu_s} vCPU"));
+        }
+        if let Some(mb) = eff.memory_limit_mb {
+            if mb >= 1024 && mb % 1024 == 0 {
+                parts.push(format!("{} GiB RAM", mb / 1024));
+            } else {
+                parts.push(format!("{mb} MiB RAM"));
+            }
+        }
+        if let Some(p) = eff.pids_limit {
+            parts.push(format!("{p} PIDs"));
+        }
+        if parts.is_empty() {
+            "Unlimited".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    } else {
+        service.resource_limits_summary()
+    };
     Ok(InspectServiceModal {
         project,
         service,
@@ -3582,6 +3658,13 @@ async fn load_inspect_modal_ext(
         user_cf_dns_connected,
         service_domains,
         domain_error,
+        limits_cloud_mode,
+        limits_owner_is_pro,
+        limits_max_cpu_label,
+        limits_max_memory_mb,
+        limits_max_pids,
+        limits_effective_summary,
+        limits_error: None,
     })
 }
 
@@ -4855,21 +4938,29 @@ async fn update_service_resource_limits(
     axum::Form(form): axum::Form<UpdateResourceLimitsForm>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
-    let limits = crate::domain::service::ServiceLimits::parse_inputs(
+    let parsed = crate::domain::service::ServiceLimits::parse_inputs(
         &form.cpu_cores,
         &form.memory_mb,
         &form.pids_limit,
-    )?;
-    let rolled_out = state
-        .orchestrator
-        .update_service_resource_limits(&user, project.id, service_id, limits)
-        .await?;
-    let target_tab = if rolled_out.is_some() {
-        "logs"
-    } else {
-        "settings"
+    );
+    let outcome = match parsed {
+        Ok(limits) => {
+            state
+                .orchestrator
+                .update_service_resource_limits(&user, project.id, service_id, limits)
+                .await
+        }
+        Err(err) => Err(err),
     };
-    let modal = load_inspect_modal(&state, &user, project, service_id, target_tab, None).await?;
+    let (target_tab, limits_error) = match outcome {
+        Ok(Some(_)) => ("logs", None),
+        Ok(None) => ("settings", None),
+        Err(AppError::BadRequest(msg) | AppError::Forbidden(msg)) => ("settings", Some(msg)),
+        Err(err) => return Err(err),
+    };
+    let mut modal =
+        load_inspect_modal(&state, &user, project, service_id, target_tab, None).await?;
+    modal.limits_error = limits_error;
     Ok((
         [
             ("HX-Retarget", "#modal"),

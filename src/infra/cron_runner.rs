@@ -330,7 +330,15 @@ async fn run_service_command_job(
         }
     });
 
-    let effective_limits = caps.effective_limits(target.resource_limits());
+    let owner_is_pro = if caps.cloud_compute_enabled {
+        crate::domain::user::User::find_by_id(db, project.user_id)
+            .await
+            .map(|u| u.is_pro() || u.is_admin())
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    let effective_limits = caps.effective_limits_for_plan(target.resource_limits(), owner_is_pro);
     let driver = DockerDriver;
     let outcome = driver
         .run_oneshot_job(

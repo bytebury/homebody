@@ -1664,7 +1664,20 @@ pub async fn enqueue_service_deploy_with_options(
     };
 
     let caps = crate::infra::capabilities::current();
-    let effective_limits = caps.effective_limits(service.resource_limits());
+    let owner_is_pro = if caps.cloud_compute_enabled {
+        crate::domain::user::User::find_by_id(db, project.user_id)
+            .await
+            .map(|u| u.is_pro() || u.is_admin())
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    let effective_limits = caps.effective_limits_for_plan(service.resource_limits(), owner_is_pro);
+    let max_replicas = if caps.cloud_compute_enabled {
+        if owner_is_pro { 4 } else { 1 }
+    } else {
+        crate::domain::service::MAX_SERVICE_REPLICAS
+    };
     let mut registry_auth =
         crate::infra::aws::resolve_ecr_pull_auth_for_image(db, &service.image).await;
     if registry_auth.is_none()
@@ -1688,9 +1701,7 @@ pub async fn enqueue_service_deploy_with_options(
     let mut queued = 0usize;
     for target in targets {
         let replicas = if service.supports_replicas() {
-            target
-                .replicas
-                .clamp(1, crate::domain::service::MAX_SERVICE_REPLICAS)
+            target.replicas.clamp(1, max_replicas)
         } else {
             1
         };

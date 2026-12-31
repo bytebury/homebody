@@ -7,6 +7,9 @@ use sqlx::PgPool;
 
 pub const FLEET_NODE_ONLINE_WINDOW_SECS: i64 = 45;
 pub const MAX_FLEET_NODES: usize = 32;
+/// Minimum free disk space (MiB) a Fleet compute node must retain before the
+/// scheduler stops placing new workloads on it.
+pub const MIN_SCHEDULABLE_FREE_DISK_MIB: i64 = 2_048;
 
 pub const COMMON_REGIONS: &[(&str, &str)] = &[
     ("us-east", "us"),
@@ -287,7 +290,31 @@ impl FleetNode {
             .is_some_and(|seen| (Utc::now() - seen).num_seconds() <= FLEET_NODE_ONLINE_WINDOW_SECS)
     }
 
+    /// Total RAM (MiB) allocatable to tenant containers after reserving OS,
+    /// Docker daemon, and tunnel overhead (12.5% of host RAM, clamped to
+    /// 256..=1024 MiB on hosts with >= 1 GiB RAM).
+    pub fn allocatable_ram_mib(&self) -> i64 {
+        if self.ram_mib <= 0 {
+            return 0;
+        }
+        let os_reserve = if self.ram_mib >= 1024 {
+            (self.ram_mib / 8).clamp(256, 1024)
+        } else {
+            0
+        };
+        (self.ram_mib - os_reserve).max(0)
+    }
+
     pub fn is_schedulable(&self, required_ram_mib: i64, require_strict: bool) -> bool {
+        self.is_schedulable_with_committed(required_ram_mib, 0, require_strict)
+    }
+
+    pub fn is_schedulable_with_committed(
+        &self,
+        required_ram_mib: i64,
+        committed_ram_mib: i64,
+        require_strict: bool,
+    ) -> bool {
         if !self.is_online() || !self.accepts_workloads {
             return false;
         }
@@ -297,7 +324,14 @@ impl FleetNode {
         if require_strict && !self.strict_isolation {
             return false;
         }
+        if self.free_disk_mib > 0 && self.free_disk_mib < MIN_SCHEDULABLE_FREE_DISK_MIB {
+            return false;
+        }
         if required_ram_mib > 0 {
+            let allocatable = self.allocatable_ram_mib();
+            if allocatable > 0 && committed_ram_mib.saturating_add(required_ram_mib) > allocatable {
+                return false;
+            }
             if self.free_ram_mib > 0 {
                 if self.free_ram_mib < required_ram_mib {
                     return false;
@@ -624,16 +658,58 @@ impl FleetNode {
         Ok(row)
     }
 
+    /// Sums reserved RAM limits (MiB) of all active/deploying/sleeping services
+    /// placed on each Fleet node so the scheduler enforces committed memory
+    /// budgets and cannot silently oversubscribe idle containers.
+    pub async fn committed_ram_by_node(
+        db: &PgPool,
+    ) -> Result<std::collections::HashMap<PrimaryKey, i64>> {
+        let default_mem_mb = crate::infra::capabilities::current()
+            .default_memory_limit_mb
+            .unwrap_or(crate::infra::capabilities::DEFAULT_STRICT_MEMORY_MB);
+        let rows = sqlx::query!(
+            r#"
+            SELECT sft.fleet_node_id,
+                   COALESCE(
+                       SUM(COALESCE(s.memory_limit_mb, $1)::BIGINT * GREATEST(sft.replicas, 1)::BIGINT),
+                       0
+                   )::BIGINT AS "committed_mib!"
+              FROM service_fleet_targets sft
+              JOIN services s ON s.id = sft.service_id
+             WHERE s.scheduled_delete_at IS NULL
+               AND s.status IN ('running', 'deploying', 'sleeping')
+             GROUP BY sft.fleet_node_id
+            "#,
+            default_mem_mb,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.fleet_node_id, r.committed_mib))
+            .collect())
+    }
+
     /// Selects the highest-headroom healthy compute node matching optional
-    /// region and strict-isolation requirements.
+    /// region, committed RAM budget, disk headroom, and strict-isolation
+    /// requirements.
     pub async fn select_best_node(
         db: &PgPool,
         preferred_region: Option<&str>,
         required_ram_mib: i64,
         require_strict: bool,
     ) -> Result<Option<Self>> {
-        let all = Self::list_all(db).await?;
-        Ok(pick_best_node(&all, preferred_region, required_ram_mib, require_strict).cloned())
+        let (all, committed) = tokio::join!(Self::list_all(db), Self::committed_ram_by_node(db));
+        let all = all?;
+        let committed = committed.unwrap_or_default();
+        Ok(pick_best_node_with_commitments(
+            &all,
+            &committed,
+            preferred_region,
+            required_ram_mib,
+            require_strict,
+        )
+        .cloned())
     }
 
     /// Selects the best healthy compute node for a service in `environment_id`,
@@ -647,8 +723,9 @@ impl FleetNode {
         required_ram_mib: i64,
         require_strict: bool,
     ) -> Result<Option<Self>> {
-        let (all, sibling_node_ids) = tokio::join!(
+        let (all, committed, sibling_node_ids) = tokio::join!(
             Self::list_all(db),
+            Self::committed_ram_by_node(db),
             sqlx::query_scalar!(
                 r#"
                 SELECT DISTINCT sft.fleet_node_id
@@ -662,6 +739,7 @@ impl FleetNode {
             .fetch_all(db),
         );
         let all = all?;
+        let committed = committed.unwrap_or_default();
         if let Ok(sibling_ids) = sibling_node_ids
             && !sibling_ids.is_empty()
         {
@@ -670,8 +748,9 @@ impl FleetNode {
                 .filter(|n| sibling_ids.contains(&n.id))
                 .cloned()
                 .collect();
-            if let Some(best_sibling) = pick_best_node(
+            if let Some(best_sibling) = pick_best_node_with_commitments(
                 &colocated,
+                &committed,
                 preferred_region,
                 required_ram_mib,
                 require_strict,
@@ -679,7 +758,14 @@ impl FleetNode {
                 return Ok(Some(best_sibling.clone()));
             }
         }
-        Ok(pick_best_node(&all, preferred_region, required_ram_mib, require_strict).cloned())
+        Ok(pick_best_node_with_commitments(
+            &all,
+            &committed,
+            preferred_region,
+            required_ram_mib,
+            require_strict,
+        )
+        .cloned())
     }
 
     /// Enrolls a newly booted cloud VM (e.g. from an AWS Auto Scaling Group)
@@ -1357,10 +1443,12 @@ impl FleetDeployJob {
     }
 }
 
-/// Pure scheduler scoring function for choosing the best healthy Fleet compute
-/// node for a new workload.
-pub fn pick_best_node<'a>(
+/// Pure scheduler scoring function enforcing both committed RAM budgets (so
+/// idle containers cannot oversubscribe a node) and live free RAM / disk
+/// headroom.
+pub fn pick_best_node_with_commitments<'a>(
     nodes: &'a [FleetNode],
+    committed_ram_by_node: &std::collections::HashMap<PrimaryKey, i64>,
     preferred_region: Option<&str>,
     required_ram_mib: i64,
     require_strict: bool,
@@ -1372,7 +1460,10 @@ pub fn pick_best_node<'a>(
 
     nodes
         .iter()
-        .filter(|n| n.is_schedulable(required_ram_mib, require_strict))
+        .filter(|n| {
+            let committed = committed_ram_by_node.get(&n.id).copied().unwrap_or(0);
+            n.is_schedulable_with_committed(required_ram_mib, committed, require_strict)
+        })
         .max_by_key(|n| {
             let region_match = want_region
                 .as_deref()
@@ -1382,18 +1473,26 @@ pub fn pick_best_node<'a>(
             let prefer_owned_metal = !n.provider.eq_ignore_ascii_case("aws");
             let sandboxed_runtime =
                 !n.container_runtime.is_empty() && n.container_runtime != "runc";
-            let effective_free_ram = if n.free_ram_mib > 0 {
+            let committed = committed_ram_by_node.get(&n.id).copied().unwrap_or(0);
+            let allocatable = n.allocatable_ram_mib();
+            let uncommitted_ram = if allocatable > 0 {
+                (allocatable - committed).max(0)
+            } else {
+                i64::MAX
+            };
+            let live_free_ram = if n.free_ram_mib > 0 {
                 n.free_ram_mib
             } else {
                 n.ram_mib
             };
+            let effective_headroom_ram = live_free_ram.min(uncommitted_ram);
             let remaining_slots = (n.max_containers - n.active_containers).max(0);
             (
                 region_match,
                 prefer_owned_metal,
                 sandboxed_runtime,
                 n.strict_isolation,
-                effective_free_ram,
+                effective_headroom_ram,
                 remaining_slots,
                 std::cmp::Reverse(n.id),
             )
@@ -1403,6 +1502,22 @@ pub fn pick_best_node<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pick_best_node<'a>(
+        nodes: &'a [FleetNode],
+        preferred_region: Option<&str>,
+        required_ram_mib: i64,
+        require_strict: bool,
+    ) -> Option<&'a FleetNode> {
+        let empty = std::collections::HashMap::new();
+        pick_best_node_with_commitments(
+            nodes,
+            &empty,
+            preferred_region,
+            required_ram_mib,
+            require_strict,
+        )
+    }
 
     fn fake_node(
         id: PrimaryKey,
@@ -1494,5 +1609,47 @@ mod tests {
             "ap-northeast"
         );
         assert_eq!(infer_homebody_region("", "", "us-west"), "us-west");
+    }
+
+    #[test]
+    fn enforces_committed_ram_oversubscription_and_free_disk_admission() {
+        // Two identical 8 GiB bare-metal servers (7168 MiB allocatable after 1 GiB OS reserve),
+        // both reporting 7000 MiB live free RAM because containers are currently idle.
+        let mut metal_a = fake_node(10, "us-east", 7000, true, "runc");
+        metal_a.provider = "hetzner".to_string();
+        let mut metal_b = fake_node(11, "us-east", 7000, true, "runc");
+        metal_b.provider = "hetzner".to_string();
+        let mut low_disk = fake_node(12, "us-east", 7000, true, "runc");
+        low_disk.provider = "hetzner".to_string();
+        low_disk.free_disk_mib = 1024; // Below 2048 MiB minimum free disk threshold
+
+        let nodes = vec![metal_a.clone(), metal_b.clone(), low_disk];
+
+        // Metal A has 6800 MiB already committed (only 368 MiB uncommitted), Metal B has 1024 MiB.
+        // A 512 MiB workload must skip Metal A (would oversubscribe) and Low-Disk, picking Metal B.
+        let mut committed = std::collections::HashMap::new();
+        committed.insert(10, 6_800);
+        committed.insert(11, 1_024);
+
+        let picked =
+            pick_best_node_with_commitments(&nodes, &committed, Some("us-east"), 512, true)
+                .unwrap();
+        assert_eq!(picked.id, 11);
+
+        // Even when both nodes can fit the workload, prefer the one with more uncommitted headroom.
+        committed.insert(10, 4_096);
+        committed.insert(11, 1_024);
+        let spread =
+            pick_best_node_with_commitments(&nodes, &committed, Some("us-east"), 512, true)
+                .unwrap();
+        assert_eq!(spread.id, 11);
+
+        // When all healthy nodes are committed to capacity, refuse oversubscription cleanly.
+        committed.insert(10, 7_000);
+        committed.insert(11, 7_000);
+        assert!(
+            pick_best_node_with_commitments(&nodes, &committed, Some("us-east"), 512, true)
+                .is_none()
+        );
     }
 }

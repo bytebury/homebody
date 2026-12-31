@@ -424,6 +424,24 @@ impl OrchestratorUseCases {
                 cloud_service.image = prebuilt_img.trim().to_string();
             }
 
+            let owner_is_pro = if !caps.cloud_compute_enabled {
+                true
+            } else if user.id == project.user_id {
+                user.is_pro() || user.is_admin()
+            } else {
+                User::find_by_id(self.db.as_ref(), project.user_id)
+                    .await
+                    .map(|owner| owner.is_pro() || owner.is_admin())
+                    .unwrap_or(false)
+            };
+            let effective_replicas = if caps.cloud_compute_enabled && !owner_is_pro {
+                1
+            } else if caps.cloud_compute_enabled {
+                cloud_service.effective_replicas().clamp(1, 4)
+            } else {
+                cloud_service.effective_replicas()
+            };
+
             let mut was_reassigned_node = false;
             if !cloud_service.build_only {
                 let (existing_targets, all_nodes) = tokio::join!(
@@ -448,8 +466,10 @@ impl OrchestratorUseCases {
                 });
                 if existing_targets.is_empty() || live_target_node.is_none() {
                     let was_reassigned = !existing_targets.is_empty();
-                    let effective = caps.effective_limits(cloud_service.resource_limits());
-                    let required_ram = i64::from(effective.memory_limit_mb.unwrap_or(512));
+                    let effective = caps
+                        .effective_limits_for_plan(cloud_service.resource_limits(), owner_is_pro);
+                    let required_ram = i64::from(effective.memory_limit_mb.unwrap_or(512))
+                        * i64::from(effective_replicas);
                     match crate::domain::fleet::FleetNode::select_best_node_for_environment(
                         self.db.as_ref(),
                         env.id,
@@ -470,7 +490,7 @@ impl OrchestratorUseCases {
                                 self.db.as_ref(),
                                 cloud_service.id,
                                 &[node.id],
-                                cloud_service.effective_replicas(),
+                                effective_replicas,
                             )
                             .await;
                             if !removed_targets.is_empty() {
@@ -653,7 +673,8 @@ impl OrchestratorUseCases {
                 let mut bg_service = cloud_service.clone();
                 let dep_id = deployment.id;
                 let resolved_env_map = resolved_env.resolved.clone();
-                let effective = caps.effective_limits(cloud_service.resource_limits());
+                let effective =
+                    caps.effective_limits_for_plan(cloud_service.resource_limits(), owner_is_pro);
                 let build_spec = DeploySpec {
                     service_id: cloud_service.id,
                     project_slug: project.slug.to_string(),
