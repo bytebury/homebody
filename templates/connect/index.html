@@ -216,6 +216,11 @@
       {% endif %}
     </section>
 
+    {# Personal Build Machines (BYO) #}
+    {% if shared.user.is_some() %}
+      {% include "settings/_builders_card.html" %}
+    {% endif %}
+
     {# Complete In-House Installation Guide #}
     <section id="install-guide" class="card">
       <div class="card-header">
@@ -352,21 +357,23 @@ cargo run --release</code></pre>
       </div>
     </section>
 
-    {# Hosted Cloud Compute Roadmap Teaser #}
-    <section class="card p-5">
-      <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div class="space-y-1">
-          <div class="flex flex-wrap items-center gap-2">
-            <h2 class="text-sm font-semibold text-zinc-100">Managed Homebody Cloud</h2>
-            <span class="badge-neutral">coming soon</span>
+    {% if !cloud_compute_enabled %}
+      {# Hosted Cloud Compute Roadmap Teaser #}
+      <section class="card p-5">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div class="space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-sm font-semibold text-zinc-100">Managed Homebody Cloud</h2>
+              <span class="badge-neutral">coming soon</span>
+            </div>
+            <p class="max-w-2xl text-xs leading-relaxed text-zinc-400">
+              Don't want to run your own hardware? Hosted compute powered directly by Homebody, including a free starter tier and Pro plans, is on the roadmap.
+            </p>
           </div>
-          <p class="max-w-2xl text-xs leading-relaxed text-zinc-400">
-            Don't want to run your own hardware? Hosted compute powered directly by Homebody, including a free starter tier and Pro plans, is on the roadmap.
-          </p>
+          <a href="/plugins" class="btn-secondary shrink-0 text-xs">Explore Plugin Hub &rarr;</a>
         </div>
-        <a href="/plugins" class="btn-secondary shrink-0 text-xs">Explore Plugin Hub &rarr;</a>
-      </div>
-    </section>
+      </section>
+    {% endif %}
   {% endif %}
 </div>
 {% endblock %}

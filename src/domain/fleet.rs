@@ -1377,6 +1377,9 @@ pub fn pick_best_node<'a>(
             let region_match = want_region
                 .as_deref()
                 .is_some_and(|r| n.region.eq_ignore_ascii_case(r));
+            // Always fill owned / bare-metal / Hetzner servers before bursting
+            // onto pay-as-you-go AWS EC2 overflow nodes.
+            let prefer_owned_metal = !n.provider.eq_ignore_ascii_case("aws");
             let sandboxed_runtime =
                 !n.container_runtime.is_empty() && n.container_runtime != "runc";
             let effective_free_ram = if n.free_ram_mib > 0 {
@@ -1387,6 +1390,7 @@ pub fn pick_best_node<'a>(
             let remaining_slots = (n.max_containers - n.active_containers).max(0);
             (
                 region_match,
+                prefer_owned_metal,
                 sandboxed_runtime,
                 n.strict_isolation,
                 effective_free_ram,
@@ -1457,6 +1461,18 @@ mod tests {
         // Without region preference, picks highest free RAM among hardened nodes.
         let picked_any = pick_best_node(&nodes, None, 512, true).unwrap();
         assert_eq!(picked_any.id, 4);
+
+        // Hardened owned / bare-metal / Hetzner nodes are filled before AWS EC2
+        // overflow even when AWS has more free RAM or a different runtime.
+        let mut bare_metal = fake_node(6, "us-east", 2048, true, "runc");
+        bare_metal.provider = "hetzner".to_string();
+        let mut nodes_with_metal = nodes.clone();
+        nodes_with_metal.push(bare_metal);
+        let picked_metal = pick_best_node(&nodes_with_metal, Some("us-east"), 512, true).unwrap();
+        assert_eq!(picked_metal.id, 6);
+        // When the bare-metal box cannot fit the workload, it overflows cleanly to AWS EC2.
+        let overflow_aws = pick_best_node(&nodes_with_metal, Some("us-east"), 3000, true).unwrap();
+        assert_eq!(overflow_aws.id, 5);
 
         // Impossible RAM requirement returns None cleanly.
         assert!(pick_best_node(&nodes, None, 16_384, true).is_none());

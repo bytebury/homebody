@@ -410,10 +410,15 @@ async fn api_disconnect_node(State(state): State<SharedState>, headers: HeaderMa
 struct ConnectDashboardTemplate {
     shared: SharedContext,
     relay_enabled: bool,
+    cloud_compute_enabled: bool,
     domain: String,
     nodes: Vec<ConnectNodeSummary>,
     user_teams: Vec<Team>,
     max_nodes: i64,
+    personal_builders: Vec<crate::infra::build_worker::BuildWorkerInfo>,
+    newly_created_builder: Option<crate::infra::build_worker::CreatedWorkerPairing>,
+    builder_notice: Option<String>,
+    builder_error: Option<String>,
 }
 
 async fn connect_dashboard(
@@ -421,26 +426,35 @@ async fn connect_dashboard(
     State(state): State<SharedState>,
 ) -> Result<impl IntoResponse> {
     let relay_enabled = connect::is_relay_enabled();
+    let cloud_compute_enabled = crate::infra::capabilities::current().cloud_compute_enabled;
     let domain = connect::relay_domain();
-    let (shared, nodes, user_teams, max_nodes) = match &user {
+    let (shared, nodes, user_teams, max_nodes, personal_builders) = match &user {
         Some(u) => {
-            let (shared, nodes_res, teams_res) = tokio::join!(
+            let (shared, nodes_res, teams_res, builders) = tokio::join!(
                 SharedContext::new(&state),
                 connect::relay_list_user_nodes(state.db.as_ref(), u),
                 Team::list_for_user(state.db.as_ref(), u),
+                crate::infra::build_worker::list_workers_for_user(state.db.as_ref(), u.id),
             );
             (
                 shared,
                 nodes_res?,
                 teams_res.unwrap_or_default(),
                 connect::max_nodes_for_user(u),
+                builders,
             )
         }
-        None => (SharedContext::new(&state).await, Vec::new(), Vec::new(), 3),
+        None => (
+            SharedContext::new(&state).await,
+            Vec::new(),
+            Vec::new(),
+            3,
+            Vec::new(),
+        ),
     };
 
     let meta = if user.is_some() {
-        PageMeta::private("My Home Servers")
+        PageMeta::private("My Home Servers & Builders")
     } else {
         PageMeta::new()
             .title("Self-Host Homebody In-House")
@@ -455,10 +469,15 @@ async fn connect_dashboard(
             .with_canonical_path("/connect")
             .with_meta(meta),
         relay_enabled,
+        cloud_compute_enabled,
         domain,
         nodes,
         user_teams,
         max_nodes,
+        personal_builders,
+        newly_created_builder: None,
+        builder_notice: None,
+        builder_error: None,
     })
 }
 

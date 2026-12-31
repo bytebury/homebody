@@ -75,6 +75,8 @@ struct DashboardTemplate {
     period_cost: crate::domain::billing::UsageCostBreakdown,
     remaining_credit: Option<String>,
     nodes: Vec<crate::infra::connect::ConnectNodeSummary>,
+    personal_builders: Vec<crate::infra::build_worker::BuildWorkerInfo>,
+    builders_href: &'static str,
     max_nodes: i64,
     domain: String,
     relay_enabled: bool,
@@ -95,7 +97,7 @@ async fn homepage(
             caps.projects_enabled() && (caps.cloud_compute_enabled || user.is_admin());
         let allow_host_github = !caps.cloud_compute_enabled && user.is_admin();
 
-        let (shared, projects_res, nodes_res, github_connected, pricing_res) = tokio::join!(
+        let (shared, projects_res, nodes_res, personal_builders, github_connected, pricing_res) = tokio::join!(
             SharedContext::new(&state),
             async {
                 if can_use_projects {
@@ -112,6 +114,7 @@ async fn homepage(
                     Ok(Vec::new())
                 }
             },
+            crate::infra::build_worker::list_workers_for_user(db, user.id),
             async {
                 if can_use_projects {
                     crate::infra::source_picker::is_github_connected_for_user(
@@ -187,6 +190,12 @@ async fn homepage(
             period_cost,
             remaining_credit,
             nodes: nodes_res?,
+            personal_builders,
+            builders_href: if relay_enabled {
+                "/connect#personal_builders_card"
+            } else {
+                "/settings?tab=builders"
+            },
             max_nodes,
             domain: crate::infra::connect::relay_domain(),
             relay_enabled,

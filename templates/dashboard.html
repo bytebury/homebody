@@ -231,6 +231,65 @@
     </section>
   {% endif %}
 
+  {# Personal Build Machines Section #}
+  {% if can_use_projects || relay_enabled %}
+    <section class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <h2 class="text-sm font-semibold">Build Machines</h2>
+          <span class="badge-neutral font-mono text-[10px]">{{ personal_builders.len() }} paired</span>
+        </div>
+        <a href="{{ builders_href }}" class="font-mono text-xs cozy-muted hover:underline">Manage builders&nbsp;&rarr;</a>
+      </div>
+
+      {% if personal_builders.is_empty() %}
+        <div class="card flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div class="min-w-0 space-y-1">
+            <div class="text-xs font-semibold">Build on your own hardware for $0</div>
+            <p class="text-xs cozy-muted">
+              Pair a laptop, desktop, or VPS with Docker to compile your projects with local layer caching and zero cloud build fees.
+            </p>
+          </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <a href="{{ builders_href }}" class="btn-secondary px-3 py-1.5 text-xs">Pair Builder</a>
+          </div>
+        </div>
+      {% else %}
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {% for w in &personal_builders %}
+            <article class="card flex flex-col justify-between gap-3 p-4">
+              <div class="min-w-0 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="led {% if w.is_online %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+                  <h3 class="truncate text-sm font-semibold">{{ w.name }}</h3>
+                  {% if w.is_busy %}
+                    <span class="badge-warning text-[10px]">building ({{ w.active_builds }}/{{ w.max_concurrent_builds }})</span>
+                  {% else if w.is_online %}
+                    <span class="badge-success text-[10px]">online</span>
+                  {% else %}
+                    <span class="badge-neutral text-[10px]">offline</span>
+                  {% endif %}
+                </div>
+                <div class="truncate font-mono text-xs cozy-muted">
+                  {{ w.specs_summary() }}
+                </div>
+                {% if let Some(seen) = &w.last_seen_at %}
+                  <div class="font-mono text-[11px] cozy-muted">
+                    Seen <time data-utc="{{ seen }}" data-format="relative"></time>
+                  </div>
+                {% endif %}
+              </div>
+              <div class="flex items-center justify-between border-t border-zinc-800/80 pt-3 font-mono text-[11px]">
+                <span class="cozy-muted">{{ w.max_concurrent_builds }} build slots</span>
+                <a href="{{ builders_href }}" class="cozy-accent hover:underline">Manage&nbsp;&rarr;</a>
+              </div>
+            </article>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </section>
+  {% endif %}
+
   {# Total Usage Section #}
   {% if can_use_projects %}
     <section class="space-y-3">
