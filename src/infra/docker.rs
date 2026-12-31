@@ -661,6 +661,10 @@ impl DockerDriver {
         container_port: i32,
         loopback_url: Option<&str>,
     ) -> std::result::Result<(), String> {
+        let attached_for_fleet_probe = crate::infra::node::is_container_mode()
+            && std::env::var("HOMEBODY_NODE_TOKEN")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
         let probe_addr = if crate::infra::node::is_container_mode() {
             attach_self_to_network(network).await;
             Some((container.to_string(), container_port as u16))
@@ -675,6 +679,18 @@ impl DockerDriver {
                 .map(|port| ("127.0.0.1".to_string(), port))
         };
 
+        let res = Self::poll_container_ready_loop(container, container_port, probe_addr).await;
+        if attached_for_fleet_probe {
+            detach_self_from_network(network).await;
+        }
+        res
+    }
+
+    async fn poll_container_ready_loop(
+        container: &str,
+        container_port: i32,
+        probe_addr: Option<(String, u16)>,
+    ) -> std::result::Result<(), String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < deadline {
             let running = tokio::time::timeout(
@@ -696,20 +712,20 @@ impl DockerDriver {
 
             if let Some((ref host, port)) = probe_addr {
                 let target = format!("{host}:{port}");
+                let via_loopback_proxy = host == "127.0.0.1";
                 let ready = match tokio::time::timeout(
                     Duration::from_secs(1),
                     tokio::net::TcpStream::connect(&target),
                 )
                 .await
                 {
-                    Ok(Ok(mut stream)) => {
+                    Ok(Ok(mut stream)) if via_loopback_proxy => {
                         // On Linux bare-metal, `docker-proxy` binds the published loopback port
                         // before the container process starts listening, accepting TCP and
-                        // immediately closing with EOF/RST. Send a lightweight HTTP probe to
-                        // verify the actual app inside the container is serving (or holding
-                        // the socket open for non-HTTP TCP services).
+                        // immediately closing with EOF/RST. Send a lightweight protocol-aware
+                        // probe to verify the actual process inside the container is serving.
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                        let probe_req = b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nUser-Agent: homebody-readiness/1.0\r\n\r\n";
+                        let probe_req = readiness_probe_bytes(container_port);
                         let wrote = tokio::time::timeout(
                             Duration::from_millis(500),
                             stream.write_all(probe_req),
@@ -733,6 +749,10 @@ impl DockerDriver {
                             false
                         }
                     }
+                    // Direct bridge-network TCP connect (`is_container_mode()`) bypasses
+                    // `docker-proxy`, so an established socket already proves the container
+                    // process is listening without sending HTTP bytes to binary protocols.
+                    Ok(Ok(_)) => true,
                     _ => false,
                 };
                 if ready {
@@ -2202,6 +2222,284 @@ pub async fn attach_self_to_network(network: &str) {
         Err(_) => {
             warn!(network = %network, "docker network connect timed out");
         }
+    }
+}
+
+fn readiness_probe_bytes(container_port: i32) -> &'static [u8] {
+    match container_port {
+        // PostgreSQL SSLRequest: replies 'S' or 'N' without logging invalid packet errors.
+        5432 => &[0, 0, 0, 8, 4, 210, 22, 47],
+        // Redis RESP PING: replies +PONG or -NOAUTH.
+        6379 => b"*1\r\n$4\r\nPING\r\n",
+        _ => b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nUser-Agent: homebody-readiness/1.0\r\n\r\n",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelfUpdateContainerSpec {
+    name: String,
+    env: Vec<String>,
+    cmd: Vec<String>,
+    binds: Vec<String>,
+    group_add: Vec<String>,
+    security_opt: Vec<String>,
+    oom_score_adj: Option<i64>,
+}
+
+fn parse_self_update_inspect_json(raw: &str) -> Result<SelfUpdateContainerSpec> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| AppError::Internal(format!("Invalid docker inspect JSON: {e}")))?;
+    let entry = parsed
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| AppError::NotFound("Container not found for self-update.".into()))?;
+    let name = entry
+        .get("Name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .trim()
+        .to_string();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid container name for self-update.".into(),
+        ));
+    }
+    let string_vec = |ptr: &str| -> Vec<String> {
+        entry
+            .pointer(ptr)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let oom_score_adj = entry
+        .pointer("/HostConfig/OomScoreAdj")
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v != 0);
+
+    Ok(SelfUpdateContainerSpec {
+        name,
+        env: string_vec("/Config/Env"),
+        cmd: string_vec("/Config/Cmd"),
+        binds: string_vec("/HostConfig/Binds"),
+        group_add: string_vec("/HostConfig/GroupAdd"),
+        security_opt: string_vec("/HostConfig/SecurityOpt"),
+        oom_score_adj,
+    })
+}
+
+/// Checks whether a containerized `node-agent` or `build-worker` is behind the
+/// control plane's version (`server_version`). When idle and a newer image digest
+/// is available in the registry, launches a 1-shot detached helper container
+/// (`./app self-update-container`) to atomically replace this container with the
+/// exact same config & secrets (passed via a `0600` temp env-file, never CLI args).
+pub async fn maybe_self_update_container(
+    default_image: &str,
+    server_version: &str,
+    last_attempt: &mut Option<std::time::Instant>,
+) {
+    let target_ver = server_version.trim();
+    if target_ver.is_empty()
+        || target_ver == env!("CARGO_PKG_VERSION")
+        || !crate::infra::node::is_container_mode()
+    {
+        return;
+    }
+    if let Some(prev) = *last_attempt
+        && prev.elapsed() < Duration::from_secs(600)
+    {
+        return;
+    }
+    *last_attempt = Some(std::time::Instant::now());
+
+    let Some(self_id) = crate::infra::node::self_container_id() else {
+        return;
+    };
+    let image = std::env::var("HOMEBODY_AGENT_IMAGE")
+        .or_else(|_| std::env::var("HOMEBODY_WORKER_IMAGE"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_image.to_string());
+    if validate_container_image(&image).is_err() {
+        return;
+    }
+
+    let current_img_id = match tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("docker")
+            .args(["inspect", "--format", "{{.Image}}", self_id])
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return,
+    };
+
+    let pulled = tokio::time::timeout(
+        Duration::from_secs(120),
+        Command::new("docker").args(["pull", "--", &image]).output(),
+    )
+    .await;
+    if !matches!(pulled, Ok(Ok(ref o)) if o.status.success()) {
+        return;
+    }
+
+    let new_img_id = match tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("docker")
+            .args(["image", "inspect", "--format", "{{.Id}}", &image])
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return,
+    };
+    if new_img_id.is_empty() || new_img_id == current_img_id {
+        return;
+    }
+
+    println!(
+        "[homebody] control plane is on v{target_ver} (this agent is v{}); launching self-update to {image}...",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    let mut helper = Command::new("docker");
+    helper.args([
+        "run",
+        "-d",
+        "--rm",
+        "-v",
+        "/var/run/docker.sock:/var/run/docker.sock",
+    ]);
+    if let Ok(Ok(insp)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("docker").args(["inspect", self_id]).output(),
+    )
+    .await
+        && insp.status.success()
+        && let Ok(spec) = parse_self_update_inspect_json(&String::from_utf8_lossy(&insp.stdout))
+    {
+        for g in spec.group_add {
+            helper.arg("--group-add").arg(g);
+        }
+    }
+    helper
+        .arg("--")
+        .arg(&image)
+        .args(["./app", "self-update-container", self_id, &image]);
+
+    let _ = tokio::time::timeout(Duration::from_secs(30), helper.output()).await;
+}
+
+/// Runs inside the short-lived `--rm` updater container to replace an older
+/// `homebody-node-agent` or `homebody-build-worker` container in place.
+pub async fn run_self_update_container(old_container_id: &str, image: &str) -> Result<()> {
+    let old_id = old_container_id.trim();
+    if old_id.is_empty()
+        || !old_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid container ID for self-update.".into(),
+        ));
+    }
+    validate_container_image(image).map_err(AppError::BadRequest)?;
+
+    let insp = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("docker").args(["inspect", old_id]).output(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("Timed out inspecting container for self-update.".into()))?
+    .map_err(|e| AppError::Internal(format!("Failed running docker inspect: {e}")))?;
+    if !insp.status.success() {
+        return Err(AppError::Internal(
+            "Could not inspect target container for self-update.".into(),
+        ));
+    }
+    let spec = parse_self_update_inspect_json(&String::from_utf8_lossy(&insp.stdout))?;
+
+    // Write env vars to a 0600 file so tokens never appear in `ps` or CLI args.
+    let env_path = std::env::temp_dir().join(format!("hb-self-update-{}.env", std::process::id()));
+    let mut env_body = String::new();
+    for entry in &spec.env {
+        if !entry.contains('\n') && !entry.contains('\r') && entry.contains('=') {
+            env_body.push_str(entry);
+            env_body.push('\n');
+        }
+    }
+    std::fs::write(&env_path, env_body.as_bytes())
+        .map_err(|e| AppError::Internal(format!("Failed writing temp env file: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new("docker").args(["rm", "-f", old_id]).output(),
+    )
+    .await;
+
+    let mut run = Command::new("docker");
+    run.args([
+        "run",
+        "-d",
+        "--name",
+        &spec.name,
+        "--restart",
+        "unless-stopped",
+    ]);
+    if let Some(oom) = spec.oom_score_adj {
+        run.arg("--oom-score-adj").arg(oom.to_string());
+    }
+    for sec in &spec.security_opt {
+        run.arg("--security-opt").arg(sec);
+    }
+    for g in &spec.group_add {
+        run.arg("--group-add").arg(g);
+    }
+    for b in &spec.binds {
+        run.arg("-v").arg(b);
+    }
+    run.arg("--env-file").arg(&env_path);
+    run.arg("--").arg(image);
+    for arg in &spec.cmd {
+        run.arg(arg);
+    }
+
+    let out = tokio::time::timeout(Duration::from_secs(60), run.output()).await;
+    let _ = std::fs::remove_file(&env_path);
+    match out {
+        Ok(Ok(o)) if o.status.success() => {
+            println!("[homebody] updated container '{}' to {image}", spec.name);
+            Ok(())
+        }
+        Ok(Ok(o)) => Err(AppError::Internal(format!(
+            "Failed recreating updated container '{}': {}",
+            spec.name,
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))),
+        Ok(Err(e)) => Err(AppError::Internal(format!(
+            "Failed invoking docker run for self-update: {e}"
+        ))),
+        Err(_) => Err(AppError::Internal(
+            "Timed out starting updated container.".into(),
+        )),
     }
 }
 
@@ -3946,6 +4244,39 @@ mod tests {
         let scrubbed_colon = scrub_git_output(stderr_colon);
         assert!(!scrubbed_colon.contains("secret_tok"));
         assert!(scrubbed_colon.contains("https://github.com/org/repo.git"));
+    }
+
+    #[test]
+    fn readiness_probe_uses_protocol_specific_bytes() {
+        assert_eq!(readiness_probe_bytes(5432), &[0, 0, 0, 8, 4, 210, 22, 47]);
+        assert_eq!(readiness_probe_bytes(6379), b"*1\r\n$4\r\nPING\r\n");
+        assert!(readiness_probe_bytes(8080).starts_with(b"HEAD / HTTP/1.1"));
+    }
+
+    #[test]
+    fn parses_self_update_container_inspect_json() {
+        let raw = r#"[{
+            "Name": "/homebody-node-agent",
+            "Config": {
+                "Env": ["HOMEBODY_SERVER_URL=https://homebody.cloud", "HOMEBODY_NODE_TOKEN=hb_node_secret"],
+                "Cmd": ["./app", "node-agent"]
+            },
+            "HostConfig": {
+                "Binds": ["/var/run/docker.sock:/var/run/docker.sock"],
+                "GroupAdd": ["999"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "OomScoreAdj": -500
+            }
+        }]"#;
+        let spec = parse_self_update_inspect_json(raw).expect("valid inspect json");
+        assert_eq!(spec.name, "homebody-node-agent");
+        assert_eq!(spec.cmd, vec!["./app", "node-agent"]);
+        assert_eq!(spec.group_add, vec!["999"]);
+        assert_eq!(spec.oom_score_adj, Some(-500));
+        assert_eq!(
+            spec.binds,
+            vec!["/var/run/docker.sock:/var/run/docker.sock"]
+        );
     }
 
     #[test]

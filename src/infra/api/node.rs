@@ -580,8 +580,24 @@ async fn poll_builds_github_login(
             "Admin privileges are required to check GitHub status.".into(),
         ));
     }
+    if let Some(err) = crate::infra::source_picker::take_github_device_login_error() {
+        let b = builds::inspect_status(state.db.as_ref(), Some(err)).await;
+        return Ok(BuildsCardTemplate { b, is_admin: true }.into_response());
+    }
+    let finished = crate::infra::source_picker::take_github_device_login_succeeded();
     let b = builds::inspect_status(state.db.as_ref(), None).await;
     if !b.ready {
+        if finished {
+            let b = builds::inspect_status(
+                state.db.as_ref(),
+                Some(
+                    "GitHub sign-in completed, but the token is missing the 'workflow' permission. Click Enable Cloud Builds to authorize again."
+                        .to_string(),
+                ),
+            )
+            .await;
+            return Ok(BuildsCardTemplate { b, is_admin: true }.into_response());
+        }
         return Ok(axum::http::StatusCode::NO_CONTENT.into_response());
     }
     Ok(BuildsCardTemplate { b, is_admin: true }.into_response())

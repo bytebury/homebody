@@ -166,8 +166,73 @@
         </div>
       {% endif %}
     </section>
+  {% endif %}
 
-    {# Total Usage Section #}
+  {# Self-Hosted Servers Section (Homebody Cloud Hub) #}
+  {% if relay_enabled %}
+    <section class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <h2 class="text-sm font-semibold">Self-Hosted Servers</h2>
+          <span class="badge-neutral font-mono text-[10px]">{{ nodes.len() }}/{{ max_nodes }}</span>
+        </div>
+        <a href="/connect" class="font-mono text-xs cozy-muted hover:underline">Manage servers&nbsp;&rarr;</a>
+      </div>
+
+      {% if nodes.is_empty() %}
+        <div class="card flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div class="min-w-0 space-y-1">
+            <div class="text-xs font-semibold">Bring your own hardware anytime</div>
+            <p class="text-xs cozy-muted">
+              Self-host Homebody for $0 on a Raspberry Pi, VPS, or home server and link it here for instant <code class="font-mono">*.{{ domain }}</code> HTTPS with zero open router ports.
+            </p>
+          </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <a href="/connect" class="btn-secondary px-3 py-1.5 text-xs">Self-Host Setup</a>
+            <a href="/link" class="btn-ghost px-3 py-1.5 text-xs">Enter Link Code</a>
+          </div>
+        </div>
+      {% else %}
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {% for node in &nodes %}
+            <article class="card flex flex-col justify-between gap-3 p-4">
+              <div class="min-w-0 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="led led-running" aria-hidden="true"></span>
+                  <h3 class="truncate text-sm font-semibold">{{ node.name }}</h3>
+                  <span class="badge-success text-[10px]">{{ node.route_count }} routes</span>
+                  {% if let Some(tname) = &node.team_name %}
+                    <span class="badge-info text-[10px]">{{ tname }}</span>
+                  {% endif %}
+                </div>
+                <a href="{{ node.dashboard_url }}" target="_blank" rel="noopener noreferrer" data-pwa-same-tab class="block truncate font-mono text-xs text-emerald-400 hover:underline">
+                  {{ node.dashboard_url }} &nearr;
+                </a>
+                <div class="font-mono text-[11px] cozy-muted">
+                  Last active <time data-utc="{{ node.last_seen_at }}"></time>
+                </div>
+              </div>
+              <div class="flex items-center justify-between border-t border-zinc-800/80 pt-3">
+                <a href="/connect" class="font-mono text-[11px] cozy-muted hover:underline">Settings</a>
+                <button
+                  type="button"
+                  hx-post="/connect/nodes/{{ node.id }}/open"
+                  hx-swap="none"
+                  hx-disabled-elt="this"
+                  class="btn-mint px-3 py-1.5 text-xs"
+                >
+                  Open Dashboard &nearr;
+                </button>
+              </div>
+            </article>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </section>
+  {% endif %}
+
+  {# Total Usage Section #}
+  {% if can_use_projects %}
     <section class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2.5">
@@ -237,69 +302,6 @@
           </div>
         </div>
       </div>
-    </section>
-  {% endif %}
-
-  {# Self-Hosted Servers Section (Homebody Cloud Hub) #}
-  {% if relay_enabled %}
-    <section class="space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2.5">
-          <h2 class="text-sm font-semibold">Self-Hosted Servers</h2>
-          <span class="badge-neutral font-mono text-[10px]">{{ nodes.len() }}/{{ max_nodes }}</span>
-        </div>
-        <a href="/connect" class="font-mono text-xs cozy-muted hover:underline">Manage servers&nbsp;&rarr;</a>
-      </div>
-
-      {% if nodes.is_empty() %}
-        <div class="card flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
-          <div class="min-w-0 space-y-1">
-            <div class="text-xs font-semibold">Bring your own hardware anytime</div>
-            <p class="text-xs cozy-muted">
-              Self-host Homebody for $0 on a Raspberry Pi, VPS, or home server and link it here for instant <code class="font-mono">*.{{ domain }}</code> HTTPS with zero open router ports.
-            </p>
-          </div>
-          <div class="flex shrink-0 flex-wrap items-center gap-2">
-            <a href="/connect" class="btn-secondary px-3 py-1.5 text-xs">Self-Host Setup</a>
-            <a href="/link" class="btn-ghost px-3 py-1.5 text-xs">Enter Link Code</a>
-          </div>
-        </div>
-      {% else %}
-        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {% for node in &nodes %}
-            <article class="card flex flex-col justify-between gap-3 p-4">
-              <div class="min-w-0 space-y-1.5">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="led led-running" aria-hidden="true"></span>
-                  <h3 class="truncate text-sm font-semibold">{{ node.name }}</h3>
-                  <span class="badge-success text-[10px]">{{ node.route_count }} routes</span>
-                  {% if let Some(tname) = &node.team_name %}
-                    <span class="badge-info text-[10px]">{{ tname }}</span>
-                  {% endif %}
-                </div>
-                <a href="{{ node.dashboard_url }}" target="_blank" rel="noopener noreferrer" data-pwa-same-tab class="block truncate font-mono text-xs text-emerald-400 hover:underline">
-                  {{ node.dashboard_url }} &nearr;
-                </a>
-                <div class="font-mono text-[11px] cozy-muted">
-                  Last active <time data-utc="{{ node.last_seen_at }}"></time>
-                </div>
-              </div>
-              <div class="flex items-center justify-between border-t border-zinc-800/80 pt-3">
-                <a href="/connect" class="font-mono text-[11px] cozy-muted hover:underline">Settings</a>
-                <button
-                  type="button"
-                  hx-post="/connect/nodes/{{ node.id }}/open"
-                  hx-swap="none"
-                  hx-disabled-elt="this"
-                  class="btn-mint px-3 py-1.5 text-xs"
-                >
-                  Open Dashboard &nearr;
-                </button>
-              </div>
-            </article>
-          {% endfor %}
-        </div>
-      {% endif %}
     </section>
   {% endif %}
 </div>
