@@ -2464,6 +2464,7 @@ pub async fn run_node_agent_cli() -> Result<()> {
     let mut cached_running_ports = collect_agent_running_ports().await;
     let mut prev_net: HashMap<String, (std::time::Instant, Option<u64>, u64, u64)> = HashMap::new();
     let mut poll_tick: u64 = 0;
+    let mut last_update_attempt: Option<std::time::Instant> = None;
 
     loop {
         // Refresh container loopback ports right after boot (tick 0) and every
@@ -2593,6 +2594,13 @@ pub async fn run_node_agent_cli() -> Result<()> {
                                 _ => {}
                             }
                         }
+                    } else if let Some(sv) = val.get("server_version").and_then(|v| v.as_str()) {
+                        crate::infra::docker::maybe_self_update_container(
+                            FLEET_AGENT_IMAGE,
+                            sv,
+                            &mut last_update_attempt,
+                        )
+                        .await;
                     }
                 }
             }

@@ -22,6 +22,10 @@ enum CliCommand {
     Serve,
     BuilderWorker,
     NodeAgent,
+    SelfUpdateContainer {
+        old_container_id: String,
+        image: String,
+    },
     Connect {
         name: Option<String>,
         port: Option<u16>,
@@ -39,6 +43,10 @@ fn parse_cli() -> CliCommand {
         None | Some("serve") => CliCommand::Serve,
         Some("builder-worker") => CliCommand::BuilderWorker,
         Some("node-agent") => CliCommand::NodeAgent,
+        Some("self-update-container") if args.len() >= 3 => CliCommand::SelfUpdateContainer {
+            old_container_id: args[1].clone(),
+            image: args[2].clone(),
+        },
         Some("connect") => {
             let mut name = None;
             let mut port = None;
@@ -101,6 +109,24 @@ fn main() {
         return;
     }
 
+    if let CliCommand::SelfUpdateContainer {
+        old_container_id,
+        image,
+    } = command
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Failed to start Tokio runtime");
+        if let Err(err) = runtime.block_on(
+            homebody_server::infra::docker::run_self_update_container(&old_container_id, &image),
+        ) {
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if matches!(command, CliCommand::BuilderWorker) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -160,7 +186,9 @@ fn main() {
 
     match command {
         CliCommand::Serve => runtime.block_on(run_server()),
-        CliCommand::BuilderWorker | CliCommand::NodeAgent => unreachable!(),
+        CliCommand::BuilderWorker
+        | CliCommand::NodeAgent
+        | CliCommand::SelfUpdateContainer { .. } => unreachable!(),
         CliCommand::Connect { name, port, relay } => {
             if let Err(err) = runtime.block_on(run_connect(name, port, relay)) {
                 eprintln!("Error: {err}");

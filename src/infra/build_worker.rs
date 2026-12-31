@@ -2582,6 +2582,7 @@ pub async fn run_worker_cli() -> Result<()> {
     }
 
     let mut consecutive_errors: u32 = 0;
+    let mut last_update_attempt: Option<std::time::Instant> = None;
 
     loop {
         let active_count = active_jobs.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -2662,6 +2663,15 @@ pub async fn run_worker_cli() -> Result<()> {
                                 claimed_and_has_capacity = true;
                             }
                         }
+                    } else if active_count == 0
+                        && let Some(sv) = val.get("server_version").and_then(|v| v.as_str())
+                    {
+                        crate::infra::docker::maybe_self_update_container(
+                            WORKER_IMAGE,
+                            sv,
+                            &mut last_update_attempt,
+                        )
+                        .await;
                     }
                 }
             }
