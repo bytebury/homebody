@@ -102,6 +102,8 @@ pub struct BuildWorkerInfo {
     pub created_at: DateTime<Utc>,
     pub is_online: bool,
     pub is_busy: bool,
+    #[serde(default)]
+    pub is_node_worker: bool,
 }
 
 impl BuildWorkerInfo {
@@ -496,6 +498,7 @@ async fn list_workers_by_owner(
                 created_at: r.created_at,
                 is_online,
                 is_busy,
+                is_node_worker: owner_user_id.is_none(),
             }
         })
         .collect()
@@ -507,6 +510,27 @@ pub async fn list_workers(db: &PgPool) -> Vec<BuildWorkerInfo> {
 
 pub async fn list_workers_for_user(db: &PgPool, owner_user_id: PrimaryKey) -> Vec<BuildWorkerInfo> {
     list_workers_by_owner(db, Some(owner_user_id)).await
+}
+
+/// Lists Build Machines visible to `user_id` on the Dashboard: their personal
+/// BYO builders plus, for admins, host/node Build Machines paired in `/node`.
+pub async fn list_workers_visible_to_user(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    include_node_workers: bool,
+) -> Vec<BuildWorkerInfo> {
+    if !include_node_workers {
+        return list_workers_for_user(db, user_id).await;
+    }
+    let (mut personal, node) = tokio::join!(list_workers_for_user(db, user_id), list_workers(db));
+    personal.extend(node);
+    personal.sort_by(|a, b| {
+        b.is_online
+            .cmp(&a.is_online)
+            .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    personal
 }
 
 pub async fn has_online_worker(db: &PgPool) -> bool {
@@ -3478,6 +3502,7 @@ mod tests {
             created_at: Utc::now(),
             is_online: true,
             is_busy: true,
+            is_node_worker: true,
         };
         assert_eq!(w.specs_summary(), "16 cores · 32.0 GB RAM · x86_64");
     }
@@ -4276,5 +4301,53 @@ mod tests {
         assert!(ensure_private_work_subdir(&root, r"a\b").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[sqlx::test]
+    async fn list_workers_visible_to_user_includes_node_workers_only_when_allowed(pool: PgPool) {
+        let user = crate::test_support::insert_user(
+            &pool,
+            "admin-builders@example.com",
+            crate::domain::user::Role::Admin,
+            "127.0.0.1",
+        )
+        .await;
+
+        let personal = create_worker_pairing_for_owner(
+            &pool,
+            "My Laptop",
+            Some(2),
+            "https://homebody.cloud",
+            Some(user.id),
+        )
+        .await
+        .expect("create personal worker");
+        let node = create_worker_pairing_for_owner(
+            &pool,
+            "Node Box",
+            Some(4),
+            "https://homebody.cloud",
+            None,
+        )
+        .await
+        .expect("create node worker");
+
+        let non_admin_visible = list_workers_visible_to_user(&pool, user.id, false).await;
+        assert_eq!(non_admin_visible.len(), 1);
+        assert_eq!(non_admin_visible[0].id, personal.worker_id);
+        assert!(!non_admin_visible[0].is_node_worker);
+
+        let admin_visible = list_workers_visible_to_user(&pool, user.id, true).await;
+        assert_eq!(admin_visible.len(), 2);
+        let p = admin_visible
+            .iter()
+            .find(|w| w.id == personal.worker_id)
+            .expect("personal worker present");
+        let n = admin_visible
+            .iter()
+            .find(|w| w.id == node.worker_id)
+            .expect("node worker present");
+        assert!(!p.is_node_worker);
+        assert!(n.is_node_worker);
     }
 }

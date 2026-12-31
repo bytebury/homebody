@@ -19,6 +19,7 @@ use crate::infra::images::MAX_IMAGE_BYTES;
 use crate::infra::origin;
 use crate::infra::push;
 use crate::infra::seo::PageMeta;
+use crate::infra::source_picker::{self, GitHubConnectionStatus, GitHubLoginChallenge};
 use crate::prelude::*;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::HeaderMap;
@@ -105,6 +106,18 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/settings/builders/{id}", delete(delete_personal_builder))
         .route(
+            "/settings/integrations/github",
+            get(github_integration_card).delete(disconnect_github_integration),
+        )
+        .route(
+            "/settings/integrations/github/token",
+            post(connect_github_pat_integration),
+        )
+        .route(
+            "/settings/integrations/github/cli-login",
+            post(start_github_cli_integration),
+        )
+        .route(
             "/settings/integrations/cloudflare",
             post(connect_cloudflare_integration).delete(disconnect_cloudflare_integration),
         )
@@ -139,6 +152,8 @@ struct SettingsTemplate {
     slack_oauth_enabled: bool,
     channel_notice: Option<String>,
     channel_error: Option<String>,
+    github_status: GitHubConnectionStatus,
+    github_cli_challenge: Option<GitHubLoginChallenge>,
     github_notice: Option<String>,
     github_error: Option<String>,
     cloudflare_connected: bool,
@@ -154,6 +169,7 @@ struct SettingsTemplate {
     token_notice: Option<String>,
     token_error: Option<String>,
     personal_builders: Vec<BuildWorkerInfo>,
+    node_builders: Vec<BuildWorkerInfo>,
     newly_created_builder: Option<CreatedWorkerPairing>,
     builder_notice: Option<String>,
     builder_error: Option<String>,
@@ -168,7 +184,9 @@ async fn settings_page(
     Query(query): Query<SettingsQuery>,
 ) -> Result<impl IntoResponse> {
     let db = state.db.as_ref();
-    let cloud_compute_enabled = crate::infra::capabilities::current().cloud_compute_enabled;
+    let caps = crate::infra::capabilities::current();
+    let cloud_compute_enabled = caps.cloud_compute_enabled;
+    let allow_host_github = user.is_admin() && caps.local_docker_workloads_enabled();
     let (
         push_res,
         prefs_res,
@@ -176,6 +194,8 @@ async fn settings_page(
         recent_alerts,
         api_tokens,
         personal_builders,
+        node_builders,
+        github_status,
         cloudflare_zones_opt,
         shared_base,
     ) = tokio::join!(
@@ -197,6 +217,14 @@ async fn settings_page(
                 .unwrap_or_default()
         },
         build_worker::list_workers_for_user(db, user.id),
+        async {
+            if user.is_admin() {
+                build_worker::list_workers(db).await
+            } else {
+                Vec::new()
+            }
+        },
+        source_picker::github_connection_status(db, user.id, allow_host_github),
         cloudflare::load_user_dns_zones(db, user.id),
         SharedContext::new(&state),
     );
@@ -264,6 +292,8 @@ async fn settings_page(
         slack_oauth_enabled: channel_oauth::slack_oauth_enabled(),
         channel_notice,
         channel_error,
+        github_status,
+        github_cli_challenge: None,
         github_notice,
         github_error,
         cloudflare_connected,
@@ -279,6 +309,7 @@ async fn settings_page(
         token_notice: None,
         token_error: None,
         personal_builders,
+        node_builders,
         newly_created_builder: None,
         builder_notice: None,
         builder_error: None,
@@ -1004,6 +1035,7 @@ async fn revoke_api_token(
 #[template(path = "settings/_builders_card.html")]
 struct BuildersCardTemplate {
     personal_builders: Vec<BuildWorkerInfo>,
+    node_builders: Vec<BuildWorkerInfo>,
     newly_created_builder: Option<CreatedWorkerPairing>,
     builder_notice: Option<String>,
     builder_error: Option<String>,
@@ -1048,9 +1080,19 @@ async fn create_personal_builder(
         }
         Err(err) => (None, None, Some(err.to_string())),
     };
-    let personal_builders = build_worker::list_workers_for_user(state.db.as_ref(), user.id).await;
+    let (personal_builders, node_builders) = tokio::join!(
+        build_worker::list_workers_for_user(state.db.as_ref(), user.id),
+        async {
+            if user.is_admin() {
+                build_worker::list_workers(state.db.as_ref()).await
+            } else {
+                Vec::new()
+            }
+        },
+    );
     Ok(BuildersCardTemplate {
         personal_builders,
+        node_builders,
         newly_created_builder,
         builder_notice,
         builder_error,
@@ -1081,9 +1123,19 @@ async fn update_personal_builder_concurrency(
         Ok(()) => (Some("Updated Build Machine concurrency.".to_string()), None),
         Err(err) => (None, Some(err.to_string())),
     };
-    let personal_builders = build_worker::list_workers_for_user(state.db.as_ref(), user.id).await;
+    let (personal_builders, node_builders) = tokio::join!(
+        build_worker::list_workers_for_user(state.db.as_ref(), user.id),
+        async {
+            if user.is_admin() {
+                build_worker::list_workers(state.db.as_ref()).await
+            } else {
+                Vec::new()
+            }
+        },
+    );
     Ok(BuildersCardTemplate {
         personal_builders,
+        node_builders,
         newly_created_builder: None,
         builder_notice,
         builder_error,
@@ -1105,9 +1157,19 @@ async fn delete_personal_builder(
             ),
             Err(err) => (None, Some(err.to_string())),
         };
-    let personal_builders = build_worker::list_workers_for_user(state.db.as_ref(), user.id).await;
+    let (personal_builders, node_builders) = tokio::join!(
+        build_worker::list_workers_for_user(state.db.as_ref(), user.id),
+        async {
+            if user.is_admin() {
+                build_worker::list_workers(state.db.as_ref()).await
+            } else {
+                Vec::new()
+            }
+        },
+    );
     Ok(BuildersCardTemplate {
         personal_builders,
+        node_builders,
         newly_created_builder: None,
         builder_notice,
         builder_error,
@@ -1183,5 +1245,121 @@ async fn disconnect_cloudflare_integration(
         cloudflare_zones: zones_opt.unwrap_or_default(),
         cloudflare_notice,
         cloudflare_error,
+    })
+}
+
+fn allow_host_github_for_settings(user: &User) -> bool {
+    let caps = crate::infra::capabilities::current();
+    user.is_admin() && caps.local_docker_workloads_enabled()
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "settings/_github_card.html")]
+struct GitHubCardTemplate {
+    github_status: GitHubConnectionStatus,
+    github_cli_challenge: Option<GitHubLoginChallenge>,
+    github_notice: Option<String>,
+    github_error: Option<String>,
+}
+
+async fn github_integration_card(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_projects_access(&user)?;
+    let allow_host = allow_host_github_for_settings(&user);
+    let github_status =
+        source_picker::github_connection_status(state.db.as_ref(), user.id, allow_host).await;
+    let github_notice = github_status
+        .authenticated
+        .then(|| "Connected your GitHub account.".into());
+    Ok(GitHubCardTemplate {
+        github_status,
+        github_cli_challenge: None,
+        github_notice,
+        github_error: None,
+    })
+}
+
+#[derive(Deserialize, Default)]
+struct ConnectGitHubPatForm {
+    #[serde(default)]
+    token: String,
+}
+
+async fn connect_github_pat_integration(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+    Form(form): Form<ConnectGitHubPatForm>,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_projects_access(&user)?;
+    let allow_host = allow_host_github_for_settings(&user);
+    let (github_notice, github_error) =
+        match source_picker::connect_user_github_pat(state.db.as_ref(), user.id, &form.token).await
+        {
+            Ok(acct) => {
+                let msg = if acct.trim().is_empty() {
+                    "Connected your GitHub account.".into()
+                } else {
+                    format!("Connected GitHub as @{acct}.")
+                };
+                (Some(msg), None)
+            }
+            Err(err) => (None, Some(err.to_string())),
+        };
+    let github_status =
+        source_picker::github_connection_status(state.db.as_ref(), user.id, allow_host).await;
+    Ok(GitHubCardTemplate {
+        github_status,
+        github_cli_challenge: None,
+        github_notice,
+        github_error,
+    })
+}
+
+async fn start_github_cli_integration(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_projects_access(&user)?;
+    let allow_host = allow_host_github_for_settings(&user);
+    if !allow_host {
+        return Err(AppError::Forbidden(
+            "Host GitHub CLI sign-in is only available to self-hosted node admins.".to_string(),
+        ));
+    }
+    let (github_cli_challenge, github_error) =
+        match source_picker::start_github_device_login(state.db.as_ref().clone()).await {
+            Ok(challenge) => (Some(challenge), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+    let github_status =
+        source_picker::github_connection_status(state.db.as_ref(), user.id, allow_host).await;
+    Ok(GitHubCardTemplate {
+        github_status,
+        github_cli_challenge,
+        github_notice: None,
+        github_error,
+    })
+}
+
+async fn disconnect_github_integration(
+    State(state): State<SharedState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<impl IntoResponse> {
+    crate::infra::api::ensure_projects_access(&user)?;
+    let allow_host = allow_host_github_for_settings(&user);
+    let (github_notice, github_error) =
+        match source_picker::disconnect_user_github(state.db.as_ref(), user.id, allow_host).await {
+            Ok(()) => (Some("Disconnected GitHub account.".into()), None),
+            Err(err) => (None, Some(err.to_string())),
+        };
+    let github_status =
+        source_picker::github_connection_status(state.db.as_ref(), user.id, allow_host).await;
+    Ok(GitHubCardTemplate {
+        github_status,
+        github_cli_challenge: None,
+        github_notice,
+        github_error,
     })
 }

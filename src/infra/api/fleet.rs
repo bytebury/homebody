@@ -144,7 +144,7 @@ async fn agent_poll(
             "node_id": node.id,
             "region": node.region,
             "tunnel_token": tunnel_token,
-            "server_version": env!("CARGO_PKG_VERSION"),
+            "server_version": crate::infra::self_update::current_release_version(),
             "job": job,
         })),
     ))

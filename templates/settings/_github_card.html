@@ -1,0 +1,159 @@
+<section id="github-account" class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">GitHub</h2>
+      <p class="card-subtitle">Deploy personal &amp; org repositories with automatic push-to-deploy webhooks.</p>
+    </div>
+    {% if github_status.authenticated %}
+      <span class="badge-success">connected</span>
+    {% else %}
+      <span class="badge-neutral">personal &amp; org repos</span>
+    {% endif %}
+  </div>
+  <div class="card-body space-y-3">
+    {% if let Some(notice) = &github_notice %}
+      <div role="status" class="border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 font-mono text-xs text-emerald-300">
+        {{ notice }}
+      </div>
+    {% endif %}
+    {% if let Some(err) = &github_error %}
+      <div role="alert" class="border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200">
+        {{ err }}
+      </div>
+    {% endif %}
+
+    {% if github_status.authenticated %}
+      <div class="flex flex-wrap items-center justify-between gap-3 border border-zinc-800 bg-[#0d0d11] px-3.5 py-3">
+        <div class="min-w-0 space-y-1">
+          <div class="flex flex-wrap items-center gap-2 font-mono text-xs text-emerald-300">
+            <span class="led led-running" aria-hidden="true"></span>
+            <span>
+              Connected{% if let Some(acct) = &github_status.account %} as <span class="font-semibold">@{{ acct }}</span>{% endif %}
+            </span>
+          </div>
+          <p class="text-[11px] cozy-muted">
+            Public, private, and organization repositories are ready to pick when deploying services.
+          </p>
+        </div>
+        <button
+          type="button"
+          hx-delete="/settings/integrations/github"
+          hx-target="#github-account"
+          hx-swap="outerHTML"
+          hx-disabled-elt="this"
+          hx-confirm="Disconnect this GitHub account from Homebody?"
+          class="btn-danger shrink-0 px-2.5 py-1 text-xs"
+        >
+          Disconnect
+        </button>
+      </div>
+    {% else if let Some(challenge) = &github_cli_challenge %}
+      <div class="space-y-3 border border-emerald-500/30 bg-[#0d0d11] p-3.5">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono text-xs font-medium text-emerald-300">Finish GitHub Sign-In</span>
+          <span class="badge-warning">1-step browser code</span>
+        </div>
+        <ol class="list-decimal space-y-1.5 pl-4 text-xs text-zinc-300">
+          <li>Copy this one-time code: <code class="border border-zinc-700 bg-[#08080b] px-2 py-0.5 font-mono text-sm font-semibold text-emerald-300 select-all">{{ challenge.user_code }}</code></li>
+          <li>Open GitHub, paste the code, and authorize Homebody.</li>
+          <li>Come back and click <strong>Confirm Connection</strong>.</li>
+        </ol>
+        <div class="flex flex-wrap items-center gap-2 pt-1">
+          <a href="{{ challenge.verification_uri }}" target="_blank" rel="noopener noreferrer" class="btn-primary px-3 py-1.5 text-xs">
+            Open GitHub Login &nearr;
+          </a>
+          <button
+            type="button"
+            hx-get="/settings/integrations/github"
+            hx-target="#github-account"
+            hx-swap="outerHTML"
+            class="btn-mint px-3 py-1.5 text-xs"
+          >
+            Confirm Connection
+          </button>
+        </div>
+      </div>
+    {% else %}
+      <p class="text-xs leading-relaxed text-zinc-400">
+        Connect your GitHub account to deploy public, private, and organization repositories with automatic push-to-deploy webhooks.
+      </p>
+
+      {% if github_status.oauth_configured || (github_status.can_use_gh_cli && github_status.gh_installed) %}
+        <div class="flex flex-wrap items-center gap-2">
+          {% if github_status.oauth_configured %}
+            <a href="/settings/github/connect" class="btn-primary px-3 py-1.5 text-xs">
+              Connect GitHub
+            </a>
+          {% endif %}
+          {% if github_status.can_use_gh_cli && github_status.gh_installed %}
+            <button
+              type="button"
+              hx-post="/settings/integrations/github/cli-login"
+              hx-target="#github-account"
+              hx-swap="outerHTML"
+              hx-disabled-elt="this"
+              class="{% if github_status.oauth_configured %}btn-secondary{% else %}btn-primary{% endif %} px-3 py-1.5 text-xs"
+            >
+              Sign in with GitHub CLI
+            </button>
+          {% endif %}
+        </div>
+
+        <details class="border border-zinc-800 bg-[#0d0d11]">
+          <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-zinc-400 hover:text-zinc-200 [&::-webkit-details-marker]:hidden">
+            <span>Or connect with a GitHub Personal Access Token</span>
+          </summary>
+          <form
+            hx-post="/settings/integrations/github/token"
+            hx-target="#github-account"
+            hx-swap="outerHTML"
+            hx-disabled-elt="find button"
+            class="space-y-2 border-t border-zinc-800/80 p-3"
+          >
+            <div class="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="password"
+                name="token"
+                required
+                placeholder="ghp_... or github_pat_..."
+                autocomplete="off"
+                class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
+              />
+              <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">
+                Save Token
+              </button>
+            </div>
+            <p class="text-[11px] cozy-muted">
+              Need one? <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Create a GitHub token &nearr;</a> (encrypted at rest, private to your account).
+            </p>
+          </form>
+        </details>
+      {% else %}
+        <form
+          hx-post="/settings/integrations/github/token"
+          hx-target="#github-account"
+          hx-swap="outerHTML"
+          hx-disabled-elt="find button"
+          class="space-y-2"
+        >
+          <div class="flex flex-col gap-2 sm:flex-row">
+            <input
+              type="password"
+              name="token"
+              required
+              placeholder="Paste GitHub token (ghp_... or github_pat_...)"
+              autocomplete="off"
+              class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
+            />
+            <button type="submit" class="btn-primary shrink-0 px-3 py-1.5 text-xs">
+              Connect GitHub
+            </button>
+          </div>
+          <p class="text-[11px] cozy-muted">
+            <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Generate a GitHub token &nearr;</a> with <code class="font-mono">repo</code> + <code class="font-mono">admin:repo_hook</code> scopes (encrypted at rest, private to your account).
+          </p>
+        </form>
+      {% endif %}
+    {% endif %}
+  </div>
+</section>

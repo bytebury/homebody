@@ -7,7 +7,8 @@
       </p>
     </div>
     <span class="badge-neutral text-[10px]">
-      {% if personal_builders.is_empty() %}0 paired{% else %}{{ personal_builders.len() }} paired{% endif %}
+      {% let total_builders = self.personal_builders.len() + self.node_builders.len() %}
+      {% if total_builders == 0 %}0 paired{% else %}{{ total_builders }} paired{% endif %}
     </span>
   </div>
 
@@ -52,10 +53,50 @@
       </div>
     {% endif %}
 
-    {% if personal_builders.is_empty() %}
-      <div class="terminal-box px-4 py-5 text-center font-mono text-xs text-zinc-500">
-        No personal Build Machines paired yet. Pair any machine with Docker below to build your projects on your own hardware.
+    {% if !node_builders.is_empty() %}
+      <div class="space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-mono text-[11px] uppercase tracking-wider cozy-muted">Node Build Machines</span>
+          <a href="/node#homebody_builds_card" class="font-mono text-[11px] cozy-accent hover:underline">Manage in Node&nbsp;&rarr;</a>
+        </div>
+        <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
+          {% for w in &node_builders %}
+            <div class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3">
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="led {% if w.is_online %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+                  <span class="truncate text-xs font-medium text-zinc-100">{{ w.name }}</span>
+                  {% if w.is_busy %}
+                    <span class="badge-warning text-[10px]">building ({{ w.active_builds }}/{{ w.max_concurrent_builds }})</span>
+                  {% else if w.is_online %}
+                    <span class="badge-success text-[10px]">online</span>
+                  {% else %}
+                    <span class="badge-neutral text-[10px]">offline</span>
+                  {% endif %}
+                  <span class="badge-neutral text-[10px]">node</span>
+                </div>
+                <div class="font-mono text-[11px] text-zinc-400">
+                  {{ w.specs_summary() }}
+                  {% if let Some(seen) = w.last_seen_at %}
+                    &middot; seen <time data-utc="{{ seen }}" data-format="relative"></time>
+                  {% endif %}
+                </div>
+              </div>
+              <a href="/node#homebody_builds_card" class="btn-secondary shrink-0 px-2.5 py-1 text-[11px]">
+                Manage
+              </a>
+            </div>
+          {% endfor %}
+        </div>
       </div>
+    {% endif %}
+
+    {% if personal_builders.is_empty() %}
+      {% if node_builders.is_empty() %}
+        <div class="terminal-box px-4 py-5 text-center font-mono text-xs text-zinc-500">
+          No personal Build Machines paired yet. Pair any machine with Docker below to build your projects on your own hardware.
+        </div>
+      {% endif %}
     {% else %}
       <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
         {% for w in &personal_builders %}

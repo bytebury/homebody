@@ -114,7 +114,11 @@ async fn homepage(
                     Ok(Vec::new())
                 }
             },
-            crate::infra::build_worker::list_workers_for_user(db, user.id),
+            crate::infra::build_worker::list_workers_visible_to_user(
+                db,
+                user.id,
+                user.is_admin() && can_use_projects,
+            ),
             async {
                 if can_use_projects {
                     crate::infra::source_picker::is_github_connected_for_user(
@@ -188,6 +192,15 @@ async fn homepage(
             usage.build_seconds,
         );
         let max_nodes = crate::infra::connect::max_nodes_for_user(&user);
+        let builders_href = if !personal_builders.is_empty()
+            && personal_builders.iter().all(|w| w.is_node_worker)
+        {
+            "/node#homebody_builds_card"
+        } else if relay_enabled {
+            "/connect#personal_builders_card"
+        } else {
+            "/settings?tab=builders"
+        };
         return Ok(DashboardTemplate {
             shared: shared
                 .with_user(Some(user))
@@ -199,11 +212,7 @@ async fn homepage(
             remaining_credit,
             nodes: nodes_res?,
             personal_builders,
-            builders_href: if relay_enabled {
-                "/connect#personal_builders_card"
-            } else {
-                "/settings?tab=builders"
-            },
+            builders_href,
             max_nodes,
             domain: crate::infra::connect::relay_domain(),
             relay_enabled,

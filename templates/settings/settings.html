@@ -97,7 +97,7 @@
         <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art shrink-0" aria-hidden="true">
           <path fill="currentColor" d="M2 2h8v3H2V2zm1 1v1h2V3H3zM2 7h8v3H2V7zm1 1v1h2V8H3z" />
         </svg>
-        <span>Builders{% if !personal_builders.is_empty() %} ({{ personal_builders.len() }}){% endif %}</span>
+        <span>Builders{% if !personal_builders.is_empty() || !node_builders.is_empty() %} ({{ personal_builders.len() + node_builders.len() }}){% endif %}</span>
       </a>
     {% endif %}
   </nav>
@@ -487,41 +487,7 @@
   {% if shared.can_use_projects() %}
     {# TAB 6: Integrations (GitHub & Cloudflare) #}
     <div class="space-y-4" data-page-panel="integrations" {% if active_tab != "integrations" %}hidden{% endif %}>
-      <section id="github-account" class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">GitHub</h2>
-            <p class="card-subtitle">Deploy personal &amp; org repositories with automatic push-to-deploy webhooks.</p>
-          </div>
-          <span class="badge-neutral">personal &amp; org repos</span>
-        </div>
-        <div class="card-body space-y-3">
-          {% if let Some(notice) = github_notice %}
-            <div role="status" class="border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 font-mono text-xs text-emerald-300">
-              {{ notice }}
-            </div>
-          {% endif %}
-          {% if let Some(err) = github_error %}
-            <div role="alert" class="border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 font-mono text-xs text-rose-200">
-              {{ err }}
-            </div>
-          {% endif %}
-          <p class="text-xs leading-relaxed text-zinc-400">
-            Connect your GitHub account to browse and deploy your public, private, and organization repositories with automatic push-to-deploy webhooks.
-          </p>
-          <div
-            data-github-picker-slot
-            data-readonly-picker="1"
-            hx-get="/projects/github/repos"
-            hx-trigger="{% if active_tab == "integrations" %}load{% else %}hb-tab-activated once{% endif %}"
-            hx-swap="innerHTML"
-          >
-            <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-3 font-mono text-xs text-zinc-500">
-              Checking GitHub connection...
-            </div>
-          </div>
-        </div>
-      </section>
+      {% include "settings/_github_card.html" %}
 
       {% include "settings/_cloudflare_card.html" %}
     </div>
