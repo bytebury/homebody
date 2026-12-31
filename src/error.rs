@@ -107,6 +107,25 @@ impl IntoResponse for AppError {
     }
 }
 
+impl AppError {
+    /// Returns a client-safe error message suitable for JSON/MCP responses,
+    /// redacting internal infrastructure details (`AppError::Internal`).
+    pub fn public_message(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Internal(_) => {
+                tracing::error!(error = %self, "redacted internal error in API/MCP response");
+                std::borrow::Cow::Borrowed("Internal server error.")
+            }
+            Self::Unauthorized => std::borrow::Cow::Borrowed("Unauthorized"),
+            Self::BadRequest(m)
+            | Self::NotFound(m)
+            | Self::Conflict(m)
+            | Self::Forbidden(m)
+            | Self::TooManyRequests(m) => std::borrow::Cow::Borrowed(m.as_str()),
+        }
+    }
+}
+
 impl Display for AppError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

@@ -235,8 +235,8 @@ async fn run_connect(
         let _ = connect::restart_client_tunnel(&db).await;
         if existing.is_linked_to_cloud() {
             println!(
-                "  Linked to: {} (open from {}/connect)",
-                existing.linked_account_email, existing.relay_url
+                "  Linked:    yes (open from {}/connect)",
+                existing.relay_url
             );
         } else if let Ok(claim) = connect::start_client_link(&db).await {
             println!();
@@ -344,6 +344,12 @@ async fn run_server() {
 
     let db = Arc::new(Database::init().await);
     homebody_server::infra::capabilities::hydrate_from_db(db.as_ref()).await;
+    let boot_caps = homebody_server::infra::capabilities::current();
+    tracing::info!(
+        cloud_hub = connect::is_relay_enabled(),
+        cloud_compute = boot_caps.cloud_compute_enabled,
+        "resolved Homebody runtime mode"
+    );
     let state = Arc::new(AppState::new(db).await);
     homebody_server::infra::build_worker::cleanup_stale_artifact_dirs();
     homebody_server::infra::backups::recover_interrupted_backups(state.db.as_ref()).await;

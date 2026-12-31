@@ -1638,6 +1638,7 @@
               </div>
               <button type="button" data-copy-text="{{ worm_ingest_url }}" class="btn-secondary shrink-0 px-2 py-0.5 text-[11px]">Copy URL</button>
             </div>
+            {% if can_write && !worm_write_token.is_empty() %}
             <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800 bg-[#111116] px-3 py-2 font-mono text-xs">
               <div class="min-w-0">
                 <div class="text-[10px] uppercase text-zinc-500">WORM_WRITE_TOKEN (write-only, prefix {{ vault.write_token_prefix }})</div>
@@ -1645,6 +1646,11 @@
               </div>
               <button type="button" data-copy-text="{{ worm_write_token }}" class="btn-secondary shrink-0 px-2 py-0.5 text-[11px]">Copy Token</button>
             </div>
+            {% else %}
+            <div class="border border-zinc-800 bg-[#111116] px-3 py-2 font-mono text-[11px] text-zinc-500">
+              WORM_WRITE_TOKEN (prefix {{ vault.write_token_prefix }}) &middot; hidden for read-only team members
+            </div>
+            {% endif %}
           </div>
         </div>
 
@@ -3159,10 +3165,19 @@
             value="{{ service.image }}"
             placeholder="or image (e.g. nginx:alpine)"
             aria-label="Container image override"
-            class="input font-mono text-xs sm:col-span-4"
+            class="input font-mono text-xs sm:col-span-3"
+          />
+          <input
+            type="number"
+            name="internal_port"
+            value="{{ service.internal_port }}"
+            min="1"
+            max="65535"
+            placeholder="Port (8080)"
+            aria-label="Internal container port"
+            class="input font-mono text-xs sm:col-span-1"
           />
         </div>
-        <input type="hidden" name="internal_port" value="{{ service.internal_port }}" />
       </form>
     {% endif %}
 

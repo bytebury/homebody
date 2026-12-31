@@ -675,6 +675,19 @@ pub(crate) async fn encrypt_and_rotate_all_with(db: &PgPool, ring: &KeyRing) -> 
             "Encrypted/rotated auxiliary sensitive rows at startup"
         );
     }
+    if ring.has_previous_key() {
+        let worm_count: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM worm_events")
+            .fetch_one(db)
+            .await
+            .unwrap_or(Some(0))
+            .unwrap_or(0);
+        if worm_count > 0 {
+            tracing::warn!(
+                worm_events = worm_count,
+                "ENCRYPTION_KEY_PREVIOUS is set and historical WORM audit events exist: keep ENCRYPTION_KEY_PREVIOUS configured if you need to verify historical WORM server seals."
+            );
+        }
+    }
     Ok(updated)
 }
 

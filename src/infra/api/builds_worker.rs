@@ -13,7 +13,7 @@ static WORKER_AUTH_LIMITER: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(240, Duration::from_secs(60)));
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
@@ -190,15 +190,24 @@ async fn upload_artifact_chunk(
     RealIp(client_ip): RealIp,
     Path((job_id, part)): Path<(PrimaryKey, u32)>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> impl IntoResponse {
     let worker_id = match authenticate_worker_request(state.db.as_ref(), &client_ip, &headers).await
     {
         Ok(id) => id,
         Err(resp) => return resp,
     };
+    let bytes = match axum::body::to_bytes(body, MAX_CHUNK_BYTES + 65_536).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "Artifact chunk exceeds size limit." })),
+            );
+        }
+    };
 
-    match build_worker::write_job_artifact_chunk(state.db.as_ref(), worker_id, job_id, part, &body)
+    match build_worker::write_job_artifact_chunk(state.db.as_ref(), worker_id, job_id, part, &bytes)
         .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "part": part }))),

@@ -83,7 +83,17 @@ async fn render_doc_response(
             .into_response();
     }
 
-    let rendered_html = markdown::render(page.markdown);
+    static DOC_HTML_CACHE: std::sync::LazyLock<std::collections::HashMap<&'static str, String>> =
+        std::sync::LazyLock::new(|| {
+            docs::all_pages()
+                .iter()
+                .map(|p| (p.slug, markdown::render(p.markdown)))
+                .collect()
+        });
+    let rendered_html = DOC_HTML_CACHE
+        .get(page.slug)
+        .cloned()
+        .unwrap_or_else(|| markdown::render(page.markdown));
     let (prev_page, next_page) = docs::neighbors(page.slug);
     let canonical = format!("/docs/{}", page.slug);
     let meta = PageMeta::new()
@@ -108,10 +118,16 @@ async fn render_doc_response(
 async fn llms_txt(headers: HeaderMap) -> impl IntoResponse {
     let site_url = origin::resolve(Some(&headers));
     let body = docs::render_llms_txt(&site_url);
+    let cache_control = if origin::configured().is_some() {
+        "public, max-age=3600"
+    } else {
+        "private, max-age=3600"
+    };
     (
         [
             (CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=3600"),
+            (CACHE_CONTROL, cache_control),
+            (VARY, "Host, X-Forwarded-Host"),
         ],
         body,
     )
@@ -120,10 +136,16 @@ async fn llms_txt(headers: HeaderMap) -> impl IntoResponse {
 async fn llms_full_txt(headers: HeaderMap) -> impl IntoResponse {
     let site_url = origin::resolve(Some(&headers));
     let body = docs::render_llms_full_txt(&site_url);
+    let cache_control = if origin::configured().is_some() {
+        "public, max-age=3600"
+    } else {
+        "private, max-age=3600"
+    };
     (
         [
             (CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=3600"),
+            (CACHE_CONTROL, cache_control),
+            (VARY, "Host, X-Forwarded-Host"),
         ],
         body,
     )

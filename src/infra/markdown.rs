@@ -71,10 +71,10 @@ pub fn render(source: &str) -> String {
             Event::Start(Tag::Image {
                 dest_url, title, ..
             }) => {
-                if let Some(id) = release_note::uploaded_video(dest_url) {
+                if let Some(video_url) = release_note::uploaded_video_url(dest_url) {
                     let alt = alt_text(&mut parser);
                     events.push(Event::InlineHtml(
-                        uploaded_video_html(id, &alt, title).into(),
+                        uploaded_video_html(video_url, &alt, title).into(),
                     ));
                 } else {
                     match release_note::uploaded_image(dest_url) {
@@ -166,8 +166,8 @@ fn alt_text<'a>(parser: &mut impl Iterator<Item = Event<'a>>) -> String {
 }
 
 /// An uploaded video: rendered as a responsive HTML5 `<video controls>` player.
-fn uploaded_video_html(id: &str, alt: &str, title: &str) -> String {
-    let path = release_note::video_path(id);
+fn uploaded_video_html(src_url: &str, alt: &str, title: &str) -> String {
+    let path = escape_html(src_url);
     let label = if alt.is_empty() {
         String::new()
     } else {

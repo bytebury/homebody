@@ -148,8 +148,16 @@ impl Display for HookRuntime {
     }
 }
 
+pub const MAX_PLUGIN_MANIFEST_BYTES: usize = 64 * 1024;
+
 impl PluginManifest {
     pub fn parse(raw_toml: &str) -> Result<Self> {
+        if raw_toml.len() > MAX_PLUGIN_MANIFEST_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "Plugin manifest is too large (max {} KiB).",
+                MAX_PLUGIN_MANIFEST_BYTES / 1024
+            )));
+        }
         let manifest: Self = toml::from_str(raw_toml)
             .map_err(|e| AppError::BadRequest(format!("Invalid plugin manifest TOML: {e}")))?;
         manifest.validate()?;
@@ -183,7 +191,39 @@ impl PluginManifest {
                 "A plugin must declare a [runtime] container blueprint, at least one [[hooks]] entry, or both.".to_string(),
             ));
         }
+        if !self.plugin.repository.trim().is_empty()
+            && !self.plugin.repository.trim().starts_with("https://")
+        {
+            return Err(AppError::BadRequest(
+                "Plugin repository URL must start with https://.".to_string(),
+            ));
+        }
+        if self.config.len() > 50 || self.exports.len() > 50 || self.hooks.len() > 10 {
+            return Err(AppError::BadRequest(
+                "Plugin manifest exceeds maximum config/export/hook limits.".to_string(),
+            ));
+        }
+        for field in &self.config {
+            if !crate::infra::docker::is_valid_env_key(&field.key) {
+                return Err(AppError::BadRequest(format!(
+                    "Invalid [[config]] key '{}'.",
+                    field.key
+                )));
+            }
+            if matches!(field.key.as_str(), "INTERNAL_HOST" | "PORT") {
+                return Err(AppError::BadRequest(format!(
+                    "[[config]] key '{}' is reserved.",
+                    field.key
+                )));
+            }
+        }
         if let Some(rt) = &self.runtime {
+            if rt.default_env.len() > 50 || rt.volumes.len() > 20 {
+                return Err(AppError::BadRequest(
+                    "Plugin [runtime] exceeds maximum default_env (50) or volumes (20) limit."
+                        .to_string(),
+                ));
+            }
             crate::infra::docker::validate_container_image(&rt.image)
                 .map_err(AppError::BadRequest)?;
             if !(1..=65535).contains(&rt.internal_port) {
@@ -287,12 +327,32 @@ impl PluginManifest {
     }
 }
 
+/// Single-pass `{{KEY}}` substitution so user-controlled config values
+/// containing `{{OTHER_SECRET}}` are never re-interpolated on later iterations.
 fn interpolate(template: &str, ctx: &BTreeMap<String, String>) -> String {
-    let mut rendered = template.to_string();
-    for (k, v) in ctx {
-        rendered = rendered.replace(&format!("{{{{{k}}}}}"), v);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find("}}") {
+            let key = &after_open[..end];
+            if let Some(val) = ctx.get(key) {
+                out.push_str(val);
+            } else {
+                out.push_str("{{");
+                out.push_str(key);
+                out.push_str("}}");
+            }
+            rest = &after_open[end + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after_open;
+            break;
+        }
     }
-    rendered
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]

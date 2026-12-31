@@ -114,12 +114,23 @@ pub enum BackupEngine {
 impl BackupEngine {
     pub fn detect(service: &Service) -> Self {
         let img = service.image.to_ascii_lowercase();
+        // Only fall back to slug matching for plugin/image services so normal
+        // Git web apps named e.g. `redis-ui` or `postgres-admin` are never
+        // misclassified as databases.
+        let use_slug = service.source_kind
+            != crate::domain::value_objects::orchestrator::ServiceSourceKind::Git;
         let slug = service.slug.as_str();
-        if img.contains("postgres") || slug.contains("postgres") {
+        if img.contains("postgres") || (use_slug && slug.contains("postgres")) {
             Self::Postgres
-        } else if img.contains("sqlite") || img.contains("litestream") || slug.contains("sqlite") {
+        } else if img.contains("sqlite")
+            || img.contains("litestream")
+            || (use_slug && slug.contains("sqlite"))
+        {
             Self::Sqlite
-        } else if img.contains("redis") || img.contains("valkey") || slug.contains("redis") {
+        } else if img.contains("redis")
+            || img.contains("valkey")
+            || (use_slug && slug.contains("redis"))
+        {
             Self::Redis
         } else {
             Self::Volume
@@ -917,12 +928,13 @@ async fn execute_backup_inner(
         )));
     }
 
+    let raw_len = raw_bytes.len();
     log_lines.push(format!(
-        "[homebody:backups] captured {} raw bytes; encrypting with AES-256-GCM...",
-        raw_bytes.len()
+        "[homebody:backups] captured {raw_len} raw bytes; encrypting with AES-256-GCM..."
     ));
 
     let encrypted = encryption::encrypt_bytes(&raw_bytes)?;
+    drop(raw_bytes);
     let size_bytes = encrypted.len() as i64;
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
     let storage_key = format!(
@@ -2185,8 +2197,43 @@ async fn dump_volume(container: &str, logs: &mut Vec<String>) -> Result<Vec<u8>>
 }
 
 async fn restore_volume(container: &str, tar_gz_bytes: &[u8]) -> Result<()> {
+    // Reject archives containing parent-directory traversals before extraction
+    // and strip owner/permission bits on extract.
+    let list_out = run_docker_stdin_with_timeout(
+        &["exec", "-i", container, "tar", "-tzf", "-"],
+        tar_gz_bytes,
+        BACKUP_EXEC_TIMEOUT,
+        "Volume archive inspection",
+    )
+    .await?;
+    if !list_out.status.success() {
+        return Err(AppError::BadRequest(
+            "Backup volume archive could not be verified.".into(),
+        ));
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for entry in listing.lines() {
+        let clean = entry.trim();
+        if clean.split('/').any(|seg| seg == "..") {
+            return Err(AppError::BadRequest(
+                "Volume backup archive contains unsafe path traversal entries.".into(),
+            ));
+        }
+    }
+
     let out = run_docker_stdin_with_timeout(
-        &["exec", "-i", container, "tar", "-xzf", "-", "-C", "/"],
+        &[
+            "exec",
+            "-i",
+            container,
+            "tar",
+            "--no-same-owner",
+            "--no-same-permissions",
+            "-xzf",
+            "-",
+            "-C",
+            "/",
+        ],
         tar_gz_bytes,
         BACKUP_EXEC_TIMEOUT,
         "Volume restore",

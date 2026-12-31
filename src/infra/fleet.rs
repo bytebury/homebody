@@ -1040,7 +1040,9 @@ pub async fn publish_custom_fleet_subdomain(
                     "Domain '{hostname}' is already claimed by a Homebody Connect server."
                 )));
             }
-            crate::infra::edge_tunnel::upsert_route_target(
+            let url = format!("https://{hostname}");
+            Service::upsert_domain(db, service.id, &hostname, &url, "fleet_named", "edge").await?;
+            crate::infra::edge_tunnel::set_route_target(
                 &hostname,
                 crate::infra::edge_tunnel::EdgeRouteTarget {
                     tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
@@ -1048,8 +1050,7 @@ pub async fn publish_custom_fleet_subdomain(
                     service_id: Some(service.id),
                 },
             );
-            let url = format!("https://{hostname}");
-            (hostname, url, "edge".to_string())
+            return Ok(url);
         }
         "cloudflare" => {
             let cf = cloudflare::load_config(db)
@@ -1142,10 +1143,13 @@ pub async fn publish_custom_fleet_external_domain(
         ));
     }
     let hostname = cloudflare::validate_custom_domain_hostname(raw_domain)?;
-
-    let cf = cloudflare::load_config(db)
-        .await?
-        .ok_or_else(|| AppError::Conflict("Cloud routing is not configured yet.".into()))?;
+    let (target, node, local_port) = resolve_service_fleet_route_context(db, service.id).await?;
+    let cf = cloudflare::load_config(db).await?;
+    if node.tunnel_provider != "edge" && cf.is_none() {
+        return Err(AppError::Conflict(
+            "Cloud routing is not configured yet.".into(),
+        ));
+    }
 
     // Prevent non-admin Cloud Compute users from claiming any platform-owned
     // zone (e.g. `*.homebody.nexus`, `*.homebody.cloud`, or admin Cloudflare zones).
@@ -1153,9 +1157,11 @@ pub async fn publish_custom_fleet_external_domain(
         || hostname.ends_with(".homebody.nexus")
         || hostname.eq_ignore_ascii_case("homebody.cloud")
         || hostname.ends_with(".homebody.cloud")
-        || cf.zones.iter().any(|z| {
-            hostname.eq_ignore_ascii_case(&z.name)
-                || hostname.ends_with(&format!(".{}", z.name.to_ascii_lowercase()))
+        || cf.as_ref().is_some_and(|c| {
+            c.zones.iter().any(|z| {
+                hostname.eq_ignore_ascii_case(&z.name)
+                    || hostname.ends_with(&format!(".{}", z.name.to_ascii_lowercase()))
+            })
         });
     if is_platform_zone && !is_admin {
         return Err(AppError::BadRequest(
@@ -1171,7 +1177,14 @@ pub async fn publish_custom_fleet_external_domain(
             "Domain '{hostname}' is already attached to another service."
         )));
     }
-    if cloudflare::hostname_from_url(&cf.dashboard_url)
+    if crate::infra::connect::is_hostname_claimed_by_connect(db, &hostname).await? {
+        return Err(AppError::Conflict(format!(
+            "Domain '{hostname}' is already claimed by a Homebody Connect server."
+        )));
+    }
+    if cf
+        .as_ref()
+        .and_then(|c| cloudflare::hostname_from_url(&c.dashboard_url))
         .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
     {
         return Err(AppError::Conflict(format!(
@@ -1179,16 +1192,7 @@ pub async fn publish_custom_fleet_external_domain(
         )));
     }
 
-    let (target, node, local_port) = resolve_service_fleet_route_context(db, service.id).await?;
     if node.tunnel_provider == "edge" {
-        crate::infra::edge_tunnel::upsert_route_target(
-            &hostname,
-            crate::infra::edge_tunnel::EdgeRouteTarget {
-                tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
-                local_port,
-                service_id: Some(service.id),
-            },
-        );
         let https_url = format!("https://{hostname}");
         Service::upsert_domain(
             db,
@@ -1199,8 +1203,17 @@ pub async fn publish_custom_fleet_external_domain(
             "edge",
         )
         .await?;
+        crate::infra::edge_tunnel::set_route_target(
+            &hostname,
+            crate::infra::edge_tunnel::EdgeRouteTarget {
+                tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
+                local_port,
+                service_id: Some(service.id),
+            },
+        );
         return Ok(https_url);
     }
+    let cf = cf.ok_or_else(|| AppError::Conflict("Cloud routing is not configured yet.".into()))?;
     if node.tunnel_provider != "cloudflare" {
         return Err(AppError::Conflict(
             "Custom external domains require a Cloudflare-backed compute server.".into(),
@@ -1401,9 +1414,9 @@ pub async fn cleanup_deleted_fleet_node(
     node: &FleetNode,
     target_public_urls: &[String],
 ) {
-    crate::infra::edge_tunnel::remove_all_routes_for_tunnel(
-        crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
-    );
+    let tunnel_key = crate::infra::edge_tunnel::TunnelKey::Fleet(node.id);
+    crate::infra::edge_tunnel::close_tunnel(tunnel_key);
+    crate::infra::edge_tunnel::remove_all_routes_for_tunnel(tunnel_key);
     FLEET_TUNNEL_RETRY_AFTER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1609,11 +1622,18 @@ if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
   # Remove legacy wildcard rule that dropped same-bridge container traffic on br_netfilter hosts.
   ${{IPT}} -D DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || true
   # Insert bottom-to-top with `-I DOCKER-USER 1` so top rules evaluate first:
-  # 1. IMDS & SMTP drops (always enforced)
+  # 1. IMDS, link-local, & SMTP drops (always enforced)
   # 2. ESTABLISHED,RELATED return
-  # 3. Isolate default docker0 from project bridges (Docker's built-in
+  # 3. Block tenant containers on br-+ from reaching private RFC1918 VPC ranges
+  #    and isolate default docker0 from project bridges (Docker's built-in
   #    DOCKER-ISOLATION-STAGE-1/2 isolates separate br-* bridges while keeping
   #    same-bridge `.homebody.internal` traffic working).
+  ${{IPT}} -C DOCKER-USER -i br-+ ! -o br-+ -d 192.168.0.0/16 -j DROP 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 -i br-+ ! -o br-+ -d 192.168.0.0/16 -j DROP
+  ${{IPT}} -C DOCKER-USER -i br-+ ! -o br-+ -d 172.16.0.0/12 -j DROP 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 -i br-+ ! -o br-+ -d 172.16.0.0/12 -j DROP
+  ${{IPT}} -C DOCKER-USER -i br-+ ! -o br-+ -d 10.0.0.0/8 -j DROP 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 -i br-+ ! -o br-+ -d 10.0.0.0/8 -j DROP
   ${{IPT}} -C DOCKER-USER -i br-+ -o docker0 -j DROP 2>/dev/null || \
     ${{IPT}} -I DOCKER-USER 1 -i br-+ -o docker0 -j DROP
   ${{IPT}} -C DOCKER-USER -i docker0 -o br-+ -j DROP 2>/dev/null || \
@@ -1622,6 +1642,8 @@ if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
     ${{IPT}} -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
   ${{IPT}} -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || \
     ${{IPT}} -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
+  ${{IPT}} -C DOCKER-USER -d 169.254.0.0/16 -j DROP 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP
   ${{IPT}} -C DOCKER-USER -d 169.254.170.2/32 -j DROP 2>/dev/null || \
     ${{IPT}} -I DOCKER-USER 1 -d 169.254.170.2/32 -j DROP
   ${{IPT}} -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
@@ -1639,10 +1661,14 @@ if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
 #!/bin/sh
 set -eu
 iptables -D DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || true
+iptables -C DOCKER-USER -i br-+ ! -o br-+ -d 192.168.0.0/16 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -i br-+ ! -o br-+ -d 192.168.0.0/16 -j DROP
+iptables -C DOCKER-USER -i br-+ ! -o br-+ -d 172.16.0.0/12 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -i br-+ ! -o br-+ -d 172.16.0.0/12 -j DROP
+iptables -C DOCKER-USER -i br-+ ! -o br-+ -d 10.0.0.0/8 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -i br-+ ! -o br-+ -d 10.0.0.0/8 -j DROP
 iptables -C DOCKER-USER -i br-+ -o docker0 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -i br-+ -o docker0 -j DROP
 iptables -C DOCKER-USER -i docker0 -o br-+ -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -i docker0 -o br-+ -j DROP
 iptables -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 iptables -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
+iptables -C DOCKER-USER -d 169.254.0.0/16 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d 169.254.0.0/16 -j DROP
 iptables -C DOCKER-USER -d 169.254.170.2/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d 169.254.170.2/32 -j DROP
 iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
 if command -v ip6tables >/dev/null 2>&1 && ip6tables -L DOCKER-USER >/dev/null 2>&1; then
@@ -1688,10 +1714,13 @@ docker pull "${{IMAGE}}"
 docker rm -f "${{CONTAINER}}" >/dev/null 2>&1 || true
 
 echo "==> Starting ${{CONTAINER}} (provider=${{PROVIDER:-default}}, az=${{AZ:-none}}, runtime=${{RUNTIME:-runc}}, strict=${{STRICT}})..."
+# Host networking lets the outbound Edge Tunnel reach tenant containers bound to
+# 127.0.0.1:<ephemeral_port> without opening any inbound ports on the host.
 # shellcheck disable=SC2086
 docker run -d \
   --name "${{CONTAINER}}" \
   --restart unless-stopped \
+  --network host \
   --oom-score-adj -500 \
   --security-opt no-new-privileges:true \
   ${{GROUP_FLAG}} \
@@ -1821,8 +1850,16 @@ pub async fn enqueue_service_deploy_with_options(
     } else {
         crate::domain::service::MAX_SERVICE_REPLICAS
     };
-    let mut registry_auth =
-        crate::infra::aws::resolve_ecr_pull_auth_for_image(db, &service.image).await;
+    // Only mint platform AWS ECR pull auth for images built for this specific
+    // service (`-s{id}-` / `-s{id}:`), preventing cross-tenant ECR pulls.
+    let owns_ecr_image = !service.image.trim().is_empty()
+        && (service.image.contains(&format!("-s{}-", service.id))
+            || service.image.contains(&format!("-s{}:", service.id)));
+    let mut registry_auth = if owns_ecr_image {
+        crate::infra::aws::resolve_ecr_pull_auth_for_image(db, &service.image).await
+    } else {
+        None
+    };
     if registry_auth.is_none()
         && service
             .image
@@ -2043,6 +2080,20 @@ fn namespaced_fleet_slugs(
 /// to `timeout` for the Fleet node-agent to finish, decrypts the returned
 /// output, and immediately wipes `logs` / `error_message` from Postgres so
 /// customer runtime logs and DB rows never linger on the control plane.
+static EPHEMERAL_JOB_WAITERS: LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PrimaryKey, Arc<tokio::sync::Notify>>>,
+> = LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn notify_ephemeral_job(job_id: PrimaryKey) {
+    if let Some(notify) = EPHEMERAL_JOB_WAITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&job_id)
+    {
+        notify.notify_waiters();
+    }
+}
+
 async fn dispatch_ephemeral_fleet_job(
     db: &PgPool,
     node_id: PrimaryKey,
@@ -2056,9 +2107,29 @@ async fn dispatch_ephemeral_fleet_job(
     let encrypted = encryption::encrypt(&raw_json)?;
     let job = FleetDeployJob::enqueue(db, node_id, service_id, None, action, &encrypted).await?;
 
+    let waiter = Arc::new(tokio::sync::Notify::new());
+    EPHEMERAL_JOB_WAITERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(job.id, Arc::clone(&waiter));
+    struct WaiterGuard(PrimaryKey);
+    impl Drop for WaiterGuard {
+        fn drop(&mut self) {
+            EPHEMERAL_JOB_WAITERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.0);
+        }
+    }
+    let _waiter_guard = WaiterGuard(job.id);
+
     let deadline = Instant::now() + timeout;
     loop {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait_step = remaining.min(Duration::from_secs(2));
+        if !wait_step.is_zero() {
+            let _ = tokio::time::timeout(wait_step, waiter.notified()).await;
+        }
         let Some(cur) = FleetDeployJob::find_by_id(db, job.id).await? else {
             return Err(AppError::Internal("Remote Fleet job disappeared.".into()));
         };
@@ -2893,6 +2964,7 @@ pub async fn complete_job(
         job.action.as_str(),
         "logs" | "db_query" | "db_dump" | "db_restore"
     ) {
+        notify_ephemeral_job(job.id);
         return Ok(());
     }
 
@@ -3363,10 +3435,22 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
         ));
     }
 
+    if cf.account_id.is_empty()
+        || !cf
+            .account_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(AppError::BadRequest(
+            "Invalid Cloudflare account ID.".into(),
+        ));
+    }
+
     let script = render_geo_worker_script(&rules);
     let worker_name = format!("homebody-geo-lb-{}", lb_service.id);
     let route_pattern = format!("{}/*", cf_domain.hostname);
     let client = reqwest::Client::builder()
+        .https_only(true)
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
@@ -3475,6 +3559,7 @@ pub async fn disable_edge_geo_router(db: &PgPool, lb_service: &Service) -> Resul
         && !c.edge_worker_name.is_empty()
         && let Ok(Some(cf)) = cloudflare::load_config(db).await
         && let Ok(client) = reqwest::Client::builder()
+            .https_only(true)
             .timeout(Duration::from_secs(15))
             .build()
     {
@@ -3515,14 +3600,24 @@ pub async fn disable_edge_geo_router(db: &PgPool, lb_service: &Service) -> Resul
                 }
             }
         }
-        let _ = client
-            .delete(format!(
-                "{CF_API_BASE}/accounts/{}/workers/scripts/{}",
-                cf.account_id, c.edge_worker_name
-            ))
-            .bearer_auth(cf.api_token())
-            .send()
-            .await;
+        if !cf.account_id.is_empty()
+            && cf
+                .account_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && c.edge_worker_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            let _ = client
+                .delete(format!(
+                    "{CF_API_BASE}/accounts/{}/workers/scripts/{}",
+                    cf.account_id, c.edge_worker_name
+                ))
+                .bearer_auth(cf.api_token())
+                .send()
+                .await;
+        }
     }
     LoadBalancerConfig::set_edge_geo_state(db, lb_service.id, false, "", "").await?;
     Ok(())
@@ -4283,7 +4378,13 @@ async fn execute_claimed_job(
             };
         };
         let blob_url = format!("{server_url}/api/fleet/agent/jobs/{}/blob", job.id);
-        let resp = match client.get(&blob_url).bearer_auth(token).send().await {
+        let resp = match client
+            .get(&blob_url)
+            .timeout(Duration::from_secs(240))
+            .bearer_auth(token)
+            .send()
+            .await
+        {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 return AgentCompleteRequest {
@@ -4414,6 +4515,7 @@ async fn execute_claimed_job(
         let blob_url = format!("{server_url}/api/fleet/agent/jobs/{}/blob", job.id);
         return match client
             .post(&blob_url)
+            .timeout(Duration::from_secs(240))
             .bearer_auth(token)
             .header("Content-Type", "application/octet-stream")
             .body(bytes.clone())

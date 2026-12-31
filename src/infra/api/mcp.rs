@@ -187,14 +187,32 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
+fn scrub_git_repo_credentials(repo: &str) -> String {
+    let trimmed = repo.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed)
+        && (!parsed.username().is_empty() || parsed.password().is_some())
+    {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
+    }
+    trimmed.to_string()
+}
+
 /// Public discovery endpoint (`GET /mcp`).
 async fn mcp_discovery(headers: HeaderMap) -> impl IntoResponse {
     let base = origin::resolve(Some(&headers));
     let base = base.trim_end_matches('/');
+    let cache_control = if origin::configured().is_some() {
+        "public, max-age=300"
+    } else {
+        "private, max-age=300"
+    };
     (
         [
             (CONTENT_TYPE, "application/json; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=300"),
+            (CACHE_CONTROL, cache_control),
+            (axum::http::header::VARY, "Host, X-Forwarded-Host"),
         ],
         Json(json!({
             "name": "homebody",
@@ -216,6 +234,22 @@ async fn mcp_rpc(
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
+    if headers.contains_key(axum::http::header::ORIGIN)
+        && !crate::infra::csrf::is_same_origin_request(&headers)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": req.id.unwrap_or(Value::Null),
+                "error": {
+                    "code": -32003,
+                    "message": "Cross-origin MCP requests are not allowed."
+                }
+            })),
+        )
+            .into_response();
+    }
     if !MCP_RATE_LIMITER.allow(&client_ip, Instant::now()) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -1088,7 +1122,7 @@ async fn dispatch_tool(
 ) -> Value {
     let requires_host_admin = matches!(name, "get_node_status" | "list_fleet_nodes");
     if requires_host_admin && let Err(e) = crate::infra::api::ensure_local_host_admin(user) {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
 
     let requires_projects_access = matches!(
@@ -1125,7 +1159,7 @@ async fn dispatch_tool(
             | "apply_template"
     );
     if requires_projects_access && let Err(e) = crate::infra::api::ensure_projects_access(user) {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
 
     match name {
@@ -1212,10 +1246,10 @@ async fn tool_get_project(state: &SharedState, user: &User, args: &Value) -> Val
     };
     let project = match Project::find_by_id(state.db.as_ref(), project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     let (month_since, month_until, month_label) =
         crate::domain::usage::current_month_window(Utc::now());
@@ -1350,7 +1384,7 @@ async fn tool_create_project(
                 "default_environment_id": default_env_id,
             }))
         }
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -1369,7 +1403,7 @@ async fn tool_update_project(
     };
     let current = match Project::find_by_id(state.db.as_ref(), project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let name = args
         .get("name")
@@ -1433,7 +1467,7 @@ async fn tool_update_project(
             "pr_base_environment_id": p.pr_base_environment_id,
             "cdn_caching": p.cdn_caching,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -1474,7 +1508,7 @@ async fn tool_create_environment(
             "slug": env.slug.as_str(),
             "cloned_from_environment_id": base_environment_id,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -1505,7 +1539,7 @@ async fn tool_delete_environment(
             "project_id": project_id,
             "environment_id": environment_id,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -1536,7 +1570,7 @@ async fn tool_deploy_environment(
             "environment_id": environment_id,
             "services_deployed": deployed_count,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -1566,7 +1600,7 @@ async fn tool_list_templates(state: &SharedState, user: &User, args: &Value) -> 
         .await
     {
         Ok(res) => res,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
 
     let items: Vec<Value> = listed
@@ -1629,17 +1663,17 @@ async fn tool_apply_template(
             "template_slug": template_slug,
             "services_added": services_added,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
 async fn tool_list_pending_templates(state: &SharedState, user: &User) -> Value {
     if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     let pending = match ProjectTemplate::list_pending(state.db.as_ref()).await {
         Ok(list) => list,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let known: std::collections::HashSet<String> = Plugin::list_enabled(state.db.as_ref())
         .await
@@ -1676,7 +1710,7 @@ async fn tool_review_template(
     args: &Value,
 ) -> Value {
     if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
@@ -1707,7 +1741,7 @@ async fn tool_review_template(
             "name": tpl.name,
             "approval_status": tpl.approval_status,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -1756,7 +1790,7 @@ async fn tool_create_project_from_template(
                 "services_created": services_created,
             }))
         }
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -1786,7 +1820,7 @@ async fn tool_submit_template(
             "service_count": tpl.service_count(),
             "url": format!("/templates/{}", tpl.slug),
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -1797,14 +1831,14 @@ async fn tool_get_service(state: &SharedState, user: &User, args: &Value) -> Val
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     let (month_since, month_until, month_label) =
         crate::domain::usage::current_month_window(Utc::now());
@@ -1873,7 +1907,7 @@ async fn tool_get_service(state: &SharedState, user: &User, args: &Value) -> Val
         "status": service.status.as_str(),
         "image": service.image,
         "source_kind": service.source_kind.as_str(),
-        "git_repo": service.git_repo,
+        "git_repo": scrub_git_repo_credentials(&service.git_repo),
         "git_branch": service.git_branch,
         "internal_host": service.internal_hostname(),
         "internal_port": service.internal_port,
@@ -1982,9 +2016,15 @@ async fn tool_create_service(
         .await
     {
         Ok(svc) => {
-            if build_only && svc.supports_build_only() {
-                let _ = Service::update_build_only(state.db.as_ref(), svc.id, true).await;
-            }
+            let applied_build_only = if build_only && svc.supports_build_only() {
+                if let Err(err) = Service::update_build_only(state.db.as_ref(), svc.id, true).await
+                {
+                    return tool_err(err.public_message());
+                }
+                true
+            } else {
+                false
+            };
             tool_ok(json!({
                 "id": svc.id,
                 "project_id": svc.project_id,
@@ -1992,10 +2032,10 @@ async fn tool_create_service(
                 "name": svc.name,
                 "slug": svc.slug.as_str(),
                 "status": svc.status.as_str(),
-                "build_only": build_only && svc.supports_build_only(),
+                "build_only": applied_build_only,
             }))
         }
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2072,7 +2112,7 @@ async fn tool_install_plugin(
                 "internal_host": format!("{}:{}", svc.internal_hostname(), svc.internal_port),
             }))
         }
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2098,7 +2138,7 @@ async fn tool_deploy_service(
             "started_at": dep.started_at,
             "finished_at": dep.finished_at,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2117,7 +2157,7 @@ async fn tool_stop_service(
     };
     match state.orchestrator.stop_service(user, service_id).await {
         Ok(()) => tool_ok(json!({ "service_id": service_id, "status": "stopped" })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2146,7 +2186,7 @@ async fn tool_delete_service(
             "project_id": project_id,
             "action": if purge { "purged" } else { "scheduled_for_deletion_7d" },
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2169,7 +2209,7 @@ async fn tool_restore_service(
             "project_id": project_id,
             "restored": true,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2190,14 +2230,14 @@ async fn tool_get_service_logs(state: &SharedState, user: &User, args: &Value) -
 
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
 
     if source == "build" {
@@ -2223,7 +2263,7 @@ async fn tool_get_service_logs(state: &SharedState, user: &User, args: &Value) -
 
     let raw = match state.orchestrator.runtime_logs(user, service.id).await {
         Ok(r) => r.unwrap_or_default(),
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if raw.trim().is_empty() {
         return tool_text_ok("No runtime container logs available yet.");
@@ -2256,14 +2296,14 @@ async fn tool_update_service_env(
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
 
     let mut merged: BTreeMap<String, String> = service.env_vars.clone();
@@ -2301,7 +2341,7 @@ async fn tool_update_service_env(
             "env_var_keys": keys,
             "redeployed": redeployed,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2318,14 +2358,14 @@ async fn tool_list_service_backups(state: &SharedState, user: &User, args: &Valu
 
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
 
     let rows = if service.is_backups_plugin() {
@@ -2342,7 +2382,7 @@ async fn tool_list_service_backups(state: &SharedState, user: &User, args: &Valu
 
     let rows = match rows {
         Ok(r) => r,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
 
     let items: Vec<Value> = rows
@@ -2380,8 +2420,17 @@ async fn tool_create_service_backup(
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
+    // Enforce project write authorization BEFORE inspecting plugin attachment
+    // state so cross-tenant probes cannot infer service metadata.
+    let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
+        Ok(p) => p,
+        Err(e) => return tool_err(e.public_message()),
+    };
+    if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
+        return tool_err(e.public_message());
+    }
     let target_service_id = if service.is_backups_plugin() {
         if let Some(explicit) = args
             .get("target_service_id")
@@ -2421,7 +2470,7 @@ async fn tool_create_service_backup(
             "size": b.size_label(),
             "summary": b.summary,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2444,7 +2493,7 @@ async fn tool_restore_service_backup(
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     match state
         .orchestrator
@@ -2452,7 +2501,7 @@ async fn tool_restore_service_backup(
         .await
     {
         Ok(msg) => tool_ok(json!({ "restored": true, "message": msg })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2473,11 +2522,11 @@ async fn tool_query_database(
 
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let Some(kind) = db_viewer::DatabaseKind::detect(&service) else {
         return tool_err("This service is not a PostgreSQL, SQLite, or Redis database.");
@@ -2487,7 +2536,7 @@ async fn tool_query_database(
     let can_write_db = if token.can_write() {
         match Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
             Ok(()) => true,
-            Err(e) if !safe_read_only => return tool_err(e.to_string()),
+            Err(e) if !safe_read_only => return tool_err(e.public_message()),
             Err(_) => false,
         }
     } else {
@@ -2499,12 +2548,12 @@ async fn tool_query_database(
     if !can_write_db
         && let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await
     {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
 
     let env = match Environment::find_by_id(state.db.as_ref(), service.environment_id).await {
         Ok(e) => e,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
 
     let enforce_read_only = !can_write_db;
@@ -2555,7 +2604,7 @@ async fn tool_list_plugins(state: &SharedState, args: &Value) -> Value {
         .await
     {
         Ok(r) => r,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let items: Vec<Value> = listed
         .plugins
@@ -2622,17 +2671,17 @@ async fn tool_submit_plugin(
                 "audit_checks": audit.checks,
             }))
         }
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
 async fn tool_list_pending_plugins(state: &SharedState, user: &User) -> Value {
     if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     let pending = match Plugin::list_pending(state.db.as_ref()).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let items: Vec<Value> = pending
         .into_iter()
@@ -2664,7 +2713,7 @@ async fn tool_review_plugin(
     args: &Value,
 ) -> Value {
     if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     let slug = match arg_str(args, "slug") {
         Ok(s) => s,
@@ -2678,7 +2727,7 @@ async fn tool_review_plugin(
 
     let plugin = match Plugin::find_by_slug(state.db.as_ref(), slug).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
 
     match action.as_str() {
@@ -2712,7 +2761,7 @@ async fn tool_review_plugin(
                     "approval_status": updated.approval_status,
                     "enabled": updated.enabled,
                 })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         "reject" => {
@@ -2730,7 +2779,7 @@ async fn tool_review_plugin(
                     "approval_status": updated.approval_status,
                     "review_notes": updated.review_notes,
                 })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         other => tool_err(format!(
@@ -2794,7 +2843,7 @@ async fn tool_draft_release_from_github(state: &SharedState, user: &User, args: 
             "commit_count": draft.commit_count,
             "contributors": draft.contributors,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2844,7 +2893,7 @@ async fn tool_list_releases(state: &SharedState, args: &Value) -> Value {
     }
     let paged = match ReleaseNote::paginate_summaries(&state.db, &paging).await {
         Ok(r) => r,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let items: Vec<Value> = paged
         .data
@@ -2888,7 +2937,7 @@ async fn tool_get_release(state: &SharedState, args: &Value) -> Value {
     } else {
         match ReleaseNote::find_by_id(state.db.as_ref(), release_id).await {
             Ok(b) => b,
-            Err(e) => return tool_err(e.to_string()),
+            Err(e) => return tool_err(e.public_message()),
         }
     };
     tool_ok(json!({
@@ -2911,7 +2960,7 @@ async fn tool_create_release(
     args: &Value,
 ) -> Value {
     if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
@@ -2947,7 +2996,7 @@ async fn tool_create_release(
         commit_sha,
     };
     if let Err(e) = form.validate() {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     match state
         .release_note_use_cases
@@ -2963,7 +3012,7 @@ async fn tool_create_release(
             "contributors": blog.contributors().len(),
             "created_at": blog.created_at,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -2974,7 +3023,7 @@ async fn tool_update_release(
     args: &Value,
 ) -> Value {
     if let Err(e) = crate::infra::api::ensure_cloud_hub_admin(user) {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     if let Err(e) = require_write_scope(token) {
         return tool_err(e);
@@ -2985,10 +3034,10 @@ async fn tool_update_release(
     };
     let existing = match ReleaseNote::find_by_id(state.db.as_ref(), release_id).await {
         Ok(b) => b,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = user.ensure_can_write(&existing) {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     let title = match arg_str(args, "title") {
         Ok(t) => t.to_string(),
@@ -3020,7 +3069,7 @@ async fn tool_update_release(
         commit_sha,
     };
     if let Err(e) = form.validate() {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     match state
         .release_note_use_cases
@@ -3040,7 +3089,7 @@ async fn tool_update_release(
             "contributors": blog.contributors().len(),
             "updated_at": blog.updated_at,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -3166,25 +3215,25 @@ async fn tool_get_status_page(state: &SharedState, user: &User, args: &Value) ->
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     if !service.is_status_page_plugin() {
         return tool_err("Service is not a Status Page plugin.");
     }
     let page = match StatusPage::ensure_for_service(state.db.as_ref(), &service, &project).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let view = match StatusPage::cached_public_view(state.db.as_ref(), page).await {
         Ok(v) => v,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let monitors: Vec<Value> = view
         .monitors
@@ -3249,20 +3298,20 @@ async fn tool_manage_status_incident(
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     if !service.is_status_page_plugin() {
         return tool_err("Service is not a Status Page plugin.");
     }
     if let Err(e) = StatusPage::ensure_for_service(state.db.as_ref(), &service, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
 
     match action.as_str() {
@@ -3289,7 +3338,7 @@ async fn tool_manage_status_incident(
                     "status": inc.status,
                     "impact": inc.impact,
                 })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         "update" | "resolve" => {
@@ -3315,7 +3364,7 @@ async fn tool_manage_status_incident(
                     "status": inc.status,
                     "resolved_at": inc.resolved_at.map(|t| t.to_rfc3339()),
                 })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         "delete" => {
@@ -3325,7 +3374,7 @@ async fn tool_manage_status_incident(
             };
             match StatusIncident::delete(state.db.as_ref(), service.id, incident_id).await {
                 Ok(()) => tool_ok(json!({ "deleted": true, "incident_id": incident_id })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         other => tool_err(format!("Unknown incident action `{other}`.")),
@@ -3351,7 +3400,7 @@ async fn tool_scale_service_replicas(
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     match state
         .orchestrator
@@ -3364,7 +3413,7 @@ async fn tool_scale_service_replicas(
             "rollout_started": deployment.is_some(),
             "deployment_id": deployment.map(|d| d.id),
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -3375,14 +3424,14 @@ async fn tool_get_load_balancer(state: &SharedState, user: &User, args: &Value) 
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     if !service.is_load_balancer_plugin() {
         return tool_err("Service is not a Load Balancer plugin.");
@@ -3396,7 +3445,7 @@ async fn tool_get_load_balancer(state: &SharedState, user: &User, args: &Value) 
     .await
     {
         Ok(c) => c,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let (backends_res, siblings_res, env_res, domains_res) = tokio::join!(
         crate::domain::load_balancer::LoadBalancerBackend::list_for_config(
@@ -3491,14 +3540,14 @@ async fn tool_configure_load_balancer(
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     if !service.is_load_balancer_plugin() {
         return tool_err("Service is not a Load Balancer plugin.");
@@ -3515,7 +3564,7 @@ async fn tool_configure_load_balancer(
             .await;
             let current = match current {
                 Ok(c) => c,
-                Err(e) => return tool_err(e.to_string()),
+                Err(e) => return tool_err(e.public_message()),
             };
             let algorithm = args
                 .get("algorithm")
@@ -3565,7 +3614,7 @@ async fn tool_configure_load_balancer(
                     "unhealthy_threshold": cfg.unhealthy_threshold,
                     "sticky_sessions": cfg.sticky_sessions,
                 })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         "add_backend" => {
@@ -3620,7 +3669,7 @@ async fn tool_configure_load_balancer(
                     "weight": b.weight,
                     "is_backup": b.is_backup,
                 })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         "update_backend" => {
@@ -3630,11 +3679,11 @@ async fn tool_configure_load_balancer(
             };
             let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
                 Ok(p) => p,
-                Err(e) => return tool_err(e.to_string()),
+                Err(e) => return tool_err(e.public_message()),
             };
             if let Err(e) = Project::ensure_user_can_write(state.db.as_ref(), user, &project).await
             {
-                return tool_err(e.to_string());
+                return tool_err(e.public_message());
             }
             let cfg = match crate::domain::load_balancer::LoadBalancerConfig::ensure_for_service(
                 state.db.as_ref(),
@@ -3645,7 +3694,7 @@ async fn tool_configure_load_balancer(
             .await
             {
                 Ok(c) => c,
-                Err(e) => return tool_err(e.to_string()),
+                Err(e) => return tool_err(e.public_message()),
             };
             let existing = match crate::domain::load_balancer::LoadBalancerBackend::find_by_id(
                 state.db.as_ref(),
@@ -3708,7 +3757,7 @@ async fn tool_configure_load_balancer(
                     "enabled": b.enabled,
                     "is_backup": b.is_backup,
                 })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         "remove_backend" => {
@@ -3722,7 +3771,7 @@ async fn tool_configure_load_balancer(
                 .await
             {
                 Ok(()) => tool_ok(json!({ "deleted": true, "backend_id": backend_id })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         "enable_edge_geo" | "disable_edge_geo" => {
@@ -3737,7 +3786,7 @@ async fn tool_configure_load_balancer(
                     "edge_geo_enabled": enable,
                     "edge_route_pattern": pattern,
                 })),
-                Err(e) => tool_err(e.to_string()),
+                Err(e) => tool_err(e.public_message()),
             }
         }
         other => tool_err(format!("Unknown load balancer action `{other}`.")),
@@ -3752,7 +3801,7 @@ async fn tool_list_fleet_nodes(state: &SharedState, user: &User) -> Value {
     }
     let nodes = match crate::domain::fleet::FleetNode::list_all(state.db.as_ref()).await {
         Ok(list) => list,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let items: Vec<Value> = nodes
         .into_iter()
@@ -3801,20 +3850,30 @@ async fn tool_set_service_fleet_targets(
         Err(e) => return tool_err(e),
     };
     let node_ids: Vec<PrimaryKey> = match args.get("fleet_node_ids").and_then(Value::as_array) {
-        Some(arr) => arr
-            .iter()
-            .filter_map(Value::as_i64)
-            .filter_map(|n| PrimaryKey::try_from(n).ok())
-            .collect(),
+        Some(arr) => {
+            let mut ids = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(n) = item.as_i64().and_then(|v| PrimaryKey::try_from(v).ok()) else {
+                    return tool_err(
+                        "Every item in `fleet_node_ids` must be a valid integer node ID.",
+                    );
+                };
+                ids.push(n);
+            }
+            ids
+        }
         None => return tool_err("`fleet_node_ids` must be an array of fleet node IDs."),
     };
-    let replicas_per_region = args
-        .get("replicas_per_region")
-        .and_then(Value::as_i64)
-        .map(|n| n as i32);
+    let replicas_per_region = match args.get("replicas_per_region") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => return tool_err("`replicas_per_region` must be a valid integer."),
+        },
+    };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     match state
         .orchestrator
@@ -3832,7 +3891,7 @@ async fn tool_set_service_fleet_targets(
             "assigned_node_ids": assigned_node_ids,
             "rollouts_queued": queued,
         })),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -3895,21 +3954,21 @@ async fn tool_list_worm_events(state: &SharedState, user: &User, args: &Value) -
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     if !service.is_worm_audit_plugin() {
         return tool_err("Service is not a WORM Audit Log plugin.");
     }
     let env = match Environment::find_by_id(state.db.as_ref(), service.environment_id).await {
         Ok(e) => e,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let vault = match crate::domain::worm_audit::WormVault::ensure_for_service(
         state.db.as_ref(),
@@ -3920,7 +3979,7 @@ async fn tool_list_worm_events(state: &SharedState, user: &User, args: &Value) -
     .await
     {
         Ok(v) => v,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
 
     let limit = args
@@ -3988,7 +4047,7 @@ async fn tool_list_worm_events(state: &SharedState, user: &User, args: &Value) -
                 "events": items,
             }))
         }
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 
@@ -3999,21 +4058,21 @@ async fn tool_verify_worm_chain(state: &SharedState, user: &User, args: &Value) 
     };
     let service = match Service::find_by_id(state.db.as_ref(), service_id).await {
         Ok(s) => s,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let project = match Project::find_by_id(state.db.as_ref(), service.project_id).await {
         Ok(p) => p,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     if let Err(e) = Project::ensure_user_can_read(state.db.as_ref(), user, &project).await {
-        return tool_err(e.to_string());
+        return tool_err(e.public_message());
     }
     if !service.is_worm_audit_plugin() {
         return tool_err("Service is not a WORM Audit Log plugin.");
     }
     let env = match Environment::find_by_id(state.db.as_ref(), service.environment_id).await {
         Ok(e) => e,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
     let vault = match crate::domain::worm_audit::WormVault::ensure_for_service(
         state.db.as_ref(),
@@ -4024,12 +4083,12 @@ async fn tool_verify_worm_chain(state: &SharedState, user: &User, args: &Value) 
     .await
     {
         Ok(v) => v,
-        Err(e) => return tool_err(e.to_string()),
+        Err(e) => return tool_err(e.public_message()),
     };
 
     match crate::domain::worm_audit::WormEvent::verify_chain(state.db.as_ref(), &vault).await {
         Ok(report) => tool_ok(json!(report)),
-        Err(e) => tool_err(e.to_string()),
+        Err(e) => tool_err(e.public_message()),
     }
 }
 

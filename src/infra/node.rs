@@ -1770,7 +1770,23 @@ pub async fn stop_custom_cloudflared() {
 }
 
 pub async fn custom_cloudflared_status() -> Option<String> {
-    docker_container_status("homebody-cloudflared-custom").await
+    let fut = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{.State.Status}}",
+            "homebody-cloudflared-custom",
+        ])
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(3), fut)
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 async fn run_elevated(

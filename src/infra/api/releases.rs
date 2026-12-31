@@ -3,10 +3,12 @@ use crate::infra::api::SharedContext;
 use crate::infra::api::extract::admin::Admin;
 use crate::infra::api::extract::image_upload::{ImageUpload, VideoUpload, field_error, unreadable};
 use crate::infra::api::extract::maybe_current_user::MaybeCurrentUser;
+use crate::infra::api::extract::real_ip::RealIp;
 use crate::infra::github_releases;
 use crate::infra::images::{ImageSize, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES};
 use crate::infra::origin;
 use crate::infra::pagination::{Paginate, Paginated, PagingInfo};
+use crate::infra::rate_limit::RateLimiter;
 use crate::infra::releases_sync::{self, ReleasesFeedBody, SyncedReleaseEntry};
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
@@ -15,7 +17,8 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::HeaderMap;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, VARY};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{delete, get, patch, post, put};
 use std::sync::{LazyLock, RwLock};
@@ -23,6 +26,8 @@ use std::time::{Duration, Instant};
 
 static RELEASES_FEED_CACHE: LazyLock<RwLock<Option<(Instant, String, Bytes)>>> =
     LazyLock::new(|| RwLock::new(None));
+static RELEASE_IMAGE_TRANSFORM_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(120, Duration::from_secs(60)));
 const RELEASES_FEED_TTL: Duration = Duration::from_secs(60);
 const RELEASES_PAGE_SIZE: i64 = 10;
 
@@ -149,6 +154,11 @@ async fn releases_feed(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
     let base_origin = origin::resolve(Some(&headers));
+    let cache_control = if origin::configured().is_some() {
+        "public, max-age=60"
+    } else {
+        "private, max-age=60"
+    };
     if let Some((at, ref cached_origin, ref body)) = *RELEASES_FEED_CACHE
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -158,7 +168,8 @@ async fn releases_feed(
         return Ok((
             [
                 (CONTENT_TYPE, "application/json; charset=utf-8"),
-                (CACHE_CONTROL, "public, max-age=60"),
+                (CACHE_CONTROL, cache_control),
+                (VARY, "Host, X-Forwarded-Host"),
             ],
             body.clone(),
         ));
@@ -173,14 +184,18 @@ async fn releases_feed(
         serde_json::to_vec(&ReleasesFeedBody { releases })
             .map_err(|e| AppError::Internal(format!("Failed to serialize releases feed: {e}")))?,
     );
-    *RELEASES_FEED_CACHE
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), base_origin, payload.clone()));
+    if origin::configured().is_some() {
+        *RELEASES_FEED_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), base_origin, payload.clone()));
+    }
 
     Ok((
         [
             (CONTENT_TYPE, "application/json; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=60"),
+            (CACHE_CONTROL, cache_control),
+            (VARY, "Host, X-Forwarded-Host"),
         ],
         payload,
     ))
@@ -312,9 +327,38 @@ async fn upload_release_image(
 
 async fn release_image(
     State(state): State<SharedState>,
+    MaybeCurrentUser(user): MaybeCurrentUser,
+    RealIp(ip): RealIp,
     Path(id): Path<String>,
     Query(size): Query<ImageSize>,
 ) -> Result<impl IntoResponse> {
+    // Reject combined w+h pairs on public release images to prevent paid
+    // Bytebury transform amplification across 196 size combinations.
+    if size.w.is_some() && size.h.is_some() {
+        return Err(AppError::BadRequest(
+            "Specify either w or h, not both.".to_string(),
+        ));
+    }
+    if (size.w.is_some() || size.h.is_some())
+        && !RELEASE_IMAGE_TRANSFORM_LIMITER.allow(&ip, Instant::now())
+    {
+        return Err(AppError::TooManyRequests(
+            "Too many image resize requests. Try again shortly.".to_string(),
+        ));
+    }
+    let is_admin = user.as_ref().is_some_and(|u| u.is_admin());
+    let release_ref = sqlx::query!(
+        "SELECT release_note_id FROM release_note_images WHERE image_id = $1",
+        id
+    )
+    .fetch_optional(state.db.as_ref())
+    .await?;
+    let Some(row) = release_ref else {
+        return Err(AppError::NotFound("Image not found.".to_string()));
+    };
+    if row.release_note_id.is_none() && !is_admin {
+        return Err(AppError::NotFound("Image not found.".to_string()));
+    }
     let image = state.images.download(&id, size).await?;
     Ok(super::image_response(image))
 }
@@ -333,11 +377,35 @@ async fn upload_release_video(
 
 async fn release_video(
     State(state): State<SharedState>,
+    MaybeCurrentUser(user): MaybeCurrentUser,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
+    let is_admin = user.as_ref().is_some_and(|u| u.is_admin());
+    let release_ref = sqlx::query!(
+        "SELECT release_note_id FROM release_note_images WHERE image_id = $1",
+        id
+    )
+    .fetch_optional(state.db.as_ref())
+    .await?;
+    let Some(row) = release_ref else {
+        return Err(AppError::NotFound("Video not found.".to_string()));
+    };
+    if row.release_note_id.is_none() && !is_admin {
+        return Err(AppError::NotFound("Video not found.".to_string()));
+    }
     let url = state.images.video_link(&id).await?;
-    Ok(crate::redirect!(&url, &headers))
+    let location = axum::http::HeaderValue::from_str(&url)
+        .map_err(|_| AppError::Internal("Invalid video redirect URL.".into()))?;
+    Ok((
+        StatusCode::FOUND,
+        [
+            (LOCATION, location),
+            (
+                CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, no-store"),
+            ),
+        ],
+    ))
 }
 
 async fn new_release_modal(State(state): State<SharedState>, Admin(_): Admin) -> NewReleaseModal {

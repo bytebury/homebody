@@ -251,6 +251,13 @@ async fn upload_team_logo(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse> {
+    // Fail fast before buffering a 3 MiB multipart payload in memory.
+    let team = Team::find_by_id(state.db.as_ref(), id).await?;
+    if !user.is_admin() && !Team::can_manage(state.db.as_ref(), &team, &user).await? {
+        return Err(AppError::Forbidden(
+            "Only team owners and admins can update the team logo.".into(),
+        ));
+    }
     let mut uploaded: Option<Vec<u8>> = None;
     while let Some(field) = multipart
         .next_field()

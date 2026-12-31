@@ -172,6 +172,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+pub(crate) fn is_same_origin_request(headers: &HeaderMap) -> bool {
+    is_same_origin(headers)
+}
+
 fn is_same_origin(headers: &HeaderMap) -> bool {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
 

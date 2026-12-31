@@ -39,7 +39,7 @@
             {% if item.log_lines.is_empty() && item.run.status == "running" %}
               <div class="terminal-box mt-2 p-2.5 font-mono text-[11px] text-zinc-400">Running container... waiting for output.</div>
             {% else if !item.log_lines.is_empty() %}
-              <div class="log-viewer mt-2 max-h-48" role="log" aria-label="Cron run logs">
+              <div class="log-viewer mt-2 max-h-48" data-scroll-bottom role="log" aria-label="Cron run logs">
                 {% for line in &item.log_lines %}
                   <div class="{{ line.row_class() }}">
                     {% if let Some(ts) = line.timestamp_utc %}

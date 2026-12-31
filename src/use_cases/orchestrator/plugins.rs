@@ -292,6 +292,13 @@ impl OrchestratorUseCases {
             if let Some(target) = validated_attach_target
                 && !target.is_native_builtin_plugin()
             {
+                let local_docker =
+                    crate::infra::capabilities::current().local_docker_workloads_enabled();
+                let (job_kind, http_url) = if local_docker {
+                    ("service_command", "")
+                } else {
+                    ("http_request", "/")
+                };
                 let _ = crate::domain::cron_job::CronJob::create(
                     self.db.as_ref(),
                     crate::domain::cron_job::CreateCronJobInput {
@@ -300,11 +307,11 @@ impl OrchestratorUseCases {
                         environment_id: target_env.id,
                         name: &format!("Run {}", target.name),
                         schedule: "0 0 * * *",
-                        job_kind: "service_command",
+                        job_kind,
                         target_service_id: Some(target.id),
                         command_override: "",
                         http_method: "POST",
-                        http_url: "",
+                        http_url,
                         http_headers: "",
                         http_body: "",
                         timeout_secs: 300,

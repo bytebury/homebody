@@ -213,11 +213,12 @@ pub fn try_accept_pixel_svg(raw: &str) -> Option<String> {
 
     let mut rects = String::new();
     let mut rect_count = 0usize;
-    let mut cursor = raw;
-    while let Some(pos) = cursor.to_ascii_lowercase().find("<rect") {
-        let rest = &cursor[pos + 5..];
-        let end = rest.find('>')?;
-        let tag_body = &rest[..end];
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("<rect") {
+        let pos = offset + rel;
+        let rest_raw = &raw[pos + 5..];
+        let end = rest_raw.find('>')?;
+        let tag_body = &rest_raw[..end];
         let x: u32 = extract_attr(tag_body, "x").and_then(|v| v.parse().ok())?;
         let y: u32 = extract_attr(tag_body, "y").and_then(|v| v.parse().ok())?;
         let w: u32 = extract_attr(tag_body, "width").and_then(|v| v.parse().ok())?;
@@ -236,7 +237,7 @@ pub fn try_accept_pixel_svg(raw: &str) -> Option<String> {
         if rect_count > 512 {
             return None;
         }
-        cursor = &rest[end + 1..];
+        offset = pos + 5 + end + 1;
     }
 
     if rect_count < 3 {
@@ -247,8 +248,11 @@ pub fn try_accept_pixel_svg(raw: &str) -> Option<String> {
 }
 
 fn extract_viewbox_dims(svg: &str) -> Option<(u32, u32)> {
-    let open_end = svg.find('>')?;
-    let header = &svg[..open_end];
+    let lower = svg.to_ascii_lowercase();
+    let svg_start = lower.find("<svg")?;
+    let from_svg = &svg[svg_start..];
+    let open_end = from_svg.find('>')?;
+    let header = &from_svg[..open_end];
     let vb = extract_attr(header, "viewBox").or_else(|| extract_attr(header, "viewbox"))?;
     let nums: Vec<u32> = vb
         .split(|c: char| c.is_whitespace() || c == ',')

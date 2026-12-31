@@ -48,7 +48,7 @@
         <div class="menu-items absolute right-0 top-full z-30 mt-2 flex w-52 flex-col gap-1 rounded-md border border-zinc-700 bg-zinc-900 p-2 shadow-md">
           <button type="button" class="btn-ghost justify-start" hx-get="/users/{{ user.id }}/edit" hx-target="#modal">Edit</button>
           {% if let Some(cid) = user.stripe_customer_id %}
-            <a class="btn-ghost justify-start" href="https://dashboard.stripe.com/customers/{{ cid }}" target="_blank" rel="noopener">View in Stripe</a>
+            <a class="btn-ghost justify-start" href="https://dashboard.stripe.com/customers/{{ cid }}" target="_blank" rel="noopener noreferrer">View in Stripe</a>
           {% endif %}
           {% if flag.is_some() %}
             <button type="button" class="btn-ghost justify-start" hx-delete="/users/{{ user.id }}/flag" hx-swap="none">Unflag</button>

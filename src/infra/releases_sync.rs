@@ -222,6 +222,11 @@ pub fn paginate_slice(items: &[ReleaseNote], paging: &PagingInfo) -> Paginated<R
 
 async fn fetch_from_hub() -> Result<Vec<ReleaseNote>> {
     let base = connect::relay_url();
+    if !cfg!(debug_assertions) && !base.starts_with("https://") {
+        return Err(AppError::Internal(
+            "Releases sync requires an https:// relay URL.".into(),
+        ));
+    }
     let url = format!("{}/api/releases/feed", base.trim_end_matches('/'));
     let resp = crate::infra::plugins::hooks::trusted_http_client()
         .get(&url)
@@ -237,9 +242,10 @@ async fn fetch_from_hub() -> Result<Vec<ReleaseNote>> {
         )));
     }
 
-    let body: ReleasesFeedBody = resp
-        .json()
+    let raw = crate::infra::plugins::hooks::read_response_capped(resp, 4 * 1024 * 1024)
         .await
+        .map_err(|e| AppError::Internal(format!("Releases feed read failed: {e}")))?;
+    let body: ReleasesFeedBody = serde_json::from_slice(&raw)
         .map_err(|e| AppError::Internal(format!("Invalid releases feed payload: {e}")))?;
 
     let mut releases: Vec<ReleaseNote> = body

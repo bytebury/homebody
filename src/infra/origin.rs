@@ -72,8 +72,21 @@ pub fn from_headers(headers: &HeaderMap) -> Option<String> {
         return None;
     }
 
+    let cf_https = headers
+        .get_all("cf-visitor")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("\"scheme\":\"https\""));
+    let forwarded_proto_https = last("forwarded").is_some_and(|v| {
+        v.split(';')
+            .map(str::trim)
+            .any(|part| part.eq_ignore_ascii_case("proto=https"))
+    });
+
     let proto = match last("x-forwarded-proto").map(|p| p.to_ascii_lowercase()) {
         Some(p) if p == "https" || p == "http" => p,
+        _ if cf_https || forwarded_proto_https => "https".to_string(),
         _ if is_local_host(host) => "http".to_string(),
         _ => "http".to_string(),
     };

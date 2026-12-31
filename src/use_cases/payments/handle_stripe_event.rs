@@ -141,12 +141,12 @@ enum PlanChange {
 fn plan_change(status: SubscriptionStatus) -> PlanChange {
     match status {
         SubscriptionStatus::Active | SubscriptionStatus::Trialing => PlanChange::Grant,
-        SubscriptionStatus::Canceled
-        | SubscriptionStatus::Unpaid
-        | SubscriptionStatus::Paused
-        | SubscriptionStatus::IncompleteExpired => PlanChange::Revoke,
+        SubscriptionStatus::Canceled | SubscriptionStatus::Unpaid | SubscriptionStatus::Paused => {
+            PlanChange::Revoke
+        }
         SubscriptionStatus::PastDue
         | SubscriptionStatus::Incomplete
+        | SubscriptionStatus::IncompleteExpired
         | SubscriptionStatus::Unknown => PlanChange::Keep,
     }
 }
@@ -205,8 +205,12 @@ mod tests {
     }
 
     #[test]
-    fn a_retrying_payment_keeps_the_plan() {
+    fn a_retrying_or_abandoned_incomplete_payment_keeps_the_plan() {
         assert_eq!(plan_change(SubscriptionStatus::PastDue), PlanChange::Keep);
+        assert_eq!(
+            plan_change(SubscriptionStatus::IncompleteExpired),
+            PlanChange::Keep
+        );
     }
 
     #[test]
@@ -221,7 +225,6 @@ mod tests {
             SubscriptionStatus::Unpaid,
             SubscriptionStatus::Canceled,
             SubscriptionStatus::Paused,
-            SubscriptionStatus::IncompleteExpired,
         ] {
             assert_eq!(plan_change(status), PlanChange::Revoke, "{status}");
         }

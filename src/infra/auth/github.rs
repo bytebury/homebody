@@ -210,26 +210,32 @@ pub async fn exchange_code(code: &str, verifier: &str) -> Result<CreateUser> {
 
     let access_token = token.access_token.as_str();
 
-    let gh_user = http()
-        .get("https://api.github.com/user")
-        .header("Accept", "application/vnd.github+json")
-        .bearer_auth(access_token)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<GithubUser>()
-        .await?;
-
-    let emails = http()
-        .get("https://api.github.com/user/emails")
-        .header("Accept", "application/vnd.github+json")
-        .bearer_auth(access_token)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<Vec<GithubEmail>>()
-        .await
-        .unwrap_or_default();
+    let (gh_user_res, emails_res) = tokio::join!(
+        async {
+            http()
+                .get("https://api.github.com/user")
+                .header("Accept", "application/vnd.github+json")
+                .bearer_auth(access_token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<GithubUser>()
+                .await
+        },
+        async {
+            http()
+                .get("https://api.github.com/user/emails")
+                .header("Accept", "application/vnd.github+json")
+                .bearer_auth(access_token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Vec<GithubEmail>>()
+                .await
+        }
+    );
+    let gh_user = gh_user_res?;
+    let emails = emails_res.unwrap_or_default();
 
     Ok(build_create_user(gh_user, &emails))
 }

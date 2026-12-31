@@ -59,11 +59,14 @@ impl CloudflareConfig {
 }
 
 fn cf_client() -> Result<Client> {
-    Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("homebody/0.1")
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client init failed: {e}")))
+    static CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent("homebody/0.1")
+            .build()
+            .expect("failed to build Cloudflare HTTP client")
+    });
+    Ok(CLIENT.clone())
 }
 
 fn cf_error_message(body: &Value, fallback: &str) -> String {

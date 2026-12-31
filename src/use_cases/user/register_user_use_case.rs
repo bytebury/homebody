@@ -42,12 +42,11 @@ impl RegisterUserUseCase {
     /// creates it), saving the lookup.
     pub async fn sign_in(&self, existing: Option<User>, request: &mut CreateUser) -> Result<User> {
         self.resolve_location(request).await?;
-        // A verified OAuth sign-in (Google or GitHub) for an address listed in
-        // `ADMIN_EMAILS` is about to be promoted to admin; admins are never auto-locked.
         let grants_admin = request.verified
             && request.auth_provider.is_oauth()
             && self.admins.contains(&request.email);
-        if grants_admin {
+        let was_locked = existing.as_ref().is_some_and(|u| u.locked);
+        if grants_admin && !was_locked {
             request.locked = false;
         }
 
@@ -56,14 +55,17 @@ impl RegisterUserUseCase {
             Some(user) => self.update_audit_fields(user, request).await,
             None => User::create(self.db.as_ref(), request).await,
         }?;
-        // A verified Google sign-in proves the address. A code sign-in
-        // reaches here only after `VerifySignInCodeUseCase` granted it.
-        let user = if grants_admin {
+        // A verified Google/GitHub sign-in proves the address, but never
+        // promotes a locked account.
+        let user = if grants_admin && !user.locked {
             user.grant_listed_admin(self.db.as_ref(), &self.admins)
                 .await?
         } else {
             user
         };
+        if !user.locked && user.verified {
+            let _ = crate::domain::team::Team::bind_pending_invites(self.db.as_ref(), &user).await;
+        }
         if is_new {
             webhooks::user_created(&user);
         }
@@ -152,8 +154,9 @@ impl RegisterUserUseCase {
 
         // The OAuth provider (Google or GitHub) has just proven who owns the
         // address, so an email sign-up (verified or not) becomes an OAuth
-        // account and an unverified one is verified.
-        if request.verified
+        // account and an unverified one is verified. Never mutate locked accounts.
+        if !user.locked
+            && request.verified
             && request.auth_provider.is_oauth()
             && (user.signs_in_with_email() || !user.verified)
         {
@@ -165,7 +168,7 @@ impl RegisterUserUseCase {
             ) {
                 self.images.delete_or_log(photo).await;
             }
-        } else if request.verified && request.auth_provider.is_oauth() {
+        } else if !user.locked && request.verified && request.auth_provider.is_oauth() {
             // Already an OAuth account: pick up the latest profile photo.
             User::refresh_image_url(self.db.as_ref(), user_id, &request.image_url).await?;
         }

@@ -193,11 +193,12 @@
           repoWrap.classList.add("sm:col-span-12");
         }
         if (gitInput) {
+          gitInput.disabled = false;
           gitInput.placeholder = "Click Open File Explorer or Browse Server Folders above";
           gitInput.required = true;
         }
         if (imageInput) {
-          imageInput.value = "";
+          imageInput.disabled = true;
           imageInput.required = false;
         }
         if (branchWrap) branchWrap.hidden = true;
@@ -208,21 +209,23 @@
           repoWrap.classList.add("sm:col-span-8");
         }
         if (gitInput) {
+          gitInput.disabled = false;
           gitInput.placeholder = "https://github.com/you/app";
           gitInput.required = true;
         }
         if (imageInput) {
-          imageInput.value = "";
+          imageInput.disabled = true;
           imageInput.required = false;
         }
         if (branchWrap) branchWrap.hidden = false;
         loadGithubPickerOnce();
       } else {
         if (gitInput) {
-          gitInput.value = "";
+          gitInput.disabled = true;
           gitInput.required = false;
         }
         if (imageInput) {
+          imageInput.disabled = false;
           imageInput.required = true;
         }
       }
@@ -286,7 +289,16 @@
   function wireAll() {
     document.querySelectorAll("[data-new-service-form]").forEach(wireServiceForm);
     document.querySelectorAll("[data-source-editor]").forEach(wireFolderBrowserScope);
-    document.querySelectorAll("[data-github-picker-slot]").forEach(wireFolderBrowserScope);
+    document.querySelectorAll("[data-github-picker-slot]").forEach((slot) => {
+      if (
+        slot.hasAttribute("data-readonly-picker") ||
+        slot.closest("[data-new-service-form]") ||
+        slot.closest("[data-source-editor]")
+      ) {
+        return;
+      }
+      wireFolderBrowserScope(slot);
+    });
     document.querySelectorAll("[data-inspect-tabs-root]").forEach(wireInspectTabs);
   }
 

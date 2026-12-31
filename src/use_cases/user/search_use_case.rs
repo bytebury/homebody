@@ -121,6 +121,37 @@ impl SearchUseCase {
             return Ok(Paginated::new(data, total, page, page_size));
         }
 
+        // Fast path: exact email or IP address hits indexed blind hashes in O(1)
+        // without decrypting the entire table.
+        if let Ok(email) = crate::domain::value_objects::email::Email::parse(query) {
+            let hash = crate::infra::encryption::email_hash(email.as_str());
+            let (page, page_size) = paging_info.clamped();
+            let sql = format!(
+                "SELECT * FROM user_details WHERE email_hash = $1 AND {} AND {flagged}",
+                role.sql()
+            );
+            let found: Option<User> = sqlx::query_as::<_, User>(AssertSqlSafe(sql))
+                .bind(hash)
+                .fetch_optional(self.db.as_ref())
+                .await?;
+            let total = i64::from(found.is_some());
+            let data = if page == 1 {
+                found.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            return Ok(Paginated::new(data, total, page, page_size));
+        }
+
+        if let Ok(addr) = query.parse::<std::net::IpAddr>() {
+            let hash = crate::infra::encryption::ip_hash(&addr.to_string());
+            let where_clause = format!(
+                "WHERE last_known_ip_hash = $1 AND {} AND {flagged}",
+                role.sql()
+            );
+            return User::paginate_where(&self.db, &where_clause, vec![&hash], paging_info).await;
+        }
+
         // Email, name, and IP are encrypted at rest, so substring matching runs
         // in Rust after decrypting the SQL-filtered set in bounded batches so
         // only the requested page is held in memory.
@@ -128,8 +159,10 @@ impl SearchUseCase {
         let needle = query.to_ascii_lowercase();
         let numeric_id = query.parse::<PrimaryKey>().ok().filter(|&id| id > 0);
         let (page, page_size) = paging_info.clamped();
-        let offset = ((page - 1) * page_size) as usize;
-        let want = page_size as usize;
+        let offset = usize::try_from((page - 1) * page_size).unwrap_or(0);
+        let want = usize::try_from(page_size)
+            .unwrap_or(1)
+            .clamp(1, crate::infra::pagination::MAX_PAGE_SIZE as usize);
         let sql = format!("SELECT * FROM user_details {base_where} LIMIT $1 OFFSET $2");
 
         let mut data = Vec::with_capacity(want);

@@ -1002,7 +1002,7 @@ async fn dispatch_command(
                     .flatten()
                     .map(|ev| {
                         let hash = str_field(ev, "entry_hash");
-                        let short_hash = &hash[..hash.len().min(12)];
+                        let short_hash: String = hash.chars().take(12).collect();
                         vec![
                             format!("#{}", val_str(&ev["sequence_no"])),
                             str_field(ev, "occurred_at").to_string(),
@@ -1206,12 +1206,7 @@ async fn dispatch_command(
                         a.iter()
                             .map(|r| {
                                 r.as_array()
-                                    .map(|cells| {
-                                        cells
-                                            .iter()
-                                            .map(|c| c.as_str().unwrap_or("").to_string())
-                                            .collect()
-                                    })
+                                    .map(|cells| cells.iter().map(val_str).collect())
                                     .unwrap_or_default()
                             })
                             .collect()

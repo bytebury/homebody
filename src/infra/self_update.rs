@@ -206,11 +206,22 @@ pub fn start_checker() {
     });
 }
 
+static UPGRADING_STARTED_AT: LazyLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+const UPGRADING_STUCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+fn is_upgrading_stale() -> bool {
+    UPGRADING_STARTED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none_or(|started| started.elapsed() >= UPGRADING_STUCK_TIMEOUT)
+}
+
 /// Performs a live check against GHCR (manifest digest) and GitHub (`main`
 /// commit summary) and updates the cached status.
 pub async fn check_now() -> UpdateStatus {
     let mut status = cached_status();
-    if status.upgrading {
+    if status.upgrading && !is_upgrading_stale() {
         return status;
     }
 
@@ -295,13 +306,16 @@ pub async fn trigger_self_update() -> Result<UpdateStatus> {
     // cannot spawn a second `homebody-updater` and kill the first mid-recreate.
     {
         let mut guard = UPDATE_STATUS.write().unwrap_or_else(|e| e.into_inner());
-        if guard.upgrading {
+        if guard.upgrading && !is_upgrading_stale() {
             return Err(AppError::Conflict(
                 "A Homebody self-update is already in progress.".into(),
             ));
         }
         guard.upgrading = true;
         guard.error = None;
+        *UPGRADING_STARTED_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     }
 
     struct UpgradingGuard(bool);
@@ -703,11 +717,14 @@ fn parse_ghcr_repo_and_tag(image: &str) -> (String, String) {
 }
 
 fn http_client() -> std::result::Result<Client, String> {
-    Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent("homebody-updater/0.1")
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))
+    static CLIENT: LazyLock<Client> = LazyLock::new(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("homebody-updater/0.1")
+            .build()
+            .expect("failed to build self-update HTTP client")
+    });
+    Ok(CLIENT.clone())
 }
 
 async fn fetch_ghcr_manifest_digest(image: &str) -> std::result::Result<String, String> {

@@ -209,13 +209,52 @@ fn generate_worker_token() -> String {
     format!("hbb_{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
+fn artifact_base_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("homebody-build-artifacts-{}", std::process::id()))
+}
+
 pub fn artifact_job_dir(job_id: PrimaryKey) -> PathBuf {
-    std::env::temp_dir()
-        .join(format!("homebody-build-artifacts-{}", std::process::id()))
-        .join(format!("job-{job_id}"))
+    let safe_id = job_id.max(0) as u64;
+    artifact_base_dir().join(format!("job-{safe_id}"))
+}
+
+fn validated_artifact_job_dir(job_id: PrimaryKey) -> Result<PathBuf> {
+    if job_id <= 0 {
+        return Err(AppError::BadRequest("Invalid build job ID.".into()));
+    }
+    let base = artifact_base_dir();
+    let dir = base.join(format!("job-{}", job_id as u64));
+    if dir.parent() != Some(base.as_path()) {
+        return Err(AppError::BadRequest("Invalid build artifact path.".into()));
+    }
+    Ok(dir)
+}
+
+fn safe_artifact_child(job_dir: &std::path::Path, file_name: &str) -> Result<PathBuf> {
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+    {
+        return Err(AppError::BadRequest(
+            "Invalid build artifact filename.".into(),
+        ));
+    }
+    let path = job_dir.join(file_name);
+    if path.parent() != Some(job_dir) {
+        return Err(AppError::BadRequest("Invalid build artifact path.".into()));
+    }
+    Ok(path)
 }
 
 fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let base = artifact_base_dir();
+    if path != base && path.parent() != Some(base.as_path()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to create directory outside build artifact root",
+        ));
+    }
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -252,10 +291,17 @@ fn diff_sliding_logs<'a>(previous: &str, current: &'a str) -> &'a str {
     current
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 pub fn build_install_command(server_url: &str, token: &str) -> String {
     let base = server_url.trim().trim_end_matches('/');
+    let q_script = shell_single_quote(&format!("{base}/api/builds/worker.sh"));
+    let q_base = shell_single_quote(base);
+    let q_token = shell_single_quote(token);
     format!(
-        "curl -fsSL {base}/api/builds/worker.sh | HOMEBODY_SERVER_URL={base} HOMEBODY_BUILD_TOKEN={token} sh"
+        "curl -fsSL {q_script} | HOMEBODY_SERVER_URL={q_base} HOMEBODY_BUILD_TOKEN={q_token} sh"
     )
 }
 
@@ -750,6 +796,9 @@ pub async fn write_job_artifact_chunk(
     part: u32,
     bytes: &[u8],
 ) -> Result<()> {
+    if job_id <= 0 {
+        return Err(AppError::BadRequest("Invalid build job ID.".into()));
+    }
     if bytes.is_empty() {
         return Err(AppError::BadRequest("Artifact chunk is empty.".into()));
     }
@@ -769,20 +818,20 @@ pub async fn write_job_artifact_chunk(
     let job_lock = job_artifact_lock(job_id);
     let _job_guard = job_lock.lock().await;
 
-    let owned = sqlx::query_scalar!(
+    let Some(verified_job_id) = sqlx::query_scalar!(
         "SELECT id FROM homebody_build_jobs WHERE id = $1 AND worker_id = $2 AND status IN ('building', 'uploading')",
         job_id,
         worker_id
     )
     .fetch_optional(db)
-    .await?;
-    if owned.is_none() {
+    .await?
+    else {
         return Err(AppError::Forbidden(
             "Build job not found or not owned by this worker.".into(),
         ));
-    }
+    };
 
-    let job_dir = artifact_job_dir(job_id);
+    let job_dir = validated_artifact_job_dir(verified_job_id)?;
     if part == 0 {
         let _ = tokio::fs::remove_dir_all(&job_dir).await;
     }
@@ -793,7 +842,8 @@ pub async fn write_job_artifact_chunk(
     ensure_private_dir(&job_dir)
         .map_err(|e| AppError::Internal(format!("Failed preparing job artifact dir: {e}")))?;
 
-    let part_path = job_dir.join(format!("part-{part:06}.bin"));
+    let part_index = part.min(255);
+    let part_path = safe_artifact_child(&job_dir, &format!("part-{part_index:06}.bin"))?;
 
     // Compute total bytes across all parts excluding any overwrite of `part` so
     // network retries of the same chunk are idempotent and cannot corrupt the archive.
@@ -815,7 +865,10 @@ pub async fn write_job_artifact_chunk(
         ));
     }
 
-    let tmp_part = job_dir.join(format!("part-{part:06}-{}.tmp", uuid::Uuid::new_v4()));
+    let tmp_part = safe_artifact_child(
+        &job_dir,
+        &format!("part-{part_index:06}-{}.tmp", uuid::Uuid::new_v4()),
+    )?;
     let mut open_opts = tokio::fs::OpenOptions::new();
     open_opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
@@ -1517,6 +1570,10 @@ pub async fn complete_job(
     .execute(db)
     .await;
 
+    if job_id <= 0 {
+        return Err(AppError::BadRequest("Invalid build job ID.".into()));
+    }
+
     struct JobLockCleanup(PrimaryKey);
     impl Drop for JobLockCleanup {
         fn drop(&mut self) {
@@ -1527,11 +1584,10 @@ pub async fn complete_job(
     let _lock_cleanup = JobLockCleanup(job_id);
     let job_lock = job_artifact_lock(job_id);
     let _job_guard = job_lock.lock().await;
-    let job_dir = artifact_job_dir(job_id);
 
     if !succeeded {
         let err_clean: String = error_message.trim().chars().take(500).collect();
-        let updated = sqlx::query_scalar!(
+        let Some(verified_job_id) = sqlx::query_scalar!(
             r#"
             UPDATE homebody_build_jobs
                SET status = 'failed',
@@ -1547,13 +1603,14 @@ pub async fn complete_job(
             err_clean,
         )
         .fetch_optional(db)
-        .await?;
-        if updated.is_none() {
+        .await?
+        else {
             return Err(AppError::Forbidden(
                 "Build job not found or not owned by this worker.".into(),
             ));
-        }
-        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+        };
+        let verified_job_dir = validated_artifact_job_dir(verified_job_id)?;
+        let _ = tokio::fs::remove_dir_all(&verified_job_dir).await;
         return Ok(());
     }
 
@@ -1578,11 +1635,12 @@ pub async fn complete_job(
         ));
     };
 
+    let job_dir = validated_artifact_job_dir(job.id)?;
+
     // Direct registry-push jobs (Cloud Compute / BYO GHCR / ECR) bypass local
     // tarball reassembly and `docker load` entirely.
     if job.push_to_registry {
-        let verified_job_dir = artifact_job_dir(job.id);
-        let _ = tokio::fs::remove_dir_all(&verified_job_dir).await;
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
         let note = "[homebody:builds] ✓ built image pushed\n";
         sqlx::query!(
             r#"
@@ -3335,9 +3393,11 @@ mod tests {
     #[test]
     fn builds_clean_one_line_pairing_command_without_token_in_url() {
         let cmd = build_install_command("https://demo.homebody.nexus/", "hbb_secret123");
-        assert!(cmd.starts_with("curl -fsSL https://demo.homebody.nexus/api/builds/worker.sh | "));
-        assert!(cmd.contains("HOMEBODY_SERVER_URL=https://demo.homebody.nexus"));
-        assert!(cmd.contains("HOMEBODY_BUILD_TOKEN=hbb_secret123"));
+        assert!(
+            cmd.starts_with("curl -fsSL 'https://demo.homebody.nexus/api/builds/worker.sh' | ")
+        );
+        assert!(cmd.contains("HOMEBODY_SERVER_URL='https://demo.homebody.nexus'"));
+        assert!(cmd.contains("HOMEBODY_BUILD_TOKEN='hbb_secret123'"));
         assert!(!cmd.contains("?token="));
     }
 

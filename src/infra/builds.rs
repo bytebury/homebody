@@ -900,13 +900,16 @@ jobs:
 
       - name: Compute image tags & platform
         id: meta
+        env:
+          INPUT_IMAGE_TAG: ${{{{ inputs.image_tag }}}}
+          INPUT_PLATFORM: ${{{{ inputs.platform }}}}
         run: |
           SHORT_SHA="${{GITHUB_SHA::12}}"
-          TAG="${{{{ inputs.image_tag }}}}"
+          TAG="$INPUT_IMAGE_TAG"
           if [ -z "$TAG" ]; then
             TAG="sha-$SHORT_SHA"
           fi
-          PLAT="${{{{ inputs.platform }}}}"
+          PLAT="$INPUT_PLATFORM"
           if [ -z "$PLAT" ]; then
             PLAT="{default_platform}"
           fi
@@ -1389,11 +1392,18 @@ phases:
       - rm -rf /tmp/hb-src
       - |
         if [ -n "${HB_GIT_TOKEN:-}" ] && echo "$HB_GIT_REPO" | grep -q '^https://'; then
-          AUTH_URL="https://x-access-token:${HB_GIT_TOKEN}@${HB_GIT_REPO#https://}"
-          git clone --depth 1 --branch "$HB_GIT_BRANCH" "$AUTH_URL" /tmp/hb-src
+          BASIC_AUTH="$(printf 'x-access-token:%s' "$HB_GIT_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${BASIC_AUTH}" \
+          git -c protocol.file.allow=never -c protocol.ext.allow=never -c http.followRedirects=false \
+            clone --depth 1 --branch "$HB_GIT_BRANCH" --single-branch -- "$HB_GIT_REPO" /tmp/hb-src
+          unset BASIC_AUTH HB_GIT_TOKEN
         else
-          git clone --depth 1 --branch "$HB_GIT_BRANCH" "$HB_GIT_REPO" /tmp/hb-src
+          git -c protocol.file.allow=never -c protocol.ext.allow=never -c http.followRedirects=false \
+            clone --depth 1 --branch "$HB_GIT_BRANCH" --single-branch -- "$HB_GIT_REPO" /tmp/hb-src
         fi
+        rm -rf /tmp/hb-src/.git
       - cd /tmp/hb-src
       - |
         PORT_NUM="${HB_PORT:-8080}"
@@ -1763,6 +1773,10 @@ async fn run_aws_codebuild_build(
     } else {
         spec.git_branch.trim()
     };
+    if let Err(err) = crate::infra::docker::validate_git_source(repo_url, branch) {
+        emit(&format!("[homebody:builds] {err}"));
+        return Err(err);
+    }
 
     let tag = format!("hb-{}", Utc::now().format("%Y%m%d%H%M%S"));
     let prefix = config.remote_registry_prefix.trim().trim_end_matches('/');
