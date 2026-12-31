@@ -956,10 +956,25 @@ async fn execute_remote_fleet_backup(
     engine: BackupEngine,
     backup_id: PrimaryKey,
 ) -> Result<(String, i64, String)> {
-    let agent_logs = crate::infra::fleet::run_remote_service_backup_dump(
+    let agent_logs = match crate::infra::fleet::run_remote_service_backup_dump(
         db, project, env, service, engine, backup_id,
     )
-    .await?;
+    .await
+    {
+        Ok(logs) => logs,
+        Err(agent_err) => {
+            // If the server-side blob upload handler recorded the exact S3/storage
+            // failure on the in-progress backup row, surface that actionable error
+            // instead of the agent's generic HTTP status message.
+            if let Ok(existing) = ServiceBackup::find_by_id(db, backup_id).await {
+                let recorded = existing.logs.trim();
+                if !recorded.is_empty() {
+                    return Err(AppError::Internal(recorded.to_string()));
+                }
+            }
+            return Err(agent_err);
+        }
+    };
     let stored = ServiceBackup::find_by_id(db, backup_id).await?;
     if stored.storage_key.is_empty() || stored.size_bytes <= 0 {
         return Err(AppError::Internal(
@@ -1021,7 +1036,20 @@ pub(crate) async fn store_remote_service_backup_bytes(
         ));
     }
 
-    let cfg = load_config(db).await.unwrap_or_default();
+    let cfg = match load_config(db).await {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let err_msg = format!("Failed to load backup storage configuration: {err}");
+            let _ = sqlx::query!(
+                "UPDATE service_backups SET logs = $1 WHERE id = $2 AND status = 'running'",
+                err_msg,
+                backup_id
+            )
+            .execute(db)
+            .await;
+            return Err(err);
+        }
+    };
     let encrypted = encryption::encrypt_bytes(raw_bytes)?;
     let size_bytes = encrypted.len() as i64;
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
@@ -1052,7 +1080,24 @@ pub(crate) async fn store_remote_service_backup_bytes(
         engine.file_ext()
     );
 
-    write_encrypted_backup(&cfg, &storage_key, &encrypted).await?;
+    if let Err(err) = write_encrypted_backup(&cfg, &storage_key, &encrypted).await {
+        let err_msg = err.to_string();
+        tracing::warn!(
+            backup_id,
+            service_id = expected_service_id,
+            backend = cfg.backend.as_str(),
+            error = %err_msg,
+            "remote service backup storage write failed"
+        );
+        let _ = sqlx::query!(
+            "UPDATE service_backups SET logs = $1 WHERE id = $2 AND status = 'running'",
+            err_msg,
+            backup_id
+        )
+        .execute(db)
+        .await;
+        return Err(err);
+    }
 
     sqlx::query!(
         r#"
@@ -1361,12 +1406,6 @@ pub async fn test_s3_connection(cfg: &BackupsConfig) -> Result<String> {
     let client = s3_http_client(&bucket_url)?;
     let resp = send_signed_s3_request(client, cfg, "HEAD", &bucket_url, &[]).await?;
     let head_status = resp.status();
-    if head_status.is_success() {
-        return Ok(format!(
-            "Connected to bucket '{}' ({}) successfully.",
-            cfg.s3_bucket, normalized_endpoint
-        ));
-    }
 
     let head_bucket_region = resp
         .headers()
@@ -1385,10 +1424,11 @@ pub async fn test_s3_connection(cfg: &BackupsConfig) -> Result<String> {
         )));
     }
 
-    // Object-scoped credentials frequently lack `HeadBucket`/`ListBucket` while
-    // allowing `PutObject`/`GetObject`/`DeleteObject`. A tiny probe verifies
-    // real backup writeability AND returns an XML error body if auth fails.
-    if head_status == reqwest::StatusCode::FORBIDDEN
+    // Always verify actual `PutObject` writeability with a tiny probe when HEAD
+    // succeeds (200) or is restricted (403/405), so read-only R2/S3 tokens are
+    // caught here instead of failing later on the first real backup upload.
+    if head_status.is_success()
+        || head_status == reqwest::StatusCode::FORBIDDEN
         || head_status == reqwest::StatusCode::METHOD_NOT_ALLOWED
     {
         let probe_url = s3_object_url(cfg, ".homebody-probe");
@@ -2285,17 +2325,41 @@ async fn write_encrypted_backup(cfg: &BackupsConfig, key: &str, data: &[u8]) -> 
             Ok(())
         }
         BackupStorageBackend::S3 => {
-            validate_s3_endpoint(&cfg.s3_endpoint)?;
+            if !cfg.s3_configured() {
+                return Err(AppError::BadRequest(
+                    "S3 / Cloudflare R2 credentials are incomplete. Configure Endpoint, Bucket, Access Key ID, and Secret Access Key on /node."
+                        .into(),
+                ));
+            }
+            let normalized_endpoint = normalize_s3_endpoint(&cfg.s3_endpoint, &cfg.s3_bucket);
+            validate_s3_endpoint(&normalized_endpoint)?;
             let url = s3_object_url(cfg, key);
             let client = s3_http_client(&url)?;
             let resp = send_signed_s3_request(client, cfg, "PUT", &url, data).await?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(AppError::Internal(format!(
-                    "S3 upload failed (HTTP {status}): {}",
-                    body.chars().take(200).collect::<String>()
-                )));
+                let header_region = resp
+                    .headers()
+                    .get("x-amz-bucket-region")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let body_bytes = crate::infra::plugins::hooks::read_response_capped(resp, 8 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let body = String::from_utf8_lossy(&body_bytes);
+                let formatted = format_s3_error_message(
+                    cfg,
+                    &normalized_endpoint,
+                    status,
+                    header_region.as_deref(),
+                    &body,
+                );
+                if status.is_client_error() {
+                    return Err(AppError::BadRequest(formatted));
+                }
+                return Err(AppError::Internal(formatted));
             }
             Ok(())
         }
@@ -2415,7 +2479,7 @@ pub(crate) async fn write_failover_blob(
     key: &str,
     raw_bytes: &[u8],
 ) -> Result<(BackupStorageBackend, String)> {
-    let cfg = load_config(db).await.unwrap_or_default();
+    let cfg = load_config(db).await?;
     let encrypted = encryption::encrypt_bytes(raw_bytes)?;
     write_encrypted_backup(&cfg, key, &encrypted).await?;
     Ok((cfg.backend, key.to_string()))

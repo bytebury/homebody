@@ -4247,6 +4247,11 @@ async fn execute_claimed_job(
                 };
             }
         };
+        let dump_label = if job.spec.service_backup_id.is_some() {
+            "backup snapshot"
+        } else {
+            "failback dump"
+        };
         let blob_url = format!("{server_url}/api/fleet/agent/jobs/{}/blob", job.id);
         return match client
             .post(&blob_url)
@@ -4259,12 +4264,8 @@ async fn execute_claimed_job(
             Ok(r) if r.status().is_success() => AgentCompleteRequest {
                 succeeded: true,
                 logs: format!(
-                    "[homebody] uploaded {} dump ({} bytes)\n",
-                    if job.spec.service_backup_id.is_some() {
-                        "backup"
-                    } else {
-                        "failback"
-                    },
+                    "[homebody] uploaded {} ({} bytes)\n",
+                    dump_label,
                     bytes.len()
                 ),
                 runtime_ref: container,
@@ -4274,26 +4275,39 @@ async fn execute_claimed_job(
                 build_secs: 0,
                 preserve_existing_on_failure: false,
             },
-            Ok(r) => AgentCompleteRequest {
-                succeeded: false,
-                logs: String::new(),
-                runtime_ref: container,
-                access_url: String::new(),
-                local_port: 0,
-                error_message: format!(
-                    "Failed uploading failback dump (HTTP {}).",
-                    r.status().as_u16()
-                ),
-                build_secs: 0,
-                preserve_existing_on_failure: false,
-            },
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let detail = r
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .take(300)
+                    .collect::<String>();
+                let error_message = if detail.is_empty() || detail == "Something went wrong" {
+                    format!("Failed uploading {dump_label} (HTTP {status}).")
+                } else {
+                    format!("Failed uploading {dump_label} (HTTP {status}): {detail}")
+                };
+                AgentCompleteRequest {
+                    succeeded: false,
+                    logs: String::new(),
+                    runtime_ref: container,
+                    access_url: String::new(),
+                    local_port: 0,
+                    error_message,
+                    build_secs: 0,
+                    preserve_existing_on_failure: false,
+                }
+            }
             Err(err) => AgentCompleteRequest {
                 succeeded: false,
                 logs: String::new(),
                 runtime_ref: container,
                 access_url: String::new(),
                 local_port: 0,
-                error_message: format!("Failed uploading failback dump: {}", err.without_url()),
+                error_message: format!("Failed uploading {dump_label}: {}", err.without_url()),
                 build_secs: 0,
                 preserve_existing_on_failure: false,
             },
