@@ -460,6 +460,44 @@ static CONNECT_HTTP_CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::n
         .expect("Homebody Connect HTTP client init")
 });
 
+static CLOUDFLARE_HTTP_CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
+    Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .user_agent("homebody-connect/0.1")
+        .build()
+        .expect("Homebody Cloudflare HTTP client init")
+});
+
+fn cf_api_url(segments: &[&str]) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(CF_API_BASE)
+        .map_err(|e| AppError::Internal(format!("Invalid Cloudflare API base URL: {e}")))?;
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| AppError::Internal("Cloudflare API URL cannot be a base".into()))?;
+        for seg in segments {
+            if seg.is_empty()
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(AppError::BadRequest(
+                    "Invalid Cloudflare API path segment.".into(),
+                ));
+            }
+            path.push(seg);
+        }
+    }
+    if url.scheme() != "https" || url.host_str() != Some("api.cloudflare.com") {
+        return Err(AppError::Internal(
+            "Refusing non-HTTPS Cloudflare API request.".into(),
+        ));
+    }
+    Ok(url)
+}
+
 static LINK_STATUS_SYNC_AT: std::sync::LazyLock<tokio::sync::Mutex<Option<std::time::Instant>>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
 type TeamSyncCacheEntry = (std::time::Instant, Option<String>);
@@ -3521,23 +3559,20 @@ pub async fn ensure_edge_error_worker() {
             return;
         }
     };
-    let Ok(client) = Client::builder()
-        .https_only(true)
-        .timeout(Duration::from_secs(20))
-        .user_agent("homebody-connect/0.1")
-        .build()
-    else {
-        return;
+    let client = CLOUDFLARE_HTTP_CLIENT.clone();
+    let upload_url = match cf_api_url(&[
+        "accounts",
+        &cf.account_id,
+        "workers",
+        "scripts",
+        EDGE_ERROR_WORKER_NAME,
+    ]) {
+        Ok(url) => url,
+        Err(_) => {
+            warn!("skipping Cloudflare edge error worker sync: invalid account ID");
+            return;
+        }
     };
-    if cf.account_id.is_empty()
-        || !cf
-            .account_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        warn!("skipping Cloudflare edge error worker sync: invalid account ID");
-        return;
-    }
 
     let boundary = "----HomebodyEdgeWorkerBoundary7MA4YWxkTrZu0gW";
     let metadata = json!({
@@ -3556,12 +3591,8 @@ pub async fn ensure_edge_error_worker() {
          --{boundary}--\r\n"
     );
 
-    let upload_url = format!(
-        "{CF_API_BASE}/accounts/{}/workers/scripts/{EDGE_ERROR_WORKER_NAME}",
-        cf.account_id
-    );
     match client
-        .put(&upload_url)
+        .put(upload_url)
         .bearer_auth(&cf.api_token)
         .header(
             "Content-Type",

@@ -842,7 +842,9 @@ pub async fn write_job_artifact_chunk(
     ensure_private_dir(&job_dir)
         .map_err(|e| AppError::Internal(format!("Failed preparing job artifact dir: {e}")))?;
 
-    let part_index = part.min(255);
+    let part_index = u8::try_from(part).map_err(|_| {
+        AppError::BadRequest("Artifact chunk index exceeds maximum allowed parts.".into())
+    })?;
     let part_path = safe_artifact_child(&job_dir, &format!("part-{part_index:06}.bin"))?;
 
     // Compute total bytes across all parts excluding any overwrite of `part` so
@@ -1671,8 +1673,9 @@ pub async fn complete_job(
                 .strip_prefix("part-")
                 .and_then(|s| s.strip_suffix(".bin"))
                 && let Ok(part_num) = num_str.parse::<u32>()
+                && let Ok(safe_part_path) = safe_artifact_child(&job_dir, &name)
             {
-                part_files.push((part_num, entry.path()));
+                part_files.push((part_num, safe_part_path));
             }
         }
     }
@@ -1690,8 +1693,8 @@ pub async fn complete_job(
     // until status leaves `'loading'`.
     let bg_db = db.clone();
     let expected_tag = job.image_tag.clone();
+    let artifact_path = safe_artifact_child(&job_dir, "image.tar.gz")?;
     tokio::spawn(async move {
-        let artifact_path = job_dir.join("image.tar.gz");
         let reassemble_res: Result<()> = async {
             let mut out_opts = tokio::fs::OpenOptions::new();
             out_opts.create(true).write(true).truncate(true);

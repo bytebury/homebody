@@ -44,6 +44,43 @@ const EDGE_GEO_WORKER_TEMPLATE: &str = include_str!("../../cloudflare/edge-geo-r
 const TUNNEL_PROVISION_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_REPORTED_RUNNING_PORTS: usize = 256;
 
+static CLOUDFLARE_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("Homebody Fleet Cloudflare HTTP client init")
+});
+
+fn cf_api_url(segments: &[&str]) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(CF_API_BASE)
+        .map_err(|e| AppError::Internal(format!("Invalid Cloudflare API base URL: {e}")))?;
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| AppError::Internal("Cloudflare API URL cannot be a base".into()))?;
+        for seg in segments {
+            if seg.is_empty()
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(AppError::BadRequest(
+                    "Invalid Cloudflare API path segment.".into(),
+                ));
+            }
+            path.push(seg);
+        }
+    }
+    if url.scheme() != "https" || url.host_str() != Some("api.cloudflare.com") {
+        return Err(AppError::Internal(
+            "Refusing non-HTTPS Cloudflare API request.".into(),
+        ));
+    }
+    Ok(url)
+}
+
 /// Per-node async locks so concurrent polls/deploys can never race and create
 /// duplicate Cloudflare/Connect tunnels for the same fleet node.
 static FLEET_TUNNEL_LOCKS: LazyLock<Mutex<HashMap<PrimaryKey, Arc<tokio::sync::Mutex<()>>>>> =
@@ -3449,11 +3486,7 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
     let script = render_geo_worker_script(&rules);
     let worker_name = format!("homebody-geo-lb-{}", lb_service.id);
     let route_pattern = format!("{}/*", cf_domain.hostname);
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
+    let client = &*CLOUDFLARE_HTTP_CLIENT;
 
     let mut b_bytes = [0u8; 16];
     rand::rng().fill(&mut b_bytes);
@@ -3474,12 +3507,15 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
          --{boundary}--\r\n"
     );
 
-    let upload_url = format!(
-        "{CF_API_BASE}/accounts/{}/workers/scripts/{worker_name}",
-        cf.account_id
-    );
+    let upload_url = cf_api_url(&[
+        "accounts",
+        &cf.account_id,
+        "workers",
+        "scripts",
+        &worker_name,
+    ])?;
     let resp = client
-        .put(&upload_url)
+        .put(upload_url)
         .bearer_auth(cf.api_token())
         .header(
             "Content-Type",
@@ -3497,10 +3533,10 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
         )));
     }
 
-    let routes_url = format!("{CF_API_BASE}/zones/{}/workers/routes", cf_domain.zone_id);
+    let routes_url = cf_api_url(&["zones", &cf_domain.zone_id, "workers", "routes"])?;
     let mut existing_id: Option<String> = None;
     if let Ok(r) = client
-        .get(&routes_url)
+        .get(routes_url.clone())
         .bearer_auth(cf.api_token())
         .send()
         .await
@@ -3522,15 +3558,16 @@ pub async fn deploy_edge_geo_router(db: &PgPool, lb_service: &Service) -> Result
     }
 
     let route_res = if let Some(rid) = existing_id {
+        let update_url = cf_api_url(&["zones", &cf_domain.zone_id, "workers", "routes", &rid])?;
         client
-            .put(format!("{routes_url}/{rid}"))
+            .put(update_url)
             .bearer_auth(cf.api_token())
             .json(&json!({ "pattern": route_pattern, "script": worker_name }))
             .send()
             .await
     } else {
         client
-            .post(&routes_url)
+            .post(routes_url)
             .bearer_auth(cf.api_token())
             .json(&json!({ "pattern": route_pattern, "script": worker_name }))
             .send()
@@ -3558,11 +3595,8 @@ pub async fn disable_edge_geo_router(db: &PgPool, lb_service: &Service) -> Resul
     if let Some(ref c) = cfg
         && !c.edge_worker_name.is_empty()
         && let Ok(Some(cf)) = cloudflare::load_config(db).await
-        && let Ok(client) = reqwest::Client::builder()
-            .https_only(true)
-            .timeout(Duration::from_secs(15))
-            .build()
     {
+        let client = &*CLOUDFLARE_HTTP_CLIENT;
         let mut zone_ids: Vec<String> = Service::list_domains(db, lb_service.id)
             .await
             .unwrap_or_default()
@@ -3576,9 +3610,11 @@ pub async fn disable_edge_geo_router(db: &PgPool, lb_service: &Service) -> Resul
             }
         }
         for zone_id in zone_ids {
-            let routes_url = format!("{CF_API_BASE}/zones/{zone_id}/workers/routes");
+            let Ok(routes_url) = cf_api_url(&["zones", &zone_id, "workers", "routes"]) else {
+                continue;
+            };
             if let Ok(resp) = client
-                .get(&routes_url)
+                .get(routes_url)
                 .bearer_auth(cf.api_token())
                 .send()
                 .await
@@ -3590,9 +3626,13 @@ pub async fn disable_edge_geo_router(db: &PgPool, lb_service: &Service) -> Resul
                         .get("script")
                         .and_then(Value::as_str)
                         .is_some_and(|s| s == c.edge_worker_name);
-                    if matches_worker && let Some(rid) = r.get("id").and_then(Value::as_str) {
+                    if matches_worker
+                        && let Some(rid) = r.get("id").and_then(Value::as_str)
+                        && let Ok(delete_route_url) =
+                            cf_api_url(&["zones", &zone_id, "workers", "routes", rid])
+                    {
                         let _ = client
-                            .delete(format!("{routes_url}/{rid}"))
+                            .delete(delete_route_url)
                             .bearer_auth(cf.api_token())
                             .send()
                             .await;
@@ -3600,20 +3640,15 @@ pub async fn disable_edge_geo_router(db: &PgPool, lb_service: &Service) -> Resul
                 }
             }
         }
-        if !cf.account_id.is_empty()
-            && cf
-                .account_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            && c.edge_worker_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
+        if let Ok(delete_worker_url) = cf_api_url(&[
+            "accounts",
+            &cf.account_id,
+            "workers",
+            "scripts",
+            &c.edge_worker_name,
+        ]) {
             let _ = client
-                .delete(format!(
-                    "{CF_API_BASE}/accounts/{}/workers/scripts/{}",
-                    cf.account_id, c.edge_worker_name
-                ))
+                .delete(delete_worker_url)
                 .bearer_auth(cf.api_token())
                 .send()
                 .await;

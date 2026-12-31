@@ -222,6 +222,17 @@ fn validate_git_ref(git_ref: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+const MAX_GITHUB_COMMITS_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GITHUB_META_JSON_BYTES: usize = 512 * 1024;
+
+async fn read_github_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<T, String> {
+    let bytes = crate::infra::plugins::hooks::read_response_capped(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
 fn github_client() -> Result<reqwest::Client> {
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -348,9 +359,11 @@ pub async fn draft_release_from_github(
             .await
             .map_err(|e| AppError::BadRequest(format!("Could not reach GitHub API: {e}")))?;
         if resp.status().is_success() {
-            let cmp: GhCompareResponse = resp.json().await.map_err(|e| {
-                AppError::BadRequest(format!("Unexpected GitHub compare response: {e}"))
-            })?;
+            let cmp: GhCompareResponse = read_github_json(resp, MAX_GITHUB_COMMITS_JSON_BYTES)
+                .await
+                .map_err(|e| {
+                    AppError::BadRequest(format!("Unexpected GitHub compare response: {e}"))
+                })?;
             if cmp.commits.is_empty() {
                 if strict_base || cmp.status == "identical" {
                     let short_base = short_ref_display(&base);
@@ -393,7 +406,8 @@ pub async fn draft_release_from_github(
         )?;
         if let Ok(resp) = client.get(since_url).send().await
             && resp.status().is_success()
-            && let Ok(since_commits) = resp.json::<Vec<GhCommitItem>>().await
+            && let Ok(since_commits) =
+                read_github_json::<Vec<GhCommitItem>>(resp, MAX_GITHUB_COMMITS_JSON_BYTES).await
             && !since_commits.is_empty()
         {
             let label = prev
@@ -423,9 +437,11 @@ pub async fn draft_release_from_github(
                 "GitHub returned HTTP {status} when listing commits for `{repo_slug}`."
             )));
         }
-        commits = resp.json().await.map_err(|e| {
-            AppError::BadRequest(format!("Unexpected GitHub commits response: {e}"))
-        })?;
+        commits = read_github_json(resp, MAX_GITHUB_COMMITS_JSON_BYTES)
+            .await
+            .map_err(|e| {
+                AppError::BadRequest(format!("Unexpected GitHub commits response: {e}"))
+            })?;
         compare_range = format!("last {} commits on {to}", commits.len());
     }
 
@@ -456,7 +472,7 @@ async fn fetch_latest_github_tag(
     let release_url = github_api_url(owner, name, &["releases", "latest"], &[]).ok()?;
     if let Ok(resp) = client.get(release_url).send().await
         && resp.status().is_success()
-        && let Ok(rel) = resp.json::<GhRelease>().await
+        && let Ok(rel) = read_github_json::<GhRelease>(resp, MAX_GITHUB_META_JSON_BYTES).await
     {
         let tag = rel.tag_name.trim();
         if !tag.is_empty() {
@@ -467,7 +483,7 @@ async fn fetch_latest_github_tag(
     let tags_url = github_api_url(owner, name, &["tags"], &[("per_page", "1")]).ok()?;
     if let Ok(resp) = client.get(tags_url).send().await
         && resp.status().is_success()
-        && let Ok(tags) = resp.json::<Vec<GhTag>>().await
+        && let Ok(tags) = read_github_json::<Vec<GhTag>>(resp, MAX_GITHUB_META_JSON_BYTES).await
         && let Some(tag) = tags.into_iter().next()
     {
         let name = tag.name.trim();
@@ -495,7 +511,9 @@ async fn fetch_cargo_toml_version(
     if !resp.status().is_success() {
         return None;
     }
-    let file: GhContentFile = resp.json().await.ok()?;
+    let file: GhContentFile = read_github_json(resp, MAX_GITHUB_META_JSON_BYTES)
+        .await
+        .ok()?;
     if file.encoding != "base64" || file.content.is_empty() {
         return None;
     }
