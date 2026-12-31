@@ -2832,9 +2832,9 @@
             </div>
             <p class="mt-0.5 text-[11px] text-zinc-400">
               {% if builds_has_personal_builder %}
-                Builds on your paired personal Build Machine (<a href="/settings?tab=builders" class="cozy-accent hover:underline">Settings &rarr; Builders</a>) with $0 cloud build fees.
+                Builds on your paired personal Build Machine (<a href="{% if !local_docker_enabled %}/connect#personal_builders_card{% else %}/settings?tab=builders{% endif %}" class="cozy-accent hover:underline">{% if !local_docker_enabled %}Self-Host &rarr; Builders{% else %}Settings &rarr; Builders{% endif %}</a>) with $0 cloud build fees.
               {% else if builds_managed_automatically %}
-                Builds automatically via {{ builds_backend_label }} ({{ builds_target_platform }}) with BuildKit layer caching. Pair your own builder in <a href="/settings?tab=builders" class="cozy-accent hover:underline">Settings &rarr; Builders</a> for $0 build fees.
+                Builds automatically via {{ builds_backend_label }} ({{ builds_target_platform }}) with BuildKit layer caching. Pair your own builder in <a href="/connect#personal_builders_card" class="cozy-accent hover:underline">Self-Host &rarr; Builders</a> for $0 build fees.
               {% else if builds_attached %}
                 Builds off-box via {{ builds_backend_label }} ({{ builds_target_platform }}) and auto-pulls onto this server.
               {% else %}

@@ -419,7 +419,8 @@ pub async fn create_node_pairing(
         shell_single_quote(clean_server),
         shell_single_quote(&token),
     );
-    if caps.cloud_compute_enabled || caps.strict_isolation {
+    let strict_mode = caps.cloud_compute_enabled || caps.strict_isolation;
+    if strict_mode {
         env_args.push_str(" HOMEBODY_STRICT_ISOLATION=true");
     }
     if !node.public_url.is_empty() {
@@ -428,8 +429,9 @@ pub async fn create_node_pairing(
             shell_single_quote(&node.public_url)
         ));
     }
+    let sh_prefix = if strict_mode { "sudo " } else { "" };
     let install_command = format!(
-        "curl -fsSL {}/api/fleet/agent.sh | {env_args} sh",
+        "curl -fsSL {}/api/fleet/agent.sh | {sh_prefix}{env_args} sh",
         shell_single_quote(clean_server)
     );
 
@@ -1410,44 +1412,89 @@ if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
   fi
 
   # Apply idempotent DOCKER-USER hardening rules (block container IMDS, SMTP 25,
-  # and cross-tenant Docker bridge routing) when running with iptables privileges.
+  # and cross-tenant Docker bridge routing) and persist them across reboots.
+  # Fail-closed in strict mode so an unhardened multi-tenant node can never join.
   IPT=""
   IPT6=""
+  SUDO_CMD=""
   if [ "$(id -u)" -eq 0 ] && command -v iptables >/dev/null 2>&1; then
     IPT="iptables"
     command -v ip6tables >/dev/null 2>&1 && IPT6="ip6tables"
   elif command -v sudo >/dev/null 2>&1 && sudo -n iptables -L DOCKER-USER >/dev/null 2>&1; then
     IPT="sudo iptables"
+    SUDO_CMD="sudo"
     command -v ip6tables >/dev/null 2>&1 && IPT6="sudo ip6tables"
   fi
-  if [ -n "${{IPT}}" ] && ${{IPT}} -L DOCKER-USER >/dev/null 2>&1; then
-    echo "==> Applying multi-tenant DOCKER-USER firewall rules..."
-    # Remove legacy wildcard rule that dropped same-bridge container traffic on br_netfilter hosts.
-    ${{IPT}} -D DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || true
-    # Insert bottom-to-top with `-I DOCKER-USER 1` so top rules evaluate first:
-    # 1. IMDS & SMTP drops (always enforced)
-    # 2. ESTABLISHED,RELATED return
-    # 3. Isolate default docker0 from project bridges (Docker's built-in
-    #    DOCKER-ISOLATION-STAGE-1/2 isolates separate br-* bridges while keeping
-    #    same-bridge `.homebody.internal` traffic working).
-    ${{IPT}} -C DOCKER-USER -i br-+ -o docker0 -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -i br-+ -o docker0 -j DROP
-    ${{IPT}} -C DOCKER-USER -i docker0 -o br-+ -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -i docker0 -o br-+ -j DROP
-    ${{IPT}} -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-    ${{IPT}} -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
-    ${{IPT}} -C DOCKER-USER -d 169.254.170.2/32 -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -d 169.254.170.2/32 -j DROP
-    ${{IPT}} -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
-    if [ -n "${{IPT6}}" ] && ${{IPT6}} -L DOCKER-USER >/dev/null 2>&1; then
-      ${{IPT6}} -C DOCKER-USER -d fd00:ec2::254/128 -j DROP 2>/dev/null || \
-        ${{IPT6}} -I DOCKER-USER 1 -d fd00:ec2::254/128 -j DROP
-    fi
-  else
-    echo "Note: run scripts/harden-compute-node.sh as root to lock down DOCKER-USER (IMDS, SMTP 25, cross-tenant bridges)."
+  if [ -z "${{IPT}}" ] || ! ${{IPT}} -L DOCKER-USER >/dev/null 2>&1; then
+    echo "Error: strict multi-tenant isolation requires root/sudo privileges and iptables (DOCKER-USER chain). Re-run with sudo so host firewall hardening cannot be skipped." >&2
+    exit 1
+  fi
+
+  echo "==> Applying mandatory multi-tenant DOCKER-USER firewall rules..."
+  # Remove legacy wildcard rule that dropped same-bridge container traffic on br_netfilter hosts.
+  ${{IPT}} -D DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || true
+  # Insert bottom-to-top with `-I DOCKER-USER 1` so top rules evaluate first:
+  # 1. IMDS & SMTP drops (always enforced)
+  # 2. ESTABLISHED,RELATED return
+  # 3. Isolate default docker0 from project bridges (Docker's built-in
+  #    DOCKER-ISOLATION-STAGE-1/2 isolates separate br-* bridges while keeping
+  #    same-bridge `.homebody.internal` traffic working).
+  ${{IPT}} -C DOCKER-USER -i br-+ -o docker0 -j DROP 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 -i br-+ -o docker0 -j DROP
+  ${{IPT}} -C DOCKER-USER -i docker0 -o br-+ -j DROP 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 -i docker0 -o br-+ -j DROP
+  ${{IPT}} -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  ${{IPT}} -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
+  ${{IPT}} -C DOCKER-USER -d 169.254.170.2/32 -j DROP 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 -d 169.254.170.2/32 -j DROP
+  ${{IPT}} -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
+    ${{IPT}} -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+  if [ -n "${{IPT6}}" ] && ${{IPT6}} -L DOCKER-USER >/dev/null 2>&1; then
+    ${{IPT6}} -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || \
+      ${{IPT6}} -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
+    ${{IPT6}} -C DOCKER-USER -d fd00:ec2::254/128 -j DROP 2>/dev/null || \
+      ${{IPT6}} -I DOCKER-USER 1 -d fd00:ec2::254/128 -j DROP
+  fi
+
+  # Persist DOCKER-USER hardening across reboots automatically.
+  if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
+    ${{SUDO_CMD}} sh -c 'cat > /usr/local/sbin/homebody-harden-docker.sh <<'\''EOF'\''
+#!/bin/sh
+set -eu
+iptables -D DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || true
+iptables -C DOCKER-USER -i br-+ -o docker0 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -i br-+ -o docker0 -j DROP
+iptables -C DOCKER-USER -i docker0 -o br-+ -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -i docker0 -o br-+ -j DROP
+iptables -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+iptables -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
+iptables -C DOCKER-USER -d 169.254.170.2/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d 169.254.170.2/32 -j DROP
+iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+if command -v ip6tables >/dev/null 2>&1 && ip6tables -L DOCKER-USER >/dev/null 2>&1; then
+  ip6tables -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || ip6tables -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
+  ip6tables -C DOCKER-USER -d fd00:ec2::254/128 -j DROP 2>/dev/null || ip6tables -I DOCKER-USER 1 -d fd00:ec2::254/128 -j DROP
+fi
+EOF
+chmod 0755 /usr/local/sbin/homebody-harden-docker.sh
+cat > /etc/systemd/system/homebody-harden-docker.service <<'\''EOF'\''
+[Unit]
+Description=Homebody Multi-Tenant Docker Firewall Hardening
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/homebody-harden-docker.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload >/dev/null 2>&1 || true
+systemctl enable homebody-harden-docker.service >/dev/null 2>&1 || true'
+    echo "==> Installed homebody-harden-docker.service (firewall rules persist across reboots)."
+  elif command -v netfilter-persistent >/dev/null 2>&1; then
+    ${{SUDO_CMD}} netfilter-persistent save >/dev/null 2>&1 || true
   fi
 fi
 
