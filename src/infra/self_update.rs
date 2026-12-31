@@ -101,7 +101,13 @@ struct ComposeRuntimeMeta {
     env_file: String,
     service: String,
     image: String,
+}
+
+#[derive(Debug, Clone)]
+struct ContainerRuntimeInfo {
+    image: String,
     current_digest: Option<String>,
+    compose: Option<ComposeRuntimeMeta>,
 }
 
 static UPDATE_STATUS: LazyLock<RwLock<UpdateStatus>> = LazyLock::new(|| {
@@ -208,13 +214,13 @@ pub async fn check_now() -> UpdateStatus {
         return status;
     }
 
-    let meta = inspect_compose_runtime().await;
-    let image = meta
+    let runtime = inspect_container_runtime().await;
+    let image = runtime
         .as_ref()
-        .map(|m| m.image.clone())
+        .map(|r| r.image.clone())
         .unwrap_or_else(|| DEFAULT_IMAGE.to_string());
-    let current_digest = meta.as_ref().and_then(|m| m.current_digest.clone());
-    let can_self_update = meta.is_some();
+    let current_digest = runtime.as_ref().and_then(|r| r.current_digest.clone());
+    let can_self_update = runtime.as_ref().and_then(|r| r.compose.as_ref()).is_some();
 
     let (ghcr_res, commit_res, release_res) = tokio::join!(
         fetch_ghcr_manifest_digest(&image),
@@ -491,10 +497,26 @@ struct UpdateCheckInput<'a> {
 
 fn compute_update_available(input: &UpdateCheckInput<'_>) -> bool {
     if input.in_container {
-        if let (Some(cur), Some(lat)) = (input.current_digest, input.latest_digest) {
-            return !cur.is_empty() && !lat.is_empty() && !cur.eq_ignore_ascii_case(lat);
+        if let (Some(cur), Some(lat)) = (input.current_digest, input.latest_digest)
+            && !cur.is_empty()
+            && !lat.is_empty()
+        {
+            return !cur.eq_ignore_ascii_case(lat);
         }
-        return false;
+        // Fall back to semver when digest comparison is unavailable (non-Compose
+        // containers, local builds without RepoDigests, or transient GHCR errors).
+        if let (Some(cur_ver), Some(lat_ver)) = (
+            parse_semver_tuple(input.current_release),
+            input.latest_release.and_then(parse_semver_tuple),
+        ) {
+            return lat_ver > cur_ver;
+        }
+        if input.is_debug || input.current_version.is_empty() || input.current_version == "dev" {
+            return false;
+        }
+        return input.latest_commit.is_some_and(|lat| {
+            !lat.is_empty() && !lat.eq_ignore_ascii_case(input.current_version)
+        });
     }
     if input.current_version.is_empty() || input.current_version == "dev" {
         return false;
@@ -535,6 +557,10 @@ fn is_safe_abs_path(raw: &str) -> bool {
 }
 
 async fn inspect_compose_runtime() -> Option<ComposeRuntimeMeta> {
+    inspect_container_runtime().await.and_then(|r| r.compose)
+}
+
+async fn inspect_container_runtime() -> Option<ContainerRuntimeInfo> {
     let self_id = node::self_container_id()?;
     let out = tokio::time::timeout(
         Duration::from_secs(4),
@@ -559,56 +585,65 @@ async fn inspect_compose_runtime() -> Option<ComposeRuntimeMeta> {
     let image_ref = parts.next()?.trim();
     let labels_json = parts.next()?.trim();
 
-    let labels: serde_json::Value = serde_json::from_str(labels_json).ok()?;
-    let working_dir = labels
-        .get("com.docker.compose.project.working_dir")
-        .and_then(|v| v.as_str())?
-        .trim()
-        .to_string();
-    let config_file = labels
-        .get("com.docker.compose.project.config_files")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| format!("{working_dir}/docker-compose.yml"));
-    let env_file = labels
-        .get("com.docker.compose.project.environment_file")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| format!("{working_dir}/.env"));
-    let project = labels
-        .get("com.docker.compose.project")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("homebody")
-        .to_string();
-    let service = labels
-        .get("com.docker.compose.service")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("homebody")
-        .to_string();
-
+    let image = if image_ref.is_empty() {
+        DEFAULT_IMAGE.to_string()
+    } else {
+        image_ref.to_string()
+    };
     let current_digest = inspect_image_repo_digest(image_id).await;
 
-    Some(ComposeRuntimeMeta {
-        project,
-        working_dir,
-        config_file,
-        env_file,
-        service,
-        image: if image_ref.is_empty() {
-            DEFAULT_IMAGE.to_string()
-        } else {
-            image_ref.to_string()
-        },
+    let compose = serde_json::from_str::<serde_json::Value>(labels_json)
+        .ok()
+        .and_then(|labels| {
+            let working_dir = labels
+                .get("com.docker.compose.project.working_dir")
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            let config_file = labels
+                .get("com.docker.compose.project.config_files")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("{working_dir}/docker-compose.yml"));
+            let env_file = labels
+                .get("com.docker.compose.project.environment_file")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("{working_dir}/.env"));
+            let project = labels
+                .get("com.docker.compose.project")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("homebody")
+                .to_string();
+            let service = labels
+                .get("com.docker.compose.service")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("homebody")
+                .to_string();
+
+            Some(ComposeRuntimeMeta {
+                project,
+                working_dir,
+                config_file,
+                env_file,
+                service,
+                image: image.clone(),
+            })
+        });
+
+    Some(ContainerRuntimeInfo {
+        image,
         current_digest,
+        compose,
     })
 }
 
@@ -946,6 +981,73 @@ mod tests {
             latest_digest: None,
             latest_release: None,
             latest_commit: Some("e5252d7"),
+        }));
+        // Container missing local digest (e.g., non-Compose or locally built image)
+        // falls back to semver comparison so older containers still detect updates.
+        assert!(compute_update_available(&UpdateCheckInput {
+            in_container: true,
+            is_debug: false,
+            current_version: "3a70224",
+            current_release: "v0.13.0",
+            current_digest: None,
+            latest_digest: Some(&local),
+            latest_release: Some("v0.19.0"),
+            latest_commit: Some("89c4ff1"),
+        }));
+        // Container missing both digests still detects newer releases via semver.
+        assert!(compute_update_available(&UpdateCheckInput {
+            in_container: true,
+            is_debug: false,
+            current_version: "dev",
+            current_release: "v0.13.0",
+            current_digest: None,
+            latest_digest: None,
+            latest_release: Some("v0.19.0"),
+            latest_commit: None,
+        }));
+        // Container missing local digest on the same or newer release must not flag an update.
+        assert!(!compute_update_available(&UpdateCheckInput {
+            in_container: true,
+            is_debug: false,
+            current_version: "89c4ff1",
+            current_release: "v0.19.0",
+            current_digest: None,
+            latest_digest: Some(&local),
+            latest_release: Some("v0.19.0"),
+            latest_commit: Some("89c4ff1"),
+        }));
+        assert!(!compute_update_available(&UpdateCheckInput {
+            in_container: true,
+            is_debug: false,
+            current_version: "89c4ff1",
+            current_release: "v0.20.0",
+            current_digest: None,
+            latest_digest: Some(&local),
+            latest_release: Some("v0.19.0"),
+            latest_commit: Some("89c4ff1"),
+        }));
+        // Container with matching GHCR digests stays up to date even if GitHub
+        // just tagged a newer release whose Docker image is still building.
+        assert!(!compute_update_available(&UpdateCheckInput {
+            in_container: true,
+            is_debug: false,
+            current_version: "8ae9d8f",
+            current_release: "v0.18.1",
+            current_digest: Some(&local),
+            latest_digest: Some(&local),
+            latest_release: Some("v0.19.0"),
+            latest_commit: Some("89c4ff1"),
+        }));
+        // Container whose GHCR digest fetch failed falls back to semver.
+        assert!(compute_update_available(&UpdateCheckInput {
+            in_container: true,
+            is_debug: false,
+            current_version: "3a70224",
+            current_release: "v0.13.0",
+            current_digest: Some(&local),
+            latest_digest: None,
+            latest_release: Some("v0.19.0"),
+            latest_commit: Some("89c4ff1"),
         }));
     }
 
