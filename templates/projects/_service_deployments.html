@@ -1,5 +1,6 @@
 {% import "_macros/buttons.html" as ui %}
 {% import "_macros/logos.html" as logos %}
+{% import "_macros/pagination.html" as pagination %}
 {% if oob_header %}
 <div id="inspect-service-header" hx-swap-oob="outerHTML" class="space-y-4">
   {% include "projects/_inspect_service_header.html" %}
@@ -9,12 +10,12 @@
   id="service-deployments-panel"
   class="space-y-4"
   {% if has_active_deployments %}
-    hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+    hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments?page={{ deployments.page }}"
     hx-trigger="every 2s"
     hx-swap="outerHTML"
     hx-disinherit="*"
   {% else if service.is_builds_plugin() %}
-    hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+    hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments?page={{ deployments.page }}"
     hx-trigger="every 5s"
     hx-swap="outerHTML"
     hx-disinherit="*"
@@ -31,7 +32,7 @@
         </div>
         <button
           type="button"
-          hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+          hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments?page={{ deployments.page }}"
           hx-target="#service-deployments-panel"
           hx-swap="outerHTML"
           class="btn-link text-[11px]"
@@ -57,7 +58,7 @@
       <span class="font-mono text-[11px] text-zinc-400">Live container logs</span>
       <button
         type="button"
-        hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+        hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments?page={{ deployments.page }}"
         hx-target="#service-deployments-panel"
         hx-swap="outerHTML"
         hx-disabled-elt="this"
@@ -72,9 +73,9 @@
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h3 class="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-500">
         {% if service.is_builds_plugin() %}
-          Build Jobs ({{ deployments.len() }})
+          Build Jobs ({{ deployments.total }})
         {% else %}
-          Deployments ({{ deployments.len() }})
+          Deployments ({{ deployments.total }})
         {% endif %}
       </h3>
       <div class="flex items-center gap-2">
@@ -90,7 +91,7 @@
         {% if service.is_builds_plugin() %}
           <button
             type="button"
-            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments"
+            hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments?page={{ deployments.page }}"
             hx-target="#service-deployments-panel"
             hx-swap="outerHTML"
             class="btn-link text-[11px]"
@@ -101,7 +102,7 @@
       </div>
     </div>
 
-    {% if deployments.is_empty() %}
+    {% if deployments.data.is_empty() %}
       {% if service.is_builds_plugin() %}
         <div class="terminal-box px-4 py-6 text-center text-xs text-zinc-500">
           No build jobs yet. Hit <strong class="text-zinc-300">Deploy</strong> on any attached service and its live build jobs will stream right here.
@@ -117,9 +118,9 @@
       {% endif %}
     {% else %}
       <div class="space-y-2">
-        {% for dep in deployments %}
+        {% for dep in &deployments.data %}
           {% let is_running = dep.deployment.status.as_str() == "queued" || dep.deployment.status.as_str() == "building" || dep.deployment.status.as_str() == "deploying" %}
-          <details class="border {% if is_running %}border-amber-500/40 bg-amber-950/10{% else %}border-zinc-800 bg-zinc-950/60{% endif %}" {% if loop.first || is_running %}open{% endif %}>
+          <details class="border {% if is_running %}border-amber-500/40 bg-amber-950/10{% else %}border-zinc-800 bg-zinc-950/60{% endif %}" {% if (deployments.page == 1 && loop.first) || is_running %}open{% endif %}>
             <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-zinc-900/50 [&::-webkit-details-marker]:hidden">
               <div class="flex min-w-0 flex-wrap items-center gap-2">
                 {% if is_running %}
@@ -167,6 +168,8 @@
           </details>
         {% endfor %}
       </div>
+      {% let deployments_pager_base = format!("/projects/{}/services/{}/deployments?", self.project.id, self.service.id) %}
+      {% call pagination::pager(self.deployments, deployments_pager_base.as_str(), "#service-deployments-panel") %}{% endcall %}
     {% endif %}
   </div>
 </div>

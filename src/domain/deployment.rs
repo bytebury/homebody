@@ -43,6 +43,95 @@ impl Deployment {
         Ok(rows)
     }
 
+    pub async fn list_for_service_page(
+        db: &sqlx::PgPool,
+        service_id: PrimaryKey,
+        page: i64,
+        page_size: i64,
+    ) -> Result<(Vec<Self>, i64, usize)> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 50);
+        let offset = (page - 1) * page_size;
+        let (rows_res, counts_res) = tokio::join!(
+            sqlx::query_as!(
+                Deployment,
+                r#"
+                SELECT id, service_id, triggered_by_user_id,
+                       status as "status: DeploymentStatus",
+                       summary, logs, runtime_ref, started_at, finished_at, created_at
+                  FROM deployments
+                 WHERE service_id = $1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT $2 OFFSET $3
+                "#,
+                service_id,
+                page_size,
+                offset,
+            )
+            .fetch_all(db),
+            sqlx::query!(
+                r#"
+                SELECT COUNT(*)::BIGINT AS "total!",
+                       COUNT(*) FILTER (
+                           WHERE status IN ('queued', 'building', 'deploying')
+                       )::BIGINT AS "active!"
+                  FROM deployments
+                 WHERE service_id = $1
+                "#,
+                service_id,
+            )
+            .fetch_one(db),
+        );
+        let counts = counts_res?;
+        Ok((rows_res?, counts.total, counts.active.max(0) as usize))
+    }
+
+    pub async fn list_for_services_page(
+        db: &sqlx::PgPool,
+        service_ids: &[PrimaryKey],
+        page: i64,
+        page_size: i64,
+    ) -> Result<(Vec<Self>, i64, usize)> {
+        if service_ids.is_empty() {
+            return Ok((Vec::new(), 0, 0));
+        }
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 50);
+        let offset = (page - 1) * page_size;
+        let (rows_res, counts_res) = tokio::join!(
+            sqlx::query_as!(
+                Deployment,
+                r#"
+                SELECT id, service_id, triggered_by_user_id,
+                       status as "status: DeploymentStatus",
+                       summary, logs, runtime_ref, started_at, finished_at, created_at
+                  FROM deployments
+                 WHERE service_id = ANY($1)
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT $2 OFFSET $3
+                "#,
+                service_ids,
+                page_size,
+                offset,
+            )
+            .fetch_all(db),
+            sqlx::query!(
+                r#"
+                SELECT COUNT(*)::BIGINT AS "total!",
+                       COUNT(*) FILTER (
+                           WHERE status IN ('queued', 'building', 'deploying')
+                       )::BIGINT AS "active!"
+                  FROM deployments
+                 WHERE service_id = ANY($1)
+                "#,
+                service_ids,
+            )
+            .fetch_one(db),
+        );
+        let counts = counts_res?;
+        Ok((rows_res?, counts.total, counts.active.max(0) as usize))
+    }
+
     pub async fn list_for_services<'e, E>(
         exec: E,
         service_ids: &[PrimaryKey],
@@ -261,5 +350,107 @@ impl Deployment {
         .execute(exec)
         .await?;
         Ok(res.rows_affected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::environment::Environment;
+    use crate::domain::project::{CreateProject, Project};
+    use crate::domain::service::{CreateService, Service};
+    use crate::domain::user::Role;
+    use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
+    use crate::domain::value_objects::slug::Slug;
+    use std::collections::BTreeMap;
+
+    #[sqlx::test]
+    async fn paginates_service_deployments_and_tracks_active_count_across_pages(db: sqlx::PgPool) {
+        let user = crate::test_support::insert_user(
+            &db,
+            "deploy-pager@example.com",
+            Role::Free,
+            "127.0.0.1",
+        )
+        .await;
+        let project = Project::create(
+            &db,
+            &CreateProject {
+                user_id: user.id,
+                name: "Pager Proj".to_string(),
+                slug: Slug::parse("pager-proj").unwrap(),
+                description: String::new(),
+                logo: "rocket".to_string(),
+                team_id: None,
+                auto_deploy: true,
+                pr_environments: false,
+                cdn_caching: true,
+            },
+        )
+        .await
+        .unwrap();
+        let prod_slug = Slug::parse("prod").unwrap();
+        let env = Environment::create(&db, project.id, "Production", &prod_slug, true)
+            .await
+            .unwrap();
+        let svc = Service::create(
+            &db,
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                plugin_id: None,
+                plugin_version: String::new(),
+                auto_upgrade: AutoUpgradePolicy::Manual,
+                name: "Web".to_string(),
+                slug: Slug::parse("web").unwrap(),
+                source_kind: ServiceSourceKind::Image,
+                image: "nginx:alpine".to_string(),
+                git_repo: String::new(),
+                git_branch: "main".to_string(),
+                start_command: String::new(),
+                internal_port: 80,
+                public_domain: String::new(),
+                env_vars: BTreeMap::new(),
+                plugin_config_json: "{}".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        for i in 1..=7 {
+            let status = if i == 7 {
+                DeploymentStatus::Deploying
+            } else {
+                DeploymentStatus::Succeeded
+            };
+            Deployment::create(
+                &db,
+                svc.id,
+                Some(user.id),
+                status,
+                &format!("Deploy #{i}"),
+                "ok",
+                "",
+            )
+            .await
+            .unwrap();
+        }
+
+        let (page1, total1, active1) = Deployment::list_for_service_page(&db, svc.id, 1, 5)
+            .await
+            .unwrap();
+        assert_eq!(total1, 7);
+        assert_eq!(active1, 1);
+        assert_eq!(page1.len(), 5);
+        assert_eq!(page1[0].summary, "Deploy #7");
+
+        let (page2, total2, active2) = Deployment::list_for_service_page(&db, svc.id, 2, 5)
+            .await
+            .unwrap();
+        assert_eq!(total2, 7);
+        assert_eq!(active2, 1);
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].summary, "Deploy #2");
+        assert_eq!(page2[1].summary, "Deploy #1");
     }
 }

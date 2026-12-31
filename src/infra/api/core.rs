@@ -143,12 +143,19 @@ async fn homepage(
                 crate::domain::usage::current_month_window(Utc::now());
             let project_models: Vec<crate::domain::project::Project> =
                 projects.iter().map(|c| c.project.clone()).collect();
+            let team_ids: Vec<PrimaryKey> = crate::domain::team::Team::list_for_user(db, &user)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
             let (usage_res, credit) = tokio::join!(
-                crate::domain::usage::UsageBucket::summarize_for_projects(
+                crate::domain::usage::UsageBucket::summarize_for_user(
                     db,
+                    user.id,
                     &project_models,
-                    since,
-                    until,
+                    &team_ids,
+                    (since, until),
                     "this-month",
                     period_label,
                 ),

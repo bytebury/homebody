@@ -196,6 +196,7 @@ pub struct ProjectUsagePeriodRow {
     pub project_name: String,
     pub project_slug: String,
     pub team_name: Option<String>,
+    pub is_deleted: bool,
     pub vcpu_millis_seconds: i64,
     pub memory_mib_seconds: i64,
     pub disk_mib_seconds: i64,
@@ -203,6 +204,37 @@ pub struct ProjectUsagePeriodRow {
     pub ingress_bytes: i64,
     pub build_seconds: i64,
     pub sample_count: i64,
+}
+
+impl ProjectUsagePeriodRow {
+    pub fn vcpu_hours_display(&self) -> String {
+        format_resource_hours(
+            self.vcpu_millis_seconds.max(0) as f64 / 3_600_000.0,
+            "vCPU-hr",
+        )
+    }
+
+    pub fn memory_gib_hours_display(&self) -> String {
+        format_resource_hours(
+            self.memory_mib_seconds.max(0) as f64 / (1024.0 * 3600.0),
+            "GiB-hr",
+        )
+    }
+
+    pub fn disk_gib_hours_display(&self) -> String {
+        format_resource_hours(
+            self.disk_mib_seconds.max(0) as f64 / (1024.0 * 3600.0),
+            "GiB-hr",
+        )
+    }
+
+    pub fn egress_human(&self) -> String {
+        format_usage_bytes(self.egress_bytes.max(0) as u64)
+    }
+
+    pub fn build_minutes_display(&self) -> String {
+        format_build_duration(self.build_seconds.max(0))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1013,6 +1045,7 @@ impl UsageBucket {
                 project_name: p.name.clone(),
                 project_slug: p.slug.to_string(),
                 team_name,
+                is_deleted: false,
                 vcpu_millis_seconds: vcpu,
                 memory_mib_seconds: mem,
                 disk_mib_seconds: disk,
@@ -1031,6 +1064,95 @@ impl UsageBucket {
                 .then_with(|| a.project_name.cmp(&b.project_name))
         });
         summary.projects = project_rows;
+        Ok(summary)
+    }
+
+    /// Account-wide usage summary for `/usage` and the dashboard, including
+    /// both active visible projects and deleted projects (`project_id IS NULL`)
+    /// owned by the caller or belonging to teams they are a member of so
+    /// deleted projects never vanish from usage totals or spend breakdowns.
+    pub async fn summarize_for_user(
+        db: &PgPool,
+        user_id: PrimaryKey,
+        visible_projects: &[crate::domain::project::Project],
+        visible_team_ids: &[PrimaryKey],
+        window: (DateTime<Utc>, DateTime<Utc>),
+        period_key: &str,
+        period_label: impl Into<String>,
+    ) -> Result<AccountUsageSummary> {
+        let (since, until) = window;
+        let mut summary = Self::summarize_for_projects(
+            db,
+            visible_projects,
+            since,
+            until,
+            period_key,
+            period_label,
+        )
+        .await?;
+
+        let deleted_rows = sqlx::query!(
+            r#"
+            SELECT COALESCE(NULLIF(ub.project_name, ''), 'Deleted project') AS "project_name!",
+                   t.name AS "team_name?",
+                   COALESCE(SUM(ub.vcpu_millis_seconds), 0)::BIGINT AS "vcpu!",
+                   COALESCE(SUM(ub.memory_mib_seconds), 0)::BIGINT AS "mem!",
+                   COALESCE(SUM(ub.disk_mib_seconds), 0)::BIGINT AS "disk!",
+                   COALESCE(SUM(ub.egress_bytes), 0)::BIGINT AS "egress!",
+                   COALESCE(SUM(ub.ingress_bytes), 0)::BIGINT AS "ingress!",
+                   COALESCE(SUM(ub.build_seconds), 0)::BIGINT AS "builds!",
+                   COALESCE(SUM(ub.sample_count), 0)::BIGINT AS "samples!"
+              FROM usage_buckets ub
+              LEFT JOIN teams t ON t.id = ub.team_id
+             WHERE ub.project_id IS NULL
+               AND (ub.owner_user_id = $1 OR ub.team_id = ANY($2))
+               AND ub.bucket_hour >= $3
+               AND ub.bucket_hour <= $4
+             GROUP BY COALESCE(NULLIF(ub.project_name, ''), 'Deleted project'), ub.team_id, t.name
+            "#,
+            user_id,
+            visible_team_ids,
+            since,
+            until,
+        )
+        .fetch_all(db)
+        .await?;
+
+        for r in deleted_rows {
+            if r.samples <= 0 && r.builds <= 0 && r.egress <= 0 && r.vcpu <= 0 && r.mem <= 0 {
+                continue;
+            }
+            summary.vcpu_millis_seconds = summary.vcpu_millis_seconds.saturating_add(r.vcpu);
+            summary.memory_mib_seconds = summary.memory_mib_seconds.saturating_add(r.mem);
+            summary.disk_mib_seconds = summary.disk_mib_seconds.saturating_add(r.disk);
+            summary.egress_bytes = summary.egress_bytes.saturating_add(r.egress);
+            summary.ingress_bytes = summary.ingress_bytes.saturating_add(r.ingress);
+            summary.build_seconds = summary.build_seconds.saturating_add(r.builds);
+            summary.sample_count = summary.sample_count.saturating_add(r.samples);
+            summary.projects.push(ProjectUsagePeriodRow {
+                project_id: 0,
+                project_name: r.project_name,
+                project_slug: String::new(),
+                team_name: r.team_name,
+                is_deleted: true,
+                vcpu_millis_seconds: r.vcpu,
+                memory_mib_seconds: r.mem,
+                disk_mib_seconds: r.disk,
+                egress_bytes: r.egress,
+                ingress_bytes: r.ingress,
+                build_seconds: r.builds,
+                sample_count: r.samples,
+            });
+        }
+
+        summary.projects.sort_by(|a, b| {
+            b.vcpu_millis_seconds
+                .cmp(&a.vcpu_millis_seconds)
+                .then_with(|| b.memory_mib_seconds.cmp(&a.memory_mib_seconds))
+                .then_with(|| b.build_seconds.cmp(&a.build_seconds))
+                .then_with(|| a.project_name.cmp(&b.project_name))
+        });
+
         Ok(summary)
     }
 
@@ -1091,30 +1213,43 @@ impl UsageBucket {
                 .await?;
 
         // Also fold in historical usage from deleted projects (`project_id IS NULL`)
-        // that belonged to this team so deleted projects never drop off a team's bill.
-        let deleted = sqlx::query!(
+        // that belonged to this team so deleted projects never drop off a team's bill
+        // or its per-project usage breakdown.
+        let deleted_rows = sqlx::query!(
             r#"
-            SELECT COALESCE(SUM(vcpu_millis_seconds), 0)::BIGINT AS "vcpu!",
-                   COALESCE(SUM(memory_mib_seconds), 0)::BIGINT AS "mem!",
-                   COALESCE(SUM(disk_mib_seconds), 0)::BIGINT AS "disk!",
-                   COALESCE(SUM(egress_bytes), 0)::BIGINT AS "egress!",
-                   COALESCE(SUM(ingress_bytes), 0)::BIGINT AS "ingress!",
-                   COALESCE(SUM(build_seconds), 0)::BIGINT AS "builds!",
-                   COALESCE(SUM(sample_count), 0)::BIGINT AS "samples!"
-              FROM usage_buckets
-             WHERE team_id = $1
-               AND project_id IS NULL
-               AND bucket_hour >= $2
-               AND bucket_hour <= $3
+            SELECT COALESCE(NULLIF(ub.project_name, ''), 'Deleted project') AS "project_name!",
+                   t.name AS "team_name?",
+                   COALESCE(SUM(ub.vcpu_millis_seconds), 0)::BIGINT AS "vcpu!",
+                   COALESCE(SUM(ub.memory_mib_seconds), 0)::BIGINT AS "mem!",
+                   COALESCE(SUM(ub.disk_mib_seconds), 0)::BIGINT AS "disk!",
+                   COALESCE(SUM(ub.egress_bytes), 0)::BIGINT AS "egress!",
+                   COALESCE(SUM(ub.ingress_bytes), 0)::BIGINT AS "ingress!",
+                   COALESCE(SUM(ub.build_seconds), 0)::BIGINT AS "builds!",
+                   COALESCE(SUM(ub.sample_count), 0)::BIGINT AS "samples!"
+              FROM usage_buckets ub
+              LEFT JOIN teams t ON t.id = ub.team_id
+             WHERE ub.team_id = $1
+               AND ub.project_id IS NULL
+               AND ub.bucket_hour >= $2
+               AND ub.bucket_hour <= $3
+             GROUP BY COALESCE(NULLIF(ub.project_name, ''), 'Deleted project'), t.name
             "#,
             team_id,
             since,
             until,
         )
-        .fetch_one(db)
+        .fetch_all(db)
         .await?;
 
-        if deleted.samples > 0 || deleted.builds > 0 || deleted.egress > 0 {
+        for deleted in deleted_rows {
+            if deleted.samples <= 0
+                && deleted.builds <= 0
+                && deleted.egress <= 0
+                && deleted.vcpu <= 0
+                && deleted.mem <= 0
+            {
+                continue;
+            }
             summary.vcpu_millis_seconds = summary.vcpu_millis_seconds.saturating_add(deleted.vcpu);
             summary.memory_mib_seconds = summary.memory_mib_seconds.saturating_add(deleted.mem);
             summary.disk_mib_seconds = summary.disk_mib_seconds.saturating_add(deleted.disk);
@@ -1122,7 +1257,29 @@ impl UsageBucket {
             summary.ingress_bytes = summary.ingress_bytes.saturating_add(deleted.ingress);
             summary.build_seconds = summary.build_seconds.saturating_add(deleted.builds);
             summary.sample_count = summary.sample_count.saturating_add(deleted.samples);
+            summary.projects.push(ProjectUsagePeriodRow {
+                project_id: 0,
+                project_name: deleted.project_name,
+                project_slug: String::new(),
+                team_name: deleted.team_name,
+                is_deleted: true,
+                vcpu_millis_seconds: deleted.vcpu,
+                memory_mib_seconds: deleted.mem,
+                disk_mib_seconds: deleted.disk,
+                egress_bytes: deleted.egress,
+                ingress_bytes: deleted.ingress,
+                build_seconds: deleted.builds,
+                sample_count: deleted.samples,
+            });
         }
+
+        summary.projects.sort_by(|a, b| {
+            b.vcpu_millis_seconds
+                .cmp(&a.vcpu_millis_seconds)
+                .then_with(|| b.memory_mib_seconds.cmp(&a.memory_mib_seconds))
+                .then_with(|| b.build_seconds.cmp(&a.build_seconds))
+                .then_with(|| a.project_name.cmp(&b.project_name))
+        });
 
         Ok(summary)
     }
@@ -1825,6 +1982,47 @@ mod tests {
         assert_eq!(detail.services[0].share_pct, 100);
         assert!(detail.services[0].cost.total_microdollars > 0);
         assert!(detail.services[0].is_deleted());
+
+        // Deleting the entire project preserves its accrued usage for the owner
+        // in `summarize_for_user` without leaking it to other users.
+        let outsider = crate::test_support::insert_user(
+            &db,
+            "usage-outsider@example.com",
+            Role::Free,
+            "127.0.0.1",
+        )
+        .await;
+        Project::delete(&db, project.id).await.unwrap();
+        let after_delete = UsageBucket::summarize_for_user(
+            &db,
+            user.id,
+            &[],
+            &[],
+            (since, until),
+            "this-month",
+            &label,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_delete.vcpu_millis_seconds, 60_000);
+        assert_eq!(after_delete.build_seconds, 42);
+        assert_eq!(after_delete.projects.len(), 1);
+        assert!(after_delete.projects[0].is_deleted);
+        assert_eq!(after_delete.projects[0].project_name, "Meter App");
+
+        let outsider_sum = UsageBucket::summarize_for_user(
+            &db,
+            outsider.id,
+            &[],
+            &[],
+            (since, until),
+            "this-month",
+            &label,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outsider_sum.vcpu_millis_seconds, 0);
+        assert!(outsider_sum.projects.is_empty());
     }
 
     #[sqlx::test]

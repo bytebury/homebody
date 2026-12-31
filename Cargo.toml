@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "homebody-server"
-version = "0.19.1"
+version = "0.19.2"
 edition = "2024"
 rust-version = "1.95"
 license-file = "LICENSE"
