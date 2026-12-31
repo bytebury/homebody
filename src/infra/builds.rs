@@ -1366,7 +1366,7 @@ pub async fn run_offloaded_build(
     })
 }
 
-async fn load_last_built_image(db: &PgPool, service_id: PrimaryKey) -> Option<String> {
+pub(crate) async fn load_last_built_image(db: &PgPool, service_id: PrimaryKey) -> Option<String> {
     sqlx::query_scalar!(
         "SELECT last_built_image FROM services WHERE id = $1",
         service_id

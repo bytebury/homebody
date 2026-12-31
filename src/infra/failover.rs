@@ -1,16 +1,17 @@
-//! **Cloud Failover** — Pro opt-in automatic power-outage shield for linked
-//! self-hosted Homebody servers.
+//! **Homebody Insurance** (Cloud Failover): Pro opt-in automatic power-outage
+//! and ISP-outage shield for linked self-hosted Homebody servers.
 //!
 //! - **Self-hosted home box** runs [`start_home_sync_loop`]: sends a 30s
 //!   heartbeat to `homebody.cloud`, pushes an AES-256-GCM encrypted standby
 //!   manifest whenever services change, periodically uploads encrypted DB
-//!   snapshots (keeping only the 1 latest snapshot per service), and applies
-//!   any failback DB dumps when recovering from an outage.
-//! - **Homebody Cloud** runs [`start_cloud_watchdog`]: detects when an opted-in
+//!   snapshots (keeping only the 1 latest snapshot per service), flushes a
+//!   final snapshot on graceful shutdown, and cleanly imports failback DB dumps
+//!   (stopping and restarting local apps around the import) when recovering.
+//! - **Homebody Cloud** runs [`start_cloud_watchdog`]: detects when an insured
 //!   Pro home server goes offline past its grace window (double-checked against
-//!   Cloudflare Tunnel status), spins up DBs (restoring snapshots) + apps on
-//!   Fleet (bare-metal first, EC2 overflow), flips `*.homebody.nexus` DNS to
-//!   the Fleet tunnel, and orchestrates zero-data-loss failback when the home
+//!   the live tunnel), spins up DBs (restoring snapshots) + apps on Fleet
+//!   (rewriting internal DB hostnames), flips `*.homebody.nexus` traffic to the
+//!   Fleet tunnel, and orchestrates a zero-data-loss DB hand-off when the home
 //!   box returns.
 
 use crate::domain::environment::Environment;
@@ -161,7 +162,7 @@ pub async fn handle_manifest_upload(
     };
     if !state.failover_enabled {
         return Err(AppError::Forbidden(
-            "Cloud Failover is not enabled for this server.".into(),
+            "Homebody Insurance is not enabled for this server.".into(),
         ));
     }
     if manifest.services.len() > MAX_FAILOVER_MANIFEST_SERVICES {
@@ -196,7 +197,7 @@ pub async fn handle_standby_snapshot_upload(
     };
     if !state.failover_enabled {
         return Err(AppError::Forbidden(
-            "Cloud Failover is not enabled for this server.".into(),
+            "Homebody Insurance is not enabled for this server.".into(),
         ));
     }
     if bytes.is_empty() || bytes.len() > MAX_FAILOVER_SNAPSHOT_BYTES {
@@ -274,18 +275,18 @@ pub async fn update_node_failover_settings(
     };
     if state.user_id != Some(user.id) && !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Only the server owner can configure Cloud Failover.".into(),
+            "Only the server owner can configure Homebody Insurance.".into(),
         ));
     }
     if enabled && !user.is_pro() && !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Cloud Failover is a Pro feature. Upgrade to Pro to enable automatic outage failover."
+            "Homebody Insurance is a Pro feature. Upgrade to Pro to enable automatic cloud failover."
                 .into(),
         ));
     }
     if !enabled && state.failover_state.is_cloud_active() {
         return Err(AppError::Conflict(
-            "Fail back to your home server before disabling Cloud Failover.".into(),
+            "Fail back to your home server before disabling Homebody Insurance.".into(),
         ));
     }
     ConnectNodeFailoverState::update_settings(
@@ -309,17 +310,17 @@ pub async fn trigger_manual_failover(
     };
     if state.user_id != Some(user.id) && !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Only the server owner can trigger Cloud Failover.".into(),
+            "Only the server owner can trigger Homebody Insurance failover.".into(),
         ));
     }
     if !user.is_pro() && !user.is_admin() {
         return Err(AppError::Forbidden(
-            "Cloud Failover requires a Pro plan.".into(),
+            "Homebody Insurance requires a Pro plan.".into(),
         ));
     }
     if !state.failover_enabled {
         return Err(AppError::BadRequest(
-            "Enable Cloud Failover for this server first.".into(),
+            "Enable Homebody Insurance for this server first.".into(),
         ));
     }
     if state.failover_manifest_encrypted.trim().is_empty() {
@@ -352,7 +353,10 @@ pub async fn trigger_manual_failback(
     }
     if !matches!(
         state.failover_state,
-        FailoverState::Active | FailoverState::NodeRecovered | FailoverState::Error
+        FailoverState::Active
+            | FailoverState::NodeRecovered
+            | FailoverState::FailingBack
+            | FailoverState::Error
     ) {
         return Err(AppError::Conflict(
             "This server is not currently failed over to Homebody Cloud.".into(),
@@ -397,6 +401,69 @@ pub fn start_home_sync_loop(db: Arc<PgPool>) {
     });
 }
 
+/// Best-effort pre-shutdown snapshot flush called during graceful `SIGTERM` /
+/// `Ctrl+C` shutdown on self-hosted servers so planned reboots or UPS shutdowns
+/// push the freshest possible DB snapshot right before going offline.
+pub async fn flush_failover_snapshots_on_shutdown(db: &PgPool) {
+    if connect::is_relay_enabled() {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+        let Ok(Some(hc)) = connect::load_client(db).await else {
+            return;
+        };
+        let Ok(client) = failover_http_client() else {
+            return;
+        };
+        let base = hc.relay_url.trim_end_matches('/');
+        let hb_url = format!("{base}/api/connect/node/heartbeat");
+        let Ok(resp) = client.post(&hb_url).bearer_auth(&hc.node_token).send().await else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(hb) = resp.json::<FailoverHeartbeatResponse>().await else {
+            return;
+        };
+        if !hb.failover_enabled || hb.failover_state != FailoverState::Standby.as_str() {
+            return;
+        }
+        let Ok((manifest, db_targets, _)) = build_local_failover_manifest(db).await else {
+            return;
+        };
+        let manifest_url = format!("{base}/api/connect/node/failover/manifest");
+        let _ = client
+            .put(&manifest_url)
+            .bearer_auth(&hc.node_token)
+            .json(&manifest)
+            .send()
+            .await;
+        for (service_key, engine, container, env_vars) in db_targets {
+            if let Ok(bytes) =
+                backups::dump_container_bytes_for_failover(engine, &container, &env_vars).await
+                && !bytes.is_empty()
+                && bytes.len() <= MAX_FAILOVER_SNAPSHOT_BYTES
+            {
+                let encoded_key: String =
+                    url::form_urlencoded::byte_serialize(service_key.as_bytes()).collect();
+                let snap_url = format!(
+                    "{base}/api/connect/node/failover/snapshots?service_key={encoded_key}&engine={}",
+                    engine.as_str()
+                );
+                let _ = client
+                    .put(&snap_url)
+                    .bearer_auth(&hc.node_token)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(bytes)
+                    .send()
+                    .await;
+            }
+        }
+    })
+    .await;
+}
+
 async fn home_sync_tick(db: &PgPool) -> Result<()> {
     let Some(hc) = connect::load_client(db).await? else {
         return Ok(());
@@ -420,8 +487,9 @@ async fn home_sync_tick(db: &PgPool) -> Result<()> {
         .await
         .map_err(|e| AppError::Internal(format!("Invalid heartbeat response: {e}")))?;
 
-    // 2. If Cloud Failover initiated a stateful failback, download & restore
-    //    each failback DB dump locally and acknowledge so DNS flips back!
+    // 2. If Homebody Insurance initiated a stateful failback, download & import
+    //    each failback DB dump locally (pausing local apps around the import)
+    //    and acknowledge so traffic flips back home only once DBs are live!
     if !hb.pending_failback_snapshots.is_empty() {
         apply_pending_failback_snapshots(
             db,
@@ -438,8 +506,14 @@ async fn home_sync_tick(db: &PgPool) -> Result<()> {
         return Ok(());
     }
 
+    // Never overwrite Cloud standby snapshots with stale local home DB data
+    // while Homebody Cloud is actively serving traffic or handing off.
+    if FailoverState::parse(&hb.failover_state).is_cloud_active() {
+        return Ok(());
+    }
+
     // 3. Build & push standby manifest if changed (or every 10 minutes).
-    let (manifest, db_targets) = build_local_failover_manifest(db).await?;
+    let (manifest, db_targets, _) = build_local_failover_manifest(db).await?;
     let manifest_json = serde_json::to_string(&manifest).unwrap_or_default();
     let manifest_hash = sha256_bytes_hex(manifest_json.as_bytes());
     let should_push_manifest = {
@@ -469,7 +543,7 @@ async fn home_sync_tick(db: &PgPool) -> Result<()> {
     }
 
     // 4. Periodically dump & upload encrypted standby snapshots for stateful DBs.
-    let snap_cadence = Duration::from_secs((hb.snapshot_interval_mins.max(5) as u64) * 60);
+    let snap_cadence = Duration::from_secs((hb.snapshot_interval_mins.max(1) as u64) * 60);
     for (service_key, engine, container, env_vars) in db_targets {
         let is_due = {
             let guard = HOME_LAST_SNAPSHOT_AT
@@ -520,13 +594,17 @@ async fn home_sync_tick(db: &PgPool) -> Result<()> {
 }
 
 type LocalDbTarget = (String, BackupEngine, String, BTreeMap<String, String>);
+/// Local non-database app container scoped to `(project_slug, env_slug)` so we
+/// can cleanly pause and restart apps around a failback DB import.
+type LocalAppContainer = (String, String, String);
 
 async fn build_local_failover_manifest(
     db: &PgPool,
-) -> Result<(FailoverManifest, Vec<LocalDbTarget>)> {
+) -> Result<(FailoverManifest, Vec<LocalDbTarget>, Vec<LocalAppContainer>)> {
     let projects = Project::list_all(db).await?;
     let mut specs = Vec::new();
     let mut db_targets = Vec::new();
+    let mut app_containers = Vec::new();
 
     for project in projects {
         let envs = Environment::list_for_project(db, project.id).await?;
@@ -584,15 +662,22 @@ async fn build_local_failover_manifest(
                     svc.slug.as_str()
                 );
 
-                // If the service has a remote prebuilt image (e.g. pushed to ghcr.io
-                // or Docker Hub), reuse it as the standby image for 5-10s failover.
-                let standby_image = if svc.source_kind == ServiceSourceKind::Image
+                // If the service has a remote prebuilt image (e.g. pushed to ghcr.io,
+                // ECR, or Docker Hub), reuse it as the standby image for 5-10s failover.
+                let mut standby_image = if svc.source_kind == ServiceSourceKind::Image
                     || (!svc.image.trim().is_empty() && !svc.image.starts_with("hb-build/"))
                 {
                     svc.image.clone()
                 } else {
                     String::new()
                 };
+                if standby_image.is_empty()
+                    && let Some(last_built) =
+                        crate::infra::builds::load_last_built_image(db, svc.id).await
+                    && !last_built.starts_with("hb-build/")
+                {
+                    standby_image = last_built;
+                }
 
                 if is_database
                     && let Some(ref eng_str) = backup_engine
@@ -603,6 +688,12 @@ async fn build_local_failover_manifest(
                         BackupEngine::parse(eng_str),
                         svc.runtime_id.clone(),
                         resolved.resolved.clone(),
+                    ));
+                } else if !is_database && !svc.runtime_id.trim().is_empty() {
+                    app_containers.push((
+                        project.slug.to_string(),
+                        env.slug.to_string(),
+                        svc.runtime_id.clone(),
                     ));
                 }
 
@@ -642,7 +733,32 @@ async fn build_local_failover_manifest(
             services: specs,
         },
         db_targets,
+        app_containers,
     ))
+}
+
+async fn docker_stop_container(container: &str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new("docker")
+            .args(["stop", "-t", "10", container])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
+    )
+    .await;
+}
+
+async fn docker_start_container(container: &str) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new("docker")
+            .args(["start", container])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
+    )
+    .await;
 }
 
 async fn apply_pending_failback_snapshots(
@@ -652,7 +768,7 @@ async fn apply_pending_failback_snapshots(
     node_token: &str,
     pending: &[PendingFailbackSnapshot],
 ) {
-    let (_, db_targets) = match build_local_failover_manifest(db).await {
+    let (_, db_targets, app_containers) = match build_local_failover_manifest(db).await {
         Ok(res) => res,
         Err(_) => return,
     };
@@ -660,6 +776,28 @@ async fn apply_pending_failback_snapshots(
         .into_iter()
         .map(|(k, eng, container, env)| (k, (eng, container, env)))
         .collect();
+
+    // Pause local app containers sharing a project/env with any pending failback
+    // database so no open connections hold table locks or serve stale pools during
+    // the DB import, then restart them cleanly once the import finishes.
+    let affected_scopes: std::collections::HashSet<(String, String)> = pending
+        .iter()
+        .filter_map(|s| {
+            let mut parts = s.source_service_key.splitn(3, '/');
+            let p = parts.next()?.to_string();
+            let e = parts.next()?.to_string();
+            Some((p, e))
+        })
+        .collect();
+    let paused_apps: Vec<String> = app_containers
+        .into_iter()
+        .filter(|(p, e, _)| affected_scopes.contains(&(p.clone(), e.clone())))
+        .map(|(_, _, container)| container)
+        .collect();
+
+    for container in &paused_apps {
+        docker_stop_container(container).await;
+    }
 
     let mut all_ok = true;
     for snap in pending {
@@ -703,6 +841,10 @@ async fn apply_pending_failback_snapshots(
             );
             all_ok = false;
         }
+    }
+
+    for container in &paused_apps {
+        docker_start_container(container).await;
     }
 
     if all_ok {
@@ -923,6 +1065,25 @@ async fn activate_failover_inner(
     let (dbs, apps): (Vec<&FailoverServiceSpec>, Vec<&FailoverServiceSpec>) =
         manifest.services.iter().partition(|s| s.is_database);
 
+    // Map each `(project_slug, env_slug)`'s original service slugs to their
+    // namespaced Cloud failover slugs so app connection strings (`DATABASE_URL`,
+    // `REDIS_URL`, `PGHOST`, `*.homebody.internal`) reach the restored Cloud DBs.
+    let mut slug_maps: HashMap<(String, String), BTreeMap<String, String>> = HashMap::new();
+    for spec in &manifest.services {
+        slug_maps
+            .entry((spec.project_slug.clone(), spec.env_slug.clone()))
+            .or_default()
+            .insert(spec.service_slug.clone(), namespaced_failover_slug(spec));
+    }
+
+    let owner_gh_token = crate::infra::source_picker::resolve_github_token_for_project(
+        db,
+        Some(owner_id),
+        owner_id,
+        false,
+    )
+    .await;
+
     let snapshots = FailoverSnapshot::list_for_node(db, state.node_id, "standby")
         .await
         .unwrap_or_default();
@@ -935,7 +1096,7 @@ async fn activate_failover_inner(
     //    restore each DB's latest encrypted standby snapshot!
     let mut deployed_services: Vec<(Service, &FailoverServiceSpec)> = Vec::new();
     for spec in dbs {
-        let svc = upsert_failover_service(db, &project, &env, spec).await?;
+        let svc = upsert_failover_service(db, &project, &env, spec, &spec.env_vars).await?;
         let _ = ServiceFleetTarget::replace_for_service(db, svc.id, &[fleet_node.id], 1).await;
         let _ = fleet::enqueue_service_deploy(db, &project, &env, &svc, None, &spec.env_vars, None)
             .await;
@@ -961,15 +1122,27 @@ async fn activate_failover_inner(
         deployed_services.push((refreshed, spec));
     }
 
-    // 3. Provision & boot all app/web services on the SAME `fleet_node` so
-    //    `<db_slug>.homebody.internal` resolves identically to the home server!
+    // 3. Provision & boot all app/web services on the SAME `fleet_node` with
+    //    rewritten internal DB hostnames so apps talk to the restored Cloud DBs!
     let cf = cloudflare::load_config(db).await.ok().flatten();
     let mut cutover_hosts = 0usize;
     for spec in apps {
-        let svc = upsert_failover_service(db, &project, &env, spec).await?;
+        let rewritten_env = slug_maps
+            .get(&(spec.project_slug.clone(), spec.env_slug.clone()))
+            .map(|m| rewrite_env_vars_for_failover(&spec.env_vars, m))
+            .unwrap_or_else(|| spec.env_vars.clone());
+        let svc = upsert_failover_service(db, &project, &env, spec, &rewritten_env).await?;
         let _ = ServiceFleetTarget::replace_for_service(db, svc.id, &[fleet_node.id], 1).await;
-        let _ = fleet::enqueue_service_deploy(db, &project, &env, &svc, None, &spec.env_vars, None)
-            .await;
+        let _ = fleet::enqueue_service_deploy(
+            db,
+            &project,
+            &env,
+            &svc,
+            None,
+            &rewritten_env,
+            owner_gh_token.clone(),
+        )
+        .await;
         wait_for_fleet_target_running(db, svc.id, fleet_node.id, Duration::from_secs(120)).await?;
         let refreshed = Service::find_by_id(db, svc.id).await?;
 
@@ -1067,9 +1240,9 @@ async fn activate_failover_inner(
         owner_id,
         AlertEvent::ServiceDown,
         if manual {
-            "Cloud Failover activated"
+            "Homebody Insurance activated"
         } else {
-            "Home server offline: Cloud Failover activated"
+            "Home server offline: Homebody Insurance activated"
         },
         &format!("'{}': {summary}.", state.name),
         "/connect",
@@ -1098,10 +1271,11 @@ pub async fn initiate_failback(db: &PgPool, node_id: PrimaryKey) -> Result<()> {
         &[
             FailoverState::Active,
             FailoverState::NodeRecovered,
+            FailoverState::FailingBack,
             FailoverState::Error,
         ],
         FailoverState::FailingBack,
-        "Preparing safe failback to your home server...",
+        "Freezing Cloud writes and preparing database hand-off to your home server...",
         "",
     )
     .await?;
@@ -1123,9 +1297,13 @@ pub async fn initiate_failback(db: &PgPool, node_id: PrimaryKey) -> Result<()> {
     let env = ensure_production_environment(db, project.id).await?;
     let cloud_services = Service::list_for_environment(db, env.id).await?;
 
-    // 1. Stop Cloud app containers first so zero writes happen during DB dump.
+    // 1. Remove Fleet ingress routes and stop ALL non-DB Cloud app containers,
+    //    waiting until Fleet confirms they are stopped so zero writes land in
+    //    the Cloud DB during the final dump.
+    let mut stopped_app_ids = Vec::new();
     for svc in &cloud_services {
-        if !svc.is_database_service() && svc.status == ServiceStatus::Running {
+        if !svc.is_database_service() {
+            fleet::cleanup_service_fleet_routes(db, svc.id).await;
             fleet::enqueue_service_stop(db, &project, &env, svc, None).await;
             let _ = Service::update_runtime_state(
                 db,
@@ -1135,17 +1313,32 @@ pub async fn initiate_failback(db: &PgPool, node_id: PrimaryKey) -> Result<()> {
                 false,
             )
             .await;
+            stopped_app_ids.push(svc.id);
         }
     }
+    wait_for_fleet_targets_stopped(db, &stopped_app_ids, Duration::from_secs(45)).await;
 
-    // 2. Capture fresh failback DB dumps from every running Cloud DB.
+    // 2. Capture fresh failback DB dumps from every running Cloud DB (matching
+    //    the namespaced Cloud failover slug so every backing DB is dumped).
     let mut dumped = 0usize;
-    for spec in manifest.services.iter().filter(|s| s.is_database) {
-        let Some(svc) = cloud_services
-            .iter()
-            .find(|s| s.slug.as_str() == spec.service_slug)
-        else {
-            continue;
+    let db_specs: Vec<&FailoverServiceSpec> =
+        manifest.services.iter().filter(|s| s.is_database).collect();
+    for spec in &db_specs {
+        let Some(svc) = find_cloud_service_for_spec(&cloud_services, spec) else {
+            let msg = format!(
+                "Cloud failover database container for '{}' was not found; aborting failback to prevent data loss.",
+                spec.service_name
+            );
+            let _ = ConnectNodeFailoverState::transition_state(
+                db,
+                node_id,
+                &[FailoverState::FailingBack],
+                FailoverState::Error,
+                "Failback DB dump failed",
+                &msg,
+            )
+            .await;
+            return Err(AppError::Internal(msg));
         };
         let Some(ref engine) = spec.backup_engine else {
             continue;
@@ -1189,7 +1382,7 @@ pub async fn initiate_failback(db: &PgPool, node_id: PrimaryKey) -> Result<()> {
         &[FailoverState::FailingBack],
         FailoverState::FailingBack,
         &format!(
-            "Captured {dumped} failback database dump(s); waiting for home server to restore..."
+            "Captured {dumped} Cloud database dump(s); waiting for home server to import and confirm..."
         ),
         "",
     )
@@ -1273,7 +1466,7 @@ async fn complete_failback_cutover(db: &PgPool, state: &ConnectNodeFailoverState
             FailoverState::Active,
         ],
         FailoverState::Standby,
-        "Failed back to your home server. Cloud failover containers stopped ($0).",
+        "Hand-off complete. Traffic is back on your home server and Cloud standby is stopped ($0).",
         "",
     )
     .await;
@@ -1283,9 +1476,9 @@ async fn complete_failback_cutover(db: &PgPool, state: &ConnectNodeFailoverState
             db,
             owner_id,
             AlertEvent::ServiceRecovered,
-            "Failback complete",
+            "Homebody Insurance hand-off complete",
             &format!(
-                "Traffic for '{}' is back on your home server and temporary Cloud containers are stopped.",
+                "Traffic and databases for '{}' are back on your home server and Cloud standby containers are stopped.",
                 state.name
             ),
             "/connect",
@@ -1327,8 +1520,8 @@ async fn ensure_failover_project(
             user_id: owner_id,
             team_id: None,
             slug,
-            name: format!("Failover · {}", state.name),
-            description: format!("Managed Cloud Failover standby for '{}'", state.name),
+            name: format!("Insurance · {}", state.name),
+            description: format!("Managed Homebody Insurance standby for '{}'", state.name),
             logo: "server".to_string(),
             auto_deploy: false,
             pr_environments: false,
@@ -1356,11 +1549,90 @@ fn namespaced_failover_slug(spec: &FailoverServiceSpec) -> String {
     }
 }
 
+fn find_cloud_service_for_spec<'a>(
+    cloud_services: &'a [Service],
+    spec: &FailoverServiceSpec,
+) -> Option<&'a Service> {
+    let target_slug = namespaced_failover_slug(spec);
+    cloud_services
+        .iter()
+        .find(|s| s.slug.as_str() == target_slug)
+        .or_else(|| {
+            cloud_services
+                .iter()
+                .find(|s| s.slug.as_str() == spec.service_slug)
+        })
+}
+
+/// Rewrites internal service hostnames inside `env_vars` from original home-box
+/// slugs to their namespaced Cloud failover slugs within the same
+/// `(project_slug, env_slug)` scope.
+fn rewrite_env_vars_for_failover(
+    env_vars: &BTreeMap<String, String>,
+    slug_map: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    env_vars
+        .iter()
+        .map(|(key, val)| {
+            let mut next = val.clone();
+            let is_host_key = key == "PGHOST"
+                || key == "DB_HOST"
+                || key == "REDIS_HOST"
+                || key.ends_with("_HOST");
+            for (orig, namespaced) in slug_map {
+                if orig == namespaced {
+                    continue;
+                }
+                if is_host_key && next.trim() == orig.as_str() {
+                    next = namespaced.clone();
+                    continue;
+                }
+                let orig_internal = format!("{orig}.homebody.internal");
+                let ns_internal = format!("{namespaced}.homebody.internal");
+                if next.contains(&orig_internal) {
+                    next = next.replace(&orig_internal, &ns_internal);
+                }
+                for (prefix, suffix) in [("@", ":"), ("//", ":"), ("@", "/"), ("//", "/")] {
+                    let needle = format!("{prefix}{orig}{suffix}");
+                    if next.contains(&needle) {
+                        let repl = format!("{prefix}{namespaced}{suffix}");
+                        next = next.replace(&needle, &repl);
+                    }
+                }
+            }
+            (key.clone(), next)
+        })
+        .collect()
+}
+
+async fn wait_for_fleet_targets_stopped(
+    db: &PgPool,
+    service_ids: &[PrimaryKey],
+    timeout: Duration,
+) {
+    if service_ids.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(targets) = ServiceFleetTarget::list_for_services(db, service_ids).await {
+            let any_running = targets
+                .iter()
+                .any(|t| t.status == "running" || t.status == "deploying");
+            if !any_running {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn upsert_failover_service(
     db: &PgPool,
     project: &Project,
     env: &Environment,
     spec: &FailoverServiceSpec,
+    effective_env_vars: &BTreeMap<String, String>,
 ) -> Result<Service> {
     let existing = Service::list_for_environment(db, env.id).await?;
     let target_slug = namespaced_failover_slug(spec);
@@ -1377,11 +1649,8 @@ async fn upsert_failover_service(
         ServiceSourceKind::Git
     };
 
-    if let Some(svc) = existing
-        .into_iter()
-        .find(|s| s.slug.as_str() == target_slug || s.slug.as_str() == spec.service_slug)
-    {
-        let _ = Service::update_env_vars(db, svc.id, &spec.env_vars).await;
+    if let Some(svc) = find_cloud_service_for_spec(&existing, spec) {
+        let _ = Service::update_env_vars(db, svc.id, effective_env_vars).await;
         let _ = Service::update_source(
             db,
             svc.id,
@@ -1423,7 +1692,7 @@ async fn upsert_failover_service(
             start_command: spec.start_command.clone(),
             internal_port: spec.internal_port,
             public_domain: String::new(),
-            env_vars: spec.env_vars.clone(),
+            env_vars: effective_env_vars.clone(),
             plugin_config_json: String::new(),
         },
     )
@@ -1690,5 +1959,105 @@ mod tests {
             &snap2.storage_key,
         )
         .await;
+    }
+
+    #[test]
+    fn rewrites_internal_db_hostnames_to_namespaced_failover_slugs() {
+        let env_vars = BTreeMap::from([
+            (
+                "DATABASE_URL".into(),
+                "postgres://app:secret@postgres.homebody.internal:5432/mydb".into(),
+            ),
+            ("REDIS_URL".into(), "redis://cache:6379/0".into()),
+            ("PGHOST".into(), "postgres".into()),
+            ("EXTERNAL_API".into(), "https://api.example.com/v1".into()),
+        ]);
+        let slug_map = BTreeMap::from([
+            ("postgres".into(), "postgres-a1b2c3".into()),
+            ("cache".into(), "cache-d4e5f6".into()),
+        ]);
+
+        let rewritten = rewrite_env_vars_for_failover(&env_vars, &slug_map);
+        assert_eq!(
+            rewritten.get("DATABASE_URL").map(String::as_str),
+            Some("postgres://app:secret@postgres-a1b2c3.homebody.internal:5432/mydb")
+        );
+        assert_eq!(
+            rewritten.get("REDIS_URL").map(String::as_str),
+            Some("redis://cache-d4e5f6:6379/0")
+        );
+        assert_eq!(
+            rewritten.get("PGHOST").map(String::as_str),
+            Some("postgres-a1b2c3")
+        );
+        assert_eq!(
+            rewritten.get("EXTERNAL_API").map(String::as_str),
+            Some("https://api.example.com/v1")
+        );
+    }
+
+    #[sqlx::test]
+    async fn failback_lookup_matches_namespaced_cloud_database_service(pool: PgPool) {
+        use crate::domain::user::Role;
+        use crate::test_support::insert_user;
+
+        let owner = insert_user(
+            &pool,
+            "insurance-db@example.com",
+            Role::Professional,
+            "127.0.0.1",
+        )
+        .await;
+        let project = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: owner.id,
+                team_id: None,
+                slug: Slug::from_name("insurance-test-box").unwrap(),
+                name: "Insurance · Test Box".into(),
+                description: "test".into(),
+                logo: "server".into(),
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let env = ensure_production_environment(&pool, project.id)
+            .await
+            .unwrap();
+
+        let db_spec = FailoverServiceSpec {
+            source_service_key: "shop/production/postgres".into(),
+            project_slug: "shop".into(),
+            env_slug: "production".into(),
+            service_slug: "postgres".into(),
+            service_name: "PostgreSQL".into(),
+            source_kind: "plugin".into(),
+            plugin_slug: None,
+            image: "postgres:18-alpine".into(),
+            standby_image: "postgres:18-alpine".into(),
+            git_repo: String::new(),
+            git_branch: String::new(),
+            start_command: String::new(),
+            internal_port: 5432,
+            env_vars: BTreeMap::from([("POSTGRES_DB".into(), "shop".into())]),
+            volumes: Vec::new(),
+            hostnames: Vec::new(),
+            is_database: true,
+            backup_engine: Some("postgres".into()),
+        };
+
+        let created = upsert_failover_service(&pool, &project, &env, &db_spec, &db_spec.env_vars)
+            .await
+            .unwrap();
+        assert_eq!(created.slug.as_str(), namespaced_failover_slug(&db_spec));
+        assert_ne!(created.slug.as_str(), db_spec.service_slug);
+
+        let cloud_services = Service::list_for_environment(&pool, env.id).await.unwrap();
+        let matched = find_cloud_service_for_spec(&cloud_services, &db_spec)
+            .expect("failback must locate the namespaced Cloud DB service");
+        assert_eq!(matched.id, created.id);
     }
 }

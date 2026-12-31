@@ -411,7 +411,7 @@ async fn run_server() {
     );
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(pool_for_shutdown.clone()))
         .await
         .expect("Failed to start.");
 
@@ -419,7 +419,7 @@ async fn run_server() {
     pool_for_shutdown.close().await;
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(db: Arc<sqlx::PgPool>) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -444,9 +444,12 @@ async fn shutdown_signal() {
 
     tracing::info!("Shutdown signal received; marking unready and draining connections.");
     api::core::mark_shutting_down();
-    // Give upstream edge/load balancers a brief window to stop routing new
-    // traffic to this container before closing the listening socket.
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // Flush a final Homebody Insurance standby DB snapshot on self-hosted boxes
+    // (bounded to 8s) while load balancers drain connections.
+    tokio::join!(
+        tokio::time::sleep(std::time::Duration::from_secs(3)),
+        homebody_server::infra::failover::flush_failover_snapshots_on_shutdown(db.as_ref()),
+    );
 }
 
 async fn not_found_handler() -> impl IntoResponse {
