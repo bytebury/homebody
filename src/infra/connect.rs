@@ -309,6 +309,12 @@ impl ConnectClientConfig {
         let suffix = format!(".{}", self.domain.to_ascii_lowercase());
         lower.ends_with(&suffix) && lower.len() > suffix.len()
     }
+
+    /// True when this Connect client uses Homebody's built-in Edge Tunnel
+    /// instead of a legacy `homebody-cloudflared` sidecar container.
+    pub fn is_edge_tunnel(&self) -> bool {
+        crate::infra::edge_tunnel::is_edge_tunnel_token(&self.tunnel_token)
+    }
 }
 
 /// Base URL of the Homebody Connect relay (defaults to `https://homebody.cloud`).
@@ -331,9 +337,16 @@ pub fn relay_domain() -> String {
 
 /// True when this instance is configured to serve as the Homebody Connect relay.
 pub fn is_relay_enabled() -> bool {
-    env::var("HOMEBODY_CONNECT_CF_API_TOKEN")
+    let has_cf = env::var("HOMEBODY_CONNECT_CF_API_TOKEN")
         .ok()
-        .is_some_and(|v| !v.trim().is_empty())
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_cloud_edge = env::var("HOMEBODY_CLOUD_COMPUTE").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }) && crate::infra::edge_tunnel::is_edge_hub_enabled();
+    has_cf || has_cloud_edge
 }
 
 /// Maximum number of connected home servers allowed for `user`.
@@ -836,6 +849,10 @@ async fn cf_fetch_tunnel_token(
 // Relay-Side Database & Provisioning Flows
 // ============================================================================
 
+pub async fn is_hostname_claimed_by_connect(db: &PgPool, hostname: &str) -> Result<bool> {
+    is_hostname_taken(db, hostname, None).await
+}
+
 async fn is_hostname_taken(
     db: &PgPool,
     hostname: &str,
@@ -859,6 +876,11 @@ async fn is_hostname_taken(
                        )
                    )
                )
+        )
+        OR EXISTS(
+            SELECT 1
+              FROM service_domains
+             WHERE LOWER(hostname) = $1
         )
         "#,
         lower,
@@ -1178,8 +1200,14 @@ pub async fn relay_register_anonymous_node(
     db: &PgPool,
     node_name: &str,
     local_port: i32,
+    prefer_edge_tunnel: bool,
 ) -> Result<InstantConnectResponse> {
-    let cf = relay_cloudflare().await?;
+    let use_edge = prefer_edge_tunnel && crate::infra::edge_tunnel::is_edge_hub_enabled();
+    let domain = if use_edge {
+        relay_domain()
+    } else {
+        relay_cloudflare().await?.domain.clone()
+    };
     let trimmed: String = node_name.trim().chars().take(64).collect();
     let clean_name = if trimmed.is_empty() {
         "home-server".to_string()
@@ -1201,7 +1229,7 @@ pub async fn relay_register_anonymous_node(
     for _ in 0..8 {
         let suffix = random_slug_suffix(4);
         let candidate = format!("{prefix}-{suffix}");
-        let hostname = format!("{candidate}.{}", cf.domain);
+        let hostname = format!("{candidate}.{domain}");
         if validate_single_level_label(&candidate).is_ok()
             && !is_hostname_taken(db, &hostname, None).await?
         {
@@ -1212,8 +1240,61 @@ pub async fn relay_register_anonymous_node(
     let slug = chosen_slug.ok_or_else(|| {
         AppError::Internal("Could not allocate an available subdomain right now.".to_string())
     })?;
-    let dashboard_hostname = format!("{slug}.{}", cf.domain);
+    let dashboard_hostname = format!("{slug}.{domain}");
 
+    if use_edge {
+        let tunnel_id = format!("edge-{slug}");
+        let tunnel_name = "homebody-edge".to_string();
+        let node_token = random_token("hbn_");
+        let token_hash = sha256_hex(&node_token);
+
+        let row = sqlx::query_as!(
+            ConnectNodeRow,
+            r#"
+            INSERT INTO connect_nodes (
+                user_id, slug, name, tunnel_id, tunnel_name,
+                dashboard_hostname, token_hash, routes_json, local_port
+            )
+            VALUES (NULL, $1, $2, $3, $4, $5, $6, '[]', $7)
+            RETURNING
+                id, user_id, team_id, slug, name, tunnel_id, tunnel_name,
+                dashboard_hostname, routes_json, local_port, last_seen_at, created_at
+            "#,
+            slug,
+            clean_name,
+            tunnel_id,
+            tunnel_name,
+            dashboard_hostname,
+            token_hash,
+            port,
+        )
+        .fetch_one(db)
+        .await?;
+
+        crate::infra::edge_tunnel::sync_connect_node_routes(
+            row.id,
+            &row.dashboard_hostname,
+            row.local_port,
+            &[],
+        );
+
+        info!(
+            node_id = row.id,
+            hostname = %row.dashboard_hostname,
+            "provisioned instant Homebody Connect node on wildcard Edge Tunnel"
+        );
+
+        return Ok(InstantConnectResponse {
+            node_id: row.id,
+            node_slug: row.slug,
+            domain,
+            dashboard_url: format!("https://{}", row.dashboard_hostname),
+            node_token,
+            tunnel_token: crate::infra::edge_tunnel::EDGE_TUNNEL_TOKEN_SENTINEL.to_string(),
+        });
+    }
+
+    let cf = relay_cloudflare().await?;
     let client = http_client()?;
     let tunnel_name = format!("hb-{slug}");
     let create_path = format!("/accounts/{}/cfd_tunnel", cf.account_id);
@@ -1362,9 +1443,7 @@ pub async fn relay_rename_node(
     node: &ConnectNodeRow,
     desired_subdomain: &str,
 ) -> Result<RelayRenameResponse> {
-    let cf = relay_cloudflare().await?;
     let new_slug = validate_single_level_label(desired_subdomain)?;
-    let new_hostname = format!("{new_slug}.{}", cf.domain);
 
     let lock = relay_node_lock(node.id);
     let _guard = lock.lock().await;
@@ -1377,10 +1456,18 @@ pub async fn relay_rename_node(
     .await?
     .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))?;
 
+    let is_edge = crate::infra::edge_tunnel::is_edge_tunnel_id(&fresh.tunnel_id);
+    let domain = if is_edge {
+        relay_domain()
+    } else {
+        relay_cloudflare().await?.domain.clone()
+    };
+    let new_hostname = format!("{new_slug}.{domain}");
+
     if new_hostname.eq_ignore_ascii_case(&fresh.dashboard_hostname) {
         return Ok(RelayRenameResponse {
             node_slug: fresh.slug,
-            domain: cf.domain.clone(),
+            domain,
             dashboard_url: format!("https://{}", fresh.dashboard_hostname),
         });
     }
@@ -1392,6 +1479,45 @@ pub async fn relay_rename_node(
     }
 
     let routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
+    if is_edge {
+        sqlx::query!(
+            r#"
+            UPDATE connect_nodes
+            SET slug = $1,
+                dashboard_hostname = $2,
+                updated_at = NOW(),
+                last_seen_at = NOW()
+            WHERE id = $3
+            "#,
+            new_slug,
+            new_hostname,
+            node.id,
+        )
+        .execute(db)
+        .await?;
+
+        crate::infra::edge_tunnel::sync_connect_node_routes(
+            node.id,
+            &new_hostname,
+            fresh.local_port,
+            &routes,
+        );
+
+        info!(
+            node_id = node.id,
+            old = %fresh.dashboard_hostname,
+            new = %new_hostname,
+            "renamed Edge Tunnel Homebody Connect node subdomain"
+        );
+
+        return Ok(RelayRenameResponse {
+            node_slug: new_slug,
+            domain,
+            dashboard_url: format!("https://{new_hostname}"),
+        });
+    }
+
+    let cf = relay_cloudflare().await?;
     let client = http_client()?;
     cf_upsert_cname(&client, cf, &new_hostname, &fresh.tunnel_id).await?;
     if let Err(err) = cf_push_node_ingress(
@@ -1440,6 +1566,12 @@ pub async fn relay_rename_node(
     }
 
     let _ = cf_delete_cname(&client, cf, &fresh.dashboard_hostname, &fresh.tunnel_id).await;
+    crate::infra::edge_tunnel::sync_connect_node_routes(
+        node.id,
+        &new_hostname,
+        fresh.local_port,
+        &routes,
+    );
 
     info!(
         node_id = node.id,
@@ -1553,15 +1685,23 @@ pub async fn relay_poll_device_challenge(
         .ok_or_else(|| AppError::Internal("Approved challenge is missing node_id.".to_string()))?;
     let node_token = encryption::decrypt(&ch.issued_node_token_encrypted)?;
     let node = relay_find_node_by_id(db, node_id).await?;
-    let cf = relay_cloudflare().await?;
-    let client = http_client()?;
-    let tunnel_token = cf_fetch_tunnel_token(&client, cf, &node.tunnel_id).await?;
+    let (domain, tunnel_token) = if crate::infra::edge_tunnel::is_edge_tunnel_id(&node.tunnel_id) {
+        (
+            relay_domain(),
+            crate::infra::edge_tunnel::EDGE_TUNNEL_TOKEN_SENTINEL.to_string(),
+        )
+    } else {
+        let cf = relay_cloudflare().await?;
+        let client = http_client()?;
+        let tok = cf_fetch_tunnel_token(&client, cf, &node.tunnel_id).await?;
+        (cf.domain.clone(), tok)
+    };
 
     Ok(DevicePollResponse {
         status: "approved".to_string(),
         node_id: Some(node.id),
         node_slug: Some(node.slug),
-        domain: Some(cf.domain.clone()),
+        domain: Some(domain),
         dashboard_url: Some(format!("https://{}", node.dashboard_hostname)),
         node_token: Some(node_token),
         tunnel_token: Some(tunnel_token),
@@ -2189,9 +2329,7 @@ pub async fn relay_upsert_node_route(
             "Route target must be a loopback URL (http://127.0.0.1:<port>).".to_string(),
         ));
     }
-    let cf = relay_cloudflare().await?;
     let label = validate_single_level_label(subdomain)?;
-    let hostname = format!("{label}.{}", cf.domain);
 
     let lock = relay_node_lock(node.id);
     let _guard = lock.lock().await;
@@ -2203,6 +2341,13 @@ pub async fn relay_upsert_node_route(
     .fetch_optional(db)
     .await?
     .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))?;
+
+    let domain = if crate::infra::edge_tunnel::is_edge_tunnel_id(&fresh.tunnel_id) {
+        relay_domain()
+    } else {
+        relay_cloudflare().await?.domain.clone()
+    };
+    let hostname = format!("{label}.{domain}");
 
     if hostname.eq_ignore_ascii_case(&fresh.dashboard_hostname) {
         return Err(AppError::BadRequest(format!(
@@ -2233,17 +2378,20 @@ pub async fn relay_upsert_node_route(
         });
     }
 
-    let client = http_client()?;
-    cf_push_node_ingress(
-        &client,
-        cf,
-        &fresh.tunnel_id,
-        &fresh.dashboard_hostname,
-        fresh.local_port,
-        &routes,
-    )
-    .await?;
-    cf_upsert_cname(&client, cf, &hostname, &fresh.tunnel_id).await?;
+    if !crate::infra::edge_tunnel::is_edge_tunnel_id(&fresh.tunnel_id) {
+        let cf = relay_cloudflare().await?;
+        let client = http_client()?;
+        cf_push_node_ingress(
+            &client,
+            cf,
+            &fresh.tunnel_id,
+            &fresh.dashboard_hostname,
+            fresh.local_port,
+            &routes,
+        )
+        .await?;
+        cf_upsert_cname(&client, cf, &hostname, &fresh.tunnel_id).await?;
+    }
 
     let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
     sqlx::query!(
@@ -2253,6 +2401,13 @@ pub async fn relay_upsert_node_route(
     )
     .execute(db)
     .await?;
+
+    crate::infra::edge_tunnel::sync_connect_node_routes(
+        node.id,
+        &fresh.dashboard_hostname,
+        fresh.local_port,
+        &routes,
+    );
 
     Ok(PublishedConnectRoute {
         url: format!("https://{hostname}"),
@@ -2300,17 +2455,19 @@ pub async fn relay_sync_node_route(
     }
     route.local_target = local_target.to_string();
 
-    let cf = relay_cloudflare().await?;
-    let client = http_client()?;
-    cf_push_node_ingress(
-        &client,
-        cf,
-        &fresh.tunnel_id,
-        &fresh.dashboard_hostname,
-        fresh.local_port,
-        &routes,
-    )
-    .await?;
+    if !crate::infra::edge_tunnel::is_edge_tunnel_id(&fresh.tunnel_id) {
+        let cf = relay_cloudflare().await?;
+        let client = http_client()?;
+        cf_push_node_ingress(
+            &client,
+            cf,
+            &fresh.tunnel_id,
+            &fresh.dashboard_hostname,
+            fresh.local_port,
+            &routes,
+        )
+        .await?;
+    }
 
     let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
     sqlx::query!(
@@ -2320,6 +2477,13 @@ pub async fn relay_sync_node_route(
     )
     .execute(db)
     .await?;
+
+    crate::infra::edge_tunnel::sync_connect_node_routes(
+        node.id,
+        &fresh.dashboard_hostname,
+        fresh.local_port,
+        &routes,
+    );
     Ok(true)
 }
 
@@ -2348,18 +2512,20 @@ pub async fn relay_remove_node_route(
         return Ok(());
     }
 
-    let cf = relay_cloudflare().await?;
-    let client = http_client()?;
-    cf_push_node_ingress(
-        &client,
-        cf,
-        &fresh.tunnel_id,
-        &fresh.dashboard_hostname,
-        fresh.local_port,
-        &routes,
-    )
-    .await?;
-    let _ = cf_delete_cname(&client, cf, hostname, &fresh.tunnel_id).await;
+    if !crate::infra::edge_tunnel::is_edge_tunnel_id(&fresh.tunnel_id) {
+        let cf = relay_cloudflare().await?;
+        let client = http_client()?;
+        cf_push_node_ingress(
+            &client,
+            cf,
+            &fresh.tunnel_id,
+            &fresh.dashboard_hostname,
+            fresh.local_port,
+            &routes,
+        )
+        .await?;
+        let _ = cf_delete_cname(&client, cf, hostname, &fresh.tunnel_id).await;
+    }
 
     let routes_json = serde_json::to_string(&routes).unwrap_or_else(|_| "[]".to_string());
     sqlx::query!(
@@ -2369,13 +2535,24 @@ pub async fn relay_remove_node_route(
     )
     .execute(db)
     .await?;
+
+    crate::infra::edge_tunnel::sync_connect_node_routes(
+        node.id,
+        &fresh.dashboard_hostname,
+        fresh.local_port,
+        &routes,
+    );
     Ok(())
 }
 
 pub async fn relay_teardown_node(db: &PgPool, node: &ConnectNodeRow) -> Result<()> {
     let lock = relay_node_lock(node.id);
     let _guard = lock.lock().await;
-    if let Ok(cf) = relay_cloudflare().await
+    crate::infra::edge_tunnel::remove_all_routes_for_tunnel(
+        crate::infra::edge_tunnel::TunnelKey::Connect(node.id),
+    );
+    if !crate::infra::edge_tunnel::is_edge_tunnel_id(&node.tunnel_id)
+        && let Ok(cf) = relay_cloudflare().await
         && let Ok(client) = http_client()
     {
         // Delete CNAME records BEFORE tunnel connections and the tunnel itself.
@@ -2562,6 +2739,7 @@ pub async fn instant_client_connect(
         .json(&json!({
             "node_name": node_name,
             "local_port": local_port,
+            "edge_tunnel": true,
         }))
         .send()
         .await
@@ -2617,23 +2795,29 @@ pub async fn instant_client_connect(
 
     crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
 
-    let tunnel_warning = match node::execute_action(
-        NodeAction::StartCloudflareTunnel,
-        ActionInput {
-            sudo_password: None,
-            tunnel_token: Some(&reg.tunnel_token),
-            wg_host: None,
-        },
-    )
-    .await
-    {
-        ActionOutcome::Succeeded(_) | ActionOutcome::OpenLoginUrl { .. } => None,
-        ActionOutcome::NeedsPassword => Some(
-            "Tunnel registered, but Docker needs permission to start homebody-cloudflared. Click Restart Tunnel below once Docker is ready."
-                .to_string(),
-        ),
-        ActionOutcome::Failed(msg) => {
-            Some(format!("Tunnel registered, but failed to start locally: {msg}"))
+    let tunnel_warning = if crate::infra::edge_tunnel::is_edge_tunnel_token(&reg.tunnel_token) {
+        // Built-in Homebody Edge Tunnel supervisor maintains the outbound WSS
+        // connection directly with zero `cloudflared` sidecar container.
+        None
+    } else {
+        match node::execute_action(
+            NodeAction::StartCloudflareTunnel,
+            ActionInput {
+                sudo_password: None,
+                tunnel_token: Some(&reg.tunnel_token),
+                wg_host: None,
+            },
+        )
+        .await
+        {
+            ActionOutcome::Succeeded(_) | ActionOutcome::OpenLoginUrl { .. } => None,
+            ActionOutcome::NeedsPassword => Some(
+                "Tunnel registered, but Docker needs permission to start homebody-cloudflared. Click Restart Tunnel below once Docker is ready."
+                    .to_string(),
+            ),
+            ActionOutcome::Failed(msg) => {
+                Some(format!("Tunnel registered, but failed to start locally: {msg}"))
+            }
         }
     };
 
@@ -2656,6 +2840,9 @@ pub async fn restart_client_tunnel(db: &PgPool) -> Result<()> {
     let config = load_client(db)
         .await?
         .ok_or_else(|| AppError::BadRequest("Homebody Connect is not connected yet.".into()))?;
+    if crate::infra::edge_tunnel::is_edge_tunnel_token(&config.tunnel_token) {
+        return Ok(());
+    }
     match node::execute_action(
         NodeAction::StartCloudflareTunnel,
         ActionInput {

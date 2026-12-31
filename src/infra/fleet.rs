@@ -508,6 +508,36 @@ pub async fn ensure_node_tunnel(db: &PgPool, node: &FleetNode, force: bool) -> F
         return fresh;
     }
 
+    // 0. On Cloud Compute with Homebody Edge Tunnel enabled, provision a
+    //    zero-DNS-limit wildcard Edge tunnel (`provider = "edge"`) so new
+    //    compute nodes need zero Cloudflare Tunnels and zero per-app DNS CNAMEs.
+    if crate::infra::capabilities::current().cloud_compute_enabled
+        && crate::infra::edge_tunnel::is_edge_hub_enabled()
+    {
+        let edge_dom = crate::infra::edge_tunnel::edge_domain(db).await;
+        let edge_tid = format!("edge-fleet-{}", fresh.id);
+        if let Ok(updated) = FleetNode::set_tunnel(
+            db,
+            fresh.id,
+            SetFleetTunnelInput {
+                provider: "edge",
+                tunnel_id: &edge_tid,
+                tunnel_domain: &edge_dom,
+                tunnel_zone_id: "edge",
+                tunnel_token_encrypted: "",
+                tunnel_api_token_encrypted: "",
+            },
+        )
+        .await
+        {
+            FLEET_TUNNEL_RETRY_AFTER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&fresh.id);
+            return updated;
+        }
+    }
+
     // 1. Prefer BYO Cloudflare when connected so routes live on the user's own zone.
     if let Ok(Some(cf)) = cloudflare::load_config(db).await
         && !cf.default_zone_id.is_empty()
@@ -691,6 +721,23 @@ async fn publish_fleet_service_route(
     );
 
     match node.tunnel_provider.as_str() {
+        "edge" => {
+            let domain = if node.tunnel_domain.trim().is_empty() {
+                crate::infra::edge_tunnel::edge_domain(db).await
+            } else {
+                node.tunnel_domain.trim().to_ascii_lowercase()
+            };
+            let hostname = format!("{subdomain}.{domain}");
+            crate::infra::edge_tunnel::upsert_route_target(
+                &hostname,
+                crate::infra::edge_tunnel::EdgeRouteTarget {
+                    tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
+                    local_port,
+                    service_id: Some(service.id),
+                },
+            );
+            Some(format!("https://{hostname}"))
+        }
         "cloudflare" => {
             let cf = cloudflare::load_config(db).await.ok().flatten()?;
             let hostname = cloudflare::build_hostname(&subdomain, &node.tunnel_domain).ok()?;
@@ -760,6 +807,12 @@ pub async fn cleanup_fleet_target_route(db: &PgPool, node: &FleetNode, public_ur
         return;
     }
     match node.tunnel_provider.as_str() {
+        "edge" => {
+            crate::infra::edge_tunnel::remove_route_for_tunnel(
+                &hostname,
+                crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
+            );
+        }
         "cloudflare" => {
             if let Ok(Some(cf)) = cloudflare::load_config(db).await {
                 let _ =
@@ -790,21 +843,31 @@ pub async fn cleanup_service_fleet_routes(db: &PgPool, service_id: PrimaryKey) {
 
     // Also remove any user-named `.homebody.nexus` (`fleet_named`) or custom
     // external (`fleet_custom`) domains attached to this service's Fleet node.
-    if let Ok(domains) = Service::list_domains(db, service_id).await
-        && let Ok(Some(cf)) = cloudflare::load_config(db).await
-    {
+    if let Ok(domains) = Service::list_domains(db, service_id).await {
+        let cf = cloudflare::load_config(db).await.ok().flatten();
         for target in &targets {
             let Some(node) = nodes.iter().find(|n| n.id == target.fleet_node_id) else {
                 continue;
             };
+            for dom in &domains {
+                if matches!(dom.provider.as_str(), "fleet_named" | "fleet_custom") {
+                    crate::infra::edge_tunnel::remove_route_for_tunnel(
+                        &dom.hostname,
+                        crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
+                    );
+                }
+            }
             if node.tunnel_provider != "cloudflare" || !node.has_tunnel() {
                 continue;
             }
+            let Some(ref cf) = cf else {
+                continue;
+            };
             for dom in &domains {
                 match dom.provider.as_str() {
                     "fleet_named" => {
                         let _ = cloudflare::remove_hostname_on_tunnel(
-                            &cf,
+                            cf,
                             &node.tunnel_id,
                             &dom.hostname,
                         )
@@ -812,7 +875,7 @@ pub async fn cleanup_service_fleet_routes(db: &PgPool, service_id: PrimaryKey) {
                     }
                     "fleet_custom" => {
                         let _ = cloudflare::remove_custom_hostname_on_tunnel(
-                            &cf,
+                            cf,
                             &node.tunnel_id,
                             &node.tunnel_zone_id,
                             &dom.hostname,
@@ -901,6 +964,10 @@ async fn resolve_service_fleet_route_context(
         .and_then(|ports| ports.get(target.runtime_ref.trim()).copied())
         .unwrap_or(0);
 
+    if local_port == 0 && target.local_port > 0 {
+        local_port = u16::try_from(target.local_port).unwrap_or(0);
+    }
+
     if local_port == 0
         && node.tunnel_provider == "cloudflare"
         && let Ok(Some(cf)) = cloudflare::load_config(db).await
@@ -954,6 +1021,36 @@ pub async fn publish_custom_fleet_subdomain(
     let local_target = format!("http://127.0.0.1:{local_port}");
 
     let (hostname, https_url, zone_id) = match node.tunnel_provider.as_str() {
+        "edge" => {
+            let domain = if node.tunnel_domain.trim().is_empty() {
+                crate::infra::edge_tunnel::edge_domain(db).await
+            } else {
+                node.tunnel_domain.trim().to_ascii_lowercase()
+            };
+            let hostname = format!("{sub}.{domain}");
+            if let Some(owner_id) = Service::find_domain_owner(db, &hostname).await?
+                && owner_id != service.id
+            {
+                return Err(AppError::Conflict(format!(
+                    "Domain '{hostname}' is already claimed by another service."
+                )));
+            }
+            if crate::infra::connect::is_hostname_claimed_by_connect(db, &hostname).await? {
+                return Err(AppError::Conflict(format!(
+                    "Domain '{hostname}' is already claimed by a Homebody Connect server."
+                )));
+            }
+            crate::infra::edge_tunnel::upsert_route_target(
+                &hostname,
+                crate::infra::edge_tunnel::EdgeRouteTarget {
+                    tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
+                    local_port,
+                    service_id: Some(service.id),
+                },
+            );
+            let url = format!("https://{hostname}");
+            (hostname, url, "edge".to_string())
+        }
         "cloudflare" => {
             let cf = cloudflare::load_config(db)
                 .await?
@@ -1083,6 +1180,27 @@ pub async fn publish_custom_fleet_external_domain(
     }
 
     let (target, node, local_port) = resolve_service_fleet_route_context(db, service.id).await?;
+    if node.tunnel_provider == "edge" {
+        crate::infra::edge_tunnel::upsert_route_target(
+            &hostname,
+            crate::infra::edge_tunnel::EdgeRouteTarget {
+                tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
+                local_port,
+                service_id: Some(service.id),
+            },
+        );
+        let https_url = format!("https://{hostname}");
+        Service::upsert_domain(
+            db,
+            service.id,
+            &hostname,
+            &https_url,
+            "fleet_custom",
+            "edge",
+        )
+        .await?;
+        return Ok(https_url);
+    }
     if node.tunnel_provider != "cloudflare" {
         return Err(AppError::Conflict(
             "Custom external domains require a Cloudflare-backed compute server.".into(),
@@ -1144,6 +1262,12 @@ pub async fn remove_fleet_service_domain(
         .await
         .unwrap_or_default();
     let all_nodes = FleetNode::list_all(db).await.unwrap_or_default();
+    for target in &targets {
+        crate::infra::edge_tunnel::remove_route_for_tunnel(
+            &dom.hostname,
+            crate::infra::edge_tunnel::TunnelKey::Fleet(target.fleet_node_id),
+        );
+    }
     if let Ok(Some(cf)) = cloudflare::load_config(db).await {
         for target in &targets {
             let Some(node) = all_nodes.iter().find(|n| n.id == target.fleet_node_id) else {
@@ -1185,7 +1309,7 @@ async fn sync_extra_fleet_domains_for_service(
     local_port: u16,
     fallback_url: &str,
 ) {
-    if local_port == 0 || node.tunnel_provider != "cloudflare" || !node.has_tunnel() {
+    if local_port == 0 || !node.has_tunnel() {
         return;
     }
     let Ok(domains) = Service::list_domains(db, service_id).await else {
@@ -1196,6 +1320,22 @@ async fn sync_extra_fleet_domains_for_service(
         .filter(|d| matches!(d.provider.as_str(), "fleet_named" | "fleet_custom"))
         .collect();
     if extra.is_empty() {
+        return;
+    }
+    if node.tunnel_provider == "edge" {
+        for dom in &extra {
+            crate::infra::edge_tunnel::upsert_route_target(
+                &dom.hostname,
+                crate::infra::edge_tunnel::EdgeRouteTarget {
+                    tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
+                    local_port,
+                    service_id: Some(service_id),
+                },
+            );
+        }
+        return;
+    }
+    if node.tunnel_provider != "cloudflare" {
         return;
     }
     let Ok(Some(cf)) = cloudflare::load_config(db).await else {
@@ -1261,6 +1401,9 @@ pub async fn cleanup_deleted_fleet_node(
     node: &FleetNode,
     target_public_urls: &[String],
 ) {
+    crate::infra::edge_tunnel::remove_all_routes_for_tunnel(
+        crate::infra::edge_tunnel::TunnelKey::Fleet(node.id),
+    );
     FLEET_TUNNEL_RETRY_AFTER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2639,6 +2782,10 @@ async fn reconcile_reported_fleet_ports(
             && let Ok(env) = Environment::find_by_id(db, svc.environment_id).await
             && let Some(url) = publish_fleet_service_route(db, node, &svc, &env, port).await
         {
+            if i32::from(port) != target.local_port {
+                let _ =
+                    ServiceFleetTarget::set_local_port(db, target.service_id, node.id, port).await;
+            }
             sync_extra_fleet_domains_for_service(db, node, svc.id, port, &url).await;
             if !url.eq_ignore_ascii_case(&target.public_url) {
                 let _ = ServiceFleetTarget::mark_result(
@@ -2815,6 +2962,10 @@ pub async fn complete_job(
             if keep_existing_live { "" } else { &clean_err },
         )
         .await;
+        if req.succeeded && req.local_port > 0 {
+            let _ = ServiceFleetTarget::set_local_port(db, job.service_id, node.id, req.local_port)
+                .await;
+        }
 
         if let Some(dep_id) = job.deployment_id {
             let line = if req.succeeded {
@@ -3423,6 +3574,14 @@ pub async fn run_node_agent_cli() -> Result<()> {
     let host_caps = crate::infra::capabilities::current();
     let provider = host_caps.cloud_provider.clone();
     let availability_zone = host_caps.availability_zone.clone();
+
+    // Maintain a persistent outbound Edge Tunnel (`wss://<hub>/api/fleet/agent/tunnel`)
+    // so wildcard `*.homebody.nexus` traffic reaches containers on this node
+    // with zero open inbound ports and zero `cloudflared` sidecar.
+    tokio::spawn(crate::infra::edge_tunnel::run_fleet_agent_tunnel_loop(
+        server_url.clone(),
+        token.clone(),
+    ));
     let container_runtime = host_caps.runtime_label().to_string();
     let strict_isolation = host_caps.strict_isolation;
 

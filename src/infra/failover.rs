@@ -957,44 +957,73 @@ async fn activate_failover_inner(
         let refreshed = Service::find_by_id(db, svc.id).await?;
 
         // 4. Cut over each `*.homebody.nexus` hostname owned by this home node
-        //    to the live Cloud Fleet tunnel!
-        if let Some(ref cf_cfg) = cf
-            && fleet_node.tunnel_provider == "cloudflare"
-            && fleet_node.has_tunnel()
-            && !spec.hostnames.is_empty()
-        {
+        //    to the live Cloud Fleet tunnel (instant in-memory Edge route flip
+        //    when on Edge Tunnel, or Cloudflare CNAME cutover for legacy nodes).
+        if fleet_node.has_tunnel() && !spec.hostnames.is_empty() {
             let target = ServiceFleetTarget::find(db, refreshed.id, fleet_node.id)
                 .await
                 .ok()
                 .flatten();
-            let port = resolve_fleet_target_port(cf_cfg, &fleet_node, target.as_ref()).await;
-            if port > 0 {
-                let local_target = format!("http://127.0.0.1:{port}");
-                let zone_id = if !cf_cfg.default_zone_id.is_empty() {
-                    cf_cfg.default_zone_id.as_str()
-                } else {
-                    fleet_node.tunnel_zone_id.as_str()
-                };
-                for hostname in &spec.hostnames {
-                    if let Ok(url) = cloudflare::publish_hostname_on_tunnel(
-                        cf_cfg,
-                        &fleet_node.tunnel_id,
-                        zone_id,
-                        hostname,
-                        &local_target,
-                    )
-                    .await
-                    {
+            if fleet_node.tunnel_provider == "edge" {
+                let port = target
+                    .as_ref()
+                    .and_then(|t| u16::try_from(t.local_port).ok())
+                    .unwrap_or(0);
+                if port > 0 {
+                    for hostname in &spec.hostnames {
+                        crate::infra::edge_tunnel::set_route(
+                            hostname,
+                            vec![crate::infra::edge_tunnel::EdgeRouteTarget {
+                                tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(fleet_node.id),
+                                local_port: port,
+                                service_id: Some(refreshed.id),
+                            }],
+                        );
+                        let url = format!("https://{hostname}");
                         let _ = Service::upsert_domain(
                             db,
                             refreshed.id,
                             hostname,
                             &url,
                             "fleet_named",
-                            zone_id,
+                            "edge",
                         )
                         .await;
                         cutover_hosts += 1;
+                    }
+                }
+            } else if let Some(ref cf_cfg) = cf
+                && fleet_node.tunnel_provider == "cloudflare"
+            {
+                let port = resolve_fleet_target_port(cf_cfg, &fleet_node, target.as_ref()).await;
+                if port > 0 {
+                    let local_target = format!("http://127.0.0.1:{port}");
+                    let zone_id = if !cf_cfg.default_zone_id.is_empty() {
+                        cf_cfg.default_zone_id.as_str()
+                    } else {
+                        fleet_node.tunnel_zone_id.as_str()
+                    };
+                    for hostname in &spec.hostnames {
+                        if let Ok(url) = cloudflare::publish_hostname_on_tunnel(
+                            cf_cfg,
+                            &fleet_node.tunnel_id,
+                            zone_id,
+                            hostname,
+                            &local_target,
+                        )
+                        .await
+                        {
+                            let _ = Service::upsert_domain(
+                                db,
+                                refreshed.id,
+                                hostname,
+                                &url,
+                                "fleet_named",
+                                zone_id,
+                            )
+                            .await;
+                            cutover_hosts += 1;
+                        }
                     }
                 }
             }
@@ -1161,7 +1190,17 @@ async fn complete_failback_cutover(db: &PgPool, state: &ConnectNodeFailoverState
     let home_cname_target = format!("{}.cfargotunnel.com", state.tunnel_id);
 
     // 1. Repoint all failover hostnames back to the home server tunnel.
-    if let Some(ref cf_cfg) = cf
+    if crate::infra::edge_tunnel::is_edge_tunnel_id(&state.tunnel_id) {
+        if let Ok(node) = crate::infra::connect::relay_find_node_by_id(db, state.node_id).await {
+            let routes = node.routes();
+            crate::infra::edge_tunnel::sync_connect_node_routes(
+                node.id,
+                &node.dashboard_hostname,
+                node.local_port,
+                &routes,
+            );
+        }
+    } else if let Some(ref cf_cfg) = cf
         && !cf_cfg.default_zone_id.is_empty()
     {
         for spec in &manifest.services {

@@ -10,6 +10,7 @@ use crate::infra::api::extract::real_ip::RealIp;
 use crate::infra::fleet::{self, AgentCompleteRequest, AgentEnrollRequest, AgentPollRequest};
 use crate::infra::rate_limit::RateLimiter;
 use crate::prelude::*;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
@@ -40,6 +41,7 @@ pub fn routes() -> Router<SharedState> {
             "/api/fleet/agent/heartbeat",
             post(agent_heartbeat).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route("/api/fleet/agent/tunnel", get(agent_tunnel_ws))
         .route(
             "/api/fleet/agent/jobs/{job_id}/complete",
             post(agent_complete_job).layer(DefaultBodyLimit::max(1024 * 1024)),
@@ -194,4 +196,15 @@ async fn agent_upload_job_blob(
     let node = authenticate_agent(&state, &client_ip, &headers).await?;
     fleet::store_job_failback_blob(state.db.as_ref(), &node, job_id, &body).await?;
     Ok((StatusCode::OK, Json(json!({ "ok": true }))))
+}
+
+async fn agent_tunnel_ws(
+    State(state): State<SharedState>,
+    RealIp(client_ip): RealIp,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse> {
+    let node = authenticate_agent(&state, &client_ip, &headers).await?;
+    let key = crate::infra::edge_tunnel::TunnelKey::Fleet(node.id);
+    Ok(ws.on_upgrade(move |socket| crate::infra::edge_tunnel::handle_hub_tunnel_ws(key, socket)))
 }

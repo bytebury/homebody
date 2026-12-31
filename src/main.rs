@@ -352,6 +352,8 @@ async fn run_server() {
     )
     .await;
     scheduler::start(state.clone());
+    homebody_server::infra::edge_tunnel::hydrate_routes_from_db(state.db.as_ref()).await;
+    homebody_server::infra::edge_tunnel::start_connect_client_supervisor(state.db.clone());
     app_proxy::start_tunnel_watchdog(state.db.clone());
     connect::spawn_edge_error_worker_sync();
     alerts::start_performance_monitor(state.db.clone());

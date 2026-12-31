@@ -274,6 +274,9 @@ impl FleetNode {
     }
 
     pub fn has_tunnel(&self) -> bool {
+        if self.tunnel_provider.trim() == "edge" {
+            return !self.tunnel_domain.trim().is_empty();
+        }
         !self.tunnel_provider.trim().is_empty() && !self.tunnel_token_encrypted.trim().is_empty()
     }
 
@@ -926,6 +929,7 @@ pub struct ServiceFleetTarget {
     pub status: String,
     pub runtime_ref: String,
     pub public_url: String,
+    pub local_port: i32,
     pub last_error: String,
     pub last_deployed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -937,7 +941,7 @@ impl ServiceFleetTarget {
             ServiceFleetTarget,
             r#"
             SELECT service_id, fleet_node_id, replicas, status, runtime_ref,
-                   public_url, last_error, last_deployed_at, created_at
+                   public_url, local_port, last_error, last_deployed_at, created_at
               FROM service_fleet_targets
              WHERE fleet_node_id = $1
              ORDER BY service_id ASC
@@ -958,7 +962,7 @@ impl ServiceFleetTarget {
             ServiceFleetTarget,
             r#"
             SELECT service_id, fleet_node_id, replicas, status, runtime_ref,
-                   public_url, last_error, last_deployed_at, created_at
+                   public_url, local_port, last_error, last_deployed_at, created_at
               FROM service_fleet_targets
              WHERE service_id = $1 AND fleet_node_id = $2
             "#,
@@ -975,7 +979,7 @@ impl ServiceFleetTarget {
             ServiceFleetTarget,
             r#"
             SELECT service_id, fleet_node_id, replicas, status, runtime_ref,
-                   public_url, last_error, last_deployed_at, created_at
+                   public_url, local_port, last_error, last_deployed_at, created_at
               FROM service_fleet_targets
              WHERE service_id = $1
              ORDER BY fleet_node_id ASC
@@ -995,7 +999,7 @@ impl ServiceFleetTarget {
             ServiceFleetTarget,
             r#"
             SELECT service_id, fleet_node_id, replicas, status, runtime_ref,
-                   public_url, last_error, last_deployed_at, created_at
+                   public_url, local_port, last_error, last_deployed_at, created_at
               FROM service_fleet_targets
              WHERE service_id = ANY($1)
              ORDER BY service_id ASC, fleet_node_id ASC
@@ -1106,6 +1110,23 @@ impl ServiceFleetTarget {
             runtime_ref,
             public_url,
             last_error,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_local_port(
+        db: &PgPool,
+        service_id: PrimaryKey,
+        fleet_node_id: PrimaryKey,
+        local_port: u16,
+    ) -> Result<()> {
+        sqlx::query!(
+            "UPDATE service_fleet_targets SET local_port = $3 WHERE service_id = $1 AND fleet_node_id = $2",
+            service_id,
+            fleet_node_id,
+            i32::from(local_port),
         )
         .execute(db)
         .await?;
