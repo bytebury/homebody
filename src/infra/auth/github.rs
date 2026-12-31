@@ -103,7 +103,11 @@ pub fn auth_url(target: &str, nonce: &str) -> Result<(String, String)> {
 /// Builds the GitHub authorize URL for connecting a signed-in user's GitHub
 /// account so they can browse/deploy their repositories and auto-sync webhooks.
 pub fn connect_auth_url(target: &str, nonce: &str) -> Result<(String, String)> {
-    build_authorize_url(target, nonce, "repo admin:repo_hook read:org read:packages")
+    build_authorize_url(
+        target,
+        nonce,
+        "repo admin:repo_hook read:org read:packages write:packages",
+    )
 }
 
 fn build_authorize_url(target: &str, nonce: &str, scope: &str) -> Result<(String, String)> {

@@ -35,17 +35,24 @@
             Public, private, and organization repositories are ready to pick when deploying services.
           </p>
         </div>
-        <button
-          type="button"
-          hx-delete="/settings/integrations/github"
-          hx-target="#github-account"
-          hx-swap="outerHTML"
-          hx-disabled-elt="this"
-          hx-confirm="Disconnect this GitHub account from Homebody?"
-          class="btn-danger shrink-0 px-2.5 py-1 text-xs"
-        >
-          Disconnect
-        </button>
+        <div class="flex shrink-0 items-center gap-2">
+          {% if github_status.oauth_configured %}
+            <a href="/settings/github/connect" class="btn-secondary px-2.5 py-1 text-xs">
+              Reconnect
+            </a>
+          {% endif %}
+          <button
+            type="button"
+            hx-delete="/settings/integrations/github"
+            hx-target="#github-account"
+            hx-swap="outerHTML"
+            hx-disabled-elt="this"
+            hx-confirm="Disconnect this GitHub account from Homebody?"
+            class="btn-danger px-2.5 py-1 text-xs"
+          >
+            Disconnect
+          </button>
+        </div>
       </div>
     {% else if let Some(challenge) = &github_cli_challenge %}
       <div class="space-y-3 border border-emerald-500/30 bg-[#0d0d11] p-3.5">
@@ -124,7 +131,7 @@
               </button>
             </div>
             <p class="text-[11px] cozy-muted">
-              Need one? <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Create a GitHub token &nearr;</a> (encrypted at rest, private to your account).
+              Need one? <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages,write:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Create a GitHub token &nearr;</a> (encrypted at rest, private to your account).
             </p>
           </form>
         </details>
@@ -150,7 +157,7 @@
             </button>
           </div>
           <p class="text-[11px] cozy-muted">
-            <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Generate a GitHub token &nearr;</a> with <code class="font-mono">repo</code> + <code class="font-mono">admin:repo_hook</code> scopes (encrypted at rest, private to your account).
+            <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages,write:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Generate a GitHub token &nearr;</a> with <code class="font-mono">repo</code>, <code class="font-mono">admin:repo_hook</code>, and <code class="font-mono">write:packages</code> scopes (encrypted at rest, private to your account).
           </p>
         </form>
       {% endif %}

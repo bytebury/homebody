@@ -61,7 +61,9 @@
             </p>
           </div>
         </div>
-        <a href="/settings#push-notifications" class="btn-mint shrink-0">Mobile Push Alerts</a>
+        {% if !has_push_alerts %}
+          <a href="/settings#push-notifications" class="btn-mint shrink-0">Mobile Push Alerts</a>
+        {% endif %}
       </div>
     </section>
 

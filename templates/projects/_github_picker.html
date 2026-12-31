@@ -136,7 +136,7 @@
             </button>
           </div>
           <p class="mt-1.5 text-[11px] cozy-muted">
-            Need one? <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Create a GitHub token &nearr;</a> (encrypted at rest, private to your account).
+            Need one? <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages,write:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Create a GitHub token &nearr;</a> (encrypted at rest, private to your account).
           </p>
         </details>
       {% else %}
@@ -162,7 +162,7 @@
             </button>
           </div>
           <p class="text-[11px] cozy-muted">
-            <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Generate a GitHub token &nearr;</a> with <code class="font-mono">repo</code> + <code class="font-mono">admin:repo_hook</code> scopes (encrypted at rest, private to your account).
+            <a href="https://github.com/settings/tokens/new?description=Homebody&amp;scopes=repo,admin:repo_hook,read:org,read:packages,write:packages" target="_blank" rel="noopener noreferrer" class="cozy-accent hover:underline">Generate a GitHub token &nearr;</a> with <code class="font-mono">repo</code>, <code class="font-mono">admin:repo_hook</code>, and <code class="font-mono">write:packages</code> scopes (encrypted at rest, private to your account).
           </p>
         </div>
       {% endif %}
