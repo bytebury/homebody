@@ -64,7 +64,9 @@
             {% if cloud_compute_enabled %}Est. Spend{% else %}Cloud Est.{% endif %}
           </div>
           <div class="mt-1 font-mono text-base font-semibold cozy-accent">{{ team_cost.total_display() }}</div>
-          <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ team_usage.sample_count }} samples</div>
+          <div class="mt-0.5 font-mono text-[10px] cozy-muted">
+            {% if cloud_compute_enabled %}{{ team_usage.sample_count }} samples{% else %}Saved by self-hosting{% endif %}
+          </div>
         </div>
         <div class="border border-zinc-800 bg-[#0d0d11] p-3">
           <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Compute</div>
@@ -97,14 +99,10 @@
         <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0a0a0d]">
           <div class="hidden items-center gap-3 bg-[#111116] px-3.5 py-2 font-mono text-[10px] uppercase tracking-wider cozy-muted md:flex">
             <span class="w-[11px] shrink-0" aria-hidden="true"></span>
-            <div class="grid flex-1 grid-cols-[minmax(140px,1.5fr)_repeat(5,minmax(68px,0.85fr))_minmax(70px,0.8fr)] items-center gap-2">
+            <div class="grid flex-1 grid-cols-[minmax(160px,1.8fr)_minmax(150px,1.4fr)_minmax(100px,0.8fr)] items-center gap-3">
               <span>Project</span>
-              <span>Compute</span>
-              <span>Memory</span>
-              <span>Disk</span>
-              <span>Egress</span>
-              <span>Builds</span>
-              <span class="text-right">Est. Cost</span>
+              <span>{% if cloud_compute_enabled %}Spend Share{% else %}Share{% endif %}</span>
+              <span class="text-right">{% if cloud_compute_enabled %}Est. Cost{% else %}Est. Saved{% endif %}</span>
             </div>
           </div>
 
@@ -118,18 +116,28 @@
                 hx-disinherit="*"
                 class="flex cursor-pointer list-none items-center gap-3 px-3.5 py-2.5 font-mono text-xs transition-colors hover:bg-zinc-900/40"
               >
-                <div class="grid flex-1 grid-cols-2 items-center gap-x-2 gap-y-1 md:grid-cols-[minmax(140px,1.5fr)_repeat(5,minmax(68px,0.85fr))_minmax(70px,0.8fr)]">
-                  <span class="col-span-2 truncate font-medium md:col-span-1">{{ item.row.project_name }}</span>
-                  <span class="{% if item.row.has_usage() %}text-zinc-200{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">CPU </span>{{ item.row.vcpu_hours_display() }}</span>
-                  <span class="{% if item.row.has_usage() %}text-zinc-200{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">RAM </span>{{ item.row.memory_gib_hours_display() }}</span>
-                  <span class="{% if item.row.has_usage() %}text-zinc-300{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">Disk </span>{{ item.row.disk_gib_hours_display() }}</span>
-                  <span class="{% if item.row.egress_bytes > 0 %}text-sky-300{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">Egress </span>{{ item.row.egress_human() }}</span>
-                  <span class="{% if item.row.build_seconds > 0 %}text-zinc-200{% else %}cozy-muted{% endif %}"><span class="text-[10px] cozy-muted md:hidden">Builds </span>{{ item.row.build_minutes_display() }}</span>
-                  <span class="md:text-right {% if item.row.has_usage() %}cozy-accent font-semibold{% else %}cozy-muted{% endif %}"><span class="text-[10px] font-normal cozy-muted md:hidden">Cost </span>{{ item.cost_display }}</span>
+                <div class="grid flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 md:grid-cols-[minmax(160px,1.8fr)_minmax(150px,1.4fr)_minmax(100px,0.8fr)]">
+                  <span class="truncate font-medium text-zinc-100">{{ item.row.project_name }}</span>
+
+                  <span class="font-semibold md:order-last md:text-right {% if item.has_cost() %}cozy-accent{% else %}cozy-muted{% endif %}">
+                    {{ item.cost.total_precise_display() }}
+                  </span>
+
+                  <div class="hidden items-center gap-2.5 md:flex">
+                    <svg viewBox="0 0 100 4" class="h-1.5 flex-1" preserveAspectRatio="none" aria-hidden="true">
+                      <rect x="0" y="0" width="100" height="4" fill="var(--hb-border)" />
+                      {% if item.bar_width > 0 %}
+                        <rect x="0" y="0" width="{{ item.bar_width }}" height="4" fill="var(--hb-accent)" />
+                      {% endif %}
+                    </svg>
+                    <span class="w-9 shrink-0 text-right text-[11px] {% if item.has_cost() %}text-zinc-300{% else %}cozy-muted{% endif %}">
+                      {{ item.share_display }}
+                    </span>
+                  </div>
                 </div>
               </summary>
               <div id="team-usage-project-detail-{{ item.row.project_id }}" class="border-t border-zinc-800/80 bg-[#0d0d11] px-4 py-4">
-                <div class="py-3 text-center font-mono text-[11px] cozy-muted">Loading usage charts...</div>
+                <div class="py-3 text-center font-mono text-[11px] cozy-muted">Loading usage breakdown...</div>
               </div>
             </details>
           {% endfor %}
