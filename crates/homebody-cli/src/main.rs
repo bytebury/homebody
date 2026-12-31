@@ -1477,6 +1477,47 @@ fn prompt_line(prompt: &str) -> Result<String, String> {
     Ok(buf.trim().to_string())
 }
 
+fn unquote_env_value(raw: &str) -> String {
+    let v = raw.trim();
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        let inner = &v[1..v.len() - 1];
+        if !inner.contains('\'') {
+            return inner.to_string();
+        }
+    }
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        let mut valid = true;
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            } else if c == '"' {
+                valid = false;
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+        if valid {
+            return out;
+        }
+    }
+    v.to_string()
+}
+
 fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
     let (k, v) = raw
         .split_once('=')
@@ -1485,7 +1526,7 @@ fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
     if key.is_empty() {
         return Err(format!("Invalid --set `{raw}`: key cannot be empty."));
     }
-    Ok((key.to_string(), v.to_string()))
+    Ok((key.to_string(), unquote_env_value(v)))
 }
 
 fn print_json(value: &Value) {
@@ -1519,6 +1560,14 @@ mod tests {
                 "DATABASE_URL".to_string(),
                 "postgres://a:b@host/db?ssl=1".to_string()
             )
+        );
+        assert_eq!(
+            parse_env_pair(r#"BYTEBURY_API_TOKEN="TOKEN""#).unwrap(),
+            ("BYTEBURY_API_TOKEN".to_string(), "TOKEN".to_string())
+        );
+        assert_eq!(
+            parse_env_pair("BYTEBURY_API_TOKEN='TOKEN'").unwrap(),
+            ("BYTEBURY_API_TOKEN".to_string(), "TOKEN".to_string())
         );
         assert!(parse_env_pair("NO_EQUALS").is_err());
         assert!(parse_env_pair("=empty").is_err());
