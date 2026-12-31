@@ -98,11 +98,124 @@ const STRICT_SAFE_CAPS: &[&str] = &[
     "NET_BIND_SERVICE",
 ];
 
-/// Builds runtime, capability-drop, and effective resource-limit flags for
-/// `docker run` based on the service's requested limits and host `Capabilities`.
+/// Default writable-layer disk quota (GiB) enforced via Docker `--storage-opt`
+/// in strict multi-tenant mode whenever the host uses `overlay2` on XFS with
+/// project quotas (`pquota`/`prjquota`).
+pub const DEFAULT_STRICT_DISK_LIMIT_GB: i32 = 5;
+
+/// Deterministic log rotation flags applied to every long-running container so
+/// chatty stdout/stderr loops can never exhaust a bare-metal node's root disk.
+pub fn container_log_rotation_docker_args() -> &'static [&'static str] {
+    &[
+        "--log-driver",
+        "json-file",
+        "--log-opt",
+        "max-size=10m",
+        "--log-opt",
+        "max-file=3",
+    ]
+}
+
+/// Parses `/proc/mounts` contents to check whether `docker_root_dir` resides on
+/// an XFS filesystem mounted with project quotas (`pquota` or `prjquota`),
+/// which Docker requires before accepting `--storage-opt size=...` on `overlay2`.
+pub fn parse_mounts_has_xfs_pquota(mounts: &str, docker_root_dir: &str) -> bool {
+    let target = docker_root_dir.trim().trim_end_matches('/');
+    let target = if target.is_empty() { "/" } else { target };
+    let mut best_match: Option<(usize, &str, &str)> = None;
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_dev) = parts.next() else { continue };
+        let Some(mount_point) = parts.next() else {
+            continue;
+        };
+        let Some(fs_type) = parts.next() else {
+            continue;
+        };
+        let Some(opts) = parts.next() else { continue };
+        let mp = mount_point.trim_end_matches('/');
+        let mp_norm = if mp.is_empty() { "/" } else { mp };
+        let matches_prefix = mp_norm == "/"
+            || target == mp_norm
+            || target
+                .strip_prefix(mp_norm)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matches_prefix {
+            let len = mp_norm.len();
+            if best_match.is_none_or(|(best_len, _, _)| len > best_len) {
+                best_match = Some((len, fs_type, opts));
+            }
+        }
+    }
+    let Some((_, fs_type, opts)) = best_match else {
+        return false;
+    };
+    if !fs_type.eq_ignore_ascii_case("xfs") {
+        return false;
+    }
+    let opt_list: Vec<&str> = opts.split(',').collect();
+    let has_pquota = opt_list.iter().any(|o| matches!(*o, "pquota" | "prjquota"));
+    let disabled = opt_list
+        .iter()
+        .any(|o| matches!(*o, "noquota" | "nopquota"));
+    has_pquota && !disabled
+}
+
+static OVERLAY2_SIZE_QUOTA_SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Probes the local Docker daemon once per process to see if `--storage-opt
+/// size=...` is supported (`overlay2` driver on XFS with `pquota`).
+pub fn host_supports_overlay2_size_quota() -> bool {
+    *OVERLAY2_SIZE_QUOTA_SUPPORTED.get_or_init(|| {
+        let Ok(out) = std::process::Command::new("docker")
+            .args(["info", "--format", "{{.Driver}}|{{.DockerRootDir}}"])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some((driver, root_dir)) = text.trim().split_once('|') else {
+            return false;
+        };
+        if driver.trim() != "overlay2" {
+            return false;
+        }
+        let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+            return false;
+        };
+        parse_mounts_has_xfs_pquota(&mounts, root_dir)
+    })
+}
+
+fn configured_strict_disk_limit_gb() -> i32 {
+    std::env::var("HOMEBODY_DEFAULT_DISK_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(DEFAULT_STRICT_DISK_LIMIT_GB)
+        .clamp(1, 50)
+}
+
+/// Builds runtime, capability-drop, writable-layer disk quota (when supported),
+/// and effective resource-limit flags for `docker run` based on the service's
+/// requested limits and host `Capabilities`.
 pub fn isolation_and_limit_docker_args(
     requested: crate::domain::service::ServiceLimits,
     caps: &crate::infra::capabilities::Capabilities,
+) -> Vec<String> {
+    isolation_and_limit_docker_args_with_storage(
+        requested,
+        caps,
+        caps.strict_isolation && host_supports_overlay2_size_quota(),
+    )
+}
+
+pub fn isolation_and_limit_docker_args_with_storage(
+    requested: crate::domain::service::ServiceLimits,
+    caps: &crate::infra::capabilities::Capabilities,
+    apply_storage_quota: bool,
 ) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(rt) = &caps.container_runtime
@@ -118,6 +231,10 @@ pub fn isolation_and_limit_docker_args(
         for cap in STRICT_SAFE_CAPS {
             args.push("--cap-add".to_string());
             args.push((*cap).to_string());
+        }
+        if apply_storage_quota {
+            args.push("--storage-opt".to_string());
+            args.push(format!("size={}G", configured_strict_disk_limit_gb()));
         }
     }
     let effective = caps.effective_limits(requested);
@@ -1745,6 +1862,7 @@ impl DockerDriver {
                 "--label",
                 &format!("homebody.replica={replica_idx}"),
             ]);
+            run.args(container_log_rotation_docker_args());
             let host_caps = crate::infra::capabilities::current();
             run.args(isolation_and_limit_docker_args(
                 crate::domain::service::ServiceLimits {
@@ -4137,6 +4255,57 @@ mod tests {
         assert!(strict_args.windows(2).any(|w| w == ["--cpus", "0.50"]));
         assert!(strict_args.windows(2).any(|w| w == ["--memory", "512m"]));
         assert!(strict_args.windows(2).any(|w| w == ["--pids-limit", "256"]));
+
+        // Storage quota flag is emitted when host supports overlay2 + XFS pquota, omitted otherwise.
+        let with_quota = isolation_and_limit_docker_args_with_storage(
+            crate::domain::service::ServiceLimits::default(),
+            &strict_caps,
+            true,
+        );
+        assert!(
+            with_quota
+                .windows(2)
+                .any(|w| w == ["--storage-opt", "size=5G"])
+        );
+        let without_quota = isolation_and_limit_docker_args_with_storage(
+            crate::domain::service::ServiceLimits::default(),
+            &strict_caps,
+            false,
+        );
+        assert!(!without_quota.iter().any(|a| a == "--storage-opt"));
+
+        // Log rotation caps prevent runaway container stdout from filling host disk.
+        let log_args = container_log_rotation_docker_args();
+        assert!(
+            log_args
+                .windows(2)
+                .any(|w| w == ["--log-opt", "max-size=10m"])
+        );
+        assert!(
+            log_args
+                .windows(2)
+                .any(|w| w == ["--log-opt", "max-file=3"])
+        );
+
+        // /proc/mounts parser matches longest mount prefix for XFS + pquota/prjquota only.
+        let sample_mounts = "\
+/dev/sda1 / ext4 rw,relatime 0 0
+/dev/sdb1 /var/lib/docker xfs rw,relatime,attr2,inode64,prjquota 0 0
+/dev/sdc1 /var/lib/other xfs rw,relatime,noquota 0 0
+";
+        assert!(parse_mounts_has_xfs_pquota(
+            sample_mounts,
+            "/var/lib/docker"
+        ));
+        assert!(parse_mounts_has_xfs_pquota(
+            sample_mounts,
+            "/var/lib/docker/overlay2"
+        ));
+        assert!(!parse_mounts_has_xfs_pquota(
+            sample_mounts,
+            "/var/lib/other"
+        ));
+        assert!(!parse_mounts_has_xfs_pquota(sample_mounts, "/tmp"));
 
         assert_eq!(
             parse_aws_ecr_host_and_region(

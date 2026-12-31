@@ -665,7 +665,38 @@ impl OrchestratorUseCases {
         limits.validate()?;
         let caps = crate::infra::capabilities::current();
         let limits = if caps.cloud_compute_enabled && !user.is_admin() {
-            caps.effective_limits(limits)
+            let owner_is_pro = if user.id == project.user_id {
+                user.is_pro() || user.is_admin()
+            } else {
+                User::find_by_id(self.db.as_ref(), project.user_id)
+                    .await
+                    .map(|owner| owner.is_pro() || owner.is_admin())
+                    .unwrap_or(false)
+            };
+            let ceilings = caps.cloud_ceilings_for_plan(owner_is_pro);
+            let max_cpu = ceilings.cpu_limit_millicores.unwrap_or(500);
+            let max_mem = ceilings.memory_limit_mb.unwrap_or(512);
+            let max_pids = ceilings.pids_limit.unwrap_or(256);
+            if limits.cpu_limit_millicores.is_some_and(|v| v > max_cpu)
+                || limits.memory_limit_mb.is_some_and(|v| v > max_mem)
+                || limits.pids_limit.is_some_and(|v| v > max_pids)
+            {
+                let cpu_label = format!("{:.2}", f64::from(max_cpu) / 1000.0)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string();
+                let hint = if owner_is_pro {
+                    format!(
+                        "Pro plan supports up to {cpu_label} vCPU, {max_mem} MiB RAM, and {max_pids} PIDs per container."
+                    )
+                } else {
+                    format!(
+                        "Free plan supports up to {cpu_label} vCPU, {max_mem} MiB RAM, and {max_pids} PIDs per container. Upgrade on /upgrade for up to 4 vCPU and 4096 MiB RAM."
+                    )
+                };
+                return Err(AppError::Forbidden(hint));
+            }
+            caps.effective_limits_for_plan(limits, owner_is_pro)
         } else {
             limits
         };

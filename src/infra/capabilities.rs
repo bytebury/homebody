@@ -19,6 +19,17 @@ pub const DEFAULT_STRICT_CPU_MILLICORES: i32 = 500;
 pub const DEFAULT_STRICT_MEMORY_MB: i32 = 512;
 pub const DEFAULT_STRICT_PIDS_LIMIT: i32 = 256;
 
+/// Hard per-container ceilings on shared Cloud Compute nodes by billing tier.
+/// Free accounts stay tightly bounded so no single free user can starve a
+/// bare-metal server; Pro accounts can dial up to 4 vCPU / 4 GiB per container.
+pub const FREE_CLOUD_MAX_CPU_MILLICORES: i32 = 500;
+pub const FREE_CLOUD_MAX_MEMORY_MB: i32 = 512;
+pub const FREE_CLOUD_MAX_PIDS_LIMIT: i32 = 256;
+
+pub const PRO_CLOUD_MAX_CPU_MILLICORES: i32 = 4_000;
+pub const PRO_CLOUD_MAX_MEMORY_MB: i32 = 4_096;
+pub const PRO_CLOUD_MAX_PIDS_LIMIT: i32 = 512;
+
 const ALLOWED_RUNTIMES: &[&str] = &["runc", "runsc", "kata", "kata-runtime", "crun"];
 
 static DB_OVERRIDE: RwLock<Option<CloudProviderConfig>> = RwLock::new(None);
@@ -262,11 +273,46 @@ impl Capabilities {
         self.container_runtime.as_deref().unwrap_or("runc")
     }
 
+    /// Returns the maximum CPU, memory, and PIDs a tenant on `is_pro_or_admin`
+    /// may allocate per container in Cloud Compute mode.
+    pub fn cloud_ceilings_for_plan(&self, is_pro_or_admin: bool) -> ServiceLimits {
+        if is_pro_or_admin {
+            ServiceLimits {
+                cpu_limit_millicores: Some(
+                    self.default_cpu_limit_millicores
+                        .unwrap_or(1_000)
+                        .max(PRO_CLOUD_MAX_CPU_MILLICORES),
+                ),
+                memory_limit_mb: Some(
+                    self.default_memory_limit_mb
+                        .unwrap_or(512)
+                        .max(PRO_CLOUD_MAX_MEMORY_MB),
+                ),
+                pids_limit: Some(
+                    self.default_pids_limit
+                        .unwrap_or(256)
+                        .max(PRO_CLOUD_MAX_PIDS_LIMIT),
+                ),
+            }
+        } else {
+            ServiceLimits {
+                cpu_limit_millicores: Some(FREE_CLOUD_MAX_CPU_MILLICORES),
+                memory_limit_mb: Some(FREE_CLOUD_MAX_MEMORY_MB),
+                pids_limit: Some(FREE_CLOUD_MAX_PIDS_LIMIT),
+            }
+        }
+    }
+
     /// Applies strict-mode fallback resource caps for any field the service
-    /// left unset (`None`). In Cloud Compute mode, also enforces hard upper
-    /// ceilings (`4 vCPU`, `4 GiB RAM`, `512 PIDs`) so a tenant can never
-    /// bypass strict-isolation defaults to starve shared Fleet nodes.
-    pub fn effective_limits(&self, requested: ServiceLimits) -> ServiceLimits {
+    /// left unset (`None`), and in Cloud Compute mode clamps every container to
+    /// its plan ceiling (`0.5 vCPU / 512 MiB / 256 PIDs` for Free, `4 vCPU /
+    /// 4 GiB / 512 PIDs` for Pro/Admin) so no single tenant can starve shared
+    /// bare-metal Fleet servers.
+    pub fn effective_limits_for_plan(
+        &self,
+        requested: ServiceLimits,
+        is_pro_or_admin: bool,
+    ) -> ServiceLimits {
         if !self.strict_isolation {
             return requested;
         }
@@ -276,12 +322,12 @@ impl Capabilities {
         let mem = requested.memory_limit_mb.or(self.default_memory_limit_mb);
         let pids = requested.pids_limit.or(self.default_pids_limit);
         if self.cloud_compute_enabled {
-            let max_cpu = self
-                .default_cpu_limit_millicores
-                .unwrap_or(1_000)
-                .max(4_000);
-            let max_mem = self.default_memory_limit_mb.unwrap_or(512).max(4_096);
-            let max_pids = self.default_pids_limit.unwrap_or(256).max(512);
+            let ceilings = self.cloud_ceilings_for_plan(is_pro_or_admin);
+            let max_cpu = ceilings
+                .cpu_limit_millicores
+                .unwrap_or(PRO_CLOUD_MAX_CPU_MILLICORES);
+            let max_mem = ceilings.memory_limit_mb.unwrap_or(PRO_CLOUD_MAX_MEMORY_MB);
+            let max_pids = ceilings.pids_limit.unwrap_or(PRO_CLOUD_MAX_PIDS_LIMIT);
             ServiceLimits {
                 cpu_limit_millicores: cpu.map(|v| v.min(max_cpu)),
                 memory_limit_mb: mem.map(|v| v.min(max_mem)),
@@ -294,6 +340,13 @@ impl Capabilities {
                 pids_limit: pids,
             }
         }
+    }
+
+    /// Applies strict-mode fallback resource caps using Pro/Admin ceilings.
+    /// Tenant-facing deploy and configuration paths should prefer
+    /// `effective_limits_for_plan` so Free accounts remain strictly capped.
+    pub fn effective_limits(&self, requested: ServiceLimits) -> ServiceLimits {
+        self.effective_limits_for_plan(requested, true)
     }
 
     pub fn with_override(mut self, cfg: &CloudProviderConfig) -> Self {
@@ -688,6 +741,30 @@ mod tests {
         assert_eq!(custom.cpu_limit_millicores, Some(250));
         assert_eq!(custom.memory_limit_mb, Some(512));
         assert_eq!(custom.pids_limit, Some(128));
+
+        // Free tier in Cloud Compute is strictly clamped to 0.5 vCPU / 512 MiB / 256 PIDs
+        // even if the service requests higher values.
+        let greedy = ServiceLimits {
+            cpu_limit_millicores: Some(8_000),
+            memory_limit_mb: Some(8_192),
+            pids_limit: Some(2_048),
+        };
+        let free_clamped = caps.effective_limits_for_plan(greedy, false);
+        assert_eq!(
+            free_clamped.cpu_limit_millicores,
+            Some(FREE_CLOUD_MAX_CPU_MILLICORES)
+        );
+        assert_eq!(free_clamped.memory_limit_mb, Some(FREE_CLOUD_MAX_MEMORY_MB));
+        assert_eq!(free_clamped.pids_limit, Some(FREE_CLOUD_MAX_PIDS_LIMIT));
+
+        // Pro tier in Cloud Compute is clamped at 4 vCPU / 4096 MiB / 512 PIDs.
+        let pro_clamped = caps.effective_limits_for_plan(greedy, true);
+        assert_eq!(
+            pro_clamped.cpu_limit_millicores,
+            Some(PRO_CLOUD_MAX_CPU_MILLICORES)
+        );
+        assert_eq!(pro_clamped.memory_limit_mb, Some(PRO_CLOUD_MAX_MEMORY_MB));
+        assert_eq!(pro_clamped.pids_limit, Some(PRO_CLOUD_MAX_PIDS_LIMIT));
     }
 
     #[test]
