@@ -1502,19 +1502,26 @@ async fn account_usage_page(
     let (period_key, since, until, period_label) =
         crate::domain::usage::usage_period_window(&query.period, Utc::now());
     let cloud_compute_enabled = crate::infra::capabilities::current().cloud_compute_enabled;
-    let (shared_base, projects, pricing_res) = tokio::join!(
+    let (shared_base, projects, teams_res, pricing_res) = tokio::join!(
         SharedContext::new(&state),
         Project::list_visible(state.db.as_ref(), &user),
+        crate::domain::team::Team::list_for_user(state.db.as_ref(), &user),
         crate::domain::billing::BillingPricingConfig::load(state.db.as_ref()),
     );
     let projects = projects?;
+    let team_ids: Vec<PrimaryKey> = teams_res
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
     let pricing = pricing_res.unwrap_or_default();
     let (usage_res, billing_res) = tokio::join!(
-        crate::domain::usage::UsageBucket::summarize_for_projects(
+        crate::domain::usage::UsageBucket::summarize_for_user(
             state.db.as_ref(),
+            user.id,
             &projects,
-            since,
-            until,
+            &team_ids,
+            (since, until),
             period_key,
             period_label,
         ),
@@ -2498,35 +2505,32 @@ fn format_deployments(
         .collect()
 }
 
+const DEPLOYMENTS_PAGE_SIZE: i64 = 5;
+
 async fn load_deployments_for_inspector(
     db: &sqlx::PgPool,
     service: &Service,
     siblings: &[Service],
-) -> Result<(Vec<FormattedDeployment>, bool, usize)> {
+    page: i64,
+) -> Result<(
+    crate::infra::pagination::Paginated<FormattedDeployment>,
+    bool,
+    usize,
+)> {
+    let page = page.max(1);
     let names: std::collections::HashMap<PrimaryKey, String> =
         siblings.iter().map(|s| (s.id, s.name.clone())).collect();
-    let raw = if service.is_builds_plugin() {
+    let (raw, total, active_count) = if service.is_builds_plugin() {
         // Defense-in-depth: only load deployments for services belonging to this environment.
         let attached: Vec<PrimaryKey> = service
             .builds_attached_ids()
             .into_iter()
             .filter(|id| names.contains_key(id))
             .collect();
-        Deployment::list_for_services(db, &attached, 15).await?
+        Deployment::list_for_services_page(db, &attached, page, DEPLOYMENTS_PAGE_SIZE).await?
     } else {
-        Deployment::list_for_service(db, service.id, 10).await?
+        Deployment::list_for_service_page(db, service.id, page, DEPLOYMENTS_PAGE_SIZE).await?
     };
-    let active_count = raw
-        .iter()
-        .filter(|d| {
-            matches!(
-                d.status,
-                crate::domain::value_objects::orchestrator::DeploymentStatus::Queued
-                    | crate::domain::value_objects::orchestrator::DeploymentStatus::Building
-                    | crate::domain::value_objects::orchestrator::DeploymentStatus::Deploying
-            )
-        })
-        .count();
     let has_running_cron = if service.build_only {
         crate::domain::cron_job::CronRun::find_latest_running_for_target_service(db, service.id)
             .await
@@ -2537,7 +2541,13 @@ async fn load_deployments_for_inspector(
         false
     };
     let has_active = active_count > 0 || service.status.is_in_progress() || has_running_cron;
-    Ok((format_deployments(raw, &names), has_active, active_count))
+    let paged = crate::infra::pagination::Paginated::new(
+        format_deployments(raw, &names),
+        total,
+        page,
+        DEPLOYMENTS_PAGE_SIZE,
+    );
+    Ok((paged, has_active, active_count))
 }
 
 struct TelemetryTargetOption {
@@ -2696,7 +2706,7 @@ struct InspectServiceModal {
     local_docker_enabled: bool,
     can_use_local_folder: bool,
     can_manage_fleet: bool,
-    deployments: Vec<FormattedDeployment>,
+    deployments: crate::infra::pagination::Paginated<FormattedDeployment>,
     has_active_deployments: bool,
     active_build_count: usize,
     runtime_log_lines: Vec<FormattedLogLine>,
@@ -2737,7 +2747,7 @@ struct ServiceDeploymentsPartial {
     service: Service,
     can_write: bool,
     oob_header: bool,
-    deployments: Vec<FormattedDeployment>,
+    deployments: crate::infra::pagination::Paginated<FormattedDeployment>,
     has_active_deployments: bool,
     active_build_count: usize,
     runtime_log_lines: Vec<FormattedLogLine>,
@@ -2784,7 +2794,7 @@ async fn load_inspect_modal_ext(
     let active_links = service.active_links(&siblings);
     let sibling_groups = service.sibling_var_groups(&siblings);
     let (deployments, has_active_deployments, active_build_count) =
-        load_deployments_for_inspector(state.db.as_ref(), &service, &siblings).await?;
+        load_deployments_for_inspector(state.db.as_ref(), &service, &siblings, 1).await?;
     let db = state.db.as_ref();
     let local_docker_enabled =
         crate::infra::capabilities::current().local_docker_workloads_enabled();
@@ -3708,10 +3718,16 @@ async fn inspect_service_modal(
     load_inspect_modal(&state, &user, project, service_id, default_tab, None).await
 }
 
+#[derive(Deserialize, Default)]
+struct DeploymentsPageQuery {
+    page: Option<i64>,
+}
+
 async fn service_deployments_partial(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    Query(query): Query<DeploymentsPageQuery>,
 ) -> Result<impl IntoResponse> {
     let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
     Project::ensure_user_can_read(state.db.as_ref(), &user, &project).await?;
@@ -3730,8 +3746,9 @@ async fn service_deployments_partial(
     let can_write = Project::ensure_user_can_write(state.db.as_ref(), &user, &project)
         .await
         .is_ok();
+    let page = query.page.unwrap_or(1).max(1);
     let (deploys_res, runtime_logs) = tokio::join!(
-        load_deployments_for_inspector(state.db.as_ref(), &service, siblings),
+        load_deployments_for_inspector(state.db.as_ref(), &service, siblings, page),
         async {
             if service.is_native_builtin_plugin() || service.status.is_in_progress() {
                 None

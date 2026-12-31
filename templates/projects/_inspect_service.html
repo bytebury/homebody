@@ -1,6 +1,6 @@
 {% import "_macros/buttons.html" as ui %}
 {% import "_macros/logos.html" as logos %}
-<div class="space-y-4" data-service-id="{{ service.id }}" data-inspect-tabs-root data-default-tab="{{ active_tab }}"{% if service.is_database_service() || service.is_worm_audit_plugin() %} data-wide-modal{% endif %}>
+<div class="space-y-4" data-service-id="{{ service.id }}" data-inspect-tabs-root data-default-tab="{{ active_tab }}" data-wide-modal>
   <div id="inspect-service-header" class="space-y-4">
     {% include "projects/_inspect_service_header.html" %}
   </div>

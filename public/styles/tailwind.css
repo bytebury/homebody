@@ -1593,7 +1593,7 @@
         overscroll-behavior: contain;
     }
     .modal.wrapper > .content:has([data-wide-modal]) {
-        @apply max-w-4xl;
+        @apply max-w-5xl;
     }
 
     /* Timestamped terminal log viewer */

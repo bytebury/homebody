@@ -231,15 +231,22 @@
           {% for item in &project_usage %}
             <details class="group">
               <summary
-                hx-get="/usage/projects/{{ item.row.project_id }}?period={{ usage.period_key }}"
-                hx-trigger="click once"
-                hx-target="#usage-project-detail-{{ item.row.project_id }}"
-                hx-swap="innerHTML"
-                hx-disinherit="*"
+                {% if !item.row.is_deleted %}
+                  hx-get="/usage/projects/{{ item.row.project_id }}?period={{ usage.period_key }}"
+                  hx-trigger="click once"
+                  hx-target="#usage-project-detail-{{ item.row.project_id }}"
+                  hx-swap="innerHTML"
+                  hx-disinherit="*"
+                {% endif %}
                 class="flex cursor-pointer list-none items-center gap-3 px-3.5 py-2.5 font-mono text-xs transition-colors hover:bg-zinc-900/40"
               >
                 <div class="grid flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 md:grid-cols-[minmax(160px,1.8fr)_minmax(120px,1.1fr)_minmax(150px,1.4fr)_minmax(100px,0.8fr)]">
-                  <span class="truncate font-medium text-zinc-100">{{ item.row.project_name }}</span>
+                  <span class="flex min-w-0 items-center gap-2">
+                    <span class="truncate font-medium {% if item.row.is_deleted %}cozy-muted{% else %}text-zinc-100{% endif %}">{{ item.row.project_name }}</span>
+                    {% if item.row.is_deleted %}
+                      <span class="badge-neutral shrink-0 text-[10px]">Deleted</span>
+                    {% endif %}
+                  </span>
 
                   <span class="font-semibold md:order-last md:text-right {% if item.has_cost() %}cozy-accent{% else %}text-zinc-500{% endif %}">
                     {{ item.cost.total_precise_display() }}
@@ -273,14 +280,51 @@
                 </div>
               </summary>
 
-              <div
-                id="usage-project-detail-{{ item.row.project_id }}"
-                class="border-t border-zinc-800/80 bg-[#0d0d11] px-4 py-4"
-              >
-                <div class="py-4 text-center font-mono text-[11px] text-zinc-500">
-                  Loading usage breakdown...
+              {% if item.row.is_deleted %}
+                <div class="space-y-3 border-t border-zinc-800/80 bg-[#0d0d11] px-4 py-4">
+                  <p class="font-mono text-[11px] cozy-muted">
+                    Project deleted. Historical usage recorded in {{ usage.period_label }} remains included in account totals and monthly billing.
+                  </p>
+                  <div class="grid gap-2.5 sm:grid-cols-3 xl:grid-cols-5">
+                    <div class="border border-zinc-800 bg-[#08080b] p-3">
+                      <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Compute</div>
+                      <div class="mt-1 font-mono text-sm font-semibold">{{ item.row.vcpu_hours_display() }}</div>
+                      <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ item.cost.compute_display() }}</div>
+                    </div>
+                    <div class="border border-zinc-800 bg-[#08080b] p-3">
+                      <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Memory</div>
+                      <div class="mt-1 font-mono text-sm font-semibold">{{ item.row.memory_gib_hours_display() }}</div>
+                      <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ item.cost.memory_display() }}</div>
+                    </div>
+                    <div class="border border-zinc-800 bg-[#08080b] p-3">
+                      <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Disk</div>
+                      <div class="mt-1 font-mono text-sm font-semibold">{{ item.row.disk_gib_hours_display() }}</div>
+                      <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ item.cost.disk_display() }}</div>
+                    </div>
+                    <div class="border border-zinc-800 bg-[#08080b] p-3">
+                      <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Egress</div>
+                      <div class="mt-1 font-mono text-sm font-semibold">{{ item.row.egress_human() }}</div>
+                      <div class="mt-0.5 font-mono text-[10px] cozy-muted">{{ item.cost.egress_display() }}</div>
+                    </div>
+                    <div class="border border-zinc-800 bg-[#08080b] p-3">
+                      <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Builds</div>
+                      <div class="mt-1 font-mono text-sm font-semibold">{{ item.row.build_minutes_display() }}</div>
+                      <div class="mt-0.5 font-mono text-[10px] cozy-muted">
+                        {% if pricing.build_microdollars_per_min == 0 %}Free builds{% else %}{{ item.cost.build_display() }}{% endif %}
+                      </div>
+                    </div>
+                  </div>
                 </div>
-              </div>
+              {% else %}
+                <div
+                  id="usage-project-detail-{{ item.row.project_id }}"
+                  class="border-t border-zinc-800/80 bg-[#0d0d11] px-4 py-4"
+                >
+                  <div class="py-4 text-center font-mono text-[11px] text-zinc-500">
+                    Loading usage breakdown...
+                  </div>
+                </div>
+              {% endif %}
             </details>
           {% endfor %}
         </div>
