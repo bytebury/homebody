@@ -1520,7 +1520,6 @@ async fn account_usage_page(
         crate::domain::billing::load_account_billing_overview(
             state.db.as_ref(),
             user.id,
-            user.role,
             &pricing,
             cloud_compute_enabled,
         ),
