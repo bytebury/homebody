@@ -805,6 +805,7 @@ initCooldowns();
 
         const r2Input = box.querySelector("[data-r2-account-id]");
         const endpointInput = box.querySelector('input[name="s3_endpoint"]');
+        const bucketInput = box.querySelector('input[name="s3_bucket"]');
         const regionInput = box.querySelector('input[name="s3_region"]');
         const prefixInput = box.querySelector('input[name="s3_prefix"]');
         const keyInput = box.querySelector('input[name="s3_access_key_id"]');
@@ -832,7 +833,7 @@ initCooldowns();
                 regionInput.setAttribute("list", "s3_aws_regions");
                 regionInput.placeholder = "us-east-1";
             }
-            const region = regionInput ? regionInput.value.trim() : "us-east-1";
+            const region = regionInput ? regionInput.value.trim().toLowerCase() : "us-east-1";
             if (endpointInput) {
                 endpointInput.value = region
                     ? "https://s3." + region + ".amazonaws.com"
@@ -851,9 +852,19 @@ initCooldowns();
             const raw = r2Input ? r2Input.value.trim() : "";
             if (endpointInput) {
                 if (/^https?:\/\//i.test(raw)) {
-                    endpointInput.value = raw.replace(/\/+$/, "");
+                    try {
+                        const parsed = new URL(raw);
+                        endpointInput.value = parsed.origin;
+                        const pastedBucket = parsed.pathname.replace(/^\/+|\/+$/g, "");
+                        if (pastedBucket && bucketInput && !bucketInput.value.trim()) {
+                            bucketInput.value = pastedBucket;
+                        }
+                    } catch (_) {
+                        endpointInput.value = raw.replace(/\/+$/, "");
+                    }
                 } else if (raw) {
-                    const cleanId = raw.replace(/\.r2\.cloudflarestorage\.com$/i, "");
+                    const hostPart = raw.split("/")[0];
+                    const cleanId = hostPart.replace(/\.r2\.cloudflarestorage\.com$/i, "");
                     endpointInput.value = "https://" + cleanId + ".r2.cloudflarestorage.com";
                 } else if (providerChanged) {
                     endpointInput.value = "";
@@ -872,7 +883,13 @@ initCooldowns();
                 regionInput.removeAttribute("list");
                 regionInput.placeholder = "us-west-004";
             }
-            const region = regionInput ? regionInput.value.trim() : "us-west-004";
+            const rawRegion = regionInput ? regionInput.value.trim() : "us-west-004";
+            const region = rawRegion
+                .replace(/^https?:\/\//i, "")
+                .split("/")[0]
+                .replace(/^s3\./i, "")
+                .replace(/\.backblazeb2\.com$/i, "")
+                .toLowerCase();
             if (endpointInput) {
                 endpointInput.value = region
                     ? "https://s3." + region + ".backblazeb2.com"
@@ -969,6 +986,14 @@ initCooldowns();
         const providerRadio = event.target.closest("input[data-s3-provider]");
         if (providerRadio) {
             syncS3Settings(providerRadio.closest("[data-s3-settings]"), true);
+            return;
+        }
+        if (
+            event.target.matches('[data-s3-settings] input[name="s3_region"]') ||
+            event.target.matches('[data-s3-settings] input[name="s3_prefix"]') ||
+            event.target.matches("[data-s3-settings] [data-r2-account-id]")
+        ) {
+            syncS3Settings(event.target.closest("[data-s3-settings]"), false);
         }
     });
 

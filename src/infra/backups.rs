@@ -632,13 +632,16 @@ fn validate_s3_endpoint(raw: &str) -> Result<()> {
 pub async fn save_config(db: &DbPool, req: UpdateBackupsConfig) -> Result<BackupsConfig> {
     let existing = load_config(db).await?;
 
-    let s3_endpoint = req.s3_endpoint.trim().trim_end_matches('/').to_string();
     let s3_bucket = req.s3_bucket.trim().trim_matches('/').to_string();
-    let s3_region = if req.s3_region.trim().is_empty() {
+    let s3_endpoint = normalize_s3_endpoint(&req.s3_endpoint, &s3_bucket);
+    let mut s3_region = if req.s3_region.trim().is_empty() {
         "auto".to_string()
     } else {
         req.s3_region.trim().to_string()
     };
+    if is_known_lowercase_s3_endpoint(&s3_endpoint) {
+        s3_region = s3_region.to_ascii_lowercase();
+    }
     let s3_prefix = req.s3_prefix.trim().trim_matches('/').to_string();
     let s3_access_key_id = req.s3_access_key_id.trim().to_string();
     let s3_secret_access_key = match req.s3_secret_access_key {
@@ -766,11 +769,18 @@ pub async fn run_service_backup(
             "Built-in host plugins cannot be backed up.".into(),
         ));
     }
-    if !crate::infra::capabilities::current().local_docker_workloads_enabled() {
-        return Err(AppError::Forbidden(
-            "On-demand snapshots are not available for this hosted service yet.".into(),
-        ));
-    }
+    let caps = crate::infra::capabilities::current();
+    let local_docker = caps.local_docker_workloads_enabled();
+    let use_remote_fleet = if local_docker {
+        crate::infra::fleet::has_fleet_targets_for_service(db, service.id).await
+    } else {
+        if !caps.fleet_enabled() {
+            return Err(AppError::Forbidden(
+                "On-demand snapshots are not available on this relay-only hub.".into(),
+            ));
+        }
+        true
+    };
 
     let cfg = load_config(db).await.unwrap_or_default();
     let engine = BackupEngine::detect(service);
@@ -798,7 +808,13 @@ pub async fn run_service_backup(
     .fetch_one(db)
     .await?;
 
-    match execute_backup_inner(&cfg, project, env, service, engine, backup_id).await {
+    let backup_res = if use_remote_fleet {
+        execute_remote_fleet_backup(db, &cfg, project, env, service, engine, backup_id).await
+    } else {
+        execute_backup_inner(&cfg, project, env, service, engine, backup_id).await
+    };
+
+    match backup_res {
         Ok((storage_key, size_bytes, logs)) => {
             let summary = format!(
                 "{} snapshot ({}) stored on {} (AES-256-GCM encrypted)",
@@ -931,8 +947,136 @@ async fn execute_backup_inner(
     Ok((storage_key, size_bytes, log_lines.join("\n")))
 }
 
+async fn execute_remote_fleet_backup(
+    db: &DbPool,
+    cfg: &BackupsConfig,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    engine: BackupEngine,
+    backup_id: PrimaryKey,
+) -> Result<(String, i64, String)> {
+    let agent_logs = crate::infra::fleet::run_remote_service_backup_dump(
+        db, project, env, service, engine, backup_id,
+    )
+    .await?;
+    let stored = ServiceBackup::find_by_id(db, backup_id).await?;
+    if stored.storage_key.is_empty() || stored.size_bytes <= 0 {
+        return Err(AppError::Internal(
+            "Remote compute node finished backup job without uploading snapshot data.".into(),
+        ));
+    }
+    let mut log_lines = vec![format!(
+        "[homebody:backups] engine={} backend={} target=remote-fleet",
+        engine.as_str(),
+        cfg.backend.as_str()
+    )];
+    if !agent_logs.trim().is_empty() {
+        log_lines.push(agent_logs.trim().to_string());
+    }
+    log_lines.push(format!(
+        "[homebody:backups] stored {} ({}) at {}",
+        cfg.backend.label(),
+        format_bytes(stored.size_bytes.max(0) as u64),
+        stored.storage_key
+    ));
+    Ok((stored.storage_key, stored.size_bytes, log_lines.join("\n")))
+}
+
+/// Encrypts and writes raw backup bytes uploaded by an authenticated Fleet node
+/// agent for an in-progress `service_backups` row (`backup_id`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn store_remote_service_backup_bytes(
+    db: &DbPool,
+    backup_id: PrimaryKey,
+    expected_project_id: PrimaryKey,
+    expected_environment_id: PrimaryKey,
+    expected_service_id: PrimaryKey,
+    service_slug: &str,
+    engine: BackupEngine,
+    raw_bytes: &[u8],
+) -> Result<()> {
+    if raw_bytes.is_empty() {
+        return Err(AppError::BadRequest(
+            "Snapshot produced 0 bytes. Verify the database container is initialized and running."
+                .into(),
+        ));
+    }
+    if raw_bytes.len() > MAX_BACKUP_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "Snapshot size ({}) exceeds the 512 MiB inline backup limit.",
+            format_bytes(raw_bytes.len() as u64)
+        )));
+    }
+
+    let backup = ServiceBackup::find_by_id(db, backup_id).await?;
+    if backup.status != "running"
+        || !backup.storage_key.is_empty()
+        || backup.project_id != Some(expected_project_id)
+        || backup.environment_id != Some(expected_environment_id)
+        || backup.service_id != Some(expected_service_id)
+    {
+        return Err(AppError::Forbidden(
+            "Backup record is not an active upload target for this service.".into(),
+        ));
+    }
+
+    let cfg = load_config(db).await.unwrap_or_default();
+    let encrypted = encryption::encrypt_bytes(raw_bytes)?;
+    let size_bytes = encrypted.len() as i64;
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let clean_slug: String = service_slug
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe_slug = clean_slug.trim_matches('-');
+    let slug = if safe_slug.is_empty() {
+        "service"
+    } else {
+        safe_slug
+    };
+    let storage_key = format!(
+        "p{}-e{}-s{}/{}-{}-b{}.{}.hbbk",
+        expected_project_id,
+        expected_environment_id,
+        expected_service_id,
+        slug,
+        stamp,
+        backup_id,
+        engine.file_ext()
+    );
+
+    write_encrypted_backup(&cfg, &storage_key, &encrypted).await?;
+
+    sqlx::query!(
+        r#"
+        UPDATE service_backups
+           SET storage_backend = $1,
+               storage_key = $2,
+               size_bytes = $3
+         WHERE id = $4
+           AND status = 'running'
+        "#,
+        cfg.backend.as_str(),
+        storage_key,
+        size_bytes,
+        backup_id
+    )
+    .execute(db)
+    .await?;
+
+    Ok(())
+}
+
 /// Restores a previously captured snapshot directly into the running service
-/// container using its database-native restore engine.
+/// container using its database-native restore engine (local Docker or remote
+/// Fleet compute node).
 pub async fn restore_service_backup(
     db: &DbPool,
     project: &Project,
@@ -946,31 +1090,53 @@ pub async fn restore_service_backup(
         ));
     }
 
-    let cfg = load_config(db).await.unwrap_or_default();
-    let backend = BackupStorageBackend::parse(&backup.storage_backend);
-    let raw_bytes = read_decrypted_backup(&cfg, backend, &backup.storage_key).await?;
-    let container = resolve_running_container(project, env, service).await?;
-    let engine = BackupEngine::parse(&backup.engine);
+    let caps = crate::infra::capabilities::current();
+    let local_docker = caps.local_docker_workloads_enabled();
+    let use_remote_fleet = if local_docker {
+        crate::infra::fleet::has_fleet_targets_for_service(db, service.id).await
+    } else {
+        if !caps.fleet_enabled() {
+            return Err(AppError::Forbidden(
+                "Snapshot restores are not available on this relay-only hub.".into(),
+            ));
+        }
+        true
+    };
 
-    match engine {
-        BackupEngine::Postgres => restore_postgres(&container, service, &raw_bytes).await?,
-        BackupEngine::Sqlite => restore_sqlite(&container, service, &raw_bytes).await?,
-        BackupEngine::Redis => restore_redis(&container, &raw_bytes).await?,
-        BackupEngine::Volume => restore_volume(&container, &raw_bytes).await?,
-    }
+    let engine = BackupEngine::parse(&backup.engine);
+    let restored_bytes = if use_remote_fleet {
+        crate::infra::fleet::run_remote_service_backup_restore(
+            db, project, env, service, engine, backup.id,
+        )
+        .await?;
+        backup.size_bytes.max(0) as u64
+    } else {
+        let cfg = load_config(db).await.unwrap_or_default();
+        let backend = BackupStorageBackend::parse(&backup.storage_backend);
+        let raw_bytes = read_decrypted_backup(&cfg, backend, &backup.storage_key).await?;
+        let container = resolve_running_container(project, env, service).await?;
+
+        match engine {
+            BackupEngine::Postgres => restore_postgres(&container, service, &raw_bytes).await?,
+            BackupEngine::Sqlite => restore_sqlite(&container, service, &raw_bytes).await?,
+            BackupEngine::Redis => restore_redis(&container, &raw_bytes).await?,
+            BackupEngine::Volume => restore_volume(&container, &raw_bytes).await?,
+        }
+        raw_bytes.len() as u64
+    };
 
     info!(
         backup_id = backup.id,
         service_id = service.id,
         engine = engine.as_str(),
-        bytes = raw_bytes.len(),
+        bytes = restored_bytes,
         "restored service backup"
     );
     Ok(format!(
         "Restored {} snapshot #{} ({}) into {}",
         engine.label(),
         backup.id,
-        format_bytes(raw_bytes.len() as u64),
+        format_bytes(restored_bytes),
         service.name
     ))
 }
@@ -1174,33 +1340,143 @@ pub async fn maybe_run_pre_delete_snapshot(
     }
 }
 
-/// Tests connectivity to the configured S3 / R2 bucket with a signed `HEAD`
-/// request so admins get instant confirmation on `/node`.
+/// Tests connectivity to the configured S3 / R2 / B2 bucket so admins get
+/// instant confirmation on `/node`.
+///
+/// Tries `HEAD /{bucket}` first. If that returns 403/405 (common with
+/// object-scoped AWS IAM policies, Cloudflare R2 "Object Read & Write" tokens,
+/// or Backblaze B2 bucket-restricted keys that disallow `HeadBucket` /
+/// `ListBucket`), falls back to a tiny `PUT` + `DELETE` probe under the backup
+/// prefix and surfaces the actual S3 XML error code/message on failure.
 pub async fn test_s3_connection(cfg: &BackupsConfig) -> Result<String> {
     if !cfg.s3_configured() {
         return Err(AppError::BadRequest(
             "Fill in Endpoint, Bucket, Access Key ID, and Secret Access Key first.".into(),
         ));
     }
-    validate_s3_endpoint(&cfg.s3_endpoint)?;
-    let url = format!(
-        "{}/{}",
-        cfg.s3_endpoint.trim_end_matches('/'),
-        cfg.s3_bucket.trim_matches('/')
-    );
-    let client = s3_http_client(&url)?;
-    let resp = send_signed_s3_request(client, cfg, "HEAD", &url, &[]).await?;
-    if resp.status().is_success() {
-        Ok(format!(
+    let normalized_endpoint = normalize_s3_endpoint(&cfg.s3_endpoint, &cfg.s3_bucket);
+    validate_s3_endpoint(&normalized_endpoint)?;
+
+    let bucket_url = s3_bucket_url(cfg);
+    let client = s3_http_client(&bucket_url)?;
+    let resp = send_signed_s3_request(client, cfg, "HEAD", &bucket_url, &[]).await?;
+    let head_status = resp.status();
+    if head_status.is_success() {
+        return Ok(format!(
             "Connected to bucket '{}' ({}) successfully.",
-            cfg.s3_bucket, cfg.s3_endpoint
-        ))
-    } else {
-        Err(AppError::BadRequest(format!(
-            "S3 bucket check returned HTTP {} (verify endpoint, bucket name, region, and access keys).",
-            resp.status()
-        )))
+            cfg.s3_bucket, normalized_endpoint
+        ));
     }
+
+    let head_bucket_region = resp
+        .headers()
+        .get("x-amz-bucket-region")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(ref actual_region) = head_bucket_region
+        && !actual_region.eq_ignore_ascii_case(cfg.s3_region.trim())
+    {
+        return Err(AppError::BadRequest(format!(
+            "S3 region mismatch: bucket '{}' is in '{}', but Homebody is configured for '{}' (HTTP {}).",
+            cfg.s3_bucket, actual_region, cfg.s3_region, head_status
+        )));
+    }
+
+    // Object-scoped credentials frequently lack `HeadBucket`/`ListBucket` while
+    // allowing `PutObject`/`GetObject`/`DeleteObject`. A tiny probe verifies
+    // real backup writeability AND returns an XML error body if auth fails.
+    if head_status == reqwest::StatusCode::FORBIDDEN
+        || head_status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        let probe_url = s3_object_url(cfg, ".homebody-probe");
+        let put_resp =
+            send_signed_s3_request(client, cfg, "PUT", &probe_url, b"homebody-s3-probe").await?;
+        if put_resp.status().is_success() {
+            let del_resp = send_signed_s3_request(client, cfg, "DELETE", &probe_url, &[]).await;
+            return match del_resp {
+                Ok(r)
+                    if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND =>
+                {
+                    Ok(format!(
+                        "Connected to bucket '{}' ({}) successfully (object upload & delete verified).",
+                        cfg.s3_bucket, normalized_endpoint
+                    ))
+                }
+                Ok(r) => Ok(format!(
+                    "Connected to bucket '{}' ({}): upload succeeded, but cleanup delete returned HTTP {} (grant DeleteObject so retention pruning can remove old backups).",
+                    cfg.s3_bucket,
+                    normalized_endpoint,
+                    r.status()
+                )),
+                Err(_) => Ok(format!(
+                    "Connected to bucket '{}' ({}) successfully (object upload verified).",
+                    cfg.s3_bucket, normalized_endpoint
+                )),
+            };
+        }
+
+        let put_status = put_resp.status();
+        let put_region = put_resp
+            .headers()
+            .get("x-amz-bucket-region")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(head_bucket_region);
+        let body_bytes = crate::infra::plugins::hooks::read_response_capped(put_resp, 8 * 1024)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body_bytes);
+        return Err(AppError::BadRequest(format_s3_error_message(
+            cfg,
+            &normalized_endpoint,
+            put_status,
+            put_region.as_deref(),
+            &body,
+        )));
+    }
+
+    if head_status == reqwest::StatusCode::NOT_FOUND {
+        return Err(AppError::BadRequest(format!(
+            "S3 bucket '{}' was not found at {} (HTTP 404). Verify the bucket name and endpoint.",
+            cfg.s3_bucket, normalized_endpoint
+        )));
+    }
+
+    // For other errors (e.g. 301/307/400/500), try a lightweight GET so we can
+    // inspect the S3 XML error code and message (HEAD never carries a body).
+    let diag_url = format!("{bucket_url}?max-keys=0");
+    if let Ok(diag_resp) = send_signed_s3_request(client, cfg, "GET", &diag_url, &[]).await {
+        let diag_status = diag_resp.status();
+        let diag_region = diag_resp
+            .headers()
+            .get("x-amz-bucket-region")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(head_bucket_region);
+        let body_bytes = crate::infra::plugins::hooks::read_response_capped(diag_resp, 8 * 1024)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body_bytes);
+        return Err(AppError::BadRequest(format_s3_error_message(
+            cfg,
+            &normalized_endpoint,
+            diag_status,
+            diag_region.as_deref(),
+            &body,
+        )));
+    }
+
+    Err(AppError::BadRequest(format!(
+        "S3 bucket check returned HTTP {} (verify endpoint, bucket name, region, and access keys).",
+        head_status
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -1961,6 +2237,7 @@ impl reqwest::dns::Resolve for S3SafeDnsResolver {
 
 static S3_HTTPS_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
     reqwest::Client::builder()
+        .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(120))
         .dns_resolver(std::sync::Arc::new(S3SafeDnsResolver {
@@ -1972,6 +2249,7 @@ static S3_HTTPS_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLo
 
 static S3_LAN_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
     reqwest::Client::builder()
+        .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(120))
         .dns_resolver(std::sync::Arc::new(S3SafeDnsResolver {
@@ -2170,15 +2448,157 @@ fn safe_local_path(key: &str) -> Result<PathBuf> {
     Ok(local_backups_dir().join(key))
 }
 
-fn s3_object_url(cfg: &BackupsConfig, key: &str) -> String {
-    let endpoint = cfg.s3_endpoint.trim_end_matches('/');
+fn is_known_lowercase_s3_endpoint(endpoint: &str) -> bool {
+    let host = url::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    host.ends_with(".amazonaws.com")
+        || host.ends_with(".r2.cloudflarestorage.com")
+        || host.ends_with(".backblazeb2.com")
+}
+
+/// Normalizes user-entered S3 endpoints so pasting a Cloudflare R2 bucket URL
+/// (`https://<account>.r2.cloudflarestorage.com/<bucket>`) or an AWS S3
+/// virtual-hosted bucket URL (`https://<bucket>.s3.<region>.amazonaws.com`)
+/// does not duplicate the bucket segment in signed requests.
+fn normalize_s3_endpoint(raw_endpoint: &str, bucket: &str) -> String {
+    let trimmed = raw_endpoint.trim().trim_end_matches('/');
+    let clean_bucket = bucket.trim().trim_matches('/');
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+
+    if !clean_bucket.is_empty() {
+        let path_trimmed = parsed.path().trim_matches('/');
+        if path_trimmed.eq_ignore_ascii_case(clean_bucket) {
+            parsed.set_path("");
+        }
+        if let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) {
+            let vhost_prefix = format!("{}.s3.", clean_bucket.to_ascii_lowercase());
+            if host.ends_with(".amazonaws.com") && host.starts_with(&vhost_prefix) {
+                let stripped_host = &host[clean_bucket.len() + 1..];
+                let _ = parsed.set_host(Some(stripped_host));
+            }
+        }
+    }
+
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.as_str().trim_end_matches('/').to_string()
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let value = xml[start..end]
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    if value.is_empty() { None } else { Some(value) }
+}
+
+fn format_s3_error_message(
+    cfg: &BackupsConfig,
+    endpoint: &str,
+    status: reqwest::StatusCode,
+    header_region: Option<&str>,
+    body: &str,
+) -> String {
+    let code = extract_xml_tag(body, "Code");
+    let message = extract_xml_tag(body, "Message");
+    let xml_region = extract_xml_tag(body, "Region");
+    let actual_region = header_region.or(xml_region.as_deref());
+
+    if let Some(region) = actual_region
+        && !region.eq_ignore_ascii_case(cfg.s3_region.trim())
+    {
+        return format!(
+            "S3 region mismatch: bucket '{}' is in '{}', but Homebody is configured for '{}' (HTTP {}).",
+            cfg.s3_bucket, region, cfg.s3_region, status
+        );
+    }
+
+    match code.as_deref() {
+        Some("SignatureDoesNotMatch") => format!(
+            "S3 rejected the request signature (SignatureDoesNotMatch, HTTP {}): verify your Secret Access Key and Region.",
+            status
+        ),
+        Some("InvalidAccessKeyId") => format!(
+            "S3 Access Key ID was not recognized (InvalidAccessKeyId, HTTP {}): verify your Access Key ID.",
+            status
+        ),
+        Some("AccessDenied") => {
+            if let Some(msg) = message.as_deref() {
+                format!(
+                    "S3 access denied (AccessDenied, HTTP {}): {} Verify this key has PutObject, GetObject, and DeleteObject permissions on bucket '{}'.",
+                    status, msg, cfg.s3_bucket
+                )
+            } else {
+                format!(
+                    "S3 access denied (AccessDenied, HTTP {}): verify this key has PutObject, GetObject, and DeleteObject permissions on bucket '{}'.",
+                    status, cfg.s3_bucket
+                )
+            }
+        }
+        Some("NoSuchBucket") => format!(
+            "S3 bucket '{}' was not found at {} (NoSuchBucket, HTTP {}). Verify the bucket name and endpoint.",
+            cfg.s3_bucket, endpoint, status
+        ),
+        Some("RequestTimeTooSkewed") => format!(
+            "S3 rejected the request due to server clock skew (RequestTimeTooSkewed, HTTP {}): sync this host's clock with NTP.",
+            status
+        ),
+        Some("AuthorizationHeaderMalformed") | Some("PermanentRedirect") => {
+            if let Some(msg) = message.as_deref() {
+                format!(
+                    "S3 bucket check failed (HTTP {} {}): {}.",
+                    status,
+                    code.as_deref().unwrap_or(""),
+                    msg
+                )
+            } else {
+                format!(
+                    "S3 bucket check returned HTTP {} ({}): verify endpoint and region.",
+                    status,
+                    code.as_deref().unwrap_or("")
+                )
+            }
+        }
+        Some(other) => {
+            if let Some(msg) = message.as_deref() {
+                format!("S3 bucket check returned HTTP {status} ({other}: {msg}).")
+            } else {
+                format!(
+                    "S3 bucket check returned HTTP {status} ({other}): verify endpoint, bucket name, region, and access keys."
+                )
+            }
+        }
+        None => format!(
+            "S3 bucket check returned HTTP {status} (verify endpoint, bucket name, region, and access keys)."
+        ),
+    }
+}
+
+fn s3_bucket_url(cfg: &BackupsConfig) -> String {
+    let endpoint = normalize_s3_endpoint(&cfg.s3_endpoint, &cfg.s3_bucket);
     let bucket = cfg.s3_bucket.trim_matches('/');
+    format!("{endpoint}/{bucket}")
+}
+
+fn s3_object_url(cfg: &BackupsConfig, key: &str) -> String {
+    let base = s3_bucket_url(cfg);
     let prefix = cfg.s3_prefix.trim_matches('/');
     let clean_key = key.trim_start_matches('/');
     if prefix.is_empty() {
-        format!("{endpoint}/{bucket}/{clean_key}")
+        format!("{base}/{clean_key}")
     } else {
-        format!("{endpoint}/{bucket}/{prefix}/{clean_key}")
+        format!("{base}/{prefix}/{clean_key}")
     }
 }
 
@@ -2195,9 +2615,17 @@ async fn send_signed_s3_request(
         Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or_default()),
         None => parsed.host_str().unwrap_or_default().to_string(),
     };
-    let canonical_uri = parsed.path();
+    let canonical_uri = match parsed.path() {
+        "" => "/",
+        path => path,
+    };
     let canonical_query = parsed.query().unwrap_or("");
     let now = Utc::now();
+    let region = if is_known_lowercase_s3_endpoint(&cfg.s3_endpoint) {
+        cfg.s3_region.trim().to_ascii_lowercase()
+    } else {
+        cfg.s3_region.trim().to_string()
+    };
 
     let (amz_date, payload_hash, auth_header) = sign_s3_v4(
         method,
@@ -2205,7 +2633,7 @@ async fn send_signed_s3_request(
         canonical_uri,
         canonical_query,
         payload,
-        &cfg.s3_region,
+        &region,
         &cfg.s3_access_key_id,
         &cfg.s3_secret_access_key,
         now,
@@ -2399,5 +2827,67 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(custom_cfg.s3_provider(), "custom");
+    }
+
+    #[test]
+    fn normalizes_s3_endpoints_with_bucket_suffix_or_vhost() {
+        assert_eq!(
+            normalize_s3_endpoint(
+                "https://abc123.r2.cloudflarestorage.com/my-backups/",
+                "my-backups"
+            ),
+            "https://abc123.r2.cloudflarestorage.com"
+        );
+        assert_eq!(
+            normalize_s3_endpoint(
+                "https://my-backups.s3.us-east-1.amazonaws.com/",
+                "my-backups"
+            ),
+            "https://s3.us-east-1.amazonaws.com"
+        );
+        assert_eq!(
+            normalize_s3_endpoint("http://127.0.0.1:9000/", "my-backups"),
+            "http://127.0.0.1:9000"
+        );
+    }
+
+    #[test]
+    fn formats_s3_xml_errors_and_region_mismatches() {
+        let cfg = BackupsConfig {
+            s3_endpoint: "https://s3.us-east-1.amazonaws.com".into(),
+            s3_bucket: "prod-backups".into(),
+            s3_region: "us-east-1".into(),
+            ..Default::default()
+        };
+
+        let region_err = format_s3_error_message(
+            &cfg,
+            &cfg.s3_endpoint,
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+            Some("us-west-2"),
+            "",
+        );
+        assert!(region_err.contains("us-west-2"));
+        assert!(region_err.contains("us-east-1"));
+
+        let sig_err = format_s3_error_message(
+            &cfg,
+            &cfg.s3_endpoint,
+            reqwest::StatusCode::FORBIDDEN,
+            None,
+            "<Error><Code>SignatureDoesNotMatch</Code><Message>bad sig</Message></Error>",
+        );
+        assert!(sig_err.contains("SignatureDoesNotMatch"));
+        assert!(sig_err.contains("Secret Access Key"));
+
+        let access_err = format_s3_error_message(
+            &cfg,
+            &cfg.s3_endpoint,
+            reqwest::StatusCode::FORBIDDEN,
+            None,
+            "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+        );
+        assert!(access_err.contains("AccessDenied"));
+        assert!(access_err.contains("PutObject"));
     }
 }

@@ -154,6 +154,10 @@ pub struct FleetJobSpec {
     /// Source service key (`{project}/{env}/{service}`) for `db_dump`.
     #[serde(default)]
     pub failover_service_key: String,
+    /// `service_backups.id` when `db_dump` / `db_restore` is running for a
+    /// standard Homebody Backups snapshot (as opposed to Cloud Failover).
+    #[serde(default)]
+    pub service_backup_id: Option<PrimaryKey>,
 }
 
 /// Server-side minimum cadence guard (`(node_id, service_id) -> last_ingested_at`)
@@ -1822,6 +1826,16 @@ pub async fn enqueue_service_stop(
     }
 }
 
+/// Returns true when `service_id` is assigned to one or more Fleet compute
+/// nodes (used to route on-demand backups/restores over Fleet instead of local
+/// Docker).
+pub async fn has_fleet_targets_for_service(db: &PgPool, service_id: PrimaryKey) -> bool {
+    ServiceFleetTarget::list_for_service(db, service_id)
+        .await
+        .map(|targets| !targets.is_empty())
+        .unwrap_or(false)
+}
+
 /// Picks an online Fleet node currently running `service_id` (returning
 /// `(fleet_node_id, runtime_ref)`), used for remote zero-port log & DB inspection.
 async fn find_active_fleet_target_for_service(
@@ -2057,8 +2071,110 @@ pub async fn run_remote_db_dump(
     Ok(())
 }
 
-/// Streams a standby failover DB snapshot to an authenticated Fleet node agent
-/// that is actively executing a `db_restore` job (`job_id`).
+fn non_secret_db_hints(service: &Service) -> BTreeMap<String, String> {
+    let mut db_hints = BTreeMap::new();
+    for key in [
+        "POSTGRES_USER",
+        "POSTGRES_DB",
+        "SQLITE_DB_PATH",
+        "SQLITE_PATH",
+    ] {
+        if let Some(val) = service.env_vars.get(key)
+            && !val.trim().is_empty()
+        {
+            db_hints.insert(key.to_string(), val.clone());
+        }
+    }
+    db_hints
+}
+
+/// Dumps a running database/volume container on a remote Fleet compute node and
+/// stores the encrypted snapshot for `service_backups.id == backup_id`.
+pub async fn run_remote_service_backup_dump(
+    db: &PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    engine: crate::infra::backups::BackupEngine,
+    backup_id: PrimaryKey,
+) -> Result<String> {
+    let (node_id, target_ref) = find_active_fleet_target_for_service(db, service.id).await?;
+    let (p_slug, e_slug, s_slug) = namespaced_fleet_slugs(project, env, service);
+    let runtime_ref = if !target_ref.trim().is_empty() {
+        target_ref
+    } else {
+        service.runtime_id.clone()
+    };
+    let spec = FleetJobSpec {
+        project_id: project.id,
+        environment_id: env.id,
+        service_id: service.id,
+        project_slug: p_slug,
+        env_slug: e_slug,
+        service_slug: s_slug,
+        service_name: service.name.clone(),
+        runtime_ref,
+        env_vars: non_secret_db_hints(service),
+        backup_engine: engine.as_str().to_string(),
+        service_backup_id: Some(backup_id),
+        ..Default::default()
+    };
+    dispatch_ephemeral_fleet_job(
+        db,
+        node_id,
+        service.id,
+        "db_dump",
+        &spec,
+        Duration::from_secs(240),
+    )
+    .await
+}
+
+/// Restores a Homebody Backups snapshot (`service_backups.id == backup_id`)
+/// into a running database/volume container on a remote Fleet compute node.
+pub async fn run_remote_service_backup_restore(
+    db: &PgPool,
+    project: &Project,
+    env: &Environment,
+    service: &Service,
+    engine: crate::infra::backups::BackupEngine,
+    backup_id: PrimaryKey,
+) -> Result<()> {
+    let (node_id, target_ref) = find_active_fleet_target_for_service(db, service.id).await?;
+    let (p_slug, e_slug, s_slug) = namespaced_fleet_slugs(project, env, service);
+    let runtime_ref = if !target_ref.trim().is_empty() {
+        target_ref
+    } else {
+        service.runtime_id.clone()
+    };
+    let spec = FleetJobSpec {
+        project_id: project.id,
+        environment_id: env.id,
+        service_id: service.id,
+        project_slug: p_slug,
+        env_slug: e_slug,
+        service_slug: s_slug,
+        service_name: service.name.clone(),
+        runtime_ref,
+        env_vars: non_secret_db_hints(service),
+        backup_engine: engine.as_str().to_string(),
+        service_backup_id: Some(backup_id),
+        ..Default::default()
+    };
+    let _ = dispatch_ephemeral_fleet_job(
+        db,
+        node_id,
+        service.id,
+        "db_restore",
+        &spec,
+        Duration::from_secs(240),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Streams a standby failover DB snapshot or Homebody Backups snapshot to an
+/// authenticated Fleet node agent actively executing a `db_restore` job.
 pub async fn fetch_job_failover_blob(
     db: &PgPool,
     node: &FleetNode,
@@ -2075,6 +2191,19 @@ pub async fn fetch_job_failover_blob(
     let raw = encryption::decrypt(&job.spec_json_encrypted)?;
     let spec: FleetJobSpec = serde_json::from_str(&raw)
         .map_err(|_| AppError::Internal("Invalid Fleet job spec.".into()))?;
+    if let Some(backup_id) = spec.service_backup_id {
+        let backup = crate::infra::backups::ServiceBackup::find_by_id(db, backup_id).await?;
+        if backup.service_id != Some(job.service_id)
+            || backup.project_id != Some(spec.project_id)
+            || backup.status != "succeeded"
+        {
+            return Err(AppError::Forbidden(
+                "Backup snapshot does not belong to this active restore job.".into(),
+            ));
+        }
+        let (_, bytes) = crate::infra::backups::download_backup_bytes(db, &backup).await?;
+        return Ok(bytes);
+    }
     let (Some(connect_node_id), Some(snapshot_id)) =
         (spec.failover_node_id, spec.failover_snapshot_id)
     else {
@@ -2096,7 +2225,8 @@ pub async fn fetch_job_failover_blob(
 }
 
 /// Stores an uploaded `db_dump` blob from an authenticated Fleet node agent
-/// actively executing a Cloud Failover failback dump (`job_id`).
+/// actively executing a Cloud Failover failback dump or a Homebody Backups
+/// snapshot (`job_id`).
 pub async fn store_job_failback_blob(
     db: &PgPool,
     node: &FleetNode,
@@ -2114,6 +2244,20 @@ pub async fn store_job_failback_blob(
     let raw = encryption::decrypt(&job.spec_json_encrypted)?;
     let spec: FleetJobSpec = serde_json::from_str(&raw)
         .map_err(|_| AppError::Internal("Invalid Fleet job spec.".into()))?;
+    if let Some(backup_id) = spec.service_backup_id {
+        let engine = crate::infra::backups::BackupEngine::parse(&spec.backup_engine);
+        return crate::infra::backups::store_remote_service_backup_bytes(
+            db,
+            backup_id,
+            spec.project_id,
+            spec.environment_id,
+            job.service_id,
+            &spec.service_slug,
+            engine,
+            bytes,
+        )
+        .await;
+    }
     let Some(connect_node_id) = spec.failover_node_id else {
         return Err(AppError::BadRequest(
             "Missing failover_node_id on db_dump job.".into(),
@@ -4028,7 +4172,12 @@ async fn execute_claimed_job(
             Ok(()) => AgentCompleteRequest {
                 succeeded: true,
                 logs: format!(
-                    "[homebody] restored failover snapshot ({} bytes)\n",
+                    "[homebody] restored {} snapshot ({} bytes)\n",
+                    if job.spec.service_backup_id.is_some() {
+                        "backup"
+                    } else {
+                        "failover"
+                    },
                     bytes.len()
                 ),
                 runtime_ref: container,
@@ -4099,7 +4248,12 @@ async fn execute_claimed_job(
             Ok(r) if r.status().is_success() => AgentCompleteRequest {
                 succeeded: true,
                 logs: format!(
-                    "[homebody] uploaded failback dump ({} bytes)\n",
+                    "[homebody] uploaded {} dump ({} bytes)\n",
+                    if job.spec.service_backup_id.is_some() {
+                        "backup"
+                    } else {
+                        "failback"
+                    },
                     bytes.len()
                 ),
                 runtime_ref: container,
@@ -5529,5 +5683,237 @@ mod tests {
             .unwrap()
             .expect("healthy fallback node picked");
         assert_eq!(fallback.id, node_b.id);
+    }
+
+    #[sqlx::test]
+    async fn remote_fleet_service_backup_and_restore_roundtrip(pool: sqlx::PgPool) {
+        use crate::domain::environment::Environment;
+        use crate::domain::project::{CreateProject, Project};
+        use crate::domain::service::{CreateService, Service};
+        use crate::domain::user::Role;
+        use crate::domain::value_objects::orchestrator::{AutoUpgradePolicy, ServiceSourceKind};
+        use crate::domain::value_objects::slug::Slug;
+        use crate::test_support::insert_user;
+
+        let owner = insert_user(&pool, "fleet-bk@example.com", Role::Admin, "127.0.0.1").await;
+        let project = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: owner.id,
+                team_id: None,
+                name: "Backup App".into(),
+                slug: Slug::parse("backup-app").unwrap(),
+                description: String::new(),
+                logo: "rocket".into(),
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let env = Environment::create(
+            &pool,
+            project.id,
+            "Production",
+            &Slug::parse("production").unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert("POSTGRES_USER".to_string(), "appuser".to_string());
+        env_vars.insert("POSTGRES_DB".to_string(), "appdb".to_string());
+        env_vars.insert(
+            "POSTGRES_PASSWORD".to_string(),
+            "super-secret-pw".to_string(),
+        );
+        let svc = Service::create(
+            &pool,
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                plugin_id: None,
+                plugin_version: String::new(),
+                auto_upgrade: AutoUpgradePolicy::Manual,
+                name: "PostgreSQL 18".into(),
+                slug: Slug::parse("postgresql-18").unwrap(),
+                source_kind: ServiceSourceKind::Image,
+                image: "postgres:18-alpine".into(),
+                git_repo: String::new(),
+                git_branch: "main".into(),
+                start_command: String::new(),
+                internal_port: 5432,
+                public_domain: String::new(),
+                env_vars,
+                plugin_config_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let node = FleetNode::create(&pool, "bk-node", "us-east", "", "hash-bk", "hbf_bkbk")
+            .await
+            .unwrap();
+        let other_node =
+            FleetNode::create(&pool, "other-node", "us-east", "", "hash-oth", "hbf_ooth")
+                .await
+                .unwrap();
+        FleetNode::update_heartbeat(
+            &pool,
+            node.id,
+            crate::domain::fleet::FleetHeartbeatInput {
+                hostname: "bk-node",
+                arch: "x86_64",
+                cpu_cores: 4,
+                ram_mib: 8192,
+                docker_version: "29.0",
+                reported_public_url: None,
+                provider: "aws",
+                availability_zone: "us-east-2a",
+                free_ram_mib: 4096,
+                free_disk_mib: 40_000,
+                active_containers: 1,
+                container_runtime: "runsc",
+                strict_isolation: true,
+            },
+        )
+        .await
+        .unwrap();
+        ServiceFleetTarget::replace_for_service(&pool, svc.id, &[node.id], 1)
+            .await
+            .unwrap();
+
+        let sample_dump = b"PGDMP\x01\x0e\x00\x04\x08fleet-remote-backup-payload".to_vec();
+
+        // Spawn simulated Fleet agent handling 1 db_dump + 1 db_restore job.
+        let agent_pool = pool.clone();
+        let agent_node = node.clone();
+        let rogue_node = other_node.clone();
+        let agent_dump = sample_dump.clone();
+        let agent = tokio::spawn(async move {
+            let mut handled = 0;
+            while handled < 2 {
+                let Some(claimed) = poll_next_job(
+                    &agent_pool,
+                    &agent_node,
+                    &AgentPollRequest {
+                        hostname: "bk-node".into(),
+                        arch: "x86_64".into(),
+                        cpu_cores: 4,
+                        ram_mib: 8192,
+                        docker_version: "29.0".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap() else {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                };
+                handled += 1;
+                // Secrets MUST never be sent in remote backup/restore job specs.
+                assert!(!claimed.spec.env_vars.contains_key("POSTGRES_PASSWORD"));
+                assert_eq!(
+                    claimed
+                        .spec
+                        .env_vars
+                        .get("POSTGRES_USER")
+                        .map(String::as_str),
+                    Some("appuser")
+                );
+                assert!(claimed.spec.service_backup_id.is_some());
+
+                if claimed.action == "db_dump" {
+                    // Cross-node upload must be rejected.
+                    assert!(
+                        store_job_failback_blob(&agent_pool, &rogue_node, claimed.id, &agent_dump)
+                            .await
+                            .is_err()
+                    );
+                    store_job_failback_blob(&agent_pool, &agent_node, claimed.id, &agent_dump)
+                        .await
+                        .unwrap();
+                    // Replay upload onto the same backup row must be rejected.
+                    assert!(
+                        store_job_failback_blob(&agent_pool, &agent_node, claimed.id, &agent_dump)
+                            .await
+                            .is_err()
+                    );
+                    complete_job(
+                        &agent_pool,
+                        &agent_node,
+                        claimed.id,
+                        &AgentCompleteRequest {
+                            succeeded: true,
+                            logs: "[homebody] uploaded backup dump\n".into(),
+                            runtime_ref: "hb-backup-app-production-postgresql-18".into(),
+                            access_url: String::new(),
+                            local_port: 0,
+                            error_message: String::new(),
+                            build_secs: 0,
+                            preserve_existing_on_failure: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    assert_eq!(claimed.action, "db_restore");
+                    // Cross-node download must be rejected.
+                    assert!(
+                        fetch_job_failover_blob(&agent_pool, &rogue_node, claimed.id)
+                            .await
+                            .is_err()
+                    );
+                    let fetched = fetch_job_failover_blob(&agent_pool, &agent_node, claimed.id)
+                        .await
+                        .unwrap();
+                    assert_eq!(fetched, agent_dump);
+                    complete_job(
+                        &agent_pool,
+                        &agent_node,
+                        claimed.id,
+                        &AgentCompleteRequest {
+                            succeeded: true,
+                            logs: "[homebody] restored backup snapshot\n".into(),
+                            runtime_ref: "hb-backup-app-production-postgresql-18".into(),
+                            access_url: String::new(),
+                            local_port: 0,
+                            error_message: String::new(),
+                            build_secs: 0,
+                            preserve_existing_on_failure: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let backup =
+            crate::infra::backups::run_service_backup(&pool, &project, &env, &svc, "manual")
+                .await
+                .unwrap();
+        assert_eq!(backup.status, "succeeded");
+        assert!(backup.size_bytes > 0);
+        assert!(!backup.storage_key.is_empty());
+
+        let (_, downloaded) = crate::infra::backups::download_backup_bytes(&pool, &backup)
+            .await
+            .unwrap();
+        assert_eq!(downloaded, sample_dump);
+
+        let msg =
+            crate::infra::backups::restore_service_backup(&pool, &project, &env, &svc, &backup)
+                .await
+                .unwrap();
+        assert!(msg.contains("Restored PostgreSQL snapshot"));
+        agent.await.unwrap();
+
+        // Clean up the encrypted local snapshot file created by the test.
+        crate::infra::backups::delete_backup(&pool, &backup)
+            .await
+            .unwrap();
     }
 }
