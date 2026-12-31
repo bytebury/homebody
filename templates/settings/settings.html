@@ -284,7 +284,7 @@
           <button type="button" class="btn-primary" data-push-toggle disabled>
             Enable push alerts
           </button>
-          <button type="button" hx-get="/settings/pair-phone" hx-target="#modal" class="btn-secondary">
+          <button type="button" hx-post="/settings/pair-phone" hx-target="#modal" class="btn-secondary">
             Pair Phone (QR)
           </button>
           {% if !push_subscriptions.is_empty() %}
@@ -508,8 +508,9 @@
           </p>
           <div
             data-github-picker-slot
+            data-readonly-picker="1"
             hx-get="/projects/github/repos"
-            hx-trigger="load"
+            hx-trigger="{% if active_tab == "github" %}load{% else %}hb-tab-activated once{% endif %}"
             hx-swap="innerHTML"
           >
             <div class="border border-zinc-800 bg-[#0d0d11] px-3 py-3 font-mono text-xs text-zinc-500">

@@ -16,6 +16,7 @@ use crate::infra::api::extract::validated_form::ValidatedForm;
 use crate::infra::connect::{self, ConnectNodeRow, ConnectNodeSummary, PendingChallengeInfo};
 use crate::infra::origin;
 use crate::infra::rate_limit;
+use crate::infra::rate_limit::RateLimiter;
 use crate::infra::seo::PageMeta;
 use crate::prelude::*;
 use axum::Json;
@@ -23,6 +24,40 @@ use axum::Router;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+static CONNECT_NODE_API_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(240, Duration::from_secs(60)));
+static CONNECT_NODE_AUTH_FAIL_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(30, Duration::from_secs(60)));
+
+async fn limit_connect_node_api(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::extract::FromRequestParts;
+    let (mut parts, body) = request.into_parts();
+    let ip = match RealIp::from_request_parts(&mut parts, &()).await {
+        Ok(RealIp(ip)) => ip,
+        Err(err) => return json_err(err),
+    };
+    let now = Instant::now();
+    if CONNECT_NODE_AUTH_FAIL_LIMITER.is_limited(&ip, now)
+        || !CONNECT_NODE_API_LIMITER.allow(&ip, now)
+    {
+        return json_err(AppError::TooManyRequests(
+            "Too many Homebody Connect node API requests. Please slow down.".into(),
+        ));
+    }
+    let resp = next
+        .run(axum::extract::Request::from_parts(parts, body))
+        .await;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        CONNECT_NODE_AUTH_FAIL_LIMITER.allow(&ip, Instant::now());
+    }
+    resp
+}
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use serde_json::json;
@@ -45,8 +80,7 @@ pub fn routes() -> Router<SharedState> {
         rate_limited = rate_limited.route_layer(axum::middleware::from_fn(rate_limit::limit_auth));
     }
 
-    Router::new()
-        .merge(rate_limited)
+    let node_api_routes = Router::new()
         .route("/api/connect/node/routes", put(api_upsert_route))
         .route("/api/connect/node/routes/sync", post(api_sync_route))
         .route("/api/connect/node/routes", delete(api_remove_route))
@@ -76,6 +110,11 @@ pub fn routes() -> Router<SharedState> {
             "/api/connect/node/failover/failback/ack",
             post(api_ack_failback),
         )
+        .route_layer(axum::middleware::from_fn(limit_connect_node_api));
+
+    Router::new()
+        .merge(rate_limited)
+        .merge(node_api_routes)
         .route("/connect", get(connect_dashboard))
         .route("/connect/nodes/{id}/rename", post(rename_node_from_web))
         .route("/connect/nodes/{id}/team", post(update_node_team))
@@ -171,7 +210,9 @@ async fn api_node_tunnel_ws(
         Err(err) => return json_err(err),
     };
     let key = crate::infra::edge_tunnel::TunnelKey::Connect(node.id);
-    ws.on_upgrade(move |socket| crate::infra::edge_tunnel::handle_hub_tunnel_ws(key, socket))
+    ws.max_frame_size(1024 * 1024)
+        .max_message_size(1024 * 1024)
+        .on_upgrade(move |socket| crate::infra::edge_tunnel::handle_hub_tunnel_ws(key, socket))
 }
 
 async fn api_device_start(
@@ -1123,7 +1164,7 @@ async fn api_upload_failover_snapshot(
     State(state): State<SharedState>,
     headers: HeaderMap,
     Query(query): Query<UploadFailoverSnapshotQuery>,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let token = match extract_bearer(&headers) {
         Ok(t) => t,
@@ -1133,12 +1174,22 @@ async fn api_upload_failover_snapshot(
         Ok(n) => n,
         Err(err) => return json_err(err),
     };
+    // Buffer the snapshot body ONLY after bearer auth succeeds so unauthenticated
+    // callers cannot force 128 MiB allocations into RAM.
+    let bytes = match axum::body::to_bytes(body, 128 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_err(AppError::BadRequest(
+                "Snapshot payload exceeds 128 MiB limit or failed to read.".into(),
+            ));
+        }
+    };
     match crate::infra::failover::handle_standby_snapshot_upload(
         state.db.as_ref(),
         node.id,
         &query.service_key,
         &query.engine,
-        &body,
+        &bytes,
     )
     .await
     {

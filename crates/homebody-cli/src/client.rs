@@ -22,12 +22,14 @@ impl HomebodyClient {
     pub fn new(creds: Credentials) -> Result<Self, String> {
         let ua = format!("homebody-cli/{}", env!("CARGO_PKG_VERSION"));
         let http = Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(300))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(&ua)
             .build()
             .map_err(|e| format!("Failed initializing HTTP client: {e}"))?;
         let stream_http = Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(&ua)
             .build()
             .map_err(|e| format!("Failed initializing streaming HTTP client: {e}"))?;
@@ -209,8 +211,21 @@ impl HomebodyClient {
             })
         } else {
             let target = output.unwrap_or(&default_filename).to_string();
-            let mut file = std::fs::File::create(&target)
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let mut file = open_opts
+                .open(&target)
                 .map_err(|e| format!("Failed creating {target}: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
             while let Some(chunk) = resp
                 .chunk()
                 .await

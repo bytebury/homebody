@@ -65,7 +65,7 @@
               <td>{% call users_ui::role_badge(u.role) %}{% endcall %}</td>
               <td class="text-zinc-400">
                 {% if let Some(cid) = u.stripe_customer_id %}
-                  <a href="https://dashboard.stripe.com/customers/{{ cid }}" target="_blank" rel="noopener"
+                  <a href="https://dashboard.stripe.com/customers/{{ cid }}" target="_blank" rel="noopener noreferrer"
                      class="btn-link font-mono text-xs" data-tooltip="Open in Stripe dashboard">{{ cid }}</a>
                 {% else %}
                   <span class="text-zinc-400">-</span>

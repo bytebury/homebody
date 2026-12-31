@@ -35,7 +35,7 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/settings", get(settings_page).patch(update_name))
         .route("/settings/avatar", post(choose_pixel_avatar))
-        .route("/settings/pair-phone", get(pair_phone_modal))
+        .route("/settings/pair-phone", post(pair_phone_modal))
         .route("/settings/sessions", delete(sign_out_everywhere))
         .route(
             "/settings/photo",
@@ -619,7 +619,7 @@ async fn connect_discord_channel(
     let redirect_uri = channel_oauth::discord_callback_url(Some(&headers));
     let auth_url = channel_oauth::discord_authorize_url(&state_val, &redirect_uri)?;
     let cookies = cookies.add(build_channel_oauth_cookie(state_val, &headers));
-    Ok((cookies, axum::response::Redirect::to(&auth_url)))
+    Ok((cookies, redirect!(&auth_url, &headers)))
 }
 
 async fn discord_channel_callback(
@@ -638,7 +638,7 @@ async fn discord_channel_callback(
     if !query.error.is_empty() {
         return Ok((
             cookies,
-            axum::response::Redirect::to("/settings?tab=channels&channel_err=cancelled"),
+            redirect!("/settings?tab=channels&channel_err=cancelled", &headers),
         ));
     }
     let expected_prefix = format!("discord:{}:", user.id);
@@ -649,7 +649,7 @@ async fn discord_channel_callback(
     {
         return Ok((
             cookies,
-            axum::response::Redirect::to("/settings?tab=channels&channel_err=state"),
+            redirect!("/settings?tab=channels&channel_err=state", &headers),
         ));
     }
 
@@ -669,19 +669,19 @@ async fn discord_channel_callback(
                 tracing::warn!(user_id = user.id, %err, "failed to persist Discord OAuth webhook");
                 return Ok((
                     cookies,
-                    axum::response::Redirect::to("/settings?tab=channels&channel_err=exchange"),
+                    redirect!("/settings?tab=channels&channel_err=exchange", &headers),
                 ));
             }
             Ok((
                 cookies,
-                axum::response::Redirect::to("/settings?tab=channels&connected=discord"),
+                redirect!("/settings?tab=channels&connected=discord", &headers),
             ))
         }
         Err(err) => {
             tracing::warn!(user_id = user.id, %err, "Discord webhook OAuth exchange failed");
             Ok((
                 cookies,
-                axum::response::Redirect::to("/settings?tab=channels&channel_err=exchange"),
+                redirect!("/settings?tab=channels&channel_err=exchange", &headers),
             ))
         }
     }
@@ -697,7 +697,7 @@ async fn connect_slack_channel(
     let redirect_uri = channel_oauth::slack_callback_url(Some(&headers));
     let auth_url = channel_oauth::slack_authorize_url(&state_val, &redirect_uri)?;
     let cookies = cookies.add(build_channel_oauth_cookie(state_val, &headers));
-    Ok((cookies, axum::response::Redirect::to(&auth_url)))
+    Ok((cookies, redirect!(&auth_url, &headers)))
 }
 
 async fn slack_channel_callback(
@@ -716,7 +716,7 @@ async fn slack_channel_callback(
     if !query.error.is_empty() {
         return Ok((
             cookies,
-            axum::response::Redirect::to("/settings?tab=channels&channel_err=cancelled"),
+            redirect!("/settings?tab=channels&channel_err=cancelled", &headers),
         ));
     }
     let expected_prefix = format!("slack:{}:", user.id);
@@ -727,7 +727,7 @@ async fn slack_channel_callback(
     {
         return Ok((
             cookies,
-            axum::response::Redirect::to("/settings?tab=channels&channel_err=state"),
+            redirect!("/settings?tab=channels&channel_err=state", &headers),
         ));
     }
 
@@ -747,19 +747,19 @@ async fn slack_channel_callback(
                 tracing::warn!(user_id = user.id, %err, "failed to persist Slack OAuth webhook");
                 return Ok((
                     cookies,
-                    axum::response::Redirect::to("/settings?tab=channels&channel_err=exchange"),
+                    redirect!("/settings?tab=channels&channel_err=exchange", &headers),
                 ));
             }
             Ok((
                 cookies,
-                axum::response::Redirect::to("/settings?tab=channels&connected=slack"),
+                redirect!("/settings?tab=channels&connected=slack", &headers),
             ))
         }
         Err(err) => {
             tracing::warn!(user_id = user.id, %err, "Slack webhook OAuth exchange failed");
             Ok((
                 cookies,
-                axum::response::Redirect::to("/settings?tab=channels&channel_err=exchange"),
+                redirect!("/settings?tab=channels&channel_err=exchange", &headers),
             ))
         }
     }

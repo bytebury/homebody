@@ -523,6 +523,13 @@ async fn complete_device_pair(
     let sign_in = CreateUser::from_existing(&user, ip);
     let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
     SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
+    crate::infra::alerts::emit_sign_in_for_user(
+        state.db.clone(),
+        user.id,
+        "via QR phone pairing",
+        &user.last_known_ip,
+        "sign-in-qr",
+    );
     info!(user_id = user.id, "signed in via QR phone pairing");
 
     let dest = if user.is_admin() && !connect::is_relay_enabled() {

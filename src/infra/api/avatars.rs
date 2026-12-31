@@ -21,6 +21,20 @@ async fn avatar(
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse> {
+    let is_release_media: bool = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM release_note_images WHERE image_id = $1
+        ) AS "exists!"
+        "#,
+        id
+    )
+    .fetch_one(state.db.as_ref())
+    .await
+    .unwrap_or(false);
+    if is_release_media {
+        return Err(AppError::NotFound("Avatar not found.".to_string()));
+    }
     let image = state.images.download(&id, SIZE).await?;
     Ok(super::image_response(image))
 }

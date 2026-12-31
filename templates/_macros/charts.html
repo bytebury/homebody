@@ -17,13 +17,13 @@
       role="img"
       aria-label="Metric trend chart (min {{ chart.min_label }}, avg {{ chart.avg_label }}, peak {{ chart.max_label }})"
     >
-      <line x1="0" y1="6" x2="240" y2="6" stroke="#27272a" stroke-width="0.6" stroke-dasharray="2 2" />
-      <line x1="0" y1="29" x2="240" y2="29" stroke="#27272a" stroke-width="0.6" stroke-dasharray="2 2" />
-      <line x1="0" y1="52" x2="240" y2="52" stroke="#27272a" stroke-width="0.8" />
+      <line x1="0" y1="6" x2="240" y2="6" stroke="var(--hb-border)" stroke-width="0.6" stroke-dasharray="2 2" />
+      <line x1="0" y1="29" x2="240" y2="29" stroke="var(--hb-border)" stroke-width="0.6" stroke-dasharray="2 2" />
+      <line x1="0" y1="52" x2="240" y2="52" stroke="var(--hb-border)" stroke-width="0.8" />
       <polygon fill="{{ stroke }}" fill-opacity="0.14" points="{{ chart.area_points }}" />
       <polyline fill="none" stroke="{{ stroke }}" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" points="{{ chart.line_points }}" />
-      <line data-chart-cursor x1="0" y1="4" x2="0" y2="52" stroke="#a1a1aa" stroke-width="1" stroke-dasharray="2 2" hidden />
-      <circle data-chart-dot cx="0" cy="0" r="3.5" fill="{{ stroke }}" stroke="#0a0a0d" stroke-width="1.5" hidden />
+      <line data-chart-cursor x1="0" y1="4" x2="0" y2="52" stroke="var(--hb-text-muted)" stroke-width="1" stroke-dasharray="2 2" hidden />
+      <circle data-chart-dot cx="0" cy="0" r="3.5" fill="{{ stroke }}" stroke="var(--hb-surface)" stroke-width="1.5" hidden />
     </svg>
   </div>
   <div class="flex min-h-[16px] flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px]">

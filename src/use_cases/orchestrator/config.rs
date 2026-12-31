@@ -241,8 +241,24 @@ impl OrchestratorUseCases {
         }
         if !image.is_empty() {
             crate::infra::docker::validate_container_image(image).map_err(AppError::BadRequest)?;
+            if !user.is_admin()
+                && crate::infra::docker::parse_aws_ecr_host_and_region(image).is_some()
+            {
+                return Err(AppError::Forbidden(
+                    "Private AWS ECR image references require administrator privileges.".into(),
+                ));
+            }
         }
         if !git_repo.is_empty() {
+            if git_repo.starts_with('/')
+                && (!user.is_admin()
+                    || !crate::infra::capabilities::current().local_docker_workloads_enabled())
+            {
+                return Err(AppError::Forbidden(
+                    "Local host directory builds are only available to administrators on self-hosted servers."
+                        .into(),
+                ));
+            }
             crate::infra::docker::validate_git_source(git_repo, branch)
                 .map_err(AppError::BadRequest)?;
         }

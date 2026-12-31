@@ -66,7 +66,10 @@ impl CheckoutUseCase {
 
     pub async fn execute(&self, customer_id: CustomerId, plan: Plan) -> Result<CheckoutSession> {
         let website_url = origin::resolve(None);
-        let success_url = format!("{}/checkout/success", website_url);
+        let success_url = format!(
+            "{}/checkout/success?session_id={{CHECKOUT_SESSION_ID}}",
+            website_url
+        );
         let price = plan.price_from_env().ok_or_else(|| {
             AppError::BadRequest(format!("Plan {} is not configured.", plan.env_var()))
         })?;
@@ -84,5 +87,16 @@ impl CheckoutUseCase {
         CheckoutSession::create(&self.stripe.client, session)
             .await
             .map_err(Into::into)
+    }
+
+    pub async fn has_active_subscription(&self, customer_id: &CustomerId) -> Result<bool> {
+        Ok(
+            shima::subscription::Subscription::active_for_customer(
+                &self.stripe.client,
+                customer_id,
+            )
+            .await?
+            .is_some(),
+        )
     }
 }

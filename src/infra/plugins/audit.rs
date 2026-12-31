@@ -103,9 +103,29 @@ pub fn audit_plugin_manifest(
                 || key_up.contains("API_KEY")
                 || key_up.contains("MASTER_KEY")
                 || key_up.contains("PRIVATE_KEY");
-            let is_placeholder = v.trim().starts_with("{{") && v.trim().ends_with("}}");
+            let is_placeholder = {
+                let t = v.trim();
+                t.starts_with("{{")
+                    && t.ends_with("}}")
+                    && t.len() > 4
+                    && !t[2..t.len() - 2].contains("{{")
+                    && !t[2..t.len() - 2].contains("}}")
+            };
             if looks_secret && !v.trim().is_empty() && !is_placeholder {
                 hardcoded_secrets.push(k.as_str());
+            }
+        }
+        for field in &manifest.config {
+            let key_up = field.key.to_ascii_uppercase();
+            let looks_secret = field.field_type == "secret"
+                || key_up.contains("PASSWORD")
+                || key_up.contains("SECRET")
+                || key_up.contains("TOKEN")
+                || key_up.contains("API_KEY")
+                || key_up.contains("MASTER_KEY")
+                || key_up.contains("PRIVATE_KEY");
+            if looks_secret && !field.default.trim().is_empty() {
+                hardcoded_secrets.push(field.key.as_str());
             }
         }
         if hardcoded_secrets.is_empty() {
@@ -253,6 +273,12 @@ pub fn normalize_image_repo(image: &str) -> String {
     without_tag
         .strip_prefix("docker.io/library/")
         .or_else(|| without_tag.strip_prefix("docker.io/"))
+        .or_else(|| without_tag.strip_prefix("index.docker.io/library/"))
+        .or_else(|| without_tag.strip_prefix("index.docker.io/"))
+        .or_else(|| without_tag.strip_prefix("registry-1.docker.io/library/"))
+        .or_else(|| without_tag.strip_prefix("registry-1.docker.io/"))
+        .or_else(|| without_tag.strip_prefix("registry.hub.docker.com/library/"))
+        .or_else(|| without_tag.strip_prefix("registry.hub.docker.com/"))
         .or_else(|| without_tag.strip_prefix("library/"))
         .unwrap_or(without_tag)
         .to_string()

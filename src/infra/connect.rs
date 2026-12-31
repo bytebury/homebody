@@ -253,6 +253,8 @@ pub struct SsoUserPayload {
     #[serde(default)]
     pub auth_provider: String,
     #[serde(default)]
+    pub is_node_owner: bool,
+    #[serde(default)]
     pub teams: Vec<SyncedCloudTeam>,
     #[serde(default)]
     pub shared_team_name: Option<String>,
@@ -335,18 +337,108 @@ pub fn relay_domain() -> String {
         .unwrap_or_else(|| DEFAULT_CONNECT_DOMAIN.to_string())
 }
 
-/// True when this instance is configured to serve as the Homebody Connect relay.
-pub fn is_relay_enabled() -> bool {
-    let has_cf = env::var("HOMEBODY_CONNECT_CF_API_TOKEN")
+fn parse_optional_bool(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn non_local_host(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+    {
+        return None;
+    }
+    Some(host)
+}
+
+struct RelayDetectionInputs<'a> {
+    explicit_override: Option<&'a str>,
+    has_cf_token: bool,
+    env_cloud_compute: Option<&'a str>,
+    db_cloud_compute: Option<bool>,
+    edge_hub_enabled: bool,
+    relay_url: &'a str,
+    configured_urls: &'a [Option<&'a str>],
+}
+
+fn resolve_relay_enabled_inner(inputs: &RelayDetectionInputs<'_>) -> bool {
+    if let Some(explicit) = parse_optional_bool(inputs.explicit_override) {
+        return explicit;
+    }
+    if inputs.has_cf_token {
+        return true;
+    }
+    let cloud_compute = parse_optional_bool(inputs.env_cloud_compute).unwrap_or(false)
+        || inputs.db_cloud_compute.unwrap_or(false);
+    if cloud_compute && inputs.edge_hub_enabled {
+        return true;
+    }
+    if let Some(relay_host) = non_local_host(inputs.relay_url)
+        && inputs
+            .configured_urls
+            .iter()
+            .flatten()
+            .filter_map(|raw| non_local_host(raw))
+            .any(|host| host == relay_host)
+    {
+        return true;
+    }
+    false
+}
+
+/// Evaluates whether this instance serves as the hosted `homebody.cloud` hub
+/// using explicit Postgres capability overrides (avoiding `ENV_BASE` recursion).
+pub(crate) fn is_relay_enabled_for_overrides(
+    db_cloud_compute: Option<bool>,
+    db_public_url: Option<&str>,
+) -> bool {
+    let explicit_override = env::var("HOMEBODY_CLOUD_HUB")
+        .or_else(|_| env::var("HOMEBODY_CONNECT_RELAY"))
+        .ok();
+    let has_cf_token = env::var("HOMEBODY_CONNECT_CF_API_TOKEN")
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
-    let has_cloud_edge = env::var("HOMEBODY_CLOUD_COMPUTE").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    }) && crate::infra::edge_tunnel::is_edge_hub_enabled();
-    has_cf || has_cloud_edge
+    let env_cloud_compute = env::var("HOMEBODY_CLOUD_COMPUTE").ok();
+    let edge_hub_enabled = crate::infra::edge_tunnel::is_edge_hub_enabled();
+    let relay = relay_url();
+    let configured_origin = crate::infra::origin::configured();
+    let google_callback = env::var("GOOGLE_CALLBACK_URL").ok();
+    let github_callback = env::var("GITHUB_CALLBACK_URL").ok();
+    let configured_urls = [
+        configured_origin.as_deref(),
+        google_callback.as_deref(),
+        github_callback.as_deref(),
+        db_public_url,
+    ];
+    resolve_relay_enabled_inner(&RelayDetectionInputs {
+        explicit_override: explicit_override.as_deref(),
+        has_cf_token,
+        env_cloud_compute: env_cloud_compute.as_deref(),
+        db_cloud_compute,
+        edge_hub_enabled,
+        relay_url: &relay,
+        configured_urls: &configured_urls,
+    })
+}
+
+/// True when this instance is configured to serve as the Homebody Connect relay
+/// (the hosted `homebody.cloud` hub).
+pub fn is_relay_enabled() -> bool {
+    let db_cloud_compute = crate::infra::capabilities::db_cloud_compute_enabled();
+    let db_public_url = crate::infra::capabilities::db_public_server_url();
+    is_relay_enabled_for_overrides(db_cloud_compute, db_public_url.as_deref())
 }
 
 /// Maximum number of connected home servers allowed for `user`.
@@ -1200,9 +1292,11 @@ pub async fn relay_register_anonymous_node(
     db: &PgPool,
     node_name: &str,
     local_port: i32,
-    prefer_edge_tunnel: bool,
+    _prefer_edge_tunnel: bool,
 ) -> Result<InstantConnectResponse> {
-    let use_edge = prefer_edge_tunnel && crate::infra::edge_tunnel::is_edge_hub_enabled();
+    // Always use built-in Edge Tunnel whenever the hub supports it so
+    // unauthenticated callers cannot exhaust Cloudflare's 1,000-tunnel quota.
+    let use_edge = crate::infra::edge_tunnel::is_edge_hub_enabled();
     let domain = if use_edge {
         relay_domain()
     } else {
@@ -2306,6 +2400,7 @@ pub async fn relay_verify_sso_token(
         Some(tid) => Team::find_by_id(db, tid).await.ok().map(|t| t.name),
         None => None,
     };
+    let is_node_owner = node.user_id == Some(user.id);
     Ok(SsoUserPayload {
         email: user.email,
         first_name: user.first_name,
@@ -2313,6 +2408,7 @@ pub async fn relay_verify_sso_token(
         full_name: user.full_name,
         image_url: user.image_url,
         auth_provider,
+        is_node_owner,
         teams,
         shared_team_name,
     })
@@ -2335,7 +2431,7 @@ pub async fn relay_upsert_node_route(
     let _guard = lock.lock().await;
 
     let fresh = sqlx::query!(
-        "SELECT dashboard_hostname, routes_json, local_port, tunnel_id FROM connect_nodes WHERE id = $1",
+        "SELECT dashboard_hostname, routes_json, local_port, tunnel_id, failover_state FROM connect_nodes WHERE id = $1",
         node.id
     )
     .fetch_optional(db)
@@ -2354,13 +2450,56 @@ pub async fn relay_upsert_node_route(
             "`{hostname}` is already reserved for your Homebody dashboard."
         )));
     }
-    if is_hostname_taken(db, &hostname, Some(node.id)).await? {
+
+    // Acquire a hostname-scoped Postgres advisory lock inside a transaction so
+    // two nodes can never concurrently claim the same subdomain and split
+    // traffic across tenants in `EDGE_ROUTES`.
+    let mut tx = db.begin().await?;
+    sqlx::query!("SELECT pg_advisory_xact_lock(hashtext($1))", hostname)
+        .execute(&mut *tx)
+        .await?;
+
+    let taken_by_other = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM connect_nodes
+             WHERE id <> $2
+               AND (
+                   LOWER(dashboard_hostname) = LOWER($1)
+                   OR LOWER(routes_json) LIKE '%' || LOWER($1) || '%'
+               )
+        ) AS "exists!"
+        "#,
+        hostname,
+        node.id,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let taken_by_service = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM service_domains WHERE LOWER(hostname) = LOWER($1)
+        ) AS "exists!"
+        "#,
+        hostname,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if taken_by_other || taken_by_service {
         return Err(AppError::BadRequest(format!(
             "`{hostname}` is already in use. Pick a different subdomain."
         )));
     }
 
-    let mut routes: Vec<NodeRoute> = serde_json::from_str(&fresh.routes_json).unwrap_or_default();
+    let current_routes_json = sqlx::query_scalar!(
+        "SELECT routes_json FROM connect_nodes WHERE id = $1 FOR UPDATE",
+        node.id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Connected node not found.".to_string()))?;
+
+    let mut routes: Vec<NodeRoute> = serde_json::from_str(&current_routes_json).unwrap_or_default();
     let existing = routes
         .iter_mut()
         .find(|r| r.hostname.eq_ignore_ascii_case(&hostname));
@@ -2399,15 +2538,18 @@ pub async fn relay_upsert_node_route(
         routes_json,
         node.id,
     )
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
-    crate::infra::edge_tunnel::sync_connect_node_routes(
-        node.id,
-        &fresh.dashboard_hostname,
-        fresh.local_port,
-        &routes,
-    );
+    if fresh.failover_state != "active" {
+        crate::infra::edge_tunnel::sync_connect_node_routes(
+            node.id,
+            &fresh.dashboard_hostname,
+            fresh.local_port,
+            &routes,
+        );
+    }
 
     Ok(PublishedConnectRoute {
         url: format!("https://{hostname}"),
@@ -2548,9 +2690,9 @@ pub async fn relay_remove_node_route(
 pub async fn relay_teardown_node(db: &PgPool, node: &ConnectNodeRow) -> Result<()> {
     let lock = relay_node_lock(node.id);
     let _guard = lock.lock().await;
-    crate::infra::edge_tunnel::remove_all_routes_for_tunnel(
-        crate::infra::edge_tunnel::TunnelKey::Connect(node.id),
-    );
+    let tunnel_key = crate::infra::edge_tunnel::TunnelKey::Connect(node.id);
+    crate::infra::edge_tunnel::close_tunnel(tunnel_key);
+    crate::infra::edge_tunnel::remove_all_routes_for_tunnel(tunnel_key);
     if !crate::infra::edge_tunnel::is_edge_tunnel_id(&node.tunnel_id)
         && let Ok(cf) = relay_cloudflare().await
         && let Ok(client) = http_client()
@@ -3328,6 +3470,7 @@ pub async fn disconnect_client(db: &PgPool) -> Result<()> {
     sqlx::query!("DELETE FROM homebody_connect_client WHERE id = 1")
         .execute(db)
         .await?;
+    crate::infra::edge_tunnel::notify_connect_client_supervisor();
     if let Some(config) = existing {
         let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
         crate::infra::app_proxy::clear_zone(&config.domain);
@@ -3378,9 +3521,23 @@ pub async fn ensure_edge_error_worker() {
             return;
         }
     };
-    let Ok(client) = http_client() else {
+    let Ok(client) = Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(20))
+        .user_agent("homebody-connect/0.1")
+        .build()
+    else {
         return;
     };
+    if cf.account_id.is_empty()
+        || !cf
+            .account_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        warn!("skipping Cloudflare edge error worker sync: invalid account ID");
+        return;
+    }
 
     let boundary = "----HomebodyEdgeWorkerBoundary7MA4YWxkTrZu0gW";
     let metadata = json!({
@@ -3627,5 +3784,81 @@ mod tests {
         assert_eq!(cfg.default_app_subdomain("api"), "api-marcello");
         assert!(cfg.owns_zone_hostname("api-marcello.homebody.nexus"));
         assert!(!cfg.owns_zone_hostname("api.example.com"));
+    }
+
+    #[test]
+    fn detects_cloud_hub_from_env_db_and_configured_origin_without_cf_token() {
+        // Default self-hosted server has no CF token, no cloud compute, and no matching origin.
+        assert!(!resolve_relay_enabled_inner(&RelayDetectionInputs {
+            explicit_override: None,
+            has_cf_token: false,
+            env_cloud_compute: None,
+            db_cloud_compute: None,
+            edge_hub_enabled: true,
+            relay_url: DEFAULT_RELAY_URL,
+            configured_urls: &[Some("https://home.example.com")],
+        }));
+
+        // Loopback origins never trigger hub mode even if relay_url is also localhost.
+        assert!(!resolve_relay_enabled_inner(&RelayDetectionInputs {
+            explicit_override: None,
+            has_cf_token: false,
+            env_cloud_compute: None,
+            db_cloud_compute: None,
+            edge_hub_enabled: true,
+            relay_url: "http://localhost:8080",
+            configured_urls: &[Some("http://localhost:8080")],
+        }));
+
+        // Cloud Compute configured via Postgres (/admin/cloud) enables hub mode with Edge Tunnel.
+        assert!(resolve_relay_enabled_inner(&RelayDetectionInputs {
+            explicit_override: None,
+            has_cf_token: false,
+            env_cloud_compute: None,
+            db_cloud_compute: Some(true),
+            edge_hub_enabled: true,
+            relay_url: DEFAULT_RELAY_URL,
+            configured_urls: &[],
+        }));
+
+        // Configured origin or OAuth callback matching homebody.cloud enables hub mode.
+        assert!(resolve_relay_enabled_inner(&RelayDetectionInputs {
+            explicit_override: None,
+            has_cf_token: false,
+            env_cloud_compute: None,
+            db_cloud_compute: None,
+            edge_hub_enabled: true,
+            relay_url: DEFAULT_RELAY_URL,
+            configured_urls: &[Some("https://homebody.cloud")],
+        }));
+        assert!(resolve_relay_enabled_inner(&RelayDetectionInputs {
+            explicit_override: None,
+            has_cf_token: false,
+            env_cloud_compute: None,
+            db_cloud_compute: None,
+            edge_hub_enabled: true,
+            relay_url: DEFAULT_RELAY_URL,
+            configured_urls: &[Some("https://homebody.cloud/auth/google/callback")],
+        }));
+
+        // Explicit HOMEBODY_CLOUD_HUB / HOMEBODY_CONNECT_RELAY takes precedence both ways.
+        assert!(resolve_relay_enabled_inner(&RelayDetectionInputs {
+            explicit_override: Some("true"),
+            has_cf_token: false,
+            env_cloud_compute: None,
+            db_cloud_compute: None,
+            edge_hub_enabled: false,
+            relay_url: DEFAULT_RELAY_URL,
+            configured_urls: &[],
+        }));
+        assert!(!resolve_relay_enabled_inner(&RelayDetectionInputs {
+            explicit_override: Some("false"),
+            has_cf_token: true,
+            env_cloud_compute: Some("true"),
+            db_cloud_compute: Some(true),
+            edge_hub_enabled: true,
+            relay_url: DEFAULT_RELAY_URL,
+            configured_urls: &[Some("https://homebody.cloud")],
+        }));
     }
 }

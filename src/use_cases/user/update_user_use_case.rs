@@ -48,6 +48,14 @@ impl UpdateUserUseCase {
         }
 
         User::update_row(&mut *tx, existing.id, update).await?;
+        if !existing.email.eq_ignore_ascii_case(update.email.as_str()) {
+            crate::domain::team::Team::update_member_email_for_user(
+                &mut *tx,
+                existing.id,
+                update.email.as_str(),
+            )
+            .await?;
+        }
         let updated = User::find_by_id(&mut *tx, existing.id).await?;
         tx.commit().await?;
 

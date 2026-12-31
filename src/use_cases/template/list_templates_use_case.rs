@@ -20,7 +20,9 @@ pub struct ListTemplatesResult {
 }
 
 pub fn is_template_visible_to_user(template: &ProjectTemplate, user: Option<&User>) -> bool {
-    if template.is_approved() && template.enabled {
+    let is_private_local =
+        !crate::infra::connect::is_relay_enabled() && template.submitted_by_user_id.is_some();
+    if template.is_approved() && template.enabled && !is_private_local {
         return true;
     }
     let Some(u) = user else {

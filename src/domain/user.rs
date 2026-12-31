@@ -774,13 +774,18 @@ impl User {
     }
 
     /// Signs the account out on every device by retiring the version its
-    /// session tokens carry.
+    /// session tokens carry and deleting any pending QR device-pairing tokens.
     pub async fn end_all_sessions<'e, E>(exec: E, id: PrimaryKey) -> Result<()>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
         sqlx::query!(
-            "UPDATE users SET session_version = session_version + 1 WHERE id = $1",
+            r#"
+            WITH bumped AS (
+                UPDATE users SET session_version = session_version + 1 WHERE id = $1
+            )
+            DELETE FROM device_pair_tokens WHERE user_id = $1
+            "#,
             id
         )
         .execute(exec)

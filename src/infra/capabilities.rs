@@ -197,7 +197,7 @@ pub fn normalize_az_tag(raw: &str) -> String {
 
 impl Capabilities {
     pub fn from_env() -> Self {
-        let relay_enabled = crate::infra::connect::is_relay_enabled();
+        let relay_enabled = crate::infra::connect::is_relay_enabled_for_overrides(None, None);
         let cloud_compute_enabled = env_bool("HOMEBODY_CLOUD_COMPUTE").unwrap_or(false);
         let stripe_configured = std::env::var("STRIPE_SECRET_KEY")
             .ok()
@@ -351,6 +351,11 @@ impl Capabilities {
 
     pub fn with_override(mut self, cfg: &CloudProviderConfig) -> Self {
         self.cloud_compute_enabled = cfg.cloud_compute_enabled;
+        self.relay_enabled = self.relay_enabled
+            || crate::infra::connect::is_relay_enabled_for_overrides(
+                Some(cfg.cloud_compute_enabled),
+                Some(cfg.public_server_url.as_str()),
+            );
         self.cloud_provider = normalize_provider_tag(&cfg.cloud_provider);
         self.availability_zone = normalize_az_tag(&cfg.availability_zone);
         self.strict_isolation = cfg.strict_isolation;
@@ -376,7 +381,9 @@ impl Capabilities {
 }
 
 pub fn current() -> Capabilities {
-    let base = Capabilities::from_env();
+    static ENV_BASE: std::sync::LazyLock<Capabilities> =
+        std::sync::LazyLock::new(Capabilities::from_env);
+    let base = ENV_BASE.clone();
     match DB_OVERRIDE.read() {
         Ok(guard) => match guard.as_ref() {
             Some(cfg) => base.with_override(cfg),
@@ -390,6 +397,27 @@ fn set_cached_override(cfg: Option<CloudProviderConfig>) {
     if let Ok(mut guard) = DB_OVERRIDE.write() {
         *guard = cfg;
     }
+}
+
+/// Returns the persisted `cloud_compute_enabled` flag from Postgres
+/// (`cloud_provider_config`), if loaded. Reads `DB_OVERRIDE` directly so
+/// `connect::is_relay_enabled` never re-enters `ENV_BASE`.
+pub(crate) fn db_cloud_compute_enabled() -> Option<bool> {
+    DB_OVERRIDE
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|cfg| cfg.cloud_compute_enabled))
+}
+
+/// Returns the persisted `public_server_url` from Postgres
+/// (`cloud_provider_config`), if loaded and non-empty.
+pub(crate) fn db_public_server_url() -> Option<String> {
+    DB_OVERRIDE.read().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .map(|cfg| cfg.public_server_url.trim().to_string())
+            .filter(|url| !url.is_empty())
+    })
 }
 
 /// Loads persisted Cloud Provider settings from Postgres (if configured via
@@ -560,13 +588,24 @@ pub async fn save_db_config(
             .map(|e| e.public_server_url.clone())
             .unwrap_or_default()
     } else {
-        input
+        let raw: String = input
             .public_server_url
             .trim()
             .trim_end_matches('/')
             .chars()
             .take(255)
-            .collect()
+            .collect();
+        let parsed = url::Url::parse(&raw).map_err(|_| {
+            AppError::BadRequest(
+                "Public Server URL must be a valid http:// or https:// URL.".into(),
+            )
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(AppError::BadRequest(
+                "Public Server URL must use http:// or https:// with a valid host.".into(),
+            ));
+        }
+        raw
     };
 
     let updated_at: DateTime<Utc> = sqlx::query_scalar!(
@@ -817,5 +856,47 @@ mod tests {
             updated.default_cpu_limit_millicores,
             Some(DEFAULT_STRICT_CPU_MILLICORES)
         );
+    }
+
+    #[test]
+    fn db_cloud_compute_override_enables_relay_without_cf_token() {
+        let base = Capabilities {
+            relay_enabled: false,
+            cloud_compute_enabled: false,
+            usage_billing_enabled: false,
+            strict_isolation: false,
+            require_strict_compute_nodes: false,
+            container_runtime: None,
+            default_cpu_limit_millicores: None,
+            default_memory_limit_mb: None,
+            default_pids_limit: None,
+            cloud_provider: String::new(),
+            availability_zone: String::new(),
+        };
+        let updated = base.with_override(&CloudProviderConfig {
+            cloud_compute_enabled: true,
+            cloud_provider: "aws".to_string(),
+            availability_zone: "us-east-2a".to_string(),
+            strict_isolation: true,
+            require_strict_compute_nodes: true,
+            container_runtime: String::new(),
+            default_cpu_limit_millicores: None,
+            default_memory_limit_mb: None,
+            default_pids_limit: None,
+            aws_region: String::new(),
+            aws_access_key_id: String::new(),
+            aws_secret_access_key: String::new(),
+            aws_asg_name: "homebody-fleet-asg".to_string(),
+            aws_instance_type: "t3.large".to_string(),
+            aws_min_nodes: 1,
+            aws_max_nodes: 10,
+            aws_auto_scale_enabled: true,
+            public_server_url: "https://homebody.cloud".to_string(),
+            updated_at: None,
+        });
+        assert!(updated.cloud_compute_enabled);
+        assert!(updated.relay_enabled);
+        assert!(updated.projects_enabled());
+        assert!(!updated.local_docker_workloads_enabled());
     }
 }

@@ -1102,11 +1102,13 @@ pub async fn init_from_db(db: &PgPool) {
           JOIN services s ON s.id = d.service_id
          WHERE d.url LIKE 'https://%'
            AND s.local_url LIKE 'http://127.0.0.1:%'
+           AND s.scheduled_delete_at IS NULL
         UNION
         SELECT id, project_id, environment_id, public_domain AS domain_url, local_url
           FROM services
          WHERE public_domain LIKE 'https://%'
            AND local_url LIKE 'http://127.0.0.1:%'
+           AND scheduled_delete_at IS NULL
         "#
     )
     .fetch_all(db)
@@ -1209,20 +1211,30 @@ pub async fn sync_environment_telemetry(db: &PgPool, environment_id: PrimaryKey)
     crate::infra::load_balancer::sync_environment_routes(db, environment_id).await;
 }
 
-fn lookup_target(host: &str) -> Option<Arc<ProxyTarget>> {
-    let map = ROUTES.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(exact) = map.get(host) {
-        return Some(exact.clone());
-    }
+fn lookup_exact_target(host: &str) -> Option<Arc<ProxyTarget>> {
+    ROUTES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(host)
+        .cloned()
+}
+
+fn lookup_wildcard_target(host: &str) -> Option<Arc<ProxyTarget>> {
     if let Some((_, parent)) = host.split_once('.')
         && parent.contains('.')
     {
         let wildcard = format!("*.{parent}");
-        if let Some(found) = map.get(&wildcard) {
-            return Some(found.clone());
-        }
+        return ROUTES
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&wildcard)
+            .cloned();
     }
     None
+}
+
+fn lookup_target(host: &str) -> Option<Arc<ProxyTarget>> {
+    lookup_exact_target(host).or_else(|| lookup_wildcard_target(host))
 }
 
 fn normalize_host_candidate(raw: &str) -> Option<String> {
@@ -1360,24 +1372,30 @@ pub async fn middleware(request: Request, next: Next) -> Response {
             return (StatusCode::BAD_REQUEST, "Mismatched Host and :authority.").into_response();
         }
     };
-    let Some(target) = lookup_target(&host) else {
-        if let Some(edge_targets) = crate::infra::edge_tunnel::lookup_route(&host) {
-            if has_valid_loop_guard(request.headers()) {
-                return (
-                    StatusCode::LOOP_DETECTED,
-                    "Proxy loop detected for this service domain.",
-                )
-                    .into_response();
-            }
-            return Box::pin(crate::infra::edge_tunnel::proxy_edge_request(
-                request,
-                host,
-                edge_targets,
-                LOOP_GUARD_HEADER,
-                &LOOP_GUARD_TOKEN,
-            ))
-            .await;
+    // Precedence: exact local route -> exact Edge Tunnel route -> wildcard local route.
+    // This ensures a local wildcard route (e.g. `*.example.com`) never shadows an
+    // exact Edge Tunnel route or dashboard hostname.
+    let target = if let Some(exact) = lookup_exact_target(&host) {
+        exact
+    } else if let Some(edge_targets) = crate::infra::edge_tunnel::lookup_route(&host) {
+        if has_valid_loop_guard(request.headers()) {
+            return (
+                StatusCode::LOOP_DETECTED,
+                "Proxy loop detected for this service domain.",
+            )
+                .into_response();
         }
+        return Box::pin(crate::infra::edge_tunnel::proxy_edge_request(
+            request,
+            host,
+            edge_targets,
+            LOOP_GUARD_HEADER,
+            &LOOP_GUARD_TOKEN,
+        ))
+        .await;
+    } else if let Some(wildcard) = lookup_wildcard_target(&host) {
+        wildcard
+    } else {
         return next.run(request).await;
     };
 
@@ -1928,7 +1946,14 @@ async fn forward_request(
             .header("cdn-cache-control", "no-store");
     }
 
-    let stream = upstream_resp.bytes_stream();
+    let stream_guard = acquire_connection_guard(&chosen_backend.upstream_url);
+    let stream = futures_util::stream::unfold(
+        (upstream_resp.bytes_stream(), stream_guard),
+        |(mut inner, guard)| async move {
+            use futures_util::StreamExt;
+            inner.next().await.map(|item| (item, (inner, guard)))
+        },
+    );
     builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -2010,7 +2035,7 @@ fn branded_502_html(host: &str) -> String {
     )
 }
 
-fn branded_502_response(host: &str, accept: Option<&str>) -> Response {
+pub(crate) fn branded_502_response(host: &str, accept: Option<&str>) -> Response {
     if prefers_html(accept) {
         (
             StatusCode::BAD_GATEWAY,
@@ -2626,6 +2651,7 @@ async fn reconcile_published_service_ports(db: &PgPool) {
           JOIN projects p ON p.id = s.project_id
           JOIN environments e ON e.id = s.environment_id
          WHERE s.status = 'running'
+           AND s.scheduled_delete_at IS NULL
            AND (
                s.public_domain LIKE 'https://%'
                OR EXISTS (
@@ -2707,10 +2733,10 @@ async fn reconcile_published_service_ports(db: &PgPool) {
         let mut sorted_live = live_urls.clone();
         sorted_live.sort();
         let pool_drifted = urls.iter().any(|u| {
-            let Some(h) = cloudflare::hostname_from_url(u) else {
+            let Some(h) = normalize_proxy_hostname(u) else {
                 return false;
             };
-            match lookup_target(&h) {
+            match lookup_exact_target(&h) {
                 None => true,
                 Some(existing) => {
                     let mut current: Vec<String> = existing

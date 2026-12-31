@@ -40,6 +40,16 @@ impl CloudSsoUseCase {
             payload.image_url.clone()
         };
 
+        let client_cfg = connect::load_client(db).await.ok().flatten();
+        let is_owner = payload.is_node_owner
+            || client_cfg.as_ref().is_some_and(|cfg| {
+                !cfg.linked_account_email.trim().is_empty()
+                    && cfg
+                        .linked_account_email
+                        .eq_ignore_ascii_case(email.as_str())
+            });
+        let initial_role = if is_owner { Role::Admin } else { Role::Free };
+
         let profile_snapshot = CreateUser {
             country_id: None,
             region_id: None,
@@ -49,7 +59,7 @@ impl CloudSsoUseCase {
             last_name: payload.last_name.clone(),
             full_name: payload.full_name.clone(),
             image_url: synced_image_url,
-            role: Role::Admin,
+            role: initial_role,
             verified: true,
             auth_provider,
             locked: false,
@@ -77,7 +87,7 @@ impl CloudSsoUseCase {
             Err(err) => return Err(err),
         };
 
-        if !user.is_admin() {
+        if is_owner && !user.is_admin() {
             User::set_role(db, user.id, &Role::Admin).await?;
             user.role = Role::Admin;
         }
@@ -86,10 +96,14 @@ impl CloudSsoUseCase {
         {
             warn!(user_id = user.id, %err, "failed to sync homebody.cloud teams during SSO");
         }
+        let _ = Team::bind_pending_invites(db, &user).await;
         let sign_in = CreateUser::from_existing(&user, ip);
         let user = User::update_sign_in_fields(db, user.id, &sign_in, false).await?;
         SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
-        info!(user_id = user.id, "signed in via homebody.cloud SSO");
+        info!(
+            user_id = user.id,
+            is_owner, "signed in via homebody.cloud SSO"
+        );
         Ok(user)
     }
 }

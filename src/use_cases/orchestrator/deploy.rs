@@ -1063,7 +1063,14 @@ impl OrchestratorUseCases {
                         && !service.runtime_id.is_empty(),
                 })
             } else {
-                if spec.registry_auth.is_none() && !spec.image.trim().is_empty() {
+                // Only mint platform AWS ECR pull auth when the image is an
+                // offloaded build artifact scoped to this service (or already
+                // verified as `service.last_built_image`), preventing cross-tenant
+                // ECR pulls via arbitrary user-supplied `service.image` URIs.
+                let owns_ecr_image = !spec.image.trim().is_empty()
+                    && (spec.image.contains(&format!("-s{}-", service.id))
+                        || spec.image.contains(&format!("-s{}:", service.id)));
+                if spec.registry_auth.is_none() && owns_ecr_image {
                     spec.registry_auth = crate::infra::aws::resolve_ecr_pull_auth_for_image(
                         db.as_ref(),
                         &spec.image,

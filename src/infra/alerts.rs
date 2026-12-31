@@ -109,15 +109,20 @@ pub fn emit_sign_in_for_user(
         } else {
             None
         };
-        let body = format_sign_in_alert_body(&method, &ip, location.as_deref());
-        let _ = emit_for_user_now(
+        let in_app_body = format_sign_in_alert_body(&method, &ip, location.as_deref());
+        let external_body =
+            format!("New sign-in {method}. Open Homebody to review IP and location details.");
+        let _ = emit_alert_dispatch(
             db.as_ref(),
-            user_id,
-            AlertEvent::SignIn,
-            "New sign-in to Homebody",
-            &body,
-            "/settings?tab=history",
-            &dedupe_tag,
+            AlertDispatch {
+                user_id,
+                event: AlertEvent::SignIn,
+                title: "New sign-in to Homebody",
+                in_app_body: &in_app_body,
+                external_body: &external_body,
+                url: "/settings?tab=history",
+                dedupe_tag: &dedupe_tag,
+            },
         )
         .await;
     });
@@ -276,13 +281,11 @@ struct AlertDispatch<'a> {
 }
 
 async fn emit_alert_dispatch(db: &DbPool, d: AlertDispatch<'_>) -> Result<bool> {
-    // Check in-memory cooldown before hitting Postgres for preferences on
-    // hot 60-second metric evaluation loops.
-    if !check_and_stamp_cooldown(d.user_id, d.event, d.dedupe_tag, Instant::now()) {
-        return Ok(false);
-    }
     let pref = notification_event::get_effective_preference(db, d.user_id, d.event).await?;
     if !pref.enabled {
+        return Ok(false);
+    }
+    if !check_and_stamp_cooldown(d.user_id, d.event, d.dedupe_tag, Instant::now()) {
         return Ok(false);
     }
 

@@ -25,28 +25,30 @@
         <h2 class="card-title">Recent logs</h2>
         <p class="card-subtitle">Newest first. Updates every 5 seconds.</p>
       </div>
-      <form id="monitoring-logs-form"
-            class="flex flex-wrap items-end gap-2"
-            hx-get="/admin/monitoring/logs"
-            hx-target="#log-rows"
-            hx-swap="innerHTML"
-            hx-trigger="change, input changed delay:300ms from:#log-search, poll">
-        <div>
-          <label for="log-level" class="label text-xs">Level</label>
-          <select id="log-level" name="level" class="input">
-            <option value="info" {% if level != "warn" && level != "error" %}selected{% endif %}>Info and up</option>
-            <option value="warn" {% if level == "warn" %}selected{% endif %}>Warnings and errors</option>
-            <option value="error" {% if level == "error" %}selected{% endif %}>Errors only</option>
-          </select>
-        </div>
-        <div>
-          <label for="log-search" class="label text-xs">Search</label>
-          <input id="log-search" name="q" type="search" value="{{ q }}" placeholder="Text or module" autocomplete="off" class="input"/>
-        </div>
-        <label class="flex items-center gap-1.5 pb-2 font-mono text-xs text-zinc-300">
-          <input type="checkbox" id="logs-paused"/> Pause
+      <div class="flex flex-wrap items-end gap-2">
+        <form id="monitoring-logs-form"
+              class="flex flex-wrap items-end gap-2"
+              hx-get="/admin/monitoring/logs"
+              hx-target="#log-rows"
+              hx-swap="innerHTML"
+              hx-trigger="change from:#log-level, input changed delay:300ms from:#log-search, poll">
+          <div>
+            <label for="log-level" class="label text-xs">Level</label>
+            <select id="log-level" name="level" class="input">
+              <option value="info" {% if level != "warn" && level != "error" %}selected{% endif %}>Info and up</option>
+              <option value="warn" {% if level == "warn" %}selected{% endif %}>Warnings and errors</option>
+              <option value="error" {% if level == "error" %}selected{% endif %}>Errors only</option>
+            </select>
+          </div>
+          <div>
+            <label for="log-search" class="label text-xs">Search</label>
+            <input id="log-search" name="q" type="search" value="{{ q }}" placeholder="Text or module" autocomplete="off" class="input"/>
+          </div>
+        </form>
+        <label class="flex cursor-pointer items-center gap-2 pb-2 font-mono text-xs text-zinc-300">
+          <input type="checkbox" id="logs-paused" class="toggle"/> Pause
         </label>
-      </form>
+      </div>
     </div>
     <div class="monitoring-logs" id="log-rows" tabindex="0" role="region" aria-label="Recent logs">
       {% include "admin/_monitoring_logs.html" %}

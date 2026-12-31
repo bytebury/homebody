@@ -133,9 +133,38 @@ async fn checkout(
 
 async fn checkout_success(
     State(state): State<SharedState>,
-    CurrentUser(user): CurrentUser,
+    CurrentUser(mut user): CurrentUser,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
+    if user.is_free() {
+        // Reconcile directly with Stripe in case the browser redirect beat the
+        // `checkout.session.completed` webhook by a second or two.
+        if let (Some(payments), Some(customer_id)) = (
+            state.payments_use_cases.as_ref(),
+            user.stripe_customer_id.as_ref(),
+        ) && payments
+            .checkout
+            .has_active_subscription(customer_id)
+            .await
+            .unwrap_or(false)
+            && crate::domain::user::User::set_role_if_not_admin(
+                state.db.as_ref(),
+                user.id,
+                &crate::domain::user::Role::Professional,
+            )
+            .await
+            .unwrap_or(false)
+        {
+            let _ = crate::domain::user::User::clear_plan_expiry(state.db.as_ref(), user.id).await;
+            let _ =
+                crate::domain::billing::UserBillingAccount::resume_if_starter_credits_exhausted(
+                    state.db.as_ref(),
+                    user.id,
+                )
+                .await;
+            user.role = crate::domain::user::Role::Professional;
+        }
+    }
     if user.is_free() {
         return Ok(redirect!("/upgrade", &headers).into_response());
     }

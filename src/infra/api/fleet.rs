@@ -101,6 +101,11 @@ async fn authenticate_agent(
         ));
     }
     let now = Instant::now();
+    if FLEET_AUTH_FAIL_LIMITER.is_limited(client_ip, now) {
+        return Err(AppError::TooManyRequests(
+            "Too many failed fleet authentication attempts.".into(),
+        ));
+    }
     if !FLEET_POLL_LIMITER.allow(client_ip, now) {
         return Err(AppError::TooManyRequests(
             "Too many fleet agent requests. Slow down polling.".into(),
@@ -191,10 +196,15 @@ async fn agent_upload_job_blob(
     RealIp(client_ip): RealIp,
     headers: HeaderMap,
     Path(job_id): Path<PrimaryKey>,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Result<impl IntoResponse> {
     let node = authenticate_agent(&state, &client_ip, &headers).await?;
-    fleet::store_job_failback_blob(state.db.as_ref(), &node, job_id, &body).await?;
+    let bytes = axum::body::to_bytes(body, 128 * 1024 * 1024)
+        .await
+        .map_err(|_| {
+            AppError::BadRequest("Job blob exceeds 128 MiB limit or failed to read.".into())
+        })?;
+    fleet::store_job_failback_blob(state.db.as_ref(), &node, job_id, &bytes).await?;
     Ok((StatusCode::OK, Json(json!({ "ok": true }))))
 }
 
@@ -206,5 +216,8 @@ async fn agent_tunnel_ws(
 ) -> Result<impl IntoResponse> {
     let node = authenticate_agent(&state, &client_ip, &headers).await?;
     let key = crate::infra::edge_tunnel::TunnelKey::Fleet(node.id);
-    Ok(ws.on_upgrade(move |socket| crate::infra::edge_tunnel::handle_hub_tunnel_ws(key, socket)))
+    Ok(ws
+        .max_frame_size(1024 * 1024)
+        .max_message_size(1024 * 1024)
+        .on_upgrade(move |socket| crate::infra::edge_tunnel::handle_hub_tunnel_ws(key, socket)))
 }

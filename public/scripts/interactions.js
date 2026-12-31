@@ -90,18 +90,25 @@ document.addEventListener("change", function (event) {
     if (!form) {
         return;
     }
-    const preview = form.querySelector("[data-avatar-preview]");
-    if (preview) {
+    const file = input.files[0];
+    const preview = form.querySelector("img[data-avatar-preview]");
+    if (
+        preview instanceof HTMLImageElement &&
+        file &&
+        /^image\/(png|jpeg|webp|gif|avif)$/i.test(file.type)
+    ) {
         if (!preview.dataset.originalSrc) {
             preview.dataset.originalSrc = preview.src;
         }
-        const url = URL.createObjectURL(input.files[0]);
-        const revoke = function () {
-            URL.revokeObjectURL(url);
-        };
-        preview.addEventListener("load", revoke, { once: true });
-        preview.addEventListener("error", revoke, { once: true });
-        preview.src = url;
+        const url = URL.createObjectURL(file);
+        if (url.startsWith("blob:")) {
+            const revoke = function () {
+                URL.revokeObjectURL(url);
+            };
+            preview.addEventListener("load", revoke, { once: true });
+            preview.addEventListener("error", revoke, { once: true });
+            preview.src = url;
+        }
     }
     form.requestSubmit();
 });
@@ -205,7 +212,30 @@ document.addEventListener("DOMContentLoaded", function () {
     scrollLogsToBottom(document);
 });
 document.addEventListener("htmx:afterSwap", function (event) {
-    scrollLogsToBottom(event.target || document);
+    const scope = event.target || document;
+    scrollLogsToBottom(scope);
+    // Focus dynamically swapped `[autofocus]` fields (such as OTP `#code`).
+    if (scope && scope.querySelector) {
+        const auto = scope.querySelector("[autofocus]");
+        if (auto && typeof auto.focus === "function" && !scope.contains(document.activeElement)) {
+            auto.focus();
+        }
+    }
+});
+
+// Cmd/Ctrl+Enter submits database SQL query forms from multiline textareas.
+document.addEventListener("keydown", function (event) {
+    if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
+    const target = event.target;
+    if (!target || !target.matches || !target.matches("textarea[data-sql-submit-shortcut]")) return;
+    const form = target.closest("form");
+    if (!form) return;
+    event.preventDefault();
+    if (typeof form.requestSubmit === "function") {
+        form.requestSubmit();
+    } else {
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    }
 });
 
 // Cooldown countdown for buttons like "Send a new code" (`data-cooldown="60"`),
@@ -450,6 +480,14 @@ initCooldowns();
             const active = panel.getAttribute("data-page-panel") === target;
             if (active) {
                 panel.removeAttribute("hidden");
+                if (window.htmx) {
+                    panel.querySelectorAll("[hx-trigger*='hb-tab-activated']").forEach(function (el) {
+                        if (el.dataset.tabLoaded !== "1") {
+                            el.dataset.tabLoaded = "1";
+                            window.htmx.trigger(el, "hb-tab-activated");
+                        }
+                    });
+                }
             } else {
                 panel.setAttribute("hidden", "");
             }
@@ -1014,12 +1052,15 @@ initCooldowns();
         if (!picker) return;
         const valueInput = picker.querySelector("[data-region-value]");
         const labelEl = picker.querySelector("[data-region-label]");
-        const flagEl = picker.querySelector("[data-region-flag]");
+        const flagEl = picker.querySelector("img[data-region-flag]");
         const region = option.getAttribute("data-region-option") || "";
         const flagSrc = option.getAttribute("data-region-flag-src") || "";
+        const flagMatch = /^\/assets\/images\/flags\/([a-z0-9-]+)\.svg$/.exec(flagSrc);
         if (valueInput) valueInput.value = region;
         if (labelEl) labelEl.textContent = region;
-        if (flagEl && flagSrc) flagEl.setAttribute("src", flagSrc);
+        if (flagEl instanceof HTMLImageElement && flagMatch) {
+            flagEl.src = "/assets/images/flags/" + encodeURIComponent(flagMatch[1]) + ".svg";
+        }
     });
 
     document.addEventListener("input", function (event) {

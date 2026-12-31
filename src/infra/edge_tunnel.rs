@@ -220,6 +220,11 @@ pub fn active_tunnel_counts() -> (usize, usize) {
     (fleet, connect)
 }
 
+pub fn close_tunnel(key: TunnelKey) {
+    let mut map = ACTIVE_TUNNELS.write().unwrap_or_else(|e| e.into_inner());
+    map.remove(&key);
+}
+
 pub fn set_route(hostname: &str, targets: Vec<EdgeRouteTarget>) {
     let host = normalize_hostname(hostname);
     if host.is_empty() {
@@ -231,6 +236,15 @@ pub fn set_route(hostname: &str, targets: Vec<EdgeRouteTarget>) {
     } else {
         map.insert(host, targets);
     }
+}
+
+pub fn set_route_target(hostname: &str, target: EdgeRouteTarget) {
+    let host = normalize_hostname(hostname);
+    if host.is_empty() || target.local_port == 0 {
+        return;
+    }
+    let mut map = EDGE_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    map.insert(host, vec![target]);
 }
 
 pub fn upsert_route_target(hostname: &str, target: EdgeRouteTarget) {
@@ -588,6 +602,9 @@ where
     }
 }
 
+const WS_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
+const UPSTREAM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+
 struct WsByteStream<W> {
     ws: W,
     read_buf: Vec<u8>,
@@ -595,6 +612,7 @@ struct WsByteStream<W> {
     eof: bool,
     keepalive: tokio::time::Interval,
     pending_ping: bool,
+    last_activity: Instant,
 }
 
 impl<W: WsFrameAdapter> WsByteStream<W> {
@@ -608,11 +626,18 @@ impl<W: WsFrameAdapter> WsByteStream<W> {
             eof: false,
             keepalive,
             pending_ping: false,
+            last_activity: Instant::now(),
         }
     }
 
     fn poll_keepalive(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if self.keepalive.poll_tick(cx).is_ready() {
+            if self.last_activity.elapsed() > WS_KEEPALIVE_TIMEOUT {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "edge tunnel keepalive pong timeout",
+                ));
+            }
             self.pending_ping = true;
         }
         if self.pending_ping && Pin::new(&mut self.ws).poll_send_ready(cx)?.is_ready() {
@@ -657,8 +682,12 @@ impl<W: WsFrameAdapter> FuturesAsyncRead for WsByteStream<W> {
                     self.eof = true;
                     return Poll::Ready(Ok(0));
                 }
-                Poll::Ready(Some(Ok(WsEvent::Ignore))) => continue,
+                Poll::Ready(Some(Ok(WsEvent::Ignore))) => {
+                    self.last_activity = Instant::now();
+                    continue;
+                }
                 Poll::Ready(Some(Ok(WsEvent::Binary(data)))) => {
+                    self.last_activity = Instant::now();
                     if data.is_empty() {
                         continue;
                     }
@@ -736,10 +765,18 @@ pub async fn handle_hub_tunnel_ws(key: TunnelKey, ws: AxumWebSocket) {
     let mut pending_opens: VecDeque<StreamOpenReq> = VecDeque::new();
 
     let driver_res = futures_util::future::poll_fn(|cx| {
-        // 1. Drain any incoming outbound stream open requests.
-        while let Poll::Ready(Some(waiter)) = open_rx.poll_recv(cx) {
-            if !waiter.is_closed() {
-                pending_opens.push_back(waiter);
+        // 1. Drain incoming outbound stream open requests. If `open_tx` was
+        // dropped (superseded by a reconnect or closed on node teardown),
+        // exit cleanly immediately instead of leaking a zombie task.
+        loop {
+            match open_rx.poll_recv(cx) {
+                Poll::Ready(Some(waiter)) => {
+                    if !waiter.is_closed() {
+                        pending_opens.push_back(waiter);
+                    }
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => break,
             }
         }
 
@@ -813,7 +850,10 @@ async fn open_tunnel_stream(
     .ok_or("tunnel_offline")?;
 
     let (tx, rx) = oneshot::channel();
-    open_tx.send(tx).await.map_err(|_| "tunnel_offline")?;
+    tokio::time::timeout(STREAM_OPEN_TIMEOUT, open_tx.send(tx))
+        .await
+        .map_err(|_| "tunnel_timeout")?
+        .map_err(|_| "tunnel_offline")?;
 
     let stream = tokio::time::timeout(STREAM_OPEN_TIMEOUT, rx)
         .await
@@ -876,12 +916,13 @@ pub async fn proxy_edge_request(
     loop_guard_token: &str,
 ) -> Response {
     let started = Instant::now();
+    let accept_header = request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     if targets.is_empty() {
-        return (
-            StatusCode::BAD_GATEWAY,
-            "Homebody Edge: no upstream target configured for this domain.",
-        )
-            .into_response();
+        return crate::infra::app_proxy::branded_502_response(&host, accept_header.as_deref());
     }
 
     // Prefer connected tunnels and round-robin across multiple healthy replicas.
@@ -893,15 +934,10 @@ pub async fn proxy_edge_request(
         .collect();
 
     if connected_indices.is_empty() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Homebody Edge: this server's tunnel is currently offline. Make sure the server is running and connected.",
-        )
-            .into_response();
+        return crate::infra::app_proxy::branded_502_response(&host, accept_header.as_deref());
     }
 
     let start_idx = RR_COUNTER.fetch_add(1, Ordering::Relaxed) % connected_indices.len();
-    let chosen = &targets[connected_indices[start_idx]];
 
     let is_ws = is_websocket_upgrade(request.headers());
     let incoming_upgrade = if is_ws {
@@ -928,41 +964,38 @@ pub async fn proxy_edge_request(
     let client_ip = peer_ip
         .map(|ip| crate::infra::api::extract::real_ip::resolve_client_ip(ip, &parts.headers));
 
-    let tunnel_stream = match open_tunnel_stream(chosen.tunnel, chosen.local_port).await {
-        Ok(s) => s,
-        Err(reason) => {
+    // Try connected replicas in round-robin order until a stream + HTTP/1.1
+    // handshake succeeds (before consuming the request body).
+    let mut connected_pair = None;
+    let mut chosen = &targets[connected_indices[start_idx]];
+    for offset in 0..connected_indices.len() {
+        let candidate = &targets[connected_indices[(start_idx + offset) % connected_indices.len()]];
+        let Ok(tunnel_stream) = open_tunnel_stream(candidate.tunnel, candidate.local_port).await
+        else {
             tracing::debug!(
                 host = %host,
-                tunnel = %chosen.tunnel.label(),
-                reason,
-                "edge tunnel stream open failed"
+                tunnel = %candidate.tunnel.label(),
+                "edge tunnel stream open failed; trying next replica if any"
             );
-            return (
-                StatusCode::BAD_GATEWAY,
-                "Homebody Edge: could not reach upstream container through tunnel.",
-            )
-                .into_response();
+            continue;
+        };
+        let io = TokioIo::new(tunnel_stream);
+        if let Ok(Ok(pair)) = tokio::time::timeout(
+            UPSTREAM_HANDSHAKE_TIMEOUT,
+            hyper::client::conn::http1::Builder::new()
+                .preserve_header_case(true)
+                .handshake(io),
+        )
+        .await
+        {
+            chosen = candidate;
+            connected_pair = Some(pair);
+            break;
         }
-    };
+    }
 
-    let io = TokioIo::new(tunnel_stream);
-    let handshake_res = tokio::time::timeout(
-        UPSTREAM_HANDSHAKE_TIMEOUT,
-        hyper::client::conn::http1::Builder::new()
-            .preserve_header_case(true)
-            .handshake(io),
-    )
-    .await;
-
-    let (mut sender, conn) = match handshake_res {
-        Ok(Ok(pair)) => pair,
-        _ => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                "Homebody Edge: upstream connection failed.",
-            )
-                .into_response();
-        }
+    let Some((mut sender, conn)) = connected_pair else {
+        return crate::infra::app_proxy::branded_502_response(&host, accept_header.as_deref());
     };
 
     tokio::spawn(async move {
@@ -973,16 +1006,48 @@ pub async fn proxy_edge_request(
         }
     });
 
+    let mut connection_nominated: Vec<String> = Vec::new();
+    for val in parts.headers.get_all(header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() && (!is_ws || t != "upgrade") {
+                    connection_nominated.push(t);
+                }
+            }
+        }
+    }
+
     let mut out_req_builder = hyper::Request::builder()
         .method(parts.method)
         .uri(upstream_uri);
 
     if let Some(out_headers) = out_req_builder.headers_mut() {
         for (name, value) in &parts.headers {
-            if !is_ws && is_hop_by_hop_header(name) {
+            let n = name.as_str();
+            if is_ws {
+                if is_hop_by_hop_header(name)
+                    && name != header::CONNECTION
+                    && name != header::UPGRADE
+                {
+                    continue;
+                }
+            } else if is_hop_by_hop_header(name) {
                 continue;
             }
-            if name == header::HOST {
+            if connection_nominated.iter().any(|c| c == n) {
+                continue;
+            }
+            // Strip client-spoofable forwarding/loop headers unconditionally
+            // before inserting trusted values below.
+            if name == header::HOST
+                || n == "forwarded"
+                || n == "x-forwarded-for"
+                || n == "x-real-ip"
+                || n == "x-forwarded-host"
+                || n == "x-forwarded-proto"
+                || n == loop_guard_header
+            {
                 continue;
             }
             out_headers.append(name.clone(), value.clone());
@@ -1017,22 +1082,33 @@ pub async fn proxy_edge_request(
         }
     };
 
-    let upstream_resp = match sender.send_request(out_req).await {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::debug!(
-                host = %host,
-                tunnel = %chosen.tunnel.label(),
-                error = %err,
-                "edge tunnel upstream request failed"
-            );
-            return (
-                StatusCode::BAD_GATEWAY,
-                "Homebody Edge: upstream service did not respond.",
-            )
-                .into_response();
-        }
-    };
+    let upstream_resp =
+        match tokio::time::timeout(UPSTREAM_RESPONSE_TIMEOUT, sender.send_request(out_req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    host = %host,
+                    tunnel = %chosen.tunnel.label(),
+                    error = %err,
+                    "edge tunnel upstream request failed"
+                );
+                return crate::infra::app_proxy::branded_502_response(
+                    &host,
+                    accept_header.as_deref(),
+                );
+            }
+            Err(_) => {
+                tracing::debug!(
+                    host = %host,
+                    tunnel = %chosen.tunnel.label(),
+                    "edge tunnel upstream response headers timed out"
+                );
+                return crate::infra::app_proxy::branded_502_response(
+                    &host,
+                    accept_header.as_deref(),
+                );
+            }
+        };
 
     let status = upstream_resp.status();
     let _elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1160,9 +1236,22 @@ async fn handle_agent_inbound_stream(stream: yamux::Stream) {
     if header[0] != STREAM_HEADER_MAGIC[0] || header[1] != STREAM_HEADER_MAGIC[1] {
         return;
     }
-    let port = u16::from_be_bytes([header[2], header[3]]);
+    let mut port = u16::from_be_bytes([header[2], header[3]]);
     if port == 0 {
         return;
+    }
+    // When the Connect Edge Tunnel client runs inside Homebody's own Docker
+    // container and HOMEBODY_HOST_PORT != PORT, remap host_port -> configured_port
+    // so dashboard traffic reaches Homebody's in-container listener.
+    if crate::infra::node::is_container_mode()
+        && let (Ok(host_port), Ok(inner_port)) = (
+            crate::infra::node::host_port().parse::<u16>(),
+            crate::infra::node::configured_port().parse::<u16>(),
+        )
+        && port == host_port
+        && host_port != inner_port
+    {
+        port = inner_port;
     }
     // Security: strictly dial IPv4 loopback only so a remote peer can never
     // pivot onto LAN or cloud metadata addresses.
@@ -1230,18 +1319,26 @@ pub fn start_connect_client_supervisor(db: Arc<PgPool>) {
                 continue;
             };
             let started = Instant::now();
-            match run_client_session(
-                &ws_url,
-                &client_cfg.node_token,
-                Some(&CONNECT_CLIENT_CONNECTED),
-            )
-            .await
-            {
-                Ok(()) => tracing::info!("Homebody Connect Edge Tunnel closed; reconnecting"),
-                Err(err) => tracing::warn!(
-                    error = %err,
-                    "Homebody Connect Edge Tunnel disconnected; retrying"
-                ),
+            tokio::select! {
+                res = run_client_session(
+                    &ws_url,
+                    &client_cfg.node_token,
+                    Some(&CONNECT_CLIENT_CONNECTED),
+                ) => {
+                    match res {
+                        Ok(()) => tracing::info!("Homebody Connect Edge Tunnel closed; reconnecting"),
+                        Err(err) => tracing::warn!(
+                            error = %err,
+                            "Homebody Connect Edge Tunnel disconnected; retrying"
+                        ),
+                    }
+                }
+                () = CONNECT_CLIENT_WAKE.notified() => {
+                    CONNECT_CLIENT_CONNECTED.store(false, Ordering::Release);
+                    tracing::info!("Homebody Connect Edge Tunnel woken for reconfigure/disconnect");
+                    backoff_secs = 1;
+                    continue;
+                }
             }
             if started.elapsed() >= Duration::from_secs(30) {
                 backoff_secs = 2;

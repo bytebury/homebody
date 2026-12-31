@@ -129,19 +129,25 @@ fn parse_discord_token_response(val: serde_json::Value) -> Result<ConnectedWebho
     Ok(ConnectedWebhook { name, url })
 }
 
+fn oauth_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(OAUTH_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Homebody/1.0")
+            .build()
+            .expect("failed to build channel OAuth HTTP client")
+    });
+    &CLIENT
+}
+
 pub async fn exchange_discord_webhook(code: &str, redirect_uri: &str) -> Result<ConnectedWebhook> {
     let client_id = env_non_empty("DISCORD_CLIENT_ID")
         .ok_or_else(|| AppError::BadRequest("Discord 1-click connect is not configured.".into()))?;
     let client_secret = env_non_empty("DISCORD_CLIENT_SECRET")
         .ok_or_else(|| AppError::BadRequest("Discord 1-click connect is not configured.".into()))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(OAUTH_TIMEOUT)
-        .user_agent("Homebody/1.0")
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
-
-    let resp = client
+    let resp = oauth_client()
         .post("https://discord.com/api/oauth2/token")
         .form(&[
             ("client_id", client_id.as_str()),
@@ -228,13 +234,7 @@ pub async fn exchange_slack_webhook(code: &str, redirect_uri: &str) -> Result<Co
     let client_secret = env_non_empty("SLACK_CLIENT_SECRET")
         .ok_or_else(|| AppError::BadRequest("Slack 1-click connect is not configured.".into()))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(OAUTH_TIMEOUT)
-        .user_agent("Homebody/1.0")
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))?;
-
-    let resp = client
+    let resp = oauth_client()
         .post("https://slack.com/api/oauth.v2.access")
         .form(&[
             ("client_id", client_id.as_str()),

@@ -14,7 +14,7 @@
     hx-trigger="every 2s"
     hx-swap="outerHTML"
     hx-disinherit="*"
-  {% else if service.is_builds_plugin() %}
+  {% else if service.is_builds_plugin() && active_build_count > 0 %}
     hx-get="/projects/{{ project.id }}/services/{{ service.id }}/deployments?page={{ deployments.page }}"
     hx-trigger="every 5s"
     hx-swap="outerHTML"
@@ -40,7 +40,7 @@
           refresh logs
         </button>
       </div>
-      <div class="log-viewer max-h-56" role="log" aria-label="Container runtime logs">
+      <div class="log-viewer max-h-56" data-scroll-bottom role="log" aria-label="Container runtime logs">
         {% for line in runtime_log_lines %}
           <div class="{{ line.row_class() }}">
             {% if let Some(ts) = line.timestamp_utc %}
@@ -151,7 +151,7 @@
             </summary>
             {% if !dep.log_lines.is_empty() %}
               <div class="border-t border-zinc-800/80 p-2">
-                <div class="log-viewer max-h-48" role="log" aria-label="Deployment logs">
+                <div class="log-viewer max-h-48" data-scroll-bottom role="log" aria-label="Deployment logs">
                   {% for line in dep.log_lines %}
                     <div class="{{ line.row_class() }}">
                       {% if let Some(ts) = line.timestamp_utc %}

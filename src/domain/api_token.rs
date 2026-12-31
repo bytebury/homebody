@@ -164,6 +164,9 @@ impl ApiToken {
                 "This account is currently locked.".to_string(),
             ));
         }
+        if !user.verified {
+            return Err(AppError::Unauthorized);
+        }
 
         // Update last_used_at in the background at most once per minute (0ms MCP latency).
         let needs_touch = token
@@ -188,10 +191,9 @@ impl ApiToken {
 
 pub fn normalize_scopes(raw: &str) -> &'static str {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower == "read" || lower == "readonly" || lower == "read_only" {
-        "read"
-    } else {
-        "read,write"
+    match lower.as_str() {
+        "read,write" | "write" | "read_write" | "readwrite" => "read,write",
+        _ => "read",
     }
 }
 
@@ -243,6 +245,9 @@ mod tests {
         assert_eq!(normalize_scopes("read"), "read");
         assert_eq!(normalize_scopes("read_only"), "read");
         assert_eq!(normalize_scopes("read,write"), "read,write");
-        assert_eq!(normalize_scopes(""), "read,write");
+        assert_eq!(normalize_scopes("write"), "read,write");
+        // Fail closed to read-only on empty or unrecognized scopes.
+        assert_eq!(normalize_scopes(""), "read");
+        assert_eq!(normalize_scopes("unknown"), "read");
     }
 }

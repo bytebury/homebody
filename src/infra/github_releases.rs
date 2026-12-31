@@ -145,7 +145,7 @@ pub fn default_releases_repo() -> String {
         .unwrap_or_else(|| DEFAULT_RELEASES_REPO.to_string())
 }
 
-fn validate_repo_slug(repo: &str) -> Result<String> {
+fn validate_repo_parts(repo: &str) -> Result<(String, String)> {
     let trimmed = repo.trim().trim_matches('/');
     let Some((owner, name)) = trimmed.split_once('/') else {
         return Err(AppError::BadRequest(
@@ -166,7 +166,44 @@ fn validate_repo_slug(repo: &str) -> Result<String> {
             "Invalid GitHub repository slug.".into(),
         ));
     }
+    Ok((owner.to_string(), name.to_string()))
+}
+
+#[cfg(test)]
+fn validate_repo_slug(repo: &str) -> Result<String> {
+    let (owner, name) = validate_repo_parts(repo)?;
     Ok(format!("{owner}/{name}"))
+}
+
+fn github_api_url(
+    owner: &str,
+    name: &str,
+    segments: &[&str],
+    query: &[(&str, &str)],
+) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse("https://api.github.com")
+        .map_err(|e| AppError::Internal(format!("Invalid GitHub API base URL: {e}")))?;
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| AppError::Internal("GitHub API URL cannot be a base".to_string()))?;
+        path.push("repos");
+        path.push(owner);
+        path.push(name);
+        for seg in segments {
+            path.push(seg);
+        }
+    }
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in query {
+            pairs.append_pair(k, v);
+        }
+    }
+    if url.scheme() != "https" || url.host_str() != Some("api.github.com") {
+        return Err(AppError::BadRequest("Invalid GitHub API URL.".into()));
+    }
+    Ok(url)
 }
 
 fn validate_git_ref(git_ref: &str) -> Result<String> {
@@ -186,28 +223,33 @@ fn validate_git_ref(git_ref: &str) -> Result<String> {
 }
 
 fn github_client() -> Result<reqwest::Client> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::USER_AGENT,
-        reqwest::header::HeaderValue::from_static("homebody-release-drafter"),
-    );
-    headers.insert(
-        reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static("application/vnd.github+json"),
-    );
-    if let Ok(token) = std::env::var("GITHUB_TOKEN")
-        .or_else(|_| std::env::var("GH_TOKEN"))
-        .map(|s| s.trim().to_string())
-        && !token.is_empty()
-        && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-    {
-        headers.insert(reqwest::header::AUTHORIZATION, val);
-    }
-    reqwest::Client::builder()
-        .default_headers(headers)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| AppError::Internal(format!("Failed to build GitHub HTTP client: {e}")))
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::USER_AGENT,
+            reqwest::header::HeaderValue::from_static("homebody-release-drafter"),
+        );
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/vnd.github+json"),
+        );
+        if let Ok(token) = std::env::var("GITHUB_TOKEN")
+            .or_else(|_| std::env::var("GH_TOKEN"))
+            .map(|s| s.trim().to_string())
+            && !token.is_empty()
+            && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        {
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+        }
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("failed to build GitHub release HTTP client")
+    });
+    Ok(CLIENT.clone())
 }
 
 /// Fetches commits and contributors from GitHub and drafts structured Markdown
@@ -235,12 +277,14 @@ pub async fn draft_release_from_github(
     limit: usize,
 ) -> Result<DraftedRelease> {
     let default_repo = default_releases_repo();
-    let repo_slug = validate_repo_slug(repo.unwrap_or(&default_repo))?;
+    let (owner, name) = validate_repo_parts(repo.unwrap_or(&default_repo))?;
+    let repo_slug = format!("{owner}/{name}");
     let to = match to_ref.map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) => validate_git_ref(r)?,
         None => "main".to_string(),
     };
     let max_commits = limit.clamp(1, 100);
+    let max_commits_str = max_commits.to_string();
     let client = github_client()?;
 
     let explicit_from = from_ref
@@ -254,11 +298,11 @@ pub async fn draft_release_from_github(
     // Fetch GitHub's latest release/tag and Cargo.toml version concurrently so
     // we can both auto-detect the current version and fall back to tags if needed.
     let (gh_tag_info, cargo_version) =
-        tokio::join!(fetch_latest_github_tag(&client, &repo_slug), async {
+        tokio::join!(fetch_latest_github_tag(&client, &owner, &name), async {
             if explicit_version.is_some() {
                 None
             } else {
-                fetch_cargo_toml_version(&client, &repo_slug, &to).await
+                fetch_cargo_toml_version(&client, &owner, &name, &to).await
             }
         });
 
@@ -296,9 +340,10 @@ pub async fn draft_release_from_github(
     }
 
     for (base, strict_base) in compare_candidates {
-        let compare_url = format!("https://api.github.com/repos/{repo_slug}/compare/{base}...{to}");
+        let compare_spec = format!("{base}...{to}");
+        let compare_url = github_api_url(&owner, &name, &["compare", &compare_spec], &[])?;
         let resp = client
-            .get(&compare_url)
+            .get(compare_url)
             .send()
             .await
             .map_err(|e| AppError::BadRequest(format!("Could not reach GitHub API: {e}")))?;
@@ -336,10 +381,17 @@ pub async fn draft_release_from_github(
         && let Some(since_ts) = prev.created_at
     {
         let since_iso = since_ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let since_url = format!(
-            "https://api.github.com/repos/{repo_slug}/commits?sha={to}&since={since_iso}&per_page={max_commits}"
-        );
-        if let Ok(resp) = client.get(&since_url).send().await
+        let since_url = github_api_url(
+            &owner,
+            &name,
+            &["commits"],
+            &[
+                ("sha", &to),
+                ("since", &since_iso),
+                ("per_page", &max_commits_str),
+            ],
+        )?;
+        if let Ok(resp) = client.get(since_url).send().await
             && resp.status().is_success()
             && let Ok(since_commits) = resp.json::<Vec<GhCommitItem>>().await
             && !since_commits.is_empty()
@@ -354,11 +406,14 @@ pub async fn draft_release_from_github(
 
     // 3. Final fallback: pull the latest `max_commits` commits on `to_ref`.
     if commits.is_empty() {
-        let list_url = format!(
-            "https://api.github.com/repos/{repo_slug}/commits?sha={to}&per_page={max_commits}"
-        );
+        let list_url = github_api_url(
+            &owner,
+            &name,
+            &["commits"],
+            &[("sha", &to), ("per_page", &max_commits_str)],
+        )?;
         let resp = client
-            .get(&list_url)
+            .get(list_url)
             .send()
             .await
             .map_err(|e| AppError::BadRequest(format!("Could not reach GitHub API: {e}")))?;
@@ -395,10 +450,11 @@ fn short_ref_display(git_ref: &str) -> String {
 
 async fn fetch_latest_github_tag(
     client: &reqwest::Client,
-    repo_slug: &str,
+    owner: &str,
+    name: &str,
 ) -> Option<(String, &'static str)> {
-    let release_url = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
-    if let Ok(resp) = client.get(&release_url).send().await
+    let release_url = github_api_url(owner, name, &["releases", "latest"], &[]).ok()?;
+    if let Ok(resp) = client.get(release_url).send().await
         && resp.status().is_success()
         && let Ok(rel) = resp.json::<GhRelease>().await
     {
@@ -408,8 +464,8 @@ async fn fetch_latest_github_tag(
         }
     }
 
-    let tags_url = format!("https://api.github.com/repos/{repo_slug}/tags?per_page=1");
-    if let Ok(resp) = client.get(&tags_url).send().await
+    let tags_url = github_api_url(owner, name, &["tags"], &[("per_page", "1")]).ok()?;
+    if let Ok(resp) = client.get(tags_url).send().await
         && resp.status().is_success()
         && let Ok(tags) = resp.json::<Vec<GhTag>>().await
         && let Some(tag) = tags.into_iter().next()
@@ -424,11 +480,18 @@ async fn fetch_latest_github_tag(
 
 async fn fetch_cargo_toml_version(
     client: &reqwest::Client,
-    repo_slug: &str,
+    owner: &str,
+    name: &str,
     git_ref: &str,
 ) -> Option<String> {
-    let url = format!("https://api.github.com/repos/{repo_slug}/contents/Cargo.toml?ref={git_ref}");
-    let resp = client.get(&url).send().await.ok()?;
+    let url = github_api_url(
+        owner,
+        name,
+        &["contents", "Cargo.toml"],
+        &[("ref", git_ref)],
+    )
+    .ok()?;
+    let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }

@@ -965,6 +965,51 @@ async fn sync_project_webhook(
     Ok(refresh!(&headers))
 }
 
+const MAX_GITHUB_WEBHOOK_BYTES: usize = 1024 * 1024;
+const MAX_BUILDS_WEBHOOK_BYTES: usize = 64 * 1024;
+
+#[derive(Deserialize, Default)]
+struct GitHubWebhookRepo {
+    #[serde(default)]
+    clone_url: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    ssh_url: Option<String>,
+    #[serde(default)]
+    full_name: String,
+}
+
+#[derive(Deserialize, Default)]
+struct GitHubWebhookPrHead {
+    #[serde(rename = "ref", default)]
+    git_ref: String,
+    #[serde(default)]
+    repo: Option<GitHubWebhookRepo>,
+}
+
+#[derive(Deserialize, Default)]
+struct GitHubWebhookPr {
+    #[serde(default)]
+    number: Option<u64>,
+    #[serde(default)]
+    head: Option<GitHubWebhookPrHead>,
+}
+
+#[derive(Deserialize, Default)]
+struct GitHubWebhookPayload {
+    #[serde(default)]
+    repository: Option<GitHubWebhookRepo>,
+    #[serde(rename = "ref", default)]
+    git_ref: String,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    number: Option<u64>,
+    #[serde(default)]
+    pull_request: Option<GitHubWebhookPr>,
+}
+
 async fn github_webhook(
     State(state): State<SharedState>,
     Path(id): Path<PrimaryKey>,
@@ -975,6 +1020,12 @@ async fn github_webhook(
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Webhooks are handled by self-hosted Homebody nodes." })),
+        );
+    }
+    if body.len() > MAX_GITHUB_WEBHOOK_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "Webhook payload exceeds 1 MiB limit." })),
         );
     }
 
@@ -1011,7 +1062,7 @@ async fn github_webhook(
         );
     }
 
-    let payload: serde_json::Value = match serde_json::from_slice(&body) {
+    let payload: GitHubWebhookPayload = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
             return (
@@ -1022,20 +1073,20 @@ async fn github_webhook(
     };
 
     let mut repo_urls = Vec::new();
-    if let Some(repo) = payload.get("repository") {
-        for field in ["clone_url", "html_url", "ssh_url"] {
-            if let Some(u) = repo.get(field).and_then(|v| v.as_str()) {
-                repo_urls.push(u.to_string());
-            }
+    if let Some(repo) = &payload.repository {
+        for url in [&repo.clone_url, &repo.html_url, &repo.ssh_url]
+            .into_iter()
+            .flatten()
+        {
+            repo_urls.push(url.clone());
         }
     }
 
     match event {
         "push" => {
             let branch = payload
-                .get("ref")
-                .and_then(|v| v.as_str())
-                .and_then(|r| r.strip_prefix("refs/heads/"))
+                .git_ref
+                .strip_prefix("refs/heads/")
                 .unwrap_or_default()
                 .to_string();
             let state_clone = state.clone();
@@ -1052,28 +1103,17 @@ async fn github_webhook(
             )
         }
         "pull_request" => {
-            let action = payload
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
+            let action = payload.action;
             let pr_number = payload
-                .get("number")
-                .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    payload
-                        .get("pull_request")
-                        .and_then(|p| p.get("number"))
-                        .and_then(|v| v.as_u64())
-                })
+                .number
+                .or_else(|| payload.pull_request.as_ref().and_then(|p| p.number))
                 .unwrap_or(0);
             let head_branch = payload
-                .get("pull_request")
-                .and_then(|p| p.get("head"))
-                .and_then(|h| h.get("ref"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
+                .pull_request
+                .as_ref()
+                .and_then(|p| p.head.as_ref())
+                .map(|h| h.git_ref.clone())
+                .unwrap_or_default();
             if pr_number == 0 {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -1084,16 +1124,16 @@ async fn github_webhook(
             // Compare head and base repo full_name directly (do not check `head.repo.fork`,
             // which is `true` even for same-repo PRs when the repository itself is a fork).
             let base_repo_full = payload
-                .get("repository")
-                .and_then(|r| r.get("full_name"))
-                .and_then(|v| v.as_str())
+                .repository
+                .as_ref()
+                .map(|r| r.full_name.as_str())
                 .unwrap_or("");
             let head_repo_full = payload
-                .get("pull_request")
-                .and_then(|p| p.get("head"))
-                .and_then(|h| h.get("repo"))
-                .and_then(|r| r.get("full_name"))
-                .and_then(|v| v.as_str())
+                .pull_request
+                .as_ref()
+                .and_then(|p| p.head.as_ref())
+                .and_then(|h| h.repo.as_ref())
+                .map(|r| r.full_name.as_str())
                 .unwrap_or("");
             if action != "closed"
                 && (base_repo_full.is_empty()
@@ -1760,7 +1800,28 @@ struct ServiceDatabasePartial {
     project: Project,
     service: Service,
     db: crate::infra::db_viewer::DatabaseView,
+    can_write: bool,
     can_dump_import: bool,
+}
+
+fn redact_connection_uri_password(raw: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw.trim())
+        && parsed.password().is_some()
+    {
+        let _ = parsed.set_password(Some("••••••••"));
+        return parsed.to_string();
+    }
+    raw.to_string()
+}
+
+fn redact_env_values_for_read_only(
+    env_vars: &std::collections::BTreeMap<String, String>,
+) -> String {
+    env_vars
+        .keys()
+        .map(|k| format!("{k}=••••••••"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Deserialize, Default)]
@@ -1783,9 +1844,17 @@ async fn service_database_partial(
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
+    if crate::infra::db_viewer::DatabaseKind::detect(&service).is_none() {
+        return Err(AppError::BadRequest(
+            "This service is not a supported database.".into(),
+        ));
+    }
+    let can_write = Project::ensure_user_can_write(state.db.as_ref(), &user, &project)
+        .await
+        .is_ok();
     let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
     let selected = (!query.table.trim().is_empty()).then_some(query.table.as_str());
-    let db = crate::infra::db_viewer::inspect_database_for_service(
+    let mut db = crate::infra::db_viewer::inspect_database_for_service(
         state.db.as_ref(),
         &project,
         &env,
@@ -1794,11 +1863,16 @@ async fn service_database_partial(
         query.page,
     )
     .await;
+    if !can_write {
+        db.connection_internal = redact_connection_uri_password(&db.connection_internal);
+    }
     Ok(ServiceDatabasePartial {
         project,
         service,
         db,
-        can_dump_import: crate::infra::capabilities::current().local_docker_workloads_enabled(),
+        can_write,
+        can_dump_import: can_write
+            && crate::infra::capabilities::current().local_docker_workloads_enabled(),
     })
 }
 
@@ -1826,6 +1900,11 @@ async fn run_service_database_query(
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
     }
+    if crate::infra::db_viewer::DatabaseKind::detect(&service).is_none() {
+        return Err(AppError::BadRequest(
+            "This service is not a supported database.".into(),
+        ));
+    }
     let env = Environment::find_by_id(state.db.as_ref(), service.environment_id).await?;
     let db = crate::infra::db_viewer::run_query_for_service(
         state.db.as_ref(),
@@ -1841,6 +1920,7 @@ async fn run_service_database_query(
         project,
         service,
         db,
+        can_write: true,
         can_dump_import: crate::infra::capabilities::current().local_docker_workloads_enabled(),
     })
 }
@@ -1958,6 +2038,7 @@ async fn import_service_database(
         project,
         service,
         db,
+        can_write: true,
         can_dump_import: crate::infra::capabilities::current().local_docker_workloads_enabled(),
     })
 }
@@ -3434,7 +3515,12 @@ async fn load_inspect_modal_ext(
         if let Some(ref v) = vault {
             let base = origin::resolve(None);
             let ingest_url = v.ingest_url(&base);
-            let write_token = v.decrypted_write_token().unwrap_or_default();
+            // Security: never expose plaintext WORM write token to read-only team members.
+            let write_token = if can_write {
+                v.decrypted_write_token().unwrap_or_default()
+            } else {
+                String::new()
+            };
             let total_count = v.last_sequence;
             let (curl_s, js_s, py_s, rust_s, wh_s) = build_worm_tutorial_snippets(&ingest_url);
             (
@@ -3510,7 +3596,11 @@ async fn load_inspect_modal_ext(
     } else {
         Vec::new()
     };
-    let env_text = service.env_vars_text();
+    let env_text = if can_write {
+        service.env_vars_text()
+    } else {
+        redact_env_values_for_read_only(&service.env_vars)
+    };
     let user_cf_dns_connected = if !local_docker_enabled {
         cloudflare::user_has_dns_token(state.db.as_ref(), user.id).await
     } else {
@@ -3778,7 +3868,13 @@ async fn service_deployments_partial(
         active_build_count,
         runtime_log_lines,
     };
-    Ok(([("HX-Trigger", "canvasUpdated")], panel).into_response())
+    // Avoid triggering a full #project-canvas reload on every 2s/5s log poll
+    // (the canvas already polls independently and updates on user mutations).
+    if has_active_deployments || active_build_count > 0 {
+        Ok(panel.into_response())
+    } else {
+        Ok(([("HX-Trigger", "canvasUpdated")], panel).into_response())
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -4698,6 +4794,12 @@ async fn homebody_builds_webhook(
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Homebody Builds webhooks are handled by self-hosted nodes." })),
+        );
+    }
+    if body.len() > MAX_BUILDS_WEBHOOK_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "Builds webhook payload exceeds 64 KiB limit." })),
         );
     }
 
@@ -6144,17 +6246,40 @@ async fn publish_direct_domain(
         Some("Deploy this service first before attaching a custom domain.".to_string())
     } else if let Some(hostname) = crate::infra::app_proxy::normalize_proxy_hostname(&form.hostname)
     {
+        let is_dashboard_conflict = {
+            let mut reserved_hosts: Vec<String> = Vec::new();
+            if let Ok(Some(hc)) = connect::load_client(state.db.as_ref()).await
+                && let Some(h) = cloudflare::hostname_from_url(&hc.dashboard_url)
+            {
+                reserved_hosts.push(h);
+            }
+            if let Ok(Some(cf)) = cloudflare::load_config(state.db.as_ref()).await
+                && let Some(h) = cloudflare::hostname_from_url(&cf.dashboard_url)
+            {
+                reserved_hosts.push(h);
+            }
+            if let Some(cfg_origin) = crate::infra::origin::configured()
+                && let Some(h) = cloudflare::hostname_from_url(&cfg_origin)
+            {
+                reserved_hosts.push(h);
+            }
+            let wildcard_suffix = hostname.strip_prefix("*.");
+            reserved_hosts.iter().any(|r| {
+                r.eq_ignore_ascii_case(&hostname)
+                    || wildcard_suffix.is_some_and(|parent| {
+                        r.to_ascii_lowercase()
+                            .strip_suffix(&format!(".{parent}"))
+                            .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('.'))
+                    })
+            })
+        };
         if let Some(owner_id) = Service::find_domain_owner(state.db.as_ref(), &hostname).await?
             && owner_id != service.id
         {
             Some(format!(
                 "Domain '{hostname}' is already attached to another service."
             ))
-        } else if connect::load_client(state.db.as_ref())
-            .await?
-            .and_then(|hc| cloudflare::hostname_from_url(&hc.dashboard_url))
-            .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
-        {
+        } else if is_dashboard_conflict {
             Some(format!(
                 "Domain '{hostname}' is reserved for the Homebody dashboard."
             ))

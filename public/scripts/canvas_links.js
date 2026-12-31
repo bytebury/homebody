@@ -161,20 +161,27 @@
     svg.appendChild(defs);
 
     let pairIndex = 0;
+    const rectByCard = new Map();
+    for (const c of cards) {
+      rectByCard.set(c, c.getBoundingClientRect());
+    }
 
     for (const consumerCard of cards) {
       const consumerSlug = consumerCard.getAttribute("data-service-slug");
       const links = parseLinks(consumerCard);
-      const fromRect = consumerCard.getBoundingClientRect();
+      const fromRect = rectByCard.get(consumerCard);
 
       for (const link of links) {
         const providerCard = bySlug.get(link.slug);
         if (!providerCard || providerCard === consumerCard) continue;
 
-        const toRect = providerCard.getBoundingClientRect();
-        const obstacles = cards
-          .filter((c) => c !== consumerCard && c !== providerCard)
-          .map((c) => c.getBoundingClientRect());
+        const toRect = rectByCard.get(providerCard);
+        const obstacles = [];
+        for (const c of cards) {
+          if (c !== consumerCard && c !== providerCard) {
+            obstacles.push(rectByCard.get(c));
+          }
+        }
 
         // Arrow points from consumer (app) -> provider (database/plugin)
         const d = buildPath(fromRect, toRect, stageRect, pairIndex++, obstacles);
@@ -236,7 +243,6 @@
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(renderAll, 50);
   });
-  document.addEventListener("htmx:afterSwap", () => requestAnimationFrame(renderAll));
   document.addEventListener("htmx:afterSettle", () => requestAnimationFrame(renderAll));
   window.addEventListener("hb:themechange", () => requestAnimationFrame(renderAll));
 

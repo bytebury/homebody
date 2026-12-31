@@ -385,8 +385,7 @@ fn encrypt_aes128gcm(plaintext: &[u8], ua_public_b64: &str, auth_b64: &str) -> R
     let shared_secret =
         p256::ecdh::diffie_hellman(as_secret.to_nonzero_scalar(), ua_public.as_affine());
 
-    let mut salt = [0u8; 16];
-    rand::rng().fill(&mut salt);
+    let salt: [u8; 16] = rand::random();
 
     encrypt_aes128gcm_with_inputs(
         plaintext,
@@ -420,10 +419,10 @@ fn encrypt_aes128gcm_with_inputs(
 
     // Step 2: Derive 16-byte CEK and 12-byte Nonce via HKDF-SHA256(salt = salt, ikm = ikm)
     let prk = Hkdf::<Sha256>::new(Some(salt), &ikm);
-    let mut cek = [0u8; 16];
+    let mut cek: [u8; 16] = rand::random();
     prk.expand(b"Content-Encoding: aes128gcm\0", &mut cek)
         .map_err(|_| AppError::Internal("HKDF CEK derivation failed".to_string()))?;
-    let mut nonce_bytes = [0u8; 12];
+    let mut nonce_bytes: [u8; 12] = rand::random();
     prk.expand(b"Content-Encoding: nonce\0", &mut nonce_bytes)
         .map_err(|_| AppError::Internal("HKDF nonce derivation failed".to_string()))?;
 
@@ -500,7 +499,7 @@ mod tests {
         let ua_secret = SecretKey::from_slice(&ua_priv_bytes).unwrap();
         let ua_pub_point = ua_secret.public_key().to_encoded_point(false);
 
-        let auth_secret = [0x42u8; 16];
+        let auth_secret: [u8; 16] = rand::random();
         let auth_b64 = URL_SAFE_NO_PAD.encode(auth_secret);
 
         let plaintext = br#"{"title":"Homebody","body":"Deploy succeeded"}"#;
@@ -531,10 +530,10 @@ mod tests {
         prk_key.expand(&key_info, &mut ikm).unwrap();
 
         let prk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
-        let mut cek = [0u8; 16];
+        let mut cek: [u8; 16] = rand::random();
         prk.expand(b"Content-Encoding: aes128gcm\0", &mut cek)
             .unwrap();
-        let mut nonce = [0u8; 12];
+        let mut nonce: [u8; 12] = rand::random();
         prk.expand(b"Content-Encoding: nonce\0", &mut nonce)
             .unwrap();
 

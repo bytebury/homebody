@@ -16,14 +16,13 @@ use crate::domain::sign_in::SignIn;
 use crate::domain::user::{AuthProvider, CreateUser, Role, User};
 use crate::domain::value_objects::email::Email;
 use crate::domain::value_objects::one_time_code::OneTimeCode;
-use crate::infra::auth::jwt::{Jwt, UserClaims};
+use crate::infra::api::auth::auth_cookie;
 use crate::prelude::*;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
-use axum_extra::extract::cookie::{self, Cookie};
 use axum_extra::extract::{CookieJar, Form};
 use std::sync::LazyLock;
 
@@ -133,13 +132,7 @@ async fn test_sign_in(
     let user = User::update_sign_in_fields(db, user.id, &sign_in, user.locked).await?;
     SignIn::record(db, user.id, &user.last_known_ip, None, None, None).await?;
 
-    let token = Jwt::generate(&UserClaims::from(&user))?;
-    // No `secure(true)`: Playwright drives a plain-HTTP localhost server.
-    let cookie = Cookie::build(("auth_token", token))
-        .path("/")
-        .http_only(true)
-        .same_site(cookie::SameSite::Lax)
-        .build();
+    let cookie = auth_cookie(&user)?;
     Ok((StatusCode::NO_CONTENT, cookies.add(cookie)))
 }
 

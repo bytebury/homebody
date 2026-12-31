@@ -57,6 +57,11 @@ impl ManageUserBillingUseCase {
         delta_dollars: i64,
         reason: &str,
     ) -> Result<()> {
+        if delta_dollars == 0 {
+            return Err(AppError::BadRequest(
+                "Enter a non-zero dollar amount to adjust credits.".into(),
+            ));
+        }
         let db = self.db.as_ref();
         let target = User::find_by_id(db, target_user_id).await?;
         admin.ensure_can_write(&target)?;

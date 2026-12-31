@@ -75,8 +75,11 @@
         <span class="shrink-0">Connect (Internal URI)</span>
         <span class="truncate text-[10px] text-zinc-500">{{ service.internal_hostname() }}:{{ service.internal_port }}</span>
       </summary>
-      <div class="border-t border-zinc-800/80 px-3 py-2 font-mono text-[11px] text-emerald-300 break-all">
-        {{ db.connection_internal }}
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 px-3 py-2 font-mono text-[11px] text-emerald-300">
+        <span class="min-w-0 flex-1 break-all">{{ db.connection_internal }}</span>
+        <button type="button" data-copy-text="{{ db.connection_internal }}" class="btn-secondary shrink-0 px-2 py-0.5 text-[10px]">
+          Copy
+        </button>
       </div>
     </details>
 
@@ -144,6 +147,7 @@
       </details>
       {% endif %}
 
+      {% if can_write %}
       <details class="w-full min-w-0 border border-zinc-800 bg-[#0d0d11] md:min-w-[180px] md:flex-1">
         <summary class="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 font-mono text-[11px] text-emerald-400 hover:text-emerald-300 [&::-webkit-details-marker]:hidden">
           <span class="shrink-0">+ New Table</span>
@@ -175,10 +179,12 @@
           </div>
         </form>
       </details>
+      {% endif %}
     {% endif %}
   </div>
 
   {# Interactive SQL / Command Query Bar #}
+  {% if can_write %}
   <form
     hx-post="/projects/{{ project.id }}/services/{{ service.id }}/database/query"
     hx-target="#service-database-panel"
@@ -186,18 +192,19 @@
     hx-disabled-elt="find button"
     class="flex flex-col gap-2 sm:flex-row sm:items-stretch"
   >
-    <input
-      type="text"
+    <textarea
       name="sql"
-      value="{{ db.sql_query }}"
+      rows="2"
+      data-sql-submit-shortcut
       placeholder="{{ db.kind.query_placeholder() }}"
       aria-label="Database query"
       autocomplete="off"
       spellcheck="false"
-      class="input min-w-0 flex-1 font-mono text-xs"
-    />
+      class="input min-w-0 flex-1 resize-y font-mono text-xs"
+    >{{ db.sql_query }}</textarea>
     <button type="submit" class="btn-mint shrink-0 px-4 py-1.5 font-mono text-xs">Run Query</button>
   </form>
+  {% endif %}
 
   {# Connection / List Error #}
   {% if let Some(err) = db.error %}

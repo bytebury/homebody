@@ -52,10 +52,26 @@ fn should_trust_cloudflare_headers(peer_ip: IpAddr, headers: &axum::http::Header
     if is_cloud_hub() {
         return false;
     }
-    // On self-hosted nodes (bare metal 127.0.0.1 OR Docker bridge 172.x.x.x),
-    // prefer `CF-Connecting-IP` over `X-Real-IP` when a local Cloudflare Tunnel
-    // is configured so remote callers cannot spoof `X-Real-IP`.
-    CLOUDFLARE_TUNNEL_TRUSTED.load(Ordering::Relaxed)
+    // On self-hosted nodes, prefer `CF-Connecting-IP` only when the peer is
+    // loopback or a Docker bridge address (where `homebody-cloudflared` runs),
+    // preventing Tailscale/LAN clients from spoofing `CF-Ray` + `CF-Connecting-IP`.
+    let is_local_tunnel_peer = match canonicalize_ip(peer_ip) {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || (v4.octets()[0] == 172 && (16..=31).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => v6.is_loopback(),
+    };
+    is_local_tunnel_peer && CLOUDFLARE_TUNNEL_TRUSTED.load(Ordering::Relaxed)
+}
+
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
 }
 
 /// Resolves the authoritative client IP from a TCP peer address and request
@@ -63,12 +79,13 @@ fn should_trust_cloudflare_headers(peer_ip: IpAddr, headers: &axum::http::Header
 /// `app_proxy` (setting authoritative `X-Real-IP` / `X-Forwarded-For` for
 /// deployed containers).
 pub fn resolve_client_ip(peer_ip: IpAddr, headers: &axum::http::HeaderMap) -> IpAddr {
-    extract_real_ip(
+    let peer_ip = canonicalize_ip(peer_ip);
+    canonicalize_ip(extract_real_ip(
         peer_ip,
         headers,
         should_trust_cloudflare_headers(peer_ip, headers),
         is_cloud_hub(),
-    )
+    ))
 }
 
 /// The client's IP address.

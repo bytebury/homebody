@@ -53,10 +53,21 @@ pub fn uploaded_image(url: &str) -> Option<(&str, Option<u32>)> {
     crate::infra::images::is_image_id(id).then_some((id, width))
 }
 
-/// An uploaded video a post links to: `/releases/videos/{id}`.
-pub fn uploaded_video(url: &str) -> Option<&str> {
-    let id = url.strip_prefix("/releases/videos/")?;
-    crate::infra::images::is_image_id(id).then_some(id)
+/// An uploaded video a post links to: `/releases/videos/{id}` or an absolute
+/// synced hub URL `{relay_url}/releases/videos/{id}`. Returns the video URL to
+/// embed in `<video src="...">`.
+pub fn uploaded_video_url(url: &str) -> Option<&str> {
+    if let Some(id) = url.strip_prefix("/releases/videos/") {
+        return crate::infra::images::is_image_id(id).then_some(url);
+    }
+    if let Some((origin_part, id)) = url.rsplit_once("/releases/videos/")
+        && (origin_part.starts_with("https://") || origin_part.starts_with("http://"))
+        && !origin_part.contains(char::is_whitespace)
+        && crate::infra::images::is_image_id(id)
+    {
+        return Some(url);
+    }
+    None
 }
 
 /// The uploaded images and videos `content` links to, each once, in order.
@@ -237,9 +248,11 @@ pub fn sanitize_contributors(raw: &[ReleaseContributor]) -> Vec<ReleaseContribut
     out
 }
 
+const MAX_CONTRIBUTORS_JSON_BYTES: usize = 64 * 1024;
+
 pub fn sanitize_contributors_json(raw_json: &str) -> String {
     let trimmed = raw_json.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_CONTRIBUTORS_JSON_BYTES {
         return "[]".to_string();
     }
     let parsed: Vec<ReleaseContributor> = serde_json::from_str(trimmed).unwrap_or_default();
@@ -691,6 +704,19 @@ impl Validate for ReleaseNoteForm {
         }
         if self.content.is_blank() {
             return Err(AppError::BadRequest("Content is required.".into()));
+        }
+        let img = self.image_url.trim();
+        if !img.is_empty() {
+            let safe_relative = img.starts_with("/releases/images/") || img.starts_with("/assets/");
+            let safe_https = img.starts_with("https://");
+            if img.len() > 2048
+                || img.chars().any(|c| c.is_whitespace() || c.is_control())
+                || (!safe_relative && !safe_https)
+            {
+                return Err(AppError::BadRequest(
+                    "Cover image URL must be an https:// URL or an uploaded release image.".into(),
+                ));
+            }
         }
         Ok(())
     }

@@ -68,12 +68,15 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
 }
 
 fn failover_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!("homebody-failover/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP client error: {e}")))
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(concat!("homebody-failover/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("failed to build failover HTTP client")
+    });
+    Ok(CLIENT.clone())
 }
 
 fn sanitize_key_component(raw: &str) -> String {
@@ -762,9 +765,15 @@ async fn cloud_watchdog_tick(db: &Arc<PgPool>) -> Result<()> {
                 {
                     continue;
                 }
-                // Confirm the home server's Cloudflare Tunnel is actually down
-                // before triggering failover so transient heartbeat blips never flap.
-                if let Some(ref cf_cfg) = cf
+                // Confirm the home server's tunnel is actually down before
+                // triggering failover so transient heartbeat blips never flap.
+                if crate::infra::edge_tunnel::is_edge_tunnel_id(&node.tunnel_id) {
+                    if crate::infra::edge_tunnel::is_tunnel_connected(
+                        crate::infra::edge_tunnel::TunnelKey::Connect(node.node_id),
+                    ) {
+                        continue;
+                    }
+                } else if let Some(ref cf_cfg) = cf
                     && let Some(status) =
                         cloudflare::check_tunnel_status(cf_cfg, &node.tunnel_id).await
                     && status == "healthy"
@@ -783,6 +792,14 @@ async fn cloud_watchdog_tick(db: &Arc<PgPool>) -> Result<()> {
                 // If home server has been sending steady heartbeats for >= 90s,
                 // mark it recovered (and auto-failback if stateless or opted-in).
                 let recent_hb = node.seconds_since_last_seen(now) <= 60;
+                if !recent_hb && node.failover_recovered_since.is_some() {
+                    let _ = sqlx::query!(
+                        "UPDATE connect_nodes SET failover_recovered_since = NULL WHERE id = $1 AND failover_state = 'active'",
+                        node.node_id,
+                    )
+                    .execute(db.as_ref())
+                    .await;
+                }
                 let steady_recovered = node.failover_recovered_since.is_some_and(|since| {
                     (now - since).num_seconds() >= FAILBACK_RECOVERY_STEADY_SECS
                 });
@@ -1189,7 +1206,28 @@ async fn complete_failback_cutover(db: &PgPool, state: &ConnectNodeFailoverState
     let cf = cloudflare::load_config(db).await.ok().flatten();
     let home_cname_target = format!("{}.cfargotunnel.com", state.tunnel_id);
 
-    // 1. Repoint all failover hostnames back to the home server tunnel.
+    // 1. Stop all Cloud failover services and remove temporary Fleet routes
+    //    FIRST so Fleet routes cannot overlap with restored Connect routes.
+    if let Some(project_id) = state.failover_project_id
+        && let Ok(project) = Project::find_by_id(db, project_id).await
+        && let Ok(env) = ensure_production_environment(db, project.id).await
+        && let Ok(services) = Service::list_for_environment(db, env.id).await
+    {
+        for svc in services {
+            fleet::enqueue_service_stop(db, &project, &env, &svc, None).await;
+            fleet::cleanup_service_fleet_routes(db, svc.id).await;
+            let _ = Service::update_runtime_state(
+                db,
+                svc.id,
+                ServiceStatus::Stopped,
+                &svc.runtime_id,
+                false,
+            )
+            .await;
+        }
+    }
+
+    // 2. Repoint all failover hostnames back to the home server tunnel.
     if crate::infra::edge_tunnel::is_edge_tunnel_id(&state.tunnel_id) {
         if let Ok(node) = crate::infra::connect::relay_find_node_by_id(db, state.node_id).await {
             let routes = node.routes();
@@ -1213,26 +1251,6 @@ async fn complete_failback_cutover(db: &PgPool, state: &ConnectNodeFailoverState
                 )
                 .await;
             }
-        }
-    }
-
-    // 2. Stop all Cloud failover services and remove temporary Fleet routes.
-    if let Some(project_id) = state.failover_project_id
-        && let Ok(project) = Project::find_by_id(db, project_id).await
-        && let Ok(env) = ensure_production_environment(db, project.id).await
-        && let Ok(services) = Service::list_for_environment(db, env.id).await
-    {
-        for svc in services {
-            fleet::enqueue_service_stop(db, &project, &env, &svc, None).await;
-            fleet::cleanup_service_fleet_routes(db, svc.id).await;
-            let _ = Service::update_runtime_state(
-                db,
-                svc.id,
-                ServiceStatus::Stopped,
-                &svc.runtime_id,
-                false,
-            )
-            .await;
         }
     }
 
@@ -1322,6 +1340,22 @@ async fn ensure_failover_project(
     Ok(project)
 }
 
+fn namespaced_failover_slug(spec: &FailoverServiceSpec) -> String {
+    let key_hash = &crate::domain::worm_audit::sha256_hex(spec.source_service_key.as_bytes())[..6];
+    let base: String = spec
+        .service_slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(36)
+        .collect();
+    let base = base.trim_matches('-');
+    if base.is_empty() {
+        format!("svc-{key_hash}")
+    } else {
+        format!("{base}-{key_hash}")
+    }
+}
+
 async fn upsert_failover_service(
     db: &PgPool,
     project: &Project,
@@ -1329,6 +1363,7 @@ async fn upsert_failover_service(
     spec: &FailoverServiceSpec,
 ) -> Result<Service> {
     let existing = Service::list_for_environment(db, env.id).await?;
+    let target_slug = namespaced_failover_slug(spec);
     let effective_image = if !spec.standby_image.trim().is_empty() {
         spec.standby_image.trim().to_string()
     } else {
@@ -1344,7 +1379,7 @@ async fn upsert_failover_service(
 
     if let Some(svc) = existing
         .into_iter()
-        .find(|s| s.slug.as_str() == spec.service_slug)
+        .find(|s| s.slug.as_str() == target_slug || s.slug.as_str() == spec.service_slug)
     {
         let _ = Service::update_env_vars(db, svc.id, &spec.env_vars).await;
         let _ = Service::update_source(
@@ -1375,7 +1410,7 @@ async fn upsert_failover_service(
             plugin_id,
             plugin_version: String::new(),
             auto_upgrade: AutoUpgradePolicy::Manual,
-            slug: Slug::from_name(&spec.service_slug)?,
+            slug: Slug::from_name(&target_slug)?,
             name: spec.service_name.clone(),
             source_kind: effective_source_kind,
             image: effective_image,

@@ -42,7 +42,8 @@ impl TeamMember {
     }
 
     pub fn is_user(&self, user_id: &PrimaryKey, email: &str) -> bool {
-        self.user_id == Some(*user_id) || self.email.eq_ignore_ascii_case(email.trim())
+        self.user_id == Some(*user_id)
+            || (self.user_id.is_none() && self.email.eq_ignore_ascii_case(email.trim()))
     }
 }
 
@@ -130,36 +131,45 @@ impl Team {
         }
         let logo = normalize_logo(raw_logo, "bolt");
         let base_slug = Slug::from_name(name)?;
-        let slug_exists = sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM teams WHERE slug = $1)",
-            base_slug.as_str()
-        )
-        .fetch_one(db)
-        .await?
-        .unwrap_or(false);
-        let slug = if slug_exists {
-            Slug::parse(&format!("{}-{}", base_slug.as_str(), random_slug_suffix()))?
-        } else {
-            base_slug
-        };
-
+        let mut attempt_slug = base_slug.clone();
         let mut tx = db.begin().await?;
-        let team = sqlx::query_as!(
-            Team,
-            r#"
-            INSERT INTO teams (owner_user_id, name, slug, logo)
-            VALUES ($1, $2, $3, $4)
-            RETURNING id, owner_user_id, cloud_team_id, name,
-                      slug as "slug: Slug",
-                      logo, created_at, updated_at
-            "#,
-            owner.id,
-            name,
-            slug.as_str(),
-            logo,
-        )
-        .fetch_one(&mut *tx)
-        .await?;
+        let mut team = None;
+        for attempt in 0..5 {
+            let res = sqlx::query_as!(
+                Team,
+                r#"
+                INSERT INTO teams (owner_user_id, name, slug, logo)
+                VALUES ($1, $2, $3, $4)
+                RETURNING id, owner_user_id, cloud_team_id, name,
+                          slug as "slug: Slug",
+                          logo, created_at, updated_at
+                "#,
+                owner.id,
+                name,
+                attempt_slug.as_str(),
+                logo,
+            )
+            .fetch_one(&mut *tx)
+            .await;
+            match res {
+                Ok(created) => {
+                    team = Some(created);
+                    break;
+                }
+                Err(sqlx::Error::Database(ref db_err))
+                    if db_err.is_unique_violation() && attempt < 4 =>
+                {
+                    tx.rollback().await?;
+                    tx = db.begin().await?;
+                    attempt_slug =
+                        Slug::parse(&format!("{}-{}", base_slug.as_str(), random_slug_suffix()))?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let team = team.ok_or_else(|| {
+            AppError::Conflict("Could not allocate a unique team slug. Please try again.".into())
+        })?;
 
         let owner_email = owner.email.trim().to_ascii_lowercase();
         let owner_email_hash = crate::infra::encryption::email_hash(&owner_email);
@@ -245,6 +255,7 @@ impl Team {
         let version_hash: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
         let marker = format!("custom:{version_hash}");
 
+        let mut tx = db.begin().await?;
         sqlx::query!(
             r#"
             INSERT INTO team_logos (team_id, content_type, data, version_hash, updated_at)
@@ -260,7 +271,7 @@ impl Team {
             bytes,
             version_hash,
         )
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
 
         sqlx::query!(
@@ -268,8 +279,9 @@ impl Team {
             marker,
             team_id,
         )
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(version_hash)
     }
@@ -288,15 +300,17 @@ impl Team {
     }
 
     pub async fn clear_custom_logo(db: &PgPool, team_id: PrimaryKey) -> Result<()> {
+        let mut tx = db.begin().await?;
         sqlx::query!("DELETE FROM team_logos WHERE team_id = $1", team_id)
-            .execute(db)
+            .execute(&mut *tx)
             .await?;
         sqlx::query!(
             "UPDATE teams SET logo = 'bolt', updated_at = NOW() WHERE id = $1 AND logo LIKE 'custom:%'",
             team_id,
         )
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -304,6 +318,50 @@ impl Team {
         sqlx::query!("DELETE FROM teams WHERE id = $1", id)
             .execute(db)
             .await?;
+        Ok(())
+    }
+
+    /// Binds any pending email invitations matching `user.email` to `user.id`.
+    /// Called on sign-in / verification rather than on hot read paths.
+    pub async fn bind_pending_invites(db: &PgPool, user: &User) -> Result<()> {
+        let email_hash = crate::infra::encryption::email_hash(&user.email);
+        sqlx::query!(
+            "UPDATE team_members SET user_id = $1 WHERE user_id IS NULL AND email_hash = $2",
+            user.id,
+            email_hash,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Updates `team_members.email` and `email_hash` whenever a user's email
+    /// address changes, preventing stale email hashes from granting access to a
+    /// future registrant of the old address.
+    pub async fn update_member_email_for_user<'e, E>(
+        exec: E,
+        user_id: PrimaryKey,
+        new_email: &str,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let normalized = new_email.trim().to_ascii_lowercase();
+        let email_hash = crate::infra::encryption::email_hash(&normalized);
+        let email_enc = crate::infra::encryption::encrypt(&normalized)?;
+        sqlx::query!(
+            r#"
+            UPDATE team_members
+               SET email = $2,
+                   email_hash = $3
+             WHERE user_id = $1
+            "#,
+            user_id,
+            email_enc,
+            email_hash,
+        )
+        .execute(exec)
+        .await?;
         Ok(())
     }
 
@@ -321,7 +379,7 @@ impl Team {
                 UNION ALL
                 SELECT 1
                   FROM team_members m
-                 WHERE m.user_id = $1 OR m.email_hash = $2
+                 WHERE m.user_id = $1 OR (m.user_id IS NULL AND m.email_hash = $2)
             ) AS "exists!"
             "#,
             user.id,
@@ -332,17 +390,9 @@ impl Team {
         .unwrap_or(false)
     }
 
-    /// Binds any pending email invitations matching `user.email` to `user.id`,
-    /// then lists every team `user` owns or belongs to.
+    /// Lists every team `user` owns or belongs to.
     pub async fn list_for_user(db: &PgPool, user: &User) -> Result<Vec<Self>> {
         let email_hash = crate::infra::encryption::email_hash(&user.email);
-        let _ = sqlx::query!(
-            "UPDATE team_members SET user_id = $1 WHERE user_id IS NULL AND email_hash = $2",
-            user.id,
-            email_hash,
-        )
-        .execute(db)
-        .await;
 
         let rows = sqlx::query_as!(
             Team,
@@ -354,7 +404,7 @@ impl Team {
               LEFT JOIN team_members m ON m.team_id = t.id
              WHERE (t.cloud_team_id IS NULL AND t.owner_user_id = $1)
                 OR m.user_id = $1
-                OR m.email_hash = $2
+                OR (m.user_id IS NULL AND m.email_hash = $2)
              ORDER BY t.updated_at DESC, t.id DESC
             "#,
             user.id,
@@ -367,13 +417,6 @@ impl Team {
 
     pub async fn list_summaries_for_user(db: &PgPool, user: &User) -> Result<Vec<TeamSummary>> {
         let email_hash = crate::infra::encryption::email_hash(&user.email);
-        let _ = sqlx::query!(
-            "UPDATE team_members SET user_id = $1 WHERE user_id IS NULL AND email_hash = $2",
-            user.id,
-            email_hash,
-        )
-        .execute(db)
-        .await;
 
         let rows = sqlx::query!(
             r#"
@@ -391,7 +434,7 @@ impl Team {
                        CASE WHEN t.cloud_team_id IS NULL AND t.owner_user_id = $1 THEN 'owner' ELSE NULL END,
                        (SELECT tm.role FROM team_members tm
                          WHERE tm.team_id = t.id
-                           AND (tm.user_id = $1 OR tm.email_hash = $2)
+                           AND (tm.user_id = $1 OR (tm.user_id IS NULL AND tm.email_hash = $2))
                          LIMIT 1),
                        'member'
                    ) AS "my_role!"
@@ -400,7 +443,7 @@ impl Team {
                 OR EXISTS (
                     SELECT 1 FROM team_members m
                      WHERE m.team_id = t.id
-                       AND (m.user_id = $1 OR m.email_hash = $2)
+                       AND (m.user_id = $1 OR (m.user_id IS NULL AND m.email_hash = $2))
                 )
              ORDER BY t.updated_at DESC, t.id DESC
             "#,
@@ -465,26 +508,50 @@ impl Team {
         db: &PgPool,
         teams: Vec<Team>,
     ) -> Result<Vec<SyncedCloudTeam>> {
+        if teams.is_empty() {
+            return Ok(Vec::new());
+        }
+        let team_ids: Vec<PrimaryKey> = teams.iter().map(|t| t.id).collect();
+        let member_rows = sqlx::query_as!(
+            TeamMember,
+            r#"
+            SELECT id, team_id, user_id, email, role, created_at
+              FROM team_members
+             WHERE team_id = ANY($1)
+             ORDER BY team_id ASC, CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, created_at ASC
+            "#,
+            &team_ids,
+        )
+        .fetch_all(db)
+        .await?;
+        let mut members_by_team: std::collections::HashMap<PrimaryKey, Vec<SyncedCloudTeamMember>> =
+            std::collections::HashMap::with_capacity(teams.len());
+        for row in member_rows {
+            let email = crate::infra::encryption::decrypt(&row.email)?
+                .trim()
+                .to_ascii_lowercase();
+            members_by_team
+                .entry(row.team_id)
+                .or_default()
+                .push(SyncedCloudTeamMember {
+                    email,
+                    role: row.role,
+                });
+        }
         let mut out = Vec::with_capacity(teams.len());
         for team in teams {
-            let members = Self::list_members(db, team.id).await?;
             let logo = if team.is_custom_logo() {
                 "bolt".to_string()
             } else {
                 team.logo.clone()
             };
+            let members = members_by_team.remove(&team.id).unwrap_or_default();
             out.push(SyncedCloudTeam {
                 cloud_id: team.id,
                 name: team.name,
                 slug: team.slug.to_string(),
                 logo,
-                members: members
-                    .into_iter()
-                    .map(|m| SyncedCloudTeamMember {
-                        email: m.email.trim().to_ascii_lowercase(),
-                        role: m.role,
-                    })
-                    .collect(),
+                members,
             });
         }
         Ok(out)
@@ -666,7 +733,7 @@ impl Team {
             SELECT role
               FROM team_members
              WHERE team_id = $1
-               AND (user_id = $2 OR email_hash = $3)
+               AND (user_id = $2 OR (user_id IS NULL AND email_hash = $3))
              LIMIT 1
             "#,
             team.id,
@@ -689,7 +756,7 @@ impl Team {
                   AND (
                       (t.cloud_team_id IS NULL AND t.owner_user_id = $2)
                       OR m.user_id = $2
-                      OR m.email_hash = $3
+                      OR (m.user_id IS NULL AND m.email_hash = $3)
                   )
             )
             "#,

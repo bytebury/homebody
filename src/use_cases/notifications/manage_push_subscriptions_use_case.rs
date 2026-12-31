@@ -29,10 +29,11 @@ impl ManagePushSubscriptionsUseCase {
         auth: &str,
         device_label: &str,
     ) -> Result<PushSubscription> {
+        let endpoint_hash = crate::infra::encryption::push_endpoint_hash(endpoint.trim());
         let existing_count = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 AND endpoint <> $2",
+            "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 AND endpoint_hash <> $2",
             user.id,
-            endpoint.trim()
+            endpoint_hash
         )
         .fetch_one(self.db.as_ref())
         .await?

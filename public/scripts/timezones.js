@@ -19,7 +19,9 @@ const logFullFormat = new Intl.DateTimeFormat(navigator.language, {
     timeStyle: 'medium'
 });
 
-document.body.addEventListener("htmx:afterSwap", renderTimes);
+document.body.addEventListener("htmx:afterSwap", function (event) {
+    renderTimes(event.target || document);
+});
 
 function formatRelativeTime(date) {
     const diffSecs = Math.round((Date.now() - date.getTime()) / 1000);
@@ -36,8 +38,9 @@ function formatRelativeTime(date) {
     return dateFormat.format(date);
 }
 
-function renderTimes() {
-    document.querySelectorAll('time[data-utc]').forEach(el => {
+function renderTimes(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    scope.querySelectorAll('time[data-utc]').forEach(el => {
         const raw = el.getAttribute('data-utc');
         if (!raw) return;
         // Convert "2026-02-28 15:16:45.880682 UTC" to ISO format

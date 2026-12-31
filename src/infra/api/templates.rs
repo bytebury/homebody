@@ -591,6 +591,9 @@ async fn use_template(
     let auto_deploy = pairs.iter().any(|(k, _)| k == "auto_deploy");
 
     let tpl = ProjectTemplate::find_by_slug(state.db.as_ref(), &slug).await?;
+    if !is_visible_to_user(&tpl, Some(&user)) || !tpl.is_approved() || !tpl.enabled {
+        return Err(AppError::NotFound("Template not found.".into()));
+    }
     let blank_keys = tpl
         .parsed_manifest()
         .map(|m| m.blank_env_keys())
@@ -654,6 +657,9 @@ async fn apply_template(
     let auto_deploy = pairs.iter().any(|(k, _)| k == "auto_deploy");
 
     let tpl = ProjectTemplate::find_by_slug(state.db.as_ref(), &slug).await?;
+    if !is_visible_to_user(&tpl, Some(&user)) || !tpl.is_approved() || !tpl.enabled {
+        return Err(AppError::NotFound("Template not found.".into()));
+    }
     let blank_keys = tpl
         .parsed_manifest()
         .map(|m| m.blank_env_keys())

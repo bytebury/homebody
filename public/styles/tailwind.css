@@ -2337,9 +2337,23 @@
 }
 :root .text-emerald-200,
 :root .text-emerald-300,
+:root .text-emerald-100,
 :root .text-emerald-400,
 :root .text-emerald-400\/90 {
     color: var(--hb-success);
+}
+:root .bg-amber-950\/10 {
+    background-color: var(--hb-amber-soft);
+}
+:root .bg-rose-500\/5 {
+    background-color: var(--hb-danger-soft);
+}
+:root .bg-zinc-700 {
+    background-color: var(--hb-border-strong);
+}
+:root .accent-emerald-400,
+:root .accent-emerald-500 {
+    accent-color: var(--hb-accent);
 }
 :root .bg-emerald-400 {
     background-color: var(--hb-success);

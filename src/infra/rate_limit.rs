@@ -58,6 +58,8 @@ impl RateLimiter {
 
     /// Counts a request from `key` at `now`, returning whether it is allowed.
     pub fn allow(&self, key: &str, now: Instant) -> bool {
+        let normalized = normalize_bucket_key(key);
+        let key = normalized.as_str();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.windows.len() >= self.max_entries {
             let should_sweep = state
@@ -70,7 +72,16 @@ impl RateLimiter {
                 state.last_sweep = Some(now);
             }
             if state.windows.len() >= self.max_entries && !state.windows.contains_key(key) {
-                return false;
+                // Evict the oldest tracked window rather than locking out all
+                // legitimate new callers globally under IP-rotation floods.
+                if let Some(oldest_key) = state
+                    .windows
+                    .iter()
+                    .min_by_key(|(_, (started, _))| *started)
+                    .map(|(k, _)| k.clone())
+                {
+                    state.windows.remove(&oldest_key);
+                }
             }
         }
         let (started, count) = match state.windows.get_mut(key) {
@@ -84,19 +95,47 @@ impl RateLimiter {
         *count += 1;
         *count <= self.limit
     }
+
+    /// Returns true if `key` has already reached or exceeded `self.limit` in
+    /// the current window without incrementing the counter.
+    pub fn is_limited(&self, key: &str, now: Instant) -> bool {
+        let normalized = normalize_bucket_key(key);
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .windows
+            .get(normalized.as_str())
+            .is_some_and(|(started, count)| {
+                now.duration_since(*started) < self.window && *count >= self.limit
+            })
+    }
 }
 
-/// Normalizes IPv6 addresses to their `/64` prefix so rotating interface IDs
-/// within a residential allocation shares one rate-limit bucket.
-fn bucket_key(ip: &str) -> String {
-    if let Ok(std::net::IpAddr::V6(v6)) = ip.parse::<std::net::IpAddr>() {
-        let segs = v6.segments();
-        return format!(
-            "{:x}:{:x}:{:x}:{:x}::/64",
-            segs[0], segs[1], segs[2], segs[3]
-        );
+/// Normalizes IPv4-mapped IPv6 addresses to IPv4 and IPv6 addresses to their
+/// `/64` prefix so rotating interface IDs within a residential allocation share
+/// one rate-limit bucket and dual-stack IPv4 clients don't collapse into one
+/// `0:0:0:0::/64` bucket.
+fn normalize_bucket_key(raw: &str) -> String {
+    if let Ok(addr) = raw.parse::<std::net::IpAddr>() {
+        return match addr {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    v4.to_string()
+                } else {
+                    let segs = v6.segments();
+                    format!(
+                        "{:x}:{:x}:{:x}:{:x}::/64",
+                        segs[0], segs[1], segs[2], segs[3]
+                    )
+                }
+            }
+        };
     }
-    ip.to_string()
+    raw.to_string()
+}
+
+fn bucket_key(ip: &str) -> String {
+    normalize_bucket_key(ip)
 }
 
 /// Middleware for the sign-up and sign-in routes.
@@ -144,19 +183,29 @@ mod tests {
     }
 
     #[test]
-    fn sheds_new_keys_when_saturated_and_groups_ipv6_by_64() {
+    fn evicts_oldest_when_saturated_and_groups_ipv6_by_64() {
         let limiter = RateLimiter::with_capacity(2, StdDuration::from_secs(60), 2);
-        let now = Instant::now();
-        assert!(limiter.allow("1.1.1.1", now));
-        assert!(limiter.allow("2.2.2.2", now));
-        assert!(!limiter.allow("3.3.3.3", now));
-        assert!(limiter.allow("1.1.1.1", now));
-        assert!(!limiter.allow("1.1.1.1", now));
+        let t0 = Instant::now();
+        let t1 = t0 + StdDuration::from_secs(1);
+        let t2 = t0 + StdDuration::from_secs(2);
+        assert!(limiter.allow("1.1.1.1", t0));
+        assert!(limiter.allow("2.2.2.2", t1));
+        // Evicts oldest (1.1.1.1) so legitimate new callers are not globally locked out.
+        assert!(limiter.allow("3.3.3.3", t2));
+        assert!(limiter.allow("2.2.2.2", t2));
+        assert!(!limiter.allow("2.2.2.2", t2));
 
         assert_eq!(
             bucket_key("2001:db8:abcd:0012::1"),
             bucket_key("2001:db8:abcd:0012:ffff::99")
         );
         assert_eq!(bucket_key("203.0.113.5"), "203.0.113.5");
+        // IPv4-mapped IPv6 addresses unmap to distinct IPv4 buckets instead of
+        // collapsing into a single `0:0:0:0::/64` bucket.
+        assert_eq!(bucket_key("::ffff:203.0.113.5"), "203.0.113.5");
+        assert_ne!(
+            bucket_key("::ffff:203.0.113.5"),
+            bucket_key("::ffff:198.51.100.9")
+        );
     }
 }

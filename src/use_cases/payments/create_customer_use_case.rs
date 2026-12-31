@@ -27,6 +27,9 @@ impl CreateCustomerUseCase {
         if User::set_stripe_customer_id(self.db.as_ref(), user.id, &customer_id).await? {
             return Ok(customer_id);
         }
+        // Lost a concurrent race to create the Stripe customer; clean up our
+        // orphan best-effort before returning the winning customer id.
+        let _ = shima::customer::Customer::delete(&self.stripe.client, &customer_id).await;
         User::find_by_id(self.db.as_ref(), user.id)
             .await?
             .stripe_customer_id

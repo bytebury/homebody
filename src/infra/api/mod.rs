@@ -205,9 +205,9 @@ pub(crate) fn ensure_projects_access(user: &User) -> Result<()> {
             "Projects are only available on self-hosted or Cloud Compute Homebody servers.".into(),
         ));
     }
-    if !caps.cloud_compute_enabled && !user.is_admin() {
+    if !caps.cloud_compute_enabled && !user.is_admin() && !user.has_team_membership {
         return Err(AppError::Forbidden(
-            "Only administrators can manage projects on a self-hosted Homebody server.".into(),
+            "Only administrators or shared team members can access projects on a self-hosted Homebody server.".into(),
         ));
     }
     Ok(())
@@ -253,7 +253,9 @@ async fn require_local_host_admin(
             next.run(axum::extract::Request::from_parts(parts, body))
                 .await
         }
-        Ok(Some(_)) if caps.cloud_compute_enabled && !is_node_admin_route => {
+        Ok(Some(user))
+            if !is_node_admin_route && (caps.cloud_compute_enabled || user.has_team_membership) =>
+        {
             next.run(axum::extract::Request::from_parts(parts, body))
                 .await
         }
@@ -384,7 +386,9 @@ impl SharedContext {
         if caps.cloud_compute_enabled {
             self.user.is_some()
         } else {
-            self.user.as_ref().is_some_and(|u| u.is_admin())
+            self.user
+                .as_ref()
+                .is_some_and(|u| u.is_admin() || u.has_team_membership)
         }
     }
 

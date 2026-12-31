@@ -941,7 +941,8 @@ pub async fn collect_project_usage(
     let mut running_count = 0usize;
     let mut total_cpu_pct = 0.0f64;
     let mut total_mem_bytes = 0u64;
-    let mut mem_limit_bytes = 0u64;
+    let mut explicit_mem_limit_sum = 0u64;
+    let mut max_mem_limit_bytes = 0u64;
     let mut total_disk_writable_bytes = 0u64;
     let mut total_disk_virtual_bytes = 0u64;
     let mut total_net_ingress_bytes = 0u64;
@@ -959,8 +960,11 @@ pub async fn collect_project_usage(
         }
         total_cpu_pct += row.cpu_pct;
         total_mem_bytes = total_mem_bytes.saturating_add(row.mem_used_bytes);
-        if row.mem_limit_bytes > mem_limit_bytes {
-            mem_limit_bytes = row.mem_limit_bytes;
+        if svc.memory_limit_mb.is_some() {
+            explicit_mem_limit_sum = explicit_mem_limit_sum.saturating_add(row.mem_limit_bytes);
+        }
+        if row.mem_limit_bytes > max_mem_limit_bytes {
+            max_mem_limit_bytes = row.mem_limit_bytes;
         }
         total_disk_writable_bytes =
             total_disk_writable_bytes.saturating_add(row.disk_writable_bytes);
@@ -969,6 +973,18 @@ pub async fn collect_project_usage(
         total_net_egress_bytes = total_net_egress_bytes.saturating_add(row.net_egress_bytes);
         rows.push(row);
     }
+    let host_ram = host_total_ram_bytes();
+    let mem_limit_bytes = if explicit_mem_limit_sum > 0 {
+        if host_ram > 0 {
+            explicit_mem_limit_sum.min(host_ram)
+        } else {
+            explicit_mem_limit_sum
+        }
+    } else if host_ram > 0 {
+        max_mem_limit_bytes.max(host_ram)
+    } else {
+        max_mem_limit_bytes
+    };
 
     let mem_pct = if mem_limit_bytes > 0 {
         (total_mem_bytes as f64 / mem_limit_bytes as f64) * 100.0
@@ -1536,7 +1552,9 @@ async fn run_docker_stats_cmd() -> std::result::Result<HashMap<String, ParsedCon
 async fn fetch_container_disk_and_uptime(
     containers: &[String],
 ) -> std::sync::Arc<HashMap<String, ContainerDiskInfo>> {
-    if containers.is_empty() {
+    if containers.is_empty()
+        || !crate::infra::capabilities::current().local_docker_workloads_enabled()
+    {
         return std::sync::Arc::new(HashMap::new());
     }
 

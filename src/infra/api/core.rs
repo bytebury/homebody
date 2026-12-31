@@ -462,7 +462,14 @@ self.addEventListener("push", (event) => {{
 
 self.addEventListener("notificationclick", (event) => {{
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || "{default_url}";
+  const raw = (event.notification.data && event.notification.data.url) || "{default_url}";
+  let target = "{default_url}";
+  try {{
+    const resolved = new URL(raw, self.location.origin);
+    if (resolved.origin === self.location.origin) {{
+      target = resolved.pathname + resolved.search + resolved.hash;
+    }}
+  }} catch (_) {{}}
   event.waitUntil(
     self.clients.matchAll({{ type: "window", includeUncontrolled: true }}).then((clients) => {{
       for (const client of clients) {{

@@ -51,7 +51,24 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
         || trimmed == "[::1]"
         || trimmed.starts_with("[::1]:")
         || trimmed.starts_with("[::1]/");
-    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let with_scheme = if trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        let http_local = rest == "localhost"
+            || rest.starts_with("localhost:")
+            || rest.starts_with("localhost/")
+            || rest == "127.0.0.1"
+            || rest.starts_with("127.0.0.1:")
+            || rest.starts_with("127.0.0.1/")
+            || rest == "[::1]"
+            || rest.starts_with("[::1]:")
+            || rest.starts_with("[::1]/");
+        if !http_local && std::env::var("HOMEBODY_ALLOW_INSECURE_HTTP").as_deref() != Ok("1") {
+            return Err(
+                "Refusing plaintext http:// for a remote server to protect your API token. Use https:// (or set HOMEBODY_ALLOW_INSECURE_HTTP=1 if you are on a trusted private LAN)."
+                    .to_string(),
+            );
+        }
         trimmed.to_string()
     } else if is_local_host {
         format!("http://{trimmed}")
@@ -107,8 +124,8 @@ pub fn save_credentials(creds: &Credentials) -> Result<PathBuf, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Enforce 0600 even if an older credentials file pre-existed with looser permissions.
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        // Enforce 0600 on the open FD to avoid symlink TOCTOU races.
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("Failed securing {}: {e}", path.display()))?;
     }
     file.write_all(format!("{json}\n").as_bytes())

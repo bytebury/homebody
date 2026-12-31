@@ -417,12 +417,15 @@ async fn run_http_request_job(db: &PgPool, job: &CronJob) -> (&'static str, Opti
                 ),
             );
         }
+        let upstream_base =
+            crate::infra::app_proxy::resolve_upstream_for_service(db, target.id, &target.local_url)
+                .await;
         let path = if job.http_url.starts_with('/') {
             job.http_url.as_str()
         } else {
             "/"
         };
-        let full = format!("{}{path}", target.local_url.trim_end_matches('/'));
+        let full = format!("{}{path}", upstream_base.trim_end_matches('/'));
         let Ok(c) = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -493,7 +496,10 @@ async fn run_http_request_job(db: &PgPool, job: &CronJob) -> (&'static str, Opti
         Ok(resp) => {
             let code = resp.status().as_u16() as i32;
             let ok = resp.status().is_success();
-            let body = resp.text().await.unwrap_or_default();
+            let raw = crate::infra::plugins::hooks::read_response_capped(resp, 16 * 1024)
+                .await
+                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&raw);
             let snippet: String = body.chars().take(4096).collect();
             let msg = if snippet.trim().is_empty() {
                 format!("HTTP {code} (empty response body)")
@@ -552,30 +558,7 @@ async fn ssrf_safe_https_client(
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
-                && !(v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && !is_ula
-                && !is_link_local
-        }
-    }
+    crate::infra::plugins::hooks::is_public_ip(ip)
 }
 
 #[cfg(test)]

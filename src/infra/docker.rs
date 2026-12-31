@@ -335,6 +335,7 @@ fn is_host_sensitive_env_key(key: &str) -> bool {
     let u = key.to_ascii_uppercase();
     u.starts_with("DOCKER_")
         || u.starts_with("BUILDX_")
+        || u.starts_with("AWS_")
         || u.starts_with("LD_")
         || u.starts_with("XDG_")
         || u.starts_with("CURL_")
@@ -1057,8 +1058,48 @@ impl DockerDriver {
                 emit(logs, log_tx, "[git] using authenticated GitHub credentials");
             }
 
+            // Resolve Git URL host against public-only IPs before cloning to
+            // prevent DNS-rebinding SSRF to loopback, RFC1918, or IMDS endpoints.
+            if (repo.starts_with("https://") || repo.starts_with("http://"))
+                && let Ok(parsed) = url::Url::parse(repo)
+                && let Some(host_str) = parsed.host_str()
+            {
+                let port = parsed.port_or_known_default().unwrap_or(443);
+                match tokio::net::lookup_host((host_str, port)).await {
+                    Ok(addrs) => {
+                        let mut any = false;
+                        for addr in addrs {
+                            any = true;
+                            if !crate::infra::plugins::hooks::is_public_ip(addr.ip()) {
+                                emit(
+                                    logs,
+                                    log_tx,
+                                    "[git] blocked: repository host resolved to a private or non-public IP address",
+                                );
+                                return Err(
+                                    "Git repository host resolved to a private or internal IP address."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        if !any {
+                            return Err("Could not resolve Git repository hostname.".to_string());
+                        }
+                    }
+                    Err(_) => {
+                        return Err("Could not resolve Git repository hostname.".to_string());
+                    }
+                }
+            }
+
             let clone_child = git_cmd
                 .args([
+                    "-c",
+                    "protocol.file.allow=never",
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "-c",
+                    "http.followRedirects=false",
                     "clone",
                     "--depth",
                     "1",
@@ -1201,7 +1242,11 @@ impl DockerDriver {
                 .arg("--progress=plain");
         }
         if host_total_memory_mb().is_some_and(|mb| mb < 2048) {
-            build_cmd.arg("--build-arg").arg("CARGO_BUILD_JOBS=1");
+            build_cmd
+                .arg("--build-arg")
+                .arg("CARGO_BUILD_JOBS=1")
+                .arg("--build-arg")
+                .arg("NODE_OPTIONS=--max-old-space-size=1024");
         }
         build_cmd
             .arg("-t")
@@ -1457,6 +1502,10 @@ impl DockerDriver {
                     "[docker] using built image loaded from Build Machine",
                 );
             } else {
+                // Use an ephemeral `0700` DOCKER_CONFIG directory for authenticated
+                // pulls so private GHCR/ECR credentials are never persisted into
+                // shared `~/.docker/config.json` across tenants.
+                let mut ephemeral_docker_cfg: Option<EphemeralDockerConfig> = None;
                 if img.starts_with("ghcr.io/") {
                     let gh_token = match spec
                         .git_auth_token
@@ -1467,18 +1516,36 @@ impl DockerDriver {
                         Some(t) => Some(t.to_string()),
                         None => resolve_github_token(&spec.env_vars).await,
                     };
-                    if let Some(token) = gh_token {
-                        let _ = docker_login_ghcr(&token).await;
+                    if let Some(token) = gh_token
+                        && let Some(cfg_dir) = EphemeralDockerConfig::create()
+                        && docker_login_ghcr_with_config(&token, cfg_dir.path()).await
+                    {
+                        ephemeral_docker_cfg = Some(cfg_dir);
                     }
                 }
-                ensure_ecr_docker_login_if_needed(img, spec.registry_auth.as_ref()).await;
+                if ephemeral_docker_cfg.is_none()
+                    && parse_aws_ecr_host_and_region(img).is_some()
+                    && let Some(cfg_dir) = EphemeralDockerConfig::create()
+                    && ensure_ecr_docker_login_in_dir(
+                        img,
+                        spec.registry_auth.as_ref(),
+                        cfg_dir.path(),
+                    )
+                    .await
+                {
+                    ephemeral_docker_cfg = Some(cfg_dir);
+                }
                 let log_img = display_image_for_logs(img);
                 emit(
                     &mut logs,
                     &log_tx,
                     &format!("[docker] pulling '{log_img}'..."),
                 );
-                let pull_child = Self::command()
+                let mut pull_cmd = Self::command();
+                if let Some(ref cfg_dir) = ephemeral_docker_cfg {
+                    pull_cmd.env("DOCKER_CONFIG", cfg_dir.path());
+                }
+                let pull_child = pull_cmd
                     .args(["pull", "--", img])
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
@@ -2638,8 +2705,12 @@ pub async fn run_self_update_container(old_container_id: &str, image: &str) -> R
     }
     let spec = parse_self_update_inspect_json(&String::from_utf8_lossy(&insp.stdout))?;
 
-    // Write env vars to a 0600 file so tokens never appear in `ps` or CLI args.
-    let env_path = std::env::temp_dir().join(format!("hb-self-update-{}.env", std::process::id()));
+    // Write env vars atomically with mode 0600 (no world-readable window)
+    // and an unpredictable UUID filename so secrets never appear in `ps`.
+    let env_path = std::env::temp_dir().join(format!(
+        "hb-self-update-{}.env",
+        uuid::Uuid::new_v4().simple()
+    ));
     let mut env_body = String::new();
     for entry in &spec.env {
         if !entry.contains('\n') && !entry.contains('\r') && entry.contains('=') {
@@ -2647,12 +2718,20 @@ pub async fn run_self_update_container(old_container_id: &str, image: &str) -> R
             env_body.push('\n');
         }
     }
-    std::fs::write(&env_path, env_body.as_bytes())
-        .map_err(|e| AppError::Internal(format!("Failed writing temp env file: {e}")))?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&env_path)
+            .map_err(|e| AppError::Internal(format!("Failed creating temp env file: {e}")))?;
+        file.write_all(env_body.as_bytes())
+            .map_err(|e| AppError::Internal(format!("Failed writing temp env file: {e}")))?;
     }
 
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -3147,26 +3226,106 @@ static ECR_LOGIN_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Ensures Docker is logged into AWS ECR before pulling a private ECR image.
-/// Uses the host `aws` CLI (which picks up EC2 IAM Instance Roles automatically)
-/// and caches logins for 6 hours (ECR tokens are valid for 12 hours).
+struct EphemeralDockerConfig(PathBuf);
+
+impl EphemeralDockerConfig {
+    fn create() -> Option<Self> {
+        let dir =
+            std::env::temp_dir().join(format!("hb-docker-cfg-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Some(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for EphemeralDockerConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Ensures Docker is logged into AWS ECR inside an ephemeral `DOCKER_CONFIG`
+/// directory (never persisting credentials into shared `~/.docker/config.json`).
+async fn ensure_ecr_docker_login_in_dir(
+    image: &str,
+    registry_auth: Option<&RegistryPullAuth>,
+    docker_config_dir: &Path,
+) -> bool {
+    let Some((host, region)) = parse_aws_ecr_host_and_region(image) else {
+        return false;
+    };
+
+    if let Some(auth) = registry_auth
+        && auth.host.eq_ignore_ascii_case(&host)
+        && !auth.password.is_empty()
+    {
+        return docker_login_with_credentials_in_dir(
+            &host,
+            &auth.username,
+            &auth.password,
+            Some(docker_config_dir),
+        )
+        .await;
+    }
+
+    // Never fall back to host EC2 IAM role ECR login in multi-tenant Cloud
+    // Compute mode; control-plane-scoped `registry_auth` is required.
+    if crate::infra::capabilities::current().cloud_compute_enabled {
+        return false;
+    }
+
+    let pw_out = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new("aws")
+            .args(["ecr", "get-login-password", "--region", &region])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    let Ok(Ok(out)) = pw_out else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let password = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if password.is_empty() {
+        return false;
+    }
+
+    docker_login_with_credentials_in_dir(&host, "AWS", &password, Some(docker_config_dir)).await
+}
+
+/// Ensures Docker is logged into AWS ECR before pulling a private ECR image
+/// (used by one-shot jobs; delegates to ephemeral config where possible).
 async fn ensure_ecr_docker_login_if_needed(image: &str, registry_auth: Option<&RegistryPullAuth>) {
     let Some((host, region)) = parse_aws_ecr_host_and_region(image) else {
         return;
     };
 
-    // 1. Prefer short-lived SigV4 credentials minted by the Homebody control
-    // plane (works inside Dockerized Fleet agents with zero `aws` CLI or IMDS).
     if let Some(auth) = registry_auth
         && auth.host.eq_ignore_ascii_case(&host)
         && !auth.password.is_empty()
     {
-        if docker_login_with_credentials(&host, &auth.username, &auth.password).await {
+        if docker_login_with_credentials_in_dir(&host, &auth.username, &auth.password, None).await {
             ECR_LOGIN_CACHE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(host, std::time::Instant::now());
         }
+        return;
+    }
+
+    if crate::infra::capabilities::current().cloud_compute_enabled {
         return;
     }
 
@@ -3199,7 +3358,7 @@ async fn ensure_ecr_docker_login_if_needed(image: &str, registry_auth: Option<&R
         return;
     }
 
-    if docker_login_with_credentials(&host, "AWS", &password).await {
+    if docker_login_with_credentials_in_dir(&host, "AWS", &password, None).await {
         ECR_LOGIN_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3207,8 +3366,17 @@ async fn ensure_ecr_docker_login_if_needed(image: &str, registry_auth: Option<&R
     }
 }
 
-async fn docker_login_with_credentials(host: &str, username: &str, password: &str) -> bool {
-    let Ok(mut child) = DockerDriver::command()
+async fn docker_login_with_credentials_in_dir(
+    host: &str,
+    username: &str,
+    password: &str,
+    docker_config_dir: Option<&Path>,
+) -> bool {
+    let mut cmd = DockerDriver::command();
+    if let Some(dir) = docker_config_dir {
+        cmd.env("DOCKER_CONFIG", dir);
+    }
+    let Ok(mut child) = cmd
         .args(["login", "--username", username, "--password-stdin", host])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -3229,10 +3397,11 @@ async fn docker_login_with_credentials(host: &str, username: &str, password: &st
     )
 }
 
-async fn docker_login_ghcr(token: &str) -> bool {
+async fn docker_login_ghcr_with_config(token: &str, docker_config_dir: &Path) -> bool {
     use tokio::io::AsyncWriteExt;
     let mut cmd = DockerDriver::command();
-    cmd.args(["login", "ghcr.io", "-u", "homebody", "--password-stdin"])
+    cmd.env("DOCKER_CONFIG", docker_config_dir)
+        .args(["login", "ghcr.io", "-u", "homebody", "--password-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3250,6 +3419,44 @@ async fn docker_login_ghcr(token: &str) -> bool {
         .ok()
         .and_then(|r| r.ok())
         .is_some_and(|s| s.success())
+}
+
+/// Removes persistent named Docker volumes (`hb-vol-s{service_id}-*`) created
+/// for a service after its containers have been torn down during permanent purge.
+pub async fn remove_service_volumes(service_id: PrimaryKey) {
+    let prefix = format!("hb-vol-s{service_id}-");
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        DockerDriver::command()
+            .args([
+                "volume",
+                "ls",
+                "--format",
+                "{{.Name}}",
+                "--filter",
+                &format!("name={prefix}"),
+            ])
+            .output(),
+    )
+    .await
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    for name in String::from_utf8_lossy(&out.stdout).lines() {
+        let name = name.trim();
+        if name.starts_with(&prefix) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                DockerDriver::command()
+                    .args(["volume", "rm", "-f", "--", name])
+                    .output(),
+            )
+            .await;
+        }
+    }
 }
 
 /// Returns `(available_mib, used_percent)` for the root filesystem `/` using
