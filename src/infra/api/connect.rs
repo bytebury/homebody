@@ -581,6 +581,7 @@ struct ConnectDashboardTemplate {
     user_teams: Vec<Team>,
     max_nodes: i64,
     personal_builders: Vec<crate::infra::build_worker::BuildWorkerInfo>,
+    node_builders: Vec<crate::infra::build_worker::BuildWorkerInfo>,
     newly_created_builder: Option<crate::infra::build_worker::CreatedWorkerPairing>,
     builder_notice: Option<String>,
     builder_error: Option<String>,
@@ -593,13 +594,20 @@ async fn connect_dashboard(
     let relay_enabled = connect::is_relay_enabled();
     let cloud_compute_enabled = crate::infra::capabilities::current().cloud_compute_enabled;
     let domain = connect::relay_domain();
-    let (shared, nodes, user_teams, max_nodes, personal_builders) = match &user {
+    let (shared, nodes, user_teams, max_nodes, personal_builders, node_builders) = match &user {
         Some(u) => {
-            let (shared, nodes_res, teams_res, builders) = tokio::join!(
+            let (shared, nodes_res, teams_res, builders, node_builders) = tokio::join!(
                 SharedContext::new(&state),
                 connect::relay_list_user_nodes(state.db.as_ref(), u),
                 Team::list_for_user(state.db.as_ref(), u),
                 crate::infra::build_worker::list_workers_for_user(state.db.as_ref(), u.id),
+                async {
+                    if u.is_admin() {
+                        crate::infra::build_worker::list_workers(state.db.as_ref()).await
+                    } else {
+                        Vec::new()
+                    }
+                },
             );
             (
                 shared,
@@ -607,6 +615,7 @@ async fn connect_dashboard(
                 teams_res.unwrap_or_default(),
                 connect::max_nodes_for_user(u),
                 builders,
+                node_builders,
             )
         }
         None => (
@@ -614,6 +623,7 @@ async fn connect_dashboard(
             Vec::new(),
             Vec::new(),
             3,
+            Vec::new(),
             Vec::new(),
         ),
     };
@@ -642,6 +652,7 @@ async fn connect_dashboard(
         user_teams,
         max_nodes,
         personal_builders,
+        node_builders,
         newly_created_builder: None,
         builder_notice: None,
         builder_error: None,

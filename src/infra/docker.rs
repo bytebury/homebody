@@ -2570,6 +2570,18 @@ fn parse_self_update_inspect_json(raw: &str) -> Result<SelfUpdateContainerSpec> 
     })
 }
 
+fn release_versions_match(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let t = s.trim();
+        t.strip_prefix('v')
+            .or_else(|| t.strip_prefix('V'))
+            .unwrap_or(t)
+    }
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && na.eq_ignore_ascii_case(nb)
+}
+
 /// Checks whether a containerized `node-agent` or `build-worker` is behind the
 /// control plane's version (`server_version`). When idle and a newer image digest
 /// is available in the registry, launches a 1-shot detached helper container
@@ -2581,8 +2593,9 @@ pub async fn maybe_self_update_container(
     last_attempt: &mut Option<std::time::Instant>,
 ) {
     let target_ver = server_version.trim();
+    let local_ver = crate::infra::self_update::current_release_version();
     if target_ver.is_empty()
-        || target_ver == env!("CARGO_PKG_VERSION")
+        || release_versions_match(target_ver, &local_ver)
         || !crate::infra::node::is_container_mode()
     {
         return;
@@ -2592,9 +2605,11 @@ pub async fn maybe_self_update_container(
     {
         return;
     }
-    *last_attempt = Some(std::time::Instant::now());
+    let attempt_started = std::time::Instant::now();
+    *last_attempt = Some(attempt_started);
 
     let Some(self_id) = crate::infra::node::self_container_id() else {
+        eprintln!("[homebody] self-update skipped: could not determine own container ID");
         return;
     };
     let image = std::env::var("HOMEBODY_AGENT_IMAGE")
@@ -2616,7 +2631,19 @@ pub async fn maybe_self_update_container(
     .await
     {
         Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => return,
+        Ok(Ok(o)) => {
+            eprintln!(
+                "[homebody] self-update skipped: docker inspect failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            *last_attempt = attempt_started.checked_sub(Duration::from_secs(540));
+            return;
+        }
+        _ => {
+            eprintln!("[homebody] self-update skipped: docker inspect timed out or failed");
+            *last_attempt = attempt_started.checked_sub(Duration::from_secs(540));
+            return;
+        }
     };
 
     let pulled = tokio::time::timeout(
@@ -2624,8 +2651,21 @@ pub async fn maybe_self_update_container(
         Command::new("docker").args(["pull", "--", &image]).output(),
     )
     .await;
-    if !matches!(pulled, Ok(Ok(ref o)) if o.status.success()) {
-        return;
+    match pulled {
+        Ok(Ok(ref o)) if o.status.success() => {}
+        Ok(Ok(ref o)) => {
+            eprintln!(
+                "[homebody] self-update pull of {image} failed (will retry in ~60s): {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            *last_attempt = attempt_started.checked_sub(Duration::from_secs(540));
+            return;
+        }
+        _ => {
+            eprintln!("[homebody] self-update pull of {image} timed out (will retry in ~60s)");
+            *last_attempt = attempt_started.checked_sub(Duration::from_secs(540));
+            return;
+        }
     }
 
     let new_img_id = match tokio::time::timeout(
@@ -2637,15 +2677,22 @@ pub async fn maybe_self_update_container(
     .await
     {
         Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => return,
+        _ => {
+            *last_attempt = attempt_started.checked_sub(Duration::from_secs(540));
+            return;
+        }
     };
     if new_img_id.is_empty() || new_img_id == current_img_id {
         return;
     }
 
+    let target_label = if target_ver.starts_with(['v', 'V']) {
+        target_ver.to_string()
+    } else {
+        format!("v{target_ver}")
+    };
     println!(
-        "[homebody] control plane is on v{target_ver} (this agent is v{}); launching self-update to {image}...",
-        env!("CARGO_PKG_VERSION")
+        "[homebody] control plane is on {target_label} (this agent is {local_ver}); launching self-update to {image}..."
     );
 
     let mut helper = Command::new("docker");
@@ -2673,7 +2720,20 @@ pub async fn maybe_self_update_container(
         .arg(&image)
         .args(["./app", "self-update-container", self_id, &image]);
 
-    let _ = tokio::time::timeout(Duration::from_secs(30), helper.output()).await;
+    match tokio::time::timeout(Duration::from_secs(30), helper.output()).await {
+        Ok(Ok(o)) if o.status.success() => {}
+        Ok(Ok(o)) => {
+            eprintln!(
+                "[homebody] self-update helper failed to start: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            *last_attempt = attempt_started.checked_sub(Duration::from_secs(540));
+        }
+        _ => {
+            eprintln!("[homebody] self-update helper timed out or failed to launch");
+            *last_attempt = attempt_started.checked_sub(Duration::from_secs(540));
+        }
+    }
 }
 
 /// Runs inside the short-lived `--rm` updater container to replace an older
@@ -4753,5 +4813,14 @@ mod tests {
         assert!(is_sentinel_runtime_id("builtin:worm-audit"));
         assert!(!is_sentinel_runtime_id("hb-proj-prod-web-a"));
         assert!(!is_sentinel_runtime_id("a1b2c3d4e5f6"));
+    }
+
+    #[test]
+    fn matches_release_versions_with_or_without_v_prefix() {
+        assert!(release_versions_match("v0.22.0", "0.22.0"));
+        assert!(release_versions_match("0.22.0", "V0.22.0"));
+        assert!(release_versions_match("v0.22.0", "v0.22.0"));
+        assert!(!release_versions_match("v0.22.0", "v0.21.0"));
+        assert!(!release_versions_match("", "v0.22.0"));
     }
 }

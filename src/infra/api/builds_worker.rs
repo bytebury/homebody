@@ -150,7 +150,7 @@ async fn claim_job(
                 "job": outcome.job,
                 "max_concurrent_builds": outcome.max_concurrent_builds,
                 "server_url": server_url,
-                "server_version": env!("CARGO_PKG_VERSION"),
+                "server_version": crate::infra::self_update::current_release_version(),
                 "connect_relay_url": connect_relay_url,
                 "connect_node_id": connect_node_id,
                 "connect_lookup_key": connect_lookup_key,

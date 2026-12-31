@@ -475,6 +475,15 @@ pub struct GitHubReposState {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct GitHubConnectionStatus {
+    pub oauth_configured: bool,
+    pub can_use_gh_cli: bool,
+    pub gh_installed: bool,
+    pub authenticated: bool,
+    pub account: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct GitHubLoginChallenge {
     pub user_code: String,
@@ -692,6 +701,64 @@ pub async fn pick_native_folder(start_dir: Option<&str>) -> NativePickOutcome {
 /// Lists GitHub repositories for a specific signed-in user. Always checks the
 /// user's own `user_github_connections` row first, and only falls back to host
 /// `gh` CLI / `github_auth` when `allow_host_fallback` is true (self-hosted admin).
+/// Lightweight GitHub connection status for Settings -> Integrations without
+/// fetching the user's repository list from GitHub.
+pub async fn github_connection_status(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    allow_host_fallback: bool,
+) -> GitHubConnectionStatus {
+    let mut status = GitHubConnectionStatus {
+        oauth_configured: crate::infra::auth::github::is_configured(),
+        can_use_gh_cli: allow_host_fallback,
+        ..Default::default()
+    };
+
+    if let Some((acct, _)) = load_user_github_auth(db, user_id).await {
+        status.authenticated = true;
+        status.account = (!acct.trim().is_empty()).then_some(acct);
+        return status;
+    }
+
+    if !allow_host_fallback {
+        return status;
+    }
+
+    if let Some((acct, tok)) = load_github_auth(db).await {
+        status.authenticated = true;
+        status.account = (!acct.trim().is_empty()).then_some(acct);
+        *GITHUB_TOKEN_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tok);
+        return status;
+    }
+
+    if let Some(status_out) = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("gh").args(["auth", "status"]).output(),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    {
+        status.gh_installed = true;
+        if status_out.status.success() {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&status_out.stdout),
+                String::from_utf8_lossy(&status_out.stderr)
+            );
+            status.authenticated = true;
+            status.account = parse_gh_active_account(&combined);
+            if let Some(tok) = read_gh_cli_token().await {
+                save_github_auth(db, status.account.as_deref().unwrap_or_default(), &tok).await;
+            }
+        }
+    }
+
+    status
+}
+
 pub async fn fetch_github_repos_for_user(
     db: &PgPool,
     user_id: PrimaryKey,
