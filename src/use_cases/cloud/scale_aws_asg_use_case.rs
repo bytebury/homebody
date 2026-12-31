@@ -89,4 +89,29 @@ impl ScaleAwsAsgUseCase {
         );
         Ok(())
     }
+
+    pub async fn refresh(&self, admin: &User) -> Result<()> {
+        crate::infra::api::ensure_cloud_hub_admin(admin)?;
+        let db = self.db.as_ref();
+        let cfg = capabilities::load_db_config(db)
+            .await?
+            .ok_or_else(|| AppError::BadRequest("Connect AWS first.".into()))?;
+        if !cfg.is_aws_connected() || cfg.aws_asg_name.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Connect AWS and run Auto-Setup before refreshing nodes.".into(),
+            ));
+        }
+        let creds = AwsCredentials {
+            region: cfg.aws_region.clone(),
+            access_key_id: cfg.aws_access_key_id.clone(),
+            secret_access_key: cfg.aws_secret_access_key.clone(),
+        };
+        aws::start_asg_instance_refresh(&creds, &cfg.aws_asg_name).await?;
+        info!(
+            user_id = admin.id,
+            asg_name = %cfg.aws_asg_name,
+            "started AWS Auto Scaling Group instance refresh from admin panel"
+        );
+        Ok(())
+    }
 }

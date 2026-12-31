@@ -780,6 +780,17 @@ pub async fn cleanup_deleted_fleet_node(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&node.id);
 
+    // If this was an auto-enrolled AWS EC2 Fleet node (`aws-i-...`), tell the
+    // Auto Scaling Group to terminate it (with ShouldDecrementDesiredCapacity=false)
+    // so AWS doesn't leave an orphaned 401-looping EC2 instance running and
+    // automatically spins up a fresh replacement node.
+    if node.provider.eq_ignore_ascii_case("aws")
+        && let Some(instance_id) = node.name.strip_prefix("aws-")
+        && instance_id.starts_with("i-")
+    {
+        crate::infra::aws::terminate_asg_instance_for_deleted_node(db, instance_id).await;
+    }
+
     let mut urls: HashSet<String> = target_public_urls
         .iter()
         .map(|u| u.trim().trim_end_matches('/').to_string())

@@ -146,6 +146,18 @@
 
         {% if let Some(asg) = &aws_asg %}
           <div class="flex flex-wrap items-center gap-2">
+            {% if asg.running_instances > 0 %}
+              <form
+                hx-post="/admin/cloud/aws/refresh"
+                hx-swap="none"
+                hx-confirm="Roll AWS EC2 servers onto fresh instances? AWS will replace running EC2 instances with fresh VMs running the latest Homebody agent."
+                hx-disabled-elt="find button"
+              >
+                <button type="submit" class="btn-secondary px-2.5 py-1.5 font-mono text-xs">
+                  Refresh Nodes
+                </button>
+              </form>
+            {% endif %}
             {% if asg.desired_capacity > 0 || asg.running_instances > 0 %}
               <form
                 hx-post="/admin/cloud/aws/pause"
