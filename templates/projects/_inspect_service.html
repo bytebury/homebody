@@ -2103,29 +2103,36 @@
           <span class="font-mono text-[10px] text-zinc-500">auto-SSL &middot; zero-downtime</span>
         </div>
         <div class="divide-y divide-zinc-800/80 border border-zinc-800 bg-[#0d0d11]">
-          {% for dom in service_domains %}
-            <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
-              <div class="flex min-w-0 flex-wrap items-center gap-2">
-                <a href="{{ dom.url }}" target="_blank" rel="noopener noreferrer" class="truncate font-mono text-xs font-medium text-zinc-100 hover:text-emerald-300 hover:underline">
-                  {{ dom.url }} &nearr;
-                </a>
-                <span class="{% if dom.is_custom() %}badge-success{% else %}badge-neutral{% endif %} text-[10px]">
-                  {{ dom.provider_badge() }}
-                </span>
+          {% for dom in &service_domains %}
+            <div class="space-y-1.5 px-3 py-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-2">
+                  <a href="{{ dom.url }}" target="_blank" rel="noopener noreferrer" class="truncate font-mono text-xs font-medium text-zinc-100 hover:text-emerald-300 hover:underline">
+                    {{ dom.url }} &nearr;
+                  </a>
+                  <span class="{% if dom.is_custom() %}badge-success{% else %}badge-neutral{% endif %} text-[10px]">
+                    {{ dom.provider_badge() }}
+                  </span>
+                </div>
+                {% if can_write && (dom.provider == "fleet_named" || dom.provider == "fleet_custom" || (is_admin && dom.provider != "fleet")) %}
+                  <form
+                    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove"
+                    hx-target="#modal"
+                    hx-swap="innerHTML"
+                    hx-confirm="Remove {{ dom.url }} from routing?"
+                    hx-disabled-elt="find button"
+                  >
+                    <input type="hidden" name="hostname" value="{{ dom.hostname }}" />
+                    <button type="submit" class="btn-danger py-1 px-2.5 text-[11px]">
+                      Remove
+                    </button>
+                  </form>
+                {% endif %}
               </div>
-              {% if can_write && is_admin && dom.provider != "fleet" %}
-                <form
-                  hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove"
-                  hx-target="#modal"
-                  hx-swap="innerHTML"
-                  hx-confirm="Remove {{ dom.url }} from tunnel &amp; DNS?"
-                  hx-disabled-elt="find button"
-                >
-                  <input type="hidden" name="hostname" value="{{ dom.hostname }}" />
-                  <button type="submit" class="btn-danger py-1 px-2.5 text-[11px]">
-                    Remove
-                  </button>
-                </form>
+              {% if dom.provider == "fleet_custom" && !fleet_cname_target.is_empty() %}
+                <div class="font-mono text-[10px] text-zinc-400">
+                  DNS: create a <code class="text-zinc-200">CNAME</code> for <code class="text-zinc-200">{{ dom.hostname }}</code> pointing to <code class="text-emerald-300">{{ fleet_cname_target }}</code>
+                </div>
               {% endif %}
             </div>
           {% endfor %}
@@ -2134,14 +2141,90 @@
     {% endif %}
 
     {% if !local_docker_enabled %}
-      {% if service_domains.is_empty() %}
+      {% if service.source_kind.as_str() == "plugin" %}
         <div class="border border-zinc-800 bg-[#0d0d11] p-4 font-mono text-xs text-zinc-400">
-          {% if service.source_kind.as_str() == "plugin" %}
-            Database and plugin services stay private on the environment network (<code class="text-zinc-200">{{ service.internal_hostname() }}:{{ service.internal_port }}</code>) with zero public ports.
-          {% else %}
-            Deploy this service to automatically receive an HTTPS URL on Homebody Cloud.
-          {% endif %}
+          Database and plugin services stay private on the environment network (<code class="text-zinc-200">{{ service.internal_hostname() }}:{{ service.internal_port }}</code>) with zero public ports.
         </div>
+      {% else %}
+        {% if service_domains.is_empty() %}
+          <div class="border border-zinc-800 bg-[#0d0d11] p-4 font-mono text-xs text-zinc-400">
+            Deploy this service first to automatically receive a free HTTPS URL on <code class="text-emerald-300">*.{{ connect_domain }}</code> and enable custom domains.
+          </div>
+        {% endif %}
+
+        {% if can_write %}
+          {# Named *.homebody.nexus Subdomain #}
+          <div class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-4">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                {% call logos::connect_logo("h-5 w-5") %}{% endcall %}
+                <h3 class="text-sm font-semibold text-zinc-100">Custom .{{ connect_domain }} Subdomain</h3>
+              </div>
+              <span class="badge-success">$0 &middot; auto https</span>
+            </div>
+            <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain" hx-target="#modal" hx-swap="innerHTML" hx-disabled-elt="find button" class="space-y-3">
+              <p class="text-xs text-zinc-400">
+                Choose a clean, memorable URL on <code class="text-emerald-300">*.{{ connect_domain }}</code> with automatic HTTPS.
+              </p>
+              <label class="block">
+                <span class="label">Subdomain</span>
+                <div class="mt-1 flex items-stretch">
+                  <input
+                    name="subdomain"
+                    type="text"
+                    value="{{ default_subdomain }}"
+                    placeholder="my-app"
+                    required
+                    class="input min-w-0 flex-1 font-mono text-xs"
+                  />
+                  <span class="flex items-center border border-l-0 border-zinc-700 bg-[#08080b] px-3 font-mono text-xs text-zinc-400">
+                    .{{ connect_domain }}
+                  </span>
+                </div>
+              </label>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-mono text-[10px] text-zinc-500">Instant DNS &middot; automatic SSL included</span>
+                <button type="submit" class="btn-primary px-3 py-1.5 text-xs" {% if service.status.as_str() != "running" %}disabled{% endif %}>
+                  {% if service.status.as_str() != "running" %}Deploy First{% else %}Publish .{{ connect_domain }}{% endif %}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {# Bring Your Own Custom Domain #}
+          <div class="space-y-3 border border-zinc-800 bg-[#0d0d11] p-4">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-zinc-100">Custom Domain</h3>
+              <span class="badge-neutral">CNAME &middot; auto https</span>
+            </div>
+            <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/custom" hx-target="#modal" hx-swap="innerHTML" hx-disabled-elt="find button" class="space-y-3">
+              <p class="text-xs text-zinc-400">
+                Attach your own domain (like <code class="text-zinc-200">app.yourdomain.com</code>) from any registrar.
+              </p>
+              <label class="block">
+                <span class="label">Domain Name</span>
+                <input
+                  name="hostname"
+                  type="text"
+                  placeholder="app.yourdomain.com"
+                  required
+                  class="input mt-1 font-mono text-xs"
+                />
+              </label>
+              {% if !fleet_cname_target.is_empty() %}
+                <p class="font-mono text-[10px] text-zinc-400">
+                  After adding, create a <code class="text-zinc-200">CNAME</code> record at your DNS provider pointing to <code class="text-emerald-300">{{ fleet_cname_target }}</code>.
+                </p>
+              {% endif %}
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-mono text-[10px] text-zinc-500">Works with Namecheap, Porkbun, GoDaddy, Cloudflare &amp; Route53</span>
+                <button type="submit" class="btn-secondary px-3 py-1.5 text-xs" {% if service.status.as_str() != "running" %}disabled{% endif %}>
+                  {% if service.status.as_str() != "running" %}Deploy First{% else %}+ Add Custom Domain{% endif %}
+                </button>
+              </div>
+            </form>
+          </div>
+        {% endif %}
       {% endif %}
     {% else %}
     {# Custom Domain (1-Click Cloudflare: works side-by-side with Homebody Connect!) #}

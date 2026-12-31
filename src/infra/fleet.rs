@@ -753,6 +753,451 @@ pub async fn cleanup_service_fleet_routes(db: &PgPool, service_id: PrimaryKey) {
     }
     let nodes = FleetNode::list_all(db).await.unwrap_or_default();
     cleanup_removed_service_targets(db, &targets, &nodes).await;
+
+    // Also remove any user-named `.homebody.nexus` (`fleet_named`) or custom
+    // external (`fleet_custom`) domains attached to this service's Fleet node.
+    if let Ok(domains) = Service::list_domains(db, service_id).await
+        && let Ok(Some(cf)) = cloudflare::load_config(db).await
+    {
+        for target in &targets {
+            let Some(node) = nodes.iter().find(|n| n.id == target.fleet_node_id) else {
+                continue;
+            };
+            if node.tunnel_provider != "cloudflare" || !node.has_tunnel() {
+                continue;
+            }
+            for dom in &domains {
+                match dom.provider.as_str() {
+                    "fleet_named" => {
+                        let _ = cloudflare::remove_hostname_on_tunnel(
+                            &cf,
+                            &node.tunnel_id,
+                            &dom.hostname,
+                        )
+                        .await;
+                    }
+                    "fleet_custom" => {
+                        let _ = cloudflare::remove_custom_hostname_on_tunnel(
+                            &cf,
+                            &node.tunnel_id,
+                            &node.tunnel_zone_id,
+                            &dom.hostname,
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn is_reserved_cloud_subdomain(label: &str) -> bool {
+    matches!(
+        label,
+        "www"
+            | "api"
+            | "app"
+            | "admin"
+            | "auth"
+            | "mail"
+            | "status"
+            | "docs"
+            | "cdn"
+            | "connect"
+            | "relay"
+            | "dashboard"
+            | "homebody"
+            | "billing"
+            | "mcp"
+            | "git"
+            | "registry"
+            | "build"
+            | "builds"
+            | "cloud"
+            | "fleet"
+            | "web"
+            | "edge"
+            | "ns1"
+            | "ns2"
+            | "smtp"
+            | "imap"
+            | "pop"
+            | "ftp"
+            | "ssh"
+            | "vpn"
+            | "proxy"
+            | "static"
+            | "assets"
+            | "blog"
+            | "support"
+            | "help"
+            | "staging"
+            | "dev"
+            | "prod"
+            | "internal"
+            | "localhost"
+            | "fallback"
+    )
+}
+
+async fn resolve_service_fleet_route_context(
+    db: &PgPool,
+    service_id: PrimaryKey,
+) -> Result<(ServiceFleetTarget, FleetNode, u16)> {
+    let targets = ServiceFleetTarget::list_for_service(db, service_id).await?;
+    let all_nodes = FleetNode::list_all(db).await?;
+    let (target, node) = targets
+        .into_iter()
+        .find_map(|t| {
+            let n = all_nodes
+                .iter()
+                .find(|n| n.id == t.fleet_node_id && n.is_online() && n.has_tunnel())?
+                .clone();
+            (t.status == "running" && !t.runtime_ref.trim().is_empty()).then_some((t, n))
+        })
+        .ok_or_else(|| {
+            AppError::Conflict("Deploy this service first before attaching a domain.".into())
+        })?;
+
+    let mut local_port = FLEET_LAST_REPORTED_PORTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&node.id)
+        .and_then(|ports| ports.get(target.runtime_ref.trim()).copied())
+        .unwrap_or(0);
+
+    if local_port == 0
+        && node.tunnel_provider == "cloudflare"
+        && let Ok(Some(cf)) = cloudflare::load_config(db).await
+        && let Some(existing_host) = cloudflare::hostname_from_url(&target.public_url)
+    {
+        local_port = cloudflare::lookup_tunnel_ingress_port(&cf, &node.tunnel_id, &existing_host)
+            .await
+            .unwrap_or(0);
+    }
+
+    if local_port == 0 {
+        return Err(AppError::Conflict(
+            "Service container port is still syncing. Retry in a few seconds or redeploy.".into(),
+        ));
+    }
+
+    Ok((target, node, local_port))
+}
+
+/// Publishes a user-chosen `*.homebody.nexus` (or configured zone) subdomain
+/// on the service's Cloud Compute Fleet node tunnel (`provider = 'fleet_named'`).
+pub async fn publish_custom_fleet_subdomain(
+    db: &PgPool,
+    service: &Service,
+    raw_subdomain: &str,
+) -> Result<String> {
+    if service.source_kind == ServiceSourceKind::Plugin {
+        return Err(AppError::BadRequest(
+            "Database and plugin services stay private on the internal network.".into(),
+        ));
+    }
+    let sub = raw_subdomain.trim().trim_matches('.').to_ascii_lowercase();
+    if sub.len() < 2
+        || sub.len() > 63
+        || sub.starts_with('-')
+        || sub.ends_with('-')
+        || sub.contains('.')
+        || !sub.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(AppError::BadRequest(
+            "Subdomain must be 2 to 63 lowercase letters, digits, or hyphens (no dots).".into(),
+        ));
+    }
+    if is_reserved_cloud_subdomain(&sub) {
+        return Err(AppError::BadRequest(format!(
+            "Subdomain '{sub}' is reserved. Choose a different name."
+        )));
+    }
+
+    let (_target, node, local_port) = resolve_service_fleet_route_context(db, service.id).await?;
+    let local_target = format!("http://127.0.0.1:{local_port}");
+
+    let (hostname, https_url, zone_id) = match node.tunnel_provider.as_str() {
+        "cloudflare" => {
+            let cf = cloudflare::load_config(db)
+                .await?
+                .ok_or_else(|| AppError::Conflict("Cloud routing is not configured yet.".into()))?;
+            let zone_domain = if cf.default_zone_name.is_empty() {
+                node.tunnel_domain.as_str()
+            } else {
+                cf.default_zone_name.as_str()
+            };
+            let zone_id = if cf.default_zone_id.is_empty() {
+                node.tunnel_zone_id.clone()
+            } else {
+                cf.default_zone_id.clone()
+            };
+            let hostname = cloudflare::build_hostname(&sub, zone_domain)?;
+            if let Some(owner_id) = Service::find_domain_owner(db, &hostname).await?
+                && owner_id != service.id
+            {
+                return Err(AppError::Conflict(format!(
+                    "Domain '{hostname}' is already claimed by another service."
+                )));
+            }
+            if cloudflare::hostname_from_url(&cf.dashboard_url)
+                .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
+            {
+                return Err(AppError::Conflict(format!(
+                    "Domain '{hostname}' is reserved."
+                )));
+            }
+            let url = cloudflare::publish_hostname_on_tunnel(
+                &cf,
+                &node.tunnel_id,
+                &zone_id,
+                &hostname,
+                &local_target,
+            )
+            .await?;
+            (hostname, url, zone_id)
+        }
+        "connect" => {
+            let hostname = format!("{sub}.{}", node.tunnel_domain.to_ascii_lowercase());
+            if let Some(owner_id) = Service::find_domain_owner(db, &hostname).await?
+                && owner_id != service.id
+            {
+                return Err(AppError::Conflict(format!(
+                    "Domain '{hostname}' is already claimed by another service."
+                )));
+            }
+            let node_token = encryption::decrypt(&node.tunnel_api_token_encrypted)?;
+            let url = connect::publish_fleet_route(
+                &node.tunnel_zone_id,
+                &node_token,
+                &sub,
+                &local_target,
+            )
+            .await?;
+            (hostname, url, node.tunnel_zone_id.clone())
+        }
+        _ => {
+            return Err(AppError::Conflict(
+                "Compute server tunnel is not ready yet.".into(),
+            ));
+        }
+    };
+
+    Service::upsert_domain(
+        db,
+        service.id,
+        &hostname,
+        &https_url,
+        "fleet_named",
+        &zone_id,
+    )
+    .await?;
+    Ok(https_url)
+}
+
+/// Publishes an external user custom domain (e.g. `app.yourdomain.com`) on the
+/// service's Cloud Compute Fleet node tunnel (`provider = 'fleet_custom'`).
+pub async fn publish_custom_fleet_external_domain(
+    db: &PgPool,
+    is_admin: bool,
+    service: &Service,
+    raw_domain: &str,
+) -> Result<String> {
+    if service.source_kind == ServiceSourceKind::Plugin {
+        return Err(AppError::BadRequest(
+            "Database and plugin services stay private on the internal network.".into(),
+        ));
+    }
+    let hostname = cloudflare::validate_custom_domain_hostname(raw_domain)?;
+
+    let cf = cloudflare::load_config(db)
+        .await?
+        .ok_or_else(|| AppError::Conflict("Cloud routing is not configured yet.".into()))?;
+
+    // Prevent non-admin Cloud Compute users from claiming any platform-owned
+    // zone (e.g. `*.homebody.nexus`, `*.homebody.cloud`, or admin Cloudflare zones).
+    let is_platform_zone = hostname.eq_ignore_ascii_case("homebody.nexus")
+        || hostname.ends_with(".homebody.nexus")
+        || hostname.eq_ignore_ascii_case("homebody.cloud")
+        || hostname.ends_with(".homebody.cloud")
+        || cf.zones.iter().any(|z| {
+            hostname.eq_ignore_ascii_case(&z.name)
+                || hostname.ends_with(&format!(".{}", z.name.to_ascii_lowercase()))
+        });
+    if is_platform_zone && !is_admin {
+        return Err(AppError::BadRequest(
+            "Use the subdomain form above for .homebody.nexus domains, or enter your own external domain."
+                .into(),
+        ));
+    }
+
+    if let Some(owner_id) = Service::find_domain_owner(db, &hostname).await?
+        && owner_id != service.id
+    {
+        return Err(AppError::Conflict(format!(
+            "Domain '{hostname}' is already attached to another service."
+        )));
+    }
+    if cloudflare::hostname_from_url(&cf.dashboard_url)
+        .is_some_and(|h| h.eq_ignore_ascii_case(&hostname))
+    {
+        return Err(AppError::Conflict(format!(
+            "Domain '{hostname}' is reserved."
+        )));
+    }
+
+    let (target, node, local_port) = resolve_service_fleet_route_context(db, service.id).await?;
+    if node.tunnel_provider != "cloudflare" {
+        return Err(AppError::Conflict(
+            "Custom external domains require a Cloudflare-backed compute server.".into(),
+        ));
+    }
+    let local_target = format!("http://127.0.0.1:{local_port}");
+    let fallback_origin = cloudflare::hostname_from_url(&target.public_url).unwrap_or_default();
+    let zone_id = if cf.default_zone_id.is_empty() {
+        node.tunnel_zone_id.as_str()
+    } else {
+        cf.default_zone_id.as_str()
+    };
+
+    let https_url = cloudflare::publish_custom_hostname_on_tunnel(
+        &cf,
+        &node.tunnel_id,
+        zone_id,
+        &hostname,
+        &local_target,
+        &fallback_origin,
+    )
+    .await?;
+
+    Service::upsert_domain(
+        db,
+        service.id,
+        &hostname,
+        &https_url,
+        "fleet_custom",
+        zone_id,
+    )
+    .await?;
+    Ok(https_url)
+}
+
+/// Removes a user-added Cloud Compute domain (`fleet_named` or `fleet_custom`)
+/// from the service's Fleet node tunnel and database.
+pub async fn remove_fleet_service_domain(
+    db: &PgPool,
+    service: &Service,
+    hostname: &str,
+) -> Result<()> {
+    let domains = Service::list_domains(db, service.id).await?;
+    let Some(dom) = domains
+        .iter()
+        .find(|d| d.hostname.eq_ignore_ascii_case(hostname))
+    else {
+        return Err(AppError::NotFound(
+            "Domain not found on this service.".into(),
+        ));
+    };
+    if !matches!(dom.provider.as_str(), "fleet_named" | "fleet_custom") {
+        return Err(AppError::Forbidden(
+            "The default Cloud Compute URL is managed automatically and cannot be removed.".into(),
+        ));
+    }
+
+    let targets = ServiceFleetTarget::list_for_service(db, service.id)
+        .await
+        .unwrap_or_default();
+    let all_nodes = FleetNode::list_all(db).await.unwrap_or_default();
+    if let Ok(Some(cf)) = cloudflare::load_config(db).await {
+        for target in &targets {
+            let Some(node) = all_nodes.iter().find(|n| n.id == target.fleet_node_id) else {
+                continue;
+            };
+            if node.tunnel_provider != "cloudflare" || !node.has_tunnel() {
+                continue;
+            }
+            if dom.provider == "fleet_custom" {
+                let zone_id = if !dom.zone_id.is_empty() {
+                    dom.zone_id.as_str()
+                } else {
+                    node.tunnel_zone_id.as_str()
+                };
+                let _ = cloudflare::remove_custom_hostname_on_tunnel(
+                    &cf,
+                    &node.tunnel_id,
+                    zone_id,
+                    &dom.hostname,
+                )
+                .await;
+            } else {
+                let _ = cloudflare::remove_hostname_on_tunnel(&cf, &node.tunnel_id, &dom.hostname)
+                    .await;
+            }
+        }
+    }
+
+    Service::remove_domain(db, service.id, &dom.hostname).await
+}
+
+/// Re-syncs any user-named `.homebody.nexus` (`fleet_named`) and custom
+/// external (`fleet_custom`) domains for `service_id` onto the container's new
+/// ephemeral loopback port after a redeploy or host reboot.
+async fn sync_extra_fleet_domains_for_service(
+    db: &PgPool,
+    node: &FleetNode,
+    service_id: PrimaryKey,
+    local_port: u16,
+    fallback_url: &str,
+) {
+    if local_port == 0 || node.tunnel_provider != "cloudflare" || !node.has_tunnel() {
+        return;
+    }
+    let Ok(domains) = Service::list_domains(db, service_id).await else {
+        return;
+    };
+    let extra: Vec<_> = domains
+        .into_iter()
+        .filter(|d| matches!(d.provider.as_str(), "fleet_named" | "fleet_custom"))
+        .collect();
+    if extra.is_empty() {
+        return;
+    }
+    let Ok(Some(cf)) = cloudflare::load_config(db).await else {
+        return;
+    };
+    let local_target = format!("http://127.0.0.1:{local_port}");
+    let fallback_origin = cloudflare::hostname_from_url(fallback_url).unwrap_or_default();
+    for dom in extra {
+        let zone_id = if !dom.zone_id.is_empty() {
+            dom.zone_id.as_str()
+        } else if !cf.default_zone_id.is_empty() {
+            cf.default_zone_id.as_str()
+        } else {
+            node.tunnel_zone_id.as_str()
+        };
+        if dom.provider == "fleet_custom" {
+            let _ = cloudflare::publish_custom_hostname_on_tunnel(
+                &cf,
+                &node.tunnel_id,
+                zone_id,
+                &dom.hostname,
+                &local_target,
+                &fallback_origin,
+            )
+            .await;
+        } else {
+            let _ = cloudflare::publish_hostname_on_tunnel(
+                &cf,
+                &node.tunnel_id,
+                zone_id,
+                &dom.hostname,
+                &local_target,
+            )
+            .await;
+        }
+    }
 }
 
 /// Cleans up Load Balancer backends and fleet tunnel DNS/ingress routes for an
@@ -1770,19 +2215,21 @@ async fn reconcile_reported_fleet_ports(
         if let Ok(svc) = Service::find_by_id(db, target.service_id).await
             && let Ok(env) = Environment::find_by_id(db, svc.environment_id).await
             && let Some(url) = publish_fleet_service_route(db, node, &svc, &env, port).await
-            && !url.eq_ignore_ascii_case(&target.public_url)
         {
-            let _ = ServiceFleetTarget::mark_result(
-                db,
-                target.service_id,
-                node.id,
-                "running",
-                &target.runtime_ref,
-                &url,
-                "",
-            )
-            .await;
-            auto_sync_fleet_backend_into_load_balancer(db, target.service_id, node, &url).await;
+            sync_extra_fleet_domains_for_service(db, node, svc.id, port, &url).await;
+            if !url.eq_ignore_ascii_case(&target.public_url) {
+                let _ = ServiceFleetTarget::mark_result(
+                    db,
+                    target.service_id,
+                    node.id,
+                    "running",
+                    &target.runtime_ref,
+                    &url,
+                    "",
+                )
+                .await;
+                auto_sync_fleet_backend_into_load_balancer(db, target.service_id, node, &url).await;
+            }
         }
     }
 }
@@ -2059,6 +2506,16 @@ pub async fn complete_job(
                                 .await;
                         } else if svc.public_domain.is_empty() {
                             let _ = Service::update_public_domain(db, svc.id, &effective_url).await;
+                        }
+                        if req.local_port > 0 {
+                            sync_extra_fleet_domains_for_service(
+                                db,
+                                node,
+                                svc.id,
+                                req.local_port,
+                                &effective_url,
+                            )
+                            .await;
                         }
                     }
                     // Only record local agent build time when the agent explicitly

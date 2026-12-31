@@ -314,13 +314,17 @@ pub struct ServiceDomain {
 
 impl ServiceDomain {
     pub fn is_custom(&self) -> bool {
-        self.provider != "connect" && self.provider != "fleet"
+        matches!(
+            self.provider.as_str(),
+            "cloudflare" | "manual" | "fleet_custom"
+        )
     }
 
     pub fn provider_badge(&self) -> &'static str {
         match self.provider.as_str() {
             "cloudflare" => "Cloudflare",
-            "manual" => "Custom DNS",
+            "manual" | "fleet_custom" => "Custom Domain",
+            "fleet_named" => "Custom Subdomain",
             "fleet" => "Homebody Cloud",
             _ => "Homebody Connect",
         }
@@ -1905,7 +1909,15 @@ impl Service {
             SELECT id, service_id, hostname, url, provider, zone_id, created_at
               FROM service_domains
              WHERE service_id = $1
-             ORDER BY CASE WHEN provider = 'connect' THEN 1 ELSE 0 END ASC, id ASC
+             ORDER BY CASE provider
+                          WHEN 'cloudflare' THEN 0
+                          WHEN 'fleet_custom' THEN 0
+                          WHEN 'manual' THEN 0
+                          WHEN 'fleet_named' THEN 1
+                          WHEN 'connect' THEN 2
+                          WHEN 'fleet' THEN 3
+                          ELSE 4
+                      END ASC, id ASC
             "#,
             service_id
         )
@@ -1931,7 +1943,15 @@ impl Service {
             SELECT id, service_id, hostname, url, provider, zone_id, created_at
               FROM service_domains
              WHERE service_id = ANY($1)
-             ORDER BY CASE WHEN provider = 'connect' THEN 1 ELSE 0 END ASC, id ASC
+             ORDER BY CASE provider
+                          WHEN 'cloudflare' THEN 0
+                          WHEN 'fleet_custom' THEN 0
+                          WHEN 'manual' THEN 0
+                          WHEN 'fleet_named' THEN 1
+                          WHEN 'connect' THEN 2
+                          WHEN 'fleet' THEN 3
+                          ELSE 4
+                      END ASC, id ASC
             "#,
             service_ids
         )

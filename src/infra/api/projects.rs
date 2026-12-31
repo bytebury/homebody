@@ -354,6 +354,10 @@ pub fn routes() -> Router<SharedState> {
             post(publish_service_domain),
         )
         .route(
+            "/projects/{id}/services/{service_id}/domain/custom",
+            post(publish_cloud_custom_domain),
+        )
+        .route(
             "/projects/{id}/services/{service_id}/custom-domain",
             post(publish_custom_domain),
         )
@@ -2675,6 +2679,7 @@ struct InspectServiceModal {
     connect_client: Option<ConnectClientConfig>,
     connect_domain: String,
     default_subdomain: String,
+    fleet_cname_target: String,
     service_domains: Vec<crate::domain::service::ServiceDomain>,
     domain_error: Option<String>,
 }
@@ -3549,6 +3554,11 @@ async fn load_inspect_modal_ext(
         connect_client,
         connect_domain,
         default_subdomain,
+        fleet_cname_target: service_domains
+            .iter()
+            .find(|d| d.provider == "fleet")
+            .map(|d| d.hostname.clone())
+            .unwrap_or_default(),
         service_domains,
         domain_error,
     })
@@ -5809,6 +5819,23 @@ impl Validate for PublishCustomDomainForm {
 }
 
 #[derive(Deserialize, Default)]
+struct PublishCloudCustomDomainForm {
+    #[serde(default)]
+    hostname: String,
+}
+
+impl Validate for PublishCloudCustomDomainForm {
+    fn validate(&self) -> Result<()> {
+        if self.hostname.trim().is_empty() {
+            return Err(AppError::BadRequest(
+                "Enter a custom domain (e.g. app.yourdomain.com).".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Default)]
 struct RemoveDomainForm {
     #[serde(default)]
     hostname: String,
@@ -5941,7 +5968,8 @@ async fn publish_service_domain(
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
     ValidatedForm(form): ValidatedForm<PublishDomainForm>,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
+    let local_docker = crate::infra::capabilities::current().local_docker_workloads_enabled();
+    if local_docker && !user.is_admin() {
         return Err(AppError::Forbidden(
             "Admin privileges are required to publish domains.".into(),
         ));
@@ -5951,6 +5979,27 @@ async fn publish_service_domain(
     let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
     if service.project_id != project.id {
         return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    if !local_docker {
+        let err = crate::infra::fleet::publish_custom_fleet_subdomain(
+            state.db.as_ref(),
+            &service,
+            &form.subdomain,
+        )
+        .await
+        .err()
+        .map(|e| e.to_string());
+        let modal =
+            load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+        return Ok((
+            [
+                ("HX-Retarget", "#modal"),
+                ("HX-Reswap", "innerHTML"),
+                ("HX-Trigger", "canvasUpdated"),
+            ],
+            modal,
+        ));
     }
 
     let allowed_domain = connect::relay_domain();
@@ -6051,13 +6100,48 @@ async fn publish_service_domain(
     ))
 }
 
+async fn publish_cloud_custom_domain(
+    CurrentUser(user): CurrentUser,
+    State(state): State<SharedState>,
+    Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
+    ValidatedForm(form): ValidatedForm<PublishCloudCustomDomainForm>,
+) -> Result<impl IntoResponse> {
+    let project = Project::find_by_id(state.db.as_ref(), project_id).await?;
+    Project::ensure_user_can_write(state.db.as_ref(), &user, &project).await?;
+    let service = Service::find_by_id(state.db.as_ref(), service_id).await?;
+    if service.project_id != project.id {
+        return Err(AppError::NotFound("Service not found.".into()));
+    }
+
+    let err = crate::infra::fleet::publish_custom_fleet_external_domain(
+        state.db.as_ref(),
+        user.is_admin(),
+        &service,
+        &form.hostname,
+    )
+    .await
+    .err()
+    .map(|e| e.to_string());
+
+    let modal = load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+    Ok((
+        [
+            ("HX-Retarget", "#modal"),
+            ("HX-Reswap", "innerHTML"),
+            ("HX-Trigger", "canvasUpdated"),
+        ],
+        modal,
+    ))
+}
+
 async fn remove_service_domain(
     CurrentUser(user): CurrentUser,
     State(state): State<SharedState>,
     Path((project_id, service_id)): Path<(PrimaryKey, PrimaryKey)>,
     ValidatedForm(form): ValidatedForm<RemoveDomainForm>,
 ) -> Result<impl IntoResponse> {
-    if !user.is_admin() {
+    let local_docker = crate::infra::capabilities::current().local_docker_workloads_enabled();
+    if local_docker && !user.is_admin() {
         return Err(AppError::Forbidden(
             "Admin privileges are required to remove domains.".into(),
         ));
@@ -6074,6 +6158,27 @@ async fn remove_service_domain(
     } else {
         cloudflare::hostname_from_url(&service.public_domain)
     };
+
+    if !local_docker {
+        let err = if let Some(hostname) = target_hostname {
+            crate::infra::fleet::remove_fleet_service_domain(state.db.as_ref(), &service, &hostname)
+                .await
+                .err()
+                .map(|e| e.to_string())
+        } else {
+            Some("Invalid domain name.".to_string())
+        };
+        let modal =
+            load_inspect_modal(&state, &user, project, service.id, "networking", err).await?;
+        return Ok((
+            [
+                ("HX-Retarget", "#modal"),
+                ("HX-Reswap", "innerHTML"),
+                ("HX-Trigger", "canvasUpdated"),
+            ],
+            modal,
+        ));
+    }
 
     let mut err = None;
     if let Some(hostname) = target_hostname {
