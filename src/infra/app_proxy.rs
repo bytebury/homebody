@@ -21,10 +21,11 @@ use crate::infra::{cloudflare, node, project_metrics};
 use crate::prelude::*;
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::header::{self, HeaderName};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{self, HeaderName, HeaderValue};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use hyper_util::rt::TokioIo;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1461,13 +1462,281 @@ fn is_forbidden_external_set_cookie(raw: &str, lb_host: &str) -> bool {
     false
 }
 
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_upgrade_conn = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    let has_ws = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+    has_upgrade_conn && has_ws
+}
+
+struct WebSocketForwardCtx<'a> {
+    parts: axum::http::request::Parts,
+    incoming_upgrade: hyper::upgrade::OnUpgrade,
+    host: String,
+    target: Arc<ProxyTarget>,
+    candidates: Vec<ProxyBackend>,
+    accept_header: Option<&'a str>,
+    client_ip: Option<std::net::IpAddr>,
+    forwarded_proto: &'a str,
+    forwarded_for: Option<&'a str>,
+    started: Instant,
+}
+
+async fn forward_websocket_upgrade(ctx: WebSocketForwardCtx<'_>) -> Response {
+    let WebSocketForwardCtx {
+        parts,
+        incoming_upgrade,
+        host,
+        target,
+        candidates,
+        accept_header,
+        client_ip,
+        forwarded_proto,
+        forwarded_for,
+        started,
+    } = ctx;
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let upstream_uri: Uri = match path_and_query.parse() {
+        Ok(u) => u,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid request URI.").into_response(),
+    };
+
+    let mut nominated: Vec<String> = Vec::new();
+    for val in parts.headers.get_all(header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() && t != "upgrade" && !nominated.contains(&t) {
+                    nominated.push(t);
+                }
+            }
+        }
+    }
+
+    for backend in &candidates {
+        if backend.upstream_url.starts_with("https://") {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(&backend.upstream_url) else {
+            continue;
+        };
+        let Some(up_host) = parsed.host_str() else {
+            continue;
+        };
+        let Some(up_port) = parsed.port_or_known_default() else {
+            continue;
+        };
+
+        let conn_guard = acquire_connection_guard(&backend.upstream_url);
+        let stream = match tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect((up_host, up_port)),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            _ => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                record_upstream_probe_result(
+                    &backend.upstream_url,
+                    false,
+                    None,
+                    Some(latency_ms),
+                    target.unhealthy_threshold,
+                );
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+
+        let Ok(Ok((mut sender, conn))) = tokio::time::timeout(
+            Duration::from_secs(5),
+            hyper::client::conn::http1::Builder::new()
+                .preserve_header_case(true)
+                .handshake(TokioIo::new(stream)),
+        )
+        .await
+        else {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            record_upstream_probe_result(
+                &backend.upstream_url,
+                false,
+                None,
+                Some(latency_ms),
+                target.unhealthy_threshold,
+            );
+            continue;
+        };
+
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+
+        let mut req_builder = hyper::Request::builder()
+            .method(parts.method.clone())
+            .uri(upstream_uri.clone());
+        if let Some(out_headers) = req_builder.headers_mut() {
+            for (name, value) in &parts.headers {
+                let lower = name.as_str().to_ascii_lowercase();
+                if (is_hop_by_hop(name) && name != header::CONNECTION && name != header::UPGRADE)
+                    || nominated.iter().any(|n| n == &lower)
+                    || name == header::HOST
+                    || lower == LOOP_GUARD_HEADER
+                    || lower == EXTERNAL_HOP_HEADER
+                    || lower == "x-forwarded-host"
+                    || lower == "x-forwarded-proto"
+                    || lower == "x-forwarded-for"
+                    || lower == "x-real-ip"
+                {
+                    continue;
+                }
+                out_headers.append(name.clone(), value.clone());
+            }
+            out_headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+            out_headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            if let Ok(h_val) = HeaderValue::from_str(&host) {
+                out_headers.insert(header::HOST, h_val.clone());
+                out_headers.insert(HeaderName::from_static("x-forwarded-host"), h_val);
+            }
+            if let Ok(proto_val) = HeaderValue::from_str(forwarded_proto) {
+                out_headers.insert(HeaderName::from_static("x-forwarded-proto"), proto_val);
+            }
+            if let Ok(guard_val) = HeaderValue::from_str(LOOP_GUARD_TOKEN.as_str()) {
+                out_headers.insert(HeaderName::from_static(LOOP_GUARD_HEADER), guard_val);
+            }
+            if let Some(ip) = client_ip
+                && let Ok(ip_val) = HeaderValue::from_str(&ip.to_string())
+            {
+                out_headers.insert(HeaderName::from_static("x-real-ip"), ip_val);
+            }
+            if let Some(xff) = forwarded_for
+                && let Ok(xff_val) = HeaderValue::from_str(xff)
+            {
+                out_headers.insert(HeaderName::from_static("x-forwarded-for"), xff_val);
+            }
+        }
+
+        let out_req = match req_builder.body(Body::empty()) {
+            Ok(r) => r,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to construct upstream WebSocket request.",
+                )
+                    .into_response();
+            }
+        };
+
+        let upstream_resp =
+            match tokio::time::timeout(Duration::from_secs(15), sender.send_request(out_req)).await
+            {
+                Ok(Ok(r)) => r,
+                _ => {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    record_upstream_probe_result(
+                        &backend.upstream_url,
+                        false,
+                        None,
+                        Some(latency_ms),
+                        target.unhealthy_threshold,
+                    );
+                    continue;
+                }
+            };
+
+        let status = upstream_resp.status();
+        let status_u16 = status.as_u16();
+        let latency_ms = started.elapsed().as_millis() as u64;
+        record_upstream_probe_result(
+            &backend.upstream_url,
+            status_u16 < 502,
+            Some(status_u16),
+            Some(latency_ms),
+            target.unhealthy_threshold,
+        );
+        if target.telemetry_enabled {
+            project_metrics::record_user_request(
+                target.project_id,
+                target.environment_id,
+                target.service_id,
+                status_u16,
+                latency_ms,
+            );
+        }
+
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            let mut resp_builder = Response::builder().status(status);
+            if let Some(out_headers) = resp_builder.headers_mut() {
+                for (name, value) in upstream_resp.headers() {
+                    out_headers.append(name.clone(), value.clone());
+                }
+            }
+            let upstream_upgrade = hyper::upgrade::on(upstream_resp);
+            tokio::spawn(async move {
+                let _hold_guard = conn_guard;
+                if let (Ok(client_io), Ok(upstream_io)) =
+                    tokio::join!(incoming_upgrade, upstream_upgrade)
+                {
+                    let mut c = TokioIo::new(client_io);
+                    let mut u = TokioIo::new(upstream_io);
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                }
+            });
+            return resp_builder
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+        }
+
+        let (resp_parts, resp_body) = upstream_resp.into_parts();
+        let mut resp_builder = Response::builder().status(resp_parts.status);
+        if let Some(out_headers) = resp_builder.headers_mut() {
+            for (name, value) in &resp_parts.headers {
+                if is_hop_by_hop(name) {
+                    continue;
+                }
+                out_headers.append(name.clone(), value.clone());
+            }
+        }
+        return resp_builder
+            .body(Body::new(resp_body))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    }
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    if target.telemetry_enabled {
+        project_metrics::record_user_request(
+            target.project_id,
+            target.environment_id,
+            target.service_id,
+            StatusCode::BAD_GATEWAY.as_u16(),
+            latency_ms,
+        );
+    }
+    branded_502_response(&host, accept_header)
+}
+
 async fn forward_request(
-    request: Request,
+    mut request: Request,
     host: String,
     target: Arc<ProxyTarget>,
     incoming_ext_hops: u8,
 ) -> Response {
     let started = Instant::now();
+    let incoming_ws_upgrade =
+        is_websocket_upgrade(request.headers()).then(|| hyper::upgrade::on(&mut request));
     let (parts, body) = request.into_parts();
 
     let accept_header = parts
@@ -1626,6 +1895,22 @@ async fn forward_request(
         ip_str
     });
     let req_nominated_hop = connection_nominated_headers(&parts.headers);
+
+    if let Some(incoming_upgrade) = incoming_ws_upgrade {
+        return forward_websocket_upgrade(WebSocketForwardCtx {
+            parts,
+            incoming_upgrade,
+            host,
+            target,
+            candidates,
+            accept_header: accept_header.as_deref(),
+            client_ip,
+            forwarded_proto: &forwarded_proto,
+            forwarded_for: forwarded_for.as_deref(),
+            started,
+        })
+        .await;
+    }
 
     let build_base_request = |upstream_base: &str, force_close: bool| {
         let is_external = upstream_base.starts_with("https://");
@@ -3134,5 +3419,94 @@ mod tests {
         remove_route("https://*.wildcard-test.homebody.test");
         remove_route("https://exact.wildcard-test.homebody.test");
         assert!(lookup_target("any-app.wildcard-test.homebody.test").is_none());
+    }
+
+    #[tokio::test]
+    async fn proxies_websocket_upgrades_bidirectionally_with_auth_headers() {
+        use axum::extract::ws::{Message as WsMsg, WebSocketUpgrade};
+        use axum::routing::get;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as TungMsg;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        // 1. Upstream WebSocket app that verifies Authorization + X-Forwarded-Host and echoes frames.
+        let upstream_app = axum::Router::new().route(
+            "/ws/tunnel",
+            get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let xf_host = headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(WsMsg::Text(txt))) = socket.recv().await {
+                        let reply = format!("{auth}|{xf_host}|{txt}");
+                        if socket.send(WsMsg::Text(reply.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }),
+        );
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream_app).await;
+        });
+
+        // 2. Front-door Axum server with `app_proxy::middleware`.
+        let test_host = "ws-proxy-test.homebody.test";
+        register_route(
+            &format!("https://{test_host}"),
+            901,
+            1,
+            1,
+            &format!("http://127.0.0.1:{}", up_addr.port()),
+            false,
+        );
+        let proxy_app = axum::Router::new()
+            .route("/", get(|| async { "fallback" }))
+            .layer(axum::middleware::from_fn(middleware));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        // 3. Connect a real WebSocket client through `app_proxy::middleware`.
+        let mut req = format!("ws://{proxy_addr}/ws/tunnel")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert(header::HOST, HeaderValue::from_static(test_host));
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer hb_test_ws"),
+        );
+
+        let (mut ws_client, resp) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("WebSocket upgrade through app_proxy should succeed");
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+        ws_client
+            .send(TungMsg::Text("hello-ws".into()))
+            .await
+            .unwrap();
+        let echoed = ws_client.next().await.unwrap().unwrap();
+        assert_eq!(
+            echoed,
+            TungMsg::Text(format!("Bearer hb_test_ws|{test_host}|hello-ws").into())
+        );
+
+        let _ = ws_client.close(None).await;
+        remove_route(&format!("https://{test_host}"));
+        proxy_task.abort();
+        up_task.abort();
     }
 }

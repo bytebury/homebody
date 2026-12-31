@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "homebody-server"
-version = "0.20.3"
+version = "0.20.4"
 dependencies = [
  "aes-gcm",
  "ammonia",

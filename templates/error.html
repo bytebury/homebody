@@ -1,0 +1,42 @@
+{% import "_macros/mascot.html" as mascot %}
+<!doctype html>
+<html lang="en" data-theme="{{ theme }}">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex,nofollow" />
+    <meta name="color-scheme" content="{{ theme }}" />
+    <meta name="theme-color" content="{{ theme_color }}" />
+    <title>{{ status_code }} | {{ title }} | Homebody</title>
+    <link rel="icon" href="{{ icon_url }}" type="image/svg+xml" />
+    <link rel="stylesheet" href="{{ stylesheet_url }}" />
+  </head>
+  <body class="hb-err-body antialiased">
+    <main class="hb-err-wrap">
+      <div class="hb-err-top">
+        <a class="hb-err-brand" href="/">
+          {% call mascot::server_buddy("h-7 w-7") %}{% endcall %}
+          <span>homebody</span>
+        </a>
+        <span class="hb-err-pill{% if is_danger %} hb-err-pill-danger{% endif %}">
+          <span class="hb-err-dot" aria-hidden="true"></span>{{ status_code }} &middot; {{ pill_label }}
+        </span>
+      </div>
+      <h1 class="hb-err-title">{{ title }}</h1>
+      <p class="hb-err-message">{{ message }}</p>
+      {% if !location.is_empty() %}
+        <div class="hb-err-host">{{ location }}</div>
+      {% endif %}
+      <div class="hb-err-actions">
+        <a class="btn-primary" href="{{ primary_href }}">{{ primary_label }}</a>
+        {% if let Some(href) = secondary_href %}
+          <a class="btn-secondary" href="{{ href }}">{{ secondary_label }}</a>
+        {% endif %}
+      </div>
+      <div class="hb-err-foot">
+        <span>Served by Homebody</span>
+        <a href="https://homebody.cloud" rel="noopener noreferrer">homebody.cloud</a>
+      </div>
+    </main>
+  </body>
+</html>
