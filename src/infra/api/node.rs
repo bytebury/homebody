@@ -247,7 +247,10 @@ async fn node_page(
             ),
         ),
     };
-    let cloudflared_running = posture.as_ref().is_some_and(|p| p.cloudflared.running);
+    let cloudflared_running = is_connect_tunnel_running(
+        connect_client.as_ref(),
+        posture.as_ref().is_some_and(|p| p.cloudflared.running),
+    );
 
     let fleet_nodes = if is_admin && crate::infra::capabilities::current().fleet_enabled() {
         crate::domain::fleet::FleetNode::list_all(state.db.as_ref())
@@ -901,6 +904,17 @@ async fn install_node_update(CurrentUser(user): CurrentUser) -> Result<impl Into
     Ok(UpdateCardTemplate { update_status })
 }
 
+fn is_connect_tunnel_running(
+    connect_client: Option<&ConnectClientConfig>,
+    cloudflared_running: bool,
+) -> bool {
+    if connect_client.is_some_and(ConnectClientConfig::is_edge_tunnel) {
+        crate::infra::edge_tunnel::is_connect_client_connected()
+    } else {
+        cloudflared_running
+    }
+}
+
 async fn build_connect_card(
     state: &SharedState,
     is_admin: bool,
@@ -910,13 +924,18 @@ async fn build_connect_card(
         node::cloudflared_container_status(),
         connect::load_client(state.db.as_ref()),
     );
+    let connect_client = connect_client.ok().flatten();
+    let cloudflared_running = is_connect_tunnel_running(
+        connect_client.as_ref(),
+        cf_status.as_deref() == Some("running"),
+    );
     ConnectCardTemplate {
-        connect_client: connect_client.ok().flatten(),
+        connect_client,
         connect_domain: connect::relay_domain(),
         connect_relay_enabled: connect::is_relay_enabled(),
         connect_relay_url: connect::relay_url(),
         connect_error: error,
-        cloudflared_running: cf_status.as_deref() == Some("running"),
+        cloudflared_running,
         is_admin,
     }
 }
