@@ -742,9 +742,18 @@ async fn recover_missing_node_tunnel_with_edge(
     if cf.default_zone_id.is_empty() || cf.default_zone_name.is_empty() {
         return None;
     }
-    let (tunnel_id, run_token) = cloudflare::create_fleet_tunnel(&cf, fresh.id, &fresh.region)
-        .await
-        .ok()?;
+    let (tunnel_id, run_token) =
+        match cloudflare::create_fleet_tunnel(&cf, fresh.id, &fresh.region).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(
+                    fleet_node_id = fresh.id,
+                    error = %err,
+                    "failed to re-provision missing Cloudflare tunnel for fleet node"
+                );
+                return None;
+            }
+        };
     let token_enc = encryption::encrypt(&run_token).ok()?;
     let updated = FleetNode::set_tunnel(
         db,
