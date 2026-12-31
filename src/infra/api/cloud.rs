@@ -23,6 +23,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/admin/cloud/aws/provision", post(provision_aws_stack))
         .route("/admin/cloud/aws/scale", post(scale_aws_asg))
         .route("/admin/cloud/aws/pause", post(pause_aws_asg))
+        .route("/admin/cloud/aws/refresh", post(refresh_aws_asg))
         .route("/admin/cloud/aws/disconnect", post(disconnect_aws))
         .route("/admin/cloud/pricing", post(save_billing_pricing))
         .route(
@@ -38,6 +39,7 @@ struct CloudPageQuery {
     enrollment: Option<String>,
     scaled: Option<String>,
     paused: Option<String>,
+    refreshed: Option<String>,
     disconnected: Option<String>,
 }
 
@@ -276,6 +278,11 @@ async fn cloud_provider_page(
             "Paused AWS EC2 compute: scaled Auto Scaling Group to 0 (AWS is terminating running EC2 instances so hourly EC2 billing stops). Hosted projects continue running on any paired bare-metal or Fleet servers. Click +1 Server anytime to resume AWS."
                 .to_string(),
         )
+    } else if query.refreshed.is_some() {
+        Some(
+            "Started rolling AWS EC2 refresh. AWS is replacing existing EC2 servers with fresh instances booted onto the latest Homebody agent image (~60-90s)."
+                .to_string(),
+        )
     } else if query.disconnected.as_deref() == Some("torn_down") {
         Some(
             "Disconnected AWS and scaled EC2 Auto Scaling servers to 0. Hosted projects remain active on your bare-metal / Fleet servers."
@@ -480,6 +487,15 @@ async fn pause_aws_asg(
 ) -> Result<impl IntoResponse> {
     state.cloud_use_cases.scale_aws.pause(&admin).await?;
     Ok(redirect!("/admin/cloud?paused=1", &headers).into_response())
+}
+
+async fn refresh_aws_asg(
+    State(state): State<SharedState>,
+    Admin(admin): Admin,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse> {
+    state.cloud_use_cases.scale_aws.refresh(&admin).await?;
+    Ok(redirect!("/admin/cloud?refreshed=1", &headers).into_response())
 }
 
 async fn disconnect_aws(

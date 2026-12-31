@@ -1163,7 +1163,7 @@ impl FleetDeployJob {
                        spec_json_encrypted = '',
                        error_message = 'Timed out waiting for remote fleet agent to complete.',
                        updated_at = NOW()
-                 WHERE status = 'running'
+                 WHERE status IN ('queued', 'running')
                    AND updated_at < $1
                 RETURNING service_id, fleet_node_id, deployment_id
                 "#,
@@ -1198,8 +1198,8 @@ impl FleetDeployJob {
                         r#"
                         UPDATE deployments
                            SET status = 'failed',
-                               summary = 'Remote compute node disconnected before finishing deploy.',
-                               logs = logs || E'\n[fleet] remote compute node disconnected before reporting completion\n',
+                               summary = 'Deployment interrupted before completing. Please retry.',
+                               logs = logs || E'\n[homebody] deployment interrupted before completing\n',
                                finished_at = NOW()
                          WHERE id = $1
                            AND status IN ('queued', 'building', 'deploying')

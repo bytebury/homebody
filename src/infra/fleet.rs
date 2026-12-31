@@ -780,6 +780,17 @@ pub async fn cleanup_deleted_fleet_node(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&node.id);
 
+    // If this was an auto-enrolled AWS EC2 Fleet node (`aws-i-...`), tell the
+    // Auto Scaling Group to terminate it (with ShouldDecrementDesiredCapacity=false)
+    // so AWS doesn't leave an orphaned 401-looping EC2 instance running and
+    // automatically spins up a fresh replacement node.
+    if node.provider.eq_ignore_ascii_case("aws")
+        && let Some(instance_id) = node.name.strip_prefix("aws-")
+        && instance_id.starts_with("i-")
+    {
+        crate::infra::aws::terminate_asg_instance_for_deleted_node(db, instance_id).await;
+    }
+
     let mut urls: HashSet<String> = target_public_urls
         .iter()
         .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -1066,6 +1077,21 @@ pub async fn enqueue_service_deploy_with_options(
         Ok(list) if !list.is_empty() => list,
         _ => return 0,
     };
+    let all_nodes = FleetNode::list_all(db).await.unwrap_or_default();
+    let online_targets: Vec<_> = targets
+        .iter()
+        .filter(|t| {
+            all_nodes
+                .iter()
+                .any(|n| n.id == t.fleet_node_id && n.is_online())
+        })
+        .cloned()
+        .collect();
+    let targets = if !online_targets.is_empty() {
+        online_targets
+    } else {
+        targets
+    };
 
     let source_kind = match service.source_kind {
         ServiceSourceKind::Git => "git",
@@ -1257,7 +1283,7 @@ async fn find_active_fleet_target_for_service(
     let targets = ServiceFleetTarget::list_for_service(db, service_id).await?;
     if targets.is_empty() {
         return Err(AppError::BadRequest(
-            "This service is not running on a Fleet compute node yet. Deploy it first.".into(),
+            "This service is not running yet. Deploy it first.".into(),
         ));
     }
     let nodes = FleetNode::list_all(db).await?;
@@ -1270,7 +1296,7 @@ async fn find_active_fleet_target_for_service(
         }
     }
     Err(AppError::BadRequest(
-        "The Fleet node hosting this service is currently offline.".into(),
+        "The host running this service is currently offline. Please retry shortly.".into(),
     ))
 }
 
@@ -1867,20 +1893,17 @@ pub async fn complete_job(
             let line = if req.succeeded {
                 if effective_url.is_empty() {
                     format!(
-                        "[fleet:{}:{}] deployed successfully ({})\n",
-                        node.region, node.name, clean_ref
+                        "[homebody:{}] deployed successfully ({})\n",
+                        node.region, clean_ref
                     )
                 } else {
                     format!(
-                        "[fleet:{}:{}] deployed successfully ({}) -> {}\n",
-                        node.region, node.name, clean_ref, effective_url
+                        "[homebody:{}] deployed successfully ({}) -> {}\n",
+                        node.region, clean_ref, effective_url
                     )
                 }
             } else {
-                format!(
-                    "[fleet:{}:{}] deploy failed: {}\n",
-                    node.region, node.name, clean_err
-                )
+                format!("[homebody:{}] deploy failed: {}\n", node.region, clean_err)
             };
             let _ = Deployment::append_log(db, dep_id, &line).await;
 
@@ -1894,9 +1917,9 @@ pub async fn complete_job(
                     crate::domain::value_objects::orchestrator::DeploymentStatus::Failed
                 };
                 let summary = if req.succeeded {
-                    format!("Deployed to {} ({})", node.name, node.region)
+                    format!("Deployed ({})", node.region)
                 } else if clean_err.is_empty() {
-                    format!("Deploy failed on {} ({})", node.name, node.region)
+                    format!("Deploy failed ({})", node.region)
                 } else {
                     clean_err.clone()
                 };
@@ -4443,5 +4466,19 @@ mod tests {
             .unwrap()
             .expect("co-located node picked");
         assert_eq!(picked.id, node_a.id);
+
+        // If node_a goes offline (e.g. terminated by AWS ASG), scheduling MUST fall back to online node_b.
+        sqlx::query!(
+            "UPDATE fleet_nodes SET last_seen_at = NOW() - INTERVAL '10 minutes' WHERE id = $1",
+            node_a.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let fallback = FleetNode::select_best_node_for_environment(&pool, env.id, None, 512, true)
+            .await
+            .unwrap()
+            .expect("healthy fallback node picked");
+        assert_eq!(fallback.id, node_b.id);
     }
 }

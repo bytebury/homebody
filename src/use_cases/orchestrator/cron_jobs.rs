@@ -160,7 +160,7 @@ impl OrchestratorUseCases {
             && !crate::infra::capabilities::current().local_docker_workloads_enabled()
         {
             return Err(AppError::Forbidden(
-                "One-shot container command cron jobs are disabled on Cloud Compute control planes. Use an HTTP Endpoint cron job instead."
+                "Container command cron jobs are only available on self-hosted servers. Use an HTTP Endpoint cron job instead."
                     .into(),
             ));
         }
@@ -193,7 +193,7 @@ impl OrchestratorUseCases {
             && !crate::infra::capabilities::current().local_docker_workloads_enabled()
         {
             return Err(AppError::Forbidden(
-                "One-shot container command cron jobs are disabled on Cloud Compute control planes. Use an HTTP Endpoint cron job instead."
+                "Container command cron jobs are only available on self-hosted servers. Use an HTTP Endpoint cron job instead."
                     .into(),
             ));
         }

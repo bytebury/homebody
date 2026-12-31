@@ -823,6 +823,89 @@ pub async fn pause_asg(creds: &AwsCredentials, asg_name: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Starts a rolling AWS Auto Scaling Instance Refresh so all running EC2 Fleet
+/// nodes are cleanly replaced with fresh instances booted from the Launch Template.
+pub async fn start_asg_instance_refresh(creds: &AwsCredentials, asg_name: &str) -> Result<()> {
+    validate_aws_region(&creds.region)?;
+    let name = asg_name.trim();
+    if name.is_empty() {
+        return Err(AppError::BadRequest(
+            "Configure an AWS Auto Scaling Group name first.".into(),
+        ));
+    }
+    let client = http_client()?;
+    aws_query_xml(
+        client,
+        creds,
+        AwsQueryService::AutoScaling,
+        "StartInstanceRefresh",
+        &[
+            ("AutoScalingGroupName", name),
+            ("Strategy", "Rolling"),
+            ("Preferences.MinHealthyPercentage", "0"),
+        ],
+    )
+    .await
+    .map_err(|(code, msg)| {
+        AppError::BadRequest(format!("AWS StartInstanceRefresh failed ({code}): {msg}"))
+    })?;
+    Ok(())
+}
+
+/// Best-effort termination of an AWS EC2 instance inside the Auto Scaling Group
+/// when its Fleet node row is removed from Homebody. With
+/// `ShouldDecrementDesiredCapacity=false`, AWS immediately terminates the old
+/// instance and launches a fresh replacement node to match DesiredCapacity.
+pub async fn terminate_asg_instance_for_deleted_node(db: &sqlx::PgPool, instance_id: &str) {
+    let clean = instance_id.trim();
+    if !clean.starts_with("i-")
+        || clean.len() < 10
+        || clean.len() > 32
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return;
+    }
+    let Ok(Some(cfg)) = crate::infra::capabilities::load_db_config(db).await else {
+        return;
+    };
+    if !cfg.is_aws_connected() {
+        return;
+    }
+    let creds = AwsCredentials {
+        region: cfg.aws_region.clone(),
+        access_key_id: cfg.aws_access_key_id.clone(),
+        secret_access_key: cfg.aws_secret_access_key.clone(),
+    };
+    let Ok(client) = http_client() else {
+        return;
+    };
+    match aws_query_xml(
+        client,
+        &creds,
+        AwsQueryService::AutoScaling,
+        "TerminateInstanceInAutoScalingGroup",
+        &[
+            ("InstanceId", clean),
+            ("ShouldDecrementDesiredCapacity", "false"),
+        ],
+    )
+    .await
+    {
+        Ok(_) => info!(
+            instance_id = %clean,
+            "terminated deleted AWS Fleet node in Auto Scaling Group for automatic replacement"
+        ),
+        Err((code, msg)) => warn!(
+            instance_id = %clean,
+            code = %code,
+            error = %msg,
+            "could not terminate deleted AWS Fleet node in Auto Scaling Group"
+        ),
+    }
+}
+
 /// Idempotently provisions or reconciles Homebody's complete AWS Cloud PaaS
 /// infrastructure directly via AWS APIs (zero manual console clicking):
 /// 1. Verifies credentials & AWS account via STS `GetCallerIdentity`

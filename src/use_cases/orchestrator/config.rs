@@ -296,7 +296,7 @@ impl OrchestratorUseCases {
             && !user.is_admin()
         {
             return Err(AppError::Forbidden(
-                "XL and 2XL build runners require administrator approval on Cloud Compute.".into(),
+                "XL and 2XL build runners require administrator approval.".into(),
             ));
         }
 
@@ -580,7 +580,7 @@ impl OrchestratorUseCases {
         };
         if caps.cloud_compute_enabled && !user.is_admin() && replicas > max_replicas {
             return Err(AppError::Forbidden(format!(
-                "Your plan supports up to {max_replicas} replica(s) per Cloud Compute service. Upgrade on /upgrade for higher replica limits."
+                "Your plan supports up to {max_replicas} replica(s) per service. Upgrade on /upgrade for higher replica limits."
             )));
         }
         let clamped = replicas.clamp(1, max_replicas);
@@ -711,7 +711,7 @@ impl OrchestratorUseCases {
         let caps = crate::infra::capabilities::current();
         if caps.cloud_compute_enabled && !user.is_admin() {
             return Err(AppError::Forbidden(
-                "Cloud Compute automatically schedules workloads onto isolated Fleet nodes.".into(),
+                "Workloads are scheduled automatically on hosted projects.".into(),
             ));
         }
 
