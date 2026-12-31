@@ -79,6 +79,16 @@ fn cf_error_message(body: &Value, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Returns `true` when Cloudflare rejected a tunnel API call because the stored
+/// tunnel ID no longer exists in the Cloudflare account (e.g. deleted tunnel or
+/// rotated account/token).
+pub fn is_tunnel_not_found_error(err: &AppError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("tunnel not found")
+        || lower.contains("tunnel does not exist")
+        || lower.contains("could not find tunnel")
+}
+
 async fn cf_get(client: &Client, token: &str, path: &str) -> Result<Value> {
     let url = format!("{CF_API_BASE}{path}");
     let resp = client
@@ -1624,6 +1634,35 @@ pub async fn remove_hostname_on_tunnel(
     Ok(())
 }
 
+/// Deletes any leftover CNAME records in `zone_id` pointing at a deleted
+/// `<tunnel_id>.cfargotunnel.com` target so wildcard Edge Tunnel DNS records
+/// (e.g. `*.homebody.nexus`) are no longer shadowed by dead per-app CNAMEs.
+pub async fn delete_stale_tunnel_cnames(config: &CloudflareConfig, zone_id: &str, tunnel_id: &str) {
+    let clean_zone = zone_id.trim();
+    let clean_tid = tunnel_id.trim();
+    if clean_zone.is_empty() || clean_zone == "edge" || clean_tid.is_empty() {
+        return;
+    }
+    let Ok(client) = cf_client() else {
+        return;
+    };
+    let cname_target = format!("{clean_tid}.cfargotunnel.com");
+    let lookup_path = format!(
+        "/zones/{clean_zone}/dns_records?type=CNAME&content={}&per_page=100",
+        url::form_urlencoded::byte_serialize(cname_target.as_bytes()).collect::<String>()
+    );
+    if let Ok(records) = cf_get(&client, &config.api_token, &lookup_path).await
+        && let Some(arr) = records.get("result").and_then(|v| v.as_array())
+    {
+        for rec in arr {
+            if let Some(rec_id) = rec.get("id").and_then(|v| v.as_str()) {
+                let del_path = format!("/zones/{clean_zone}/dns_records/{rec_id}");
+                let _ = cf_delete(&client, &config.api_token, &del_path).await;
+            }
+        }
+    }
+}
+
 /// Restarts `homebody-cloudflared-custom` using the stored BYO Cloudflare config's
 /// tunnel connector token when the container has stopped or needs an upgrade.
 pub async fn restart_configured_tunnel(db: &PgPool) -> Result<bool> {
@@ -1883,5 +1922,18 @@ mod tests {
             "ssl": { "status": "active" }
         });
         assert!(parse_custom_hostname_info(&active).is_active());
+    }
+
+    #[test]
+    fn detects_cloudflare_tunnel_not_found_errors() {
+        assert!(is_tunnel_not_found_error(&AppError::BadRequest(
+            "Tunnel not found".into()
+        )));
+        assert!(is_tunnel_not_found_error(&AppError::BadRequest(
+            "The requested tunnel does not exist.".into()
+        )));
+        assert!(!is_tunnel_not_found_error(&AppError::BadRequest(
+            "Authentication error".into()
+        )));
     }
 }

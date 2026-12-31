@@ -2181,75 +2181,93 @@
                 {% let target_cname = self.cname_target_for_domain(dom) %}
                 {% let txt_host = dom.verification_txt_host() %}
                 {% let txt_val = dom.verification_txt_value() %}
-                {% if !target_cname.is_empty() %}
-                  <details class="border border-zinc-800/80 bg-[#08080b] p-2.5" {% if !dom.is_verified() %}open{% endif %}>
-                    <summary class="flex cursor-pointer list-none items-center justify-between gap-2 font-mono text-[11px] text-zinc-300 [&::-webkit-details-marker]:hidden">
-                      <span>DNS Records (any registrar, no Cloudflare required)</span>
-                      <span class="text-[10px] cozy-muted">{% if dom.is_verified() %}show records{% else %}required{% endif %}</span>
-                    </summary>
-                    <div class="mt-2.5 space-y-2.5 font-mono text-[11px]">
-                      <div class="overflow-x-auto border border-zinc-800/90">
-                        <table class="w-full text-left text-[10px]">
-                          <thead class="border-b border-zinc-800 bg-[#0d0d11] text-zinc-500">
+                <details class="border border-zinc-800/80 bg-[#08080b] p-2.5" {% if !dom.is_verified() %}open{% endif %}>
+                  <summary class="flex cursor-pointer list-none items-center justify-between gap-2 font-mono text-[11px] text-zinc-300 [&::-webkit-details-marker]:hidden">
+                    <span>DNS Setup Instructions (any registrar, no Cloudflare required)</span>
+                    <span class="text-[10px] cozy-muted">{% if dom.is_verified() %}show records{% else %}required{% endif %}</span>
+                  </summary>
+                  <div class="mt-2.5 space-y-2.5 font-mono text-[11px]">
+                    <p class="text-[10px] leading-relaxed text-zinc-400">
+                      Add these records at your DNS provider (Cloudflare, Namecheap, Porkbun, GoDaddy, Route53, etc.), wait 1 to 5 minutes for propagation, then click <span class="text-zinc-200">Verify DNS &amp; SSL</span>.
+                    </p>
+                    <div class="overflow-x-auto border border-zinc-800/90">
+                      <table class="w-full text-left text-[10px]">
+                        <thead class="border-b border-zinc-800 bg-[#0d0d11] text-zinc-500">
+                          <tr>
+                            <th class="px-2 py-1.5 font-medium">Type</th>
+                            <th class="px-2 py-1.5 font-medium">Host / Name</th>
+                            <th class="px-2 py-1.5 font-medium">Value / Target</th>
+                          </tr>
+                        </thead>
+                        <tbody class="divide-y divide-zinc-800/80">
+                          <tr>
+                            <td class="px-2 py-1.5 align-top text-emerald-300">CNAME</td>
+                            <td class="px-2 py-1.5 align-top">
+                              <div class="flex items-start justify-between gap-1.5">
+                                <span class="break-all text-zinc-200">{{ dom.hostname }}</span>
+                                <button type="button" data-copy-text="{{ dom.hostname }}" class="btn-ghost shrink-0 border border-zinc-800 px-1.5 py-0.5 text-[10px]">Copy</button>
+                              </div>
+                            </td>
+                            <td class="px-2 py-1.5 align-top">
+                              {% if !target_cname.is_empty() %}
+                                <div class="flex items-start justify-between gap-1.5">
+                                  <span class="break-all text-emerald-300">{{ target_cname }}</span>
+                                  <button type="button" data-copy-text="{{ target_cname }}" class="btn-ghost shrink-0 border border-zinc-800 px-1.5 py-0.5 text-[10px]">Copy</button>
+                                </div>
+                              {% else %}
+                                <span class="text-amber-300">Deploy this service (or publish a .{{ connect_domain }} subdomain below) to generate your CNAME target.</span>
+                              {% endif %}
+                            </td>
+                          </tr>
+                          {% if !txt_val.is_empty() %}
                             <tr>
-                              <th class="px-2 py-1.5 font-medium">Type</th>
-                              <th class="px-2 py-1.5 font-medium">Name</th>
-                              <th class="px-2 py-1.5 font-medium">Value</th>
-                              <th class="px-2 py-1.5 text-right font-medium">Copy</th>
-                            </tr>
-                          </thead>
-                          <tbody class="divide-y divide-zinc-800/80">
-                            <tr>
-                              <td class="px-2 py-1.5 text-emerald-300">CNAME</td>
-                              <td class="px-2 py-1.5 break-all text-zinc-200">{{ dom.hostname }}</td>
-                              <td class="px-2 py-1.5 break-all text-emerald-300">{{ target_cname }}</td>
-                              <td class="px-2 py-1.5 text-right">
-                                <button type="button" data-copy-text="{{ target_cname }}" class="btn-ghost border border-zinc-800 px-2 py-0.5 text-[10px]">Copy</button>
+                              <td class="px-2 py-1.5 align-top text-amber-300">TXT</td>
+                              <td class="px-2 py-1.5 align-top">
+                                <div class="flex items-start justify-between gap-1.5">
+                                  <span class="break-all text-zinc-200">{{ txt_host }}</span>
+                                  <button type="button" data-copy-text="{{ txt_host }}" class="btn-ghost shrink-0 border border-zinc-800 px-1.5 py-0.5 text-[10px]">Copy</button>
+                                </div>
+                              </td>
+                              <td class="px-2 py-1.5 align-top">
+                                <div class="flex items-start justify-between gap-1.5">
+                                  <span class="break-all text-amber-200">{{ txt_val }}</span>
+                                  <button type="button" data-copy-text="{{ txt_val }}" class="btn-ghost shrink-0 border border-zinc-800 px-1.5 py-0.5 text-[10px]">Copy</button>
+                                </div>
                               </td>
                             </tr>
-                            {% if !txt_val.is_empty() %}
-                              <tr>
-                                <td class="px-2 py-1.5 text-amber-300">TXT</td>
-                                <td class="px-2 py-1.5 break-all text-zinc-200">{{ txt_host }}</td>
-                                <td class="px-2 py-1.5 break-all text-amber-200">{{ txt_val }}</td>
-                                <td class="px-2 py-1.5 text-right">
-                                  <button type="button" data-copy-text="{{ txt_val }}" class="btn-ghost border border-zinc-800 px-2 py-0.5 text-[10px]">Copy</button>
-                                </td>
-                              </tr>
-                            {% endif %}
-                          </tbody>
-                        </table>
-                      </div>
-                      <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-400">
-                        <span>Add both records at your DNS provider (root apex domains use CNAME flattening or ALIAS + TXT), then click Verify DNS &amp; SSL.</span>
-                        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
-                          {% if can_write && user_cf_dns_connected %}
-                            <form
-                              hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/cloudflare-cname"
-                              hx-target="#modal"
-                              hx-swap="innerHTML"
-                              hx-disabled-elt="find button"
-                            >
-                              <input type="hidden" name="hostname" value="{{ dom.hostname }}" />
-                              <button type="submit" class="btn-mint px-2 py-0.5 text-[10px]">
-                                1-Click Set on Cloudflare (DNS only)
-                              </button>
-                            </form>
-                          {% else %}
-                            <a
-                              href="https://dash.cloudflare.com/?to=/:account/:zone/dns/records"
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              class="btn-secondary px-2 py-0.5 text-[10px]"
-                            >
-                              Open Cloudflare DNS &nearr;
-                            </a>
                           {% endif %}
-                        </div>
+                        </tbody>
+                      </table>
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] leading-relaxed text-zinc-400">
+                      <span>Root/apex domains: use <code class="text-zinc-200">@</code> with CNAME flattening or ALIAS, plus the TXT record (use <code class="text-zinc-200">_homebody-verify</code> if your registrar auto-appends your domain).</span>
+                      <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {% if can_write && user_cf_dns_connected && !target_cname.is_empty() %}
+                          <form
+                            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/cloudflare-cname"
+                            hx-target="#modal"
+                            hx-swap="innerHTML"
+                            hx-disabled-elt="find button"
+                          >
+                            <input type="hidden" name="hostname" value="{{ dom.hostname }}" />
+                            <button type="submit" class="btn-mint px-2 py-0.5 text-[10px]">
+                              1-Click Set on Cloudflare (DNS only)
+                            </button>
+                          </form>
+                        {% else %}
+                          <a
+                            href="https://dash.cloudflare.com/?to=/:account/:zone/dns/records"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="btn-secondary px-2 py-0.5 text-[10px]"
+                          >
+                            Open Cloudflare DNS &nearr;
+                          </a>
+                        {% endif %}
                       </div>
                     </div>
-                  </details>
-                {% endif %}
+                  </div>
+                </details>
               {% endif %}
 
               {# Standalone self-hosted BYO reverse proxy setup instructions #}
