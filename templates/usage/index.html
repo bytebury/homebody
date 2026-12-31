@@ -97,7 +97,13 @@
       <div class="card-body space-y-1.5">
         <div class="font-mono text-[10px] uppercase tracking-wider cozy-muted">Build Time</div>
         <div class="font-mono text-lg font-semibold">{{ usage.build_minutes_display() }}</div>
-        <div class="font-mono text-[10px] cozy-muted">{{ period_cost.build_display() }} &middot; ${{ pricing.build_rate_dollars_display() }}/min</div>
+        <div class="font-mono text-[10px] cozy-muted">
+          {% if pricing.build_microdollars_per_min == 0 %}
+            Free builds
+          {% else %}
+            {{ period_cost.build_display() }} &middot; ${{ pricing.build_rate_dollars_display() }}/min
+          {% endif %}
+        </div>
       </div>
     </div>
   </div>
@@ -108,7 +114,7 @@
         <div>
           <h2 class="card-title">Cloud Billing, Credits &amp; Spend Limits</h2>
           <p class="card-subtitle">
-            Active month ({{ billing.period_label }}): {{ billing.cost.total_display() }} used &middot; {{ billing.remaining_credit_display() }} credit remaining &middot; {{ billing.net_due_display() }} est. net bill.
+            Active month ({{ billing.period_label }}): {{ billing.cost.total_display() }} used &middot; {{ billing.remaining_credit_display() }} credit remaining{% if billing.pro_monthly_credit_total_cents > 0 %} (includes {{ billing.pro_monthly_credit_remaining_display() }}/{{ billing.pro_monthly_credit_total_display() }} Pro monthly){% endif %} &middot; {{ billing.net_due_display() }} est. net bill.
           </p>
         </div>
         {% if billing.cloud_compute_suspended %}

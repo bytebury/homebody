@@ -157,6 +157,7 @@ async fn homepage(
                         crate::domain::billing::load_account_billing_overview(
                             db,
                             user.id,
+                            &user.role,
                             &pricing_res,
                             true,
                         )

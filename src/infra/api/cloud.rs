@@ -118,6 +118,7 @@ fn render_required_iam_policy(region: &str) -> String {
                 "Action": [
                     "codebuild:BatchGetProjects",
                     "codebuild:CreateProject",
+                    "codebuild:UpdateProject",
                     "codebuild:StartBuild",
                     "codebuild:BatchGetBuilds"
                 ],
@@ -142,7 +143,9 @@ fn render_required_iam_policy(region: &str) -> String {
                     "autoscaling:CreateAutoScalingGroup",
                     "autoscaling:UpdateAutoScalingGroup",
                     "autoscaling:SetDesiredCapacity",
-                    "autoscaling:PutScalingPolicy"
+                    "autoscaling:PutScalingPolicy",
+                    "autoscaling:StartInstanceRefresh",
+                    "autoscaling:TerminateInstanceInAutoScalingGroup"
                 ],
                 "Resource": format!("arn:aws:autoscaling:{r}:*:autoScalingGroup:*:autoScalingGroupName/homebody-*")
             }
@@ -535,6 +538,7 @@ struct SaveBillingPricingForm {
     egress_dollars_per_gib: f64,
     build_dollars_per_min: f64,
     free_trial_credit_dollars: i64,
+    pro_monthly_credit_dollars: i64,
     default_soft_limit_dollars: i64,
     default_hard_limit_dollars: i64,
     #[serde(default)]
@@ -571,6 +575,7 @@ async fn save_billing_pricing(
                 egress_dollars_per_gib: form.egress_dollars_per_gib,
                 build_dollars_per_min: form.build_dollars_per_min,
                 free_trial_credit_dollars: form.free_trial_credit_dollars,
+                pro_monthly_credit_dollars: form.pro_monthly_credit_dollars,
                 default_soft_limit_dollars: form.default_soft_limit_dollars,
                 default_hard_limit_dollars: form.default_hard_limit_dollars,
                 require_payment_method_for_cloud: form.require_payment_method_for_cloud.is_some(),
@@ -583,4 +588,46 @@ async fn save_billing_pricing(
         )
         .await?;
     Ok(redirect!("/admin/cloud?pricing_saved=1", &headers).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_iam_policy_includes_instance_refresh_termination_and_codebuild_update() {
+        let json_str = render_required_iam_policy("us-east-2");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("policy must be valid json");
+        let statements = parsed["Statement"]
+            .as_array()
+            .expect("policy must contain Statement array");
+
+        let find_actions = |sid: &str| -> Vec<String> {
+            statements
+                .iter()
+                .find(|s| s["Sid"].as_str() == Some(sid))
+                .expect("statement missing")["Action"]
+                .as_array()
+                .expect("Action must be array")
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        };
+
+        let asg_actions = find_actions("HomebodyAutoScalingGroup");
+        assert!(
+            asg_actions
+                .iter()
+                .any(|a| a == "autoscaling:StartInstanceRefresh")
+        );
+        assert!(
+            asg_actions
+                .iter()
+                .any(|a| a == "autoscaling:TerminateInstanceInAutoScalingGroup")
+        );
+
+        let cb_actions = find_actions("HomebodyCodeBuild");
+        assert!(cb_actions.iter().any(|a| a == "codebuild:UpdateProject"));
+    }
 }

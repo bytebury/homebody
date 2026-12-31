@@ -204,8 +204,10 @@ async fn user_page(
         crate::domain::billing::BillingPricingConfig::load(db),
     );
     let pricing = pricing_res.unwrap_or_default();
-    let billing =
-        crate::domain::billing::load_account_billing_overview(db, user.id, &pricing, false).await?;
+    let billing = crate::domain::billing::load_account_billing_overview(
+        db, user.id, &user.role, &pricing, false,
+    )
+    .await?;
     let (suggestions, suggestion_total) = suggestions?;
     let page_title = user.full_name.clone();
     Ok(UserPageTemplate {
