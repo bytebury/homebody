@@ -444,14 +444,9 @@ impl OrchestratorUseCases {
         }
 
         let source_key = source_key.trim();
-        let target_key = target_key
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .unwrap_or(source_key);
+        let explicit_target = target_key.map(str::trim).filter(|k| !k.is_empty());
 
-        if !crate::domain::service::is_valid_env_key(source_key)
-            || !crate::domain::service::is_valid_env_key(target_key)
-        {
+        if !crate::domain::service::is_valid_env_key(source_key) {
             return Err(AppError::BadRequest(
                 "Environment variable names must use letters, digits, and underscores.".to_string(),
             ));
@@ -469,7 +464,24 @@ impl OrchestratorUseCases {
         }
 
         let expr = Service::reference_expr(source.slug.as_str(), source_key);
-        service.env_vars.insert(target_key.to_string(), expr);
+        let final_target_key = match explicit_target {
+            Some(k) => {
+                if !crate::domain::service::is_valid_env_key(k) {
+                    return Err(AppError::BadRequest(
+                        "Environment variable names must use letters, digits, and underscores."
+                            .to_string(),
+                    ));
+                }
+                k.to_string()
+            }
+            None => resolve_non_colliding_target_key(
+                &service.env_vars,
+                source.slug.as_str(),
+                source_key,
+                &expr,
+            ),
+        };
+        service.env_vars.insert(final_target_key, expr);
         Service::update_env_vars(self.db.as_ref(), service.id, &service.env_vars).await
     }
 
@@ -506,7 +518,13 @@ impl OrchestratorUseCases {
             for var in &group.vars {
                 if var.is_primary {
                     let expr = Service::reference_expr(source.slug.as_str(), &var.key);
-                    service.env_vars.insert(var.key.clone(), expr);
+                    let target_key = resolve_non_colliding_target_key(
+                        &service.env_vars,
+                        source.slug.as_str(),
+                        &var.key,
+                        &expr,
+                    );
+                    service.env_vars.insert(target_key, expr);
                     linked += 1;
                 }
             }
@@ -818,5 +836,39 @@ impl OrchestratorUseCases {
             return Ok((clean_ids, queued));
         }
         Ok((clean_ids, 0))
+    }
+}
+
+/// Picks `source_key` when unused or already pointing at `expected_expr`, or
+/// prefixes it with `{SOURCE_SLUG_UPPER}_` when `source_key` is already bound
+/// to another service/value so linking a second sibling database never silently
+/// clobbers the first one's `DATABASE_URL` / `PGHOST` / `REDIS_URL`.
+fn resolve_non_colliding_target_key(
+    existing: &std::collections::BTreeMap<String, String>,
+    source_slug: &str,
+    source_key: &str,
+    expected_expr: &str,
+) -> String {
+    match existing.get(source_key) {
+        None => source_key.to_string(),
+        Some(val) if val.trim().is_empty() || val.trim() == expected_expr => source_key.to_string(),
+        Some(_) => {
+            let prefix = source_slug
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            let candidate = format!("{prefix}_{source_key}");
+            if crate::domain::service::is_valid_env_key(&candidate) {
+                candidate
+            } else {
+                source_key.to_string()
+            }
+        }
     }
 }

@@ -241,7 +241,8 @@
   window.addEventListener("hb:themechange", () => requestAnimationFrame(renderAll));
 
   // Immediately flip matching service badges + LEDs to blinking amber `deploying`
-  // the instant a Deploy button is clicked (mirrors server-side ServiceStatus::Deploying).
+  // the instant a Deploy button is clicked (mirrors server-side ServiceStatus::Deploying),
+  // and roll them back cleanly if the deploy request fails (e.g. 409 capacity/budget error).
   document.addEventListener("htmx:beforeRequest", (event) => {
     const path = event.detail && event.detail.requestConfig && event.detail.requestConfig.path;
     if (!path) return;
@@ -251,12 +252,46 @@
     document.querySelectorAll(`[data-service-id="${serviceId}"]`).forEach((scope) => {
       const badge = scope.querySelector("[data-service-badge]");
       if (badge) {
+        if (badge.dataset.prevBadgeClass === undefined) {
+          badge.dataset.prevBadgeClass = badge.className;
+          badge.dataset.prevBadgeText = badge.textContent || "";
+        }
         badge.className = "badge-warning";
         badge.textContent = "deploying";
       }
       const led = scope.querySelector("[data-service-led]");
       if (led) {
+        if (led.dataset.prevLedClass === undefined) {
+          led.dataset.prevLedClass = led.className;
+        }
         led.className = "led led-deploying";
+      }
+    });
+  });
+
+  document.addEventListener("htmx:afterRequest", (event) => {
+    const path = event.detail && event.detail.requestConfig && event.detail.requestConfig.path;
+    if (!path) return;
+    const match = path.match(/\/services\/(\d+)\/deploy(?:\?|$)/);
+    if (!match) return;
+    const serviceId = match[1];
+    const failed = !event.detail || !event.detail.successful;
+    document.querySelectorAll(`[data-service-id="${serviceId}"]`).forEach((scope) => {
+      const badge = scope.querySelector("[data-service-badge]");
+      if (badge && badge.dataset.prevBadgeClass !== undefined) {
+        if (failed) {
+          badge.className = badge.dataset.prevBadgeClass;
+          badge.textContent = badge.dataset.prevBadgeText || "";
+        }
+        delete badge.dataset.prevBadgeClass;
+        delete badge.dataset.prevBadgeText;
+      }
+      const led = scope.querySelector("[data-service-led]");
+      if (led && led.dataset.prevLedClass !== undefined) {
+        if (failed) {
+          led.className = led.dataset.prevLedClass;
+        }
+        delete led.dataset.prevLedClass;
       }
     });
   });

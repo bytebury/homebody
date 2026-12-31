@@ -314,13 +314,17 @@ pub struct ServiceDomain {
 
 impl ServiceDomain {
     pub fn is_custom(&self) -> bool {
-        self.provider != "connect" && self.provider != "fleet"
+        matches!(
+            self.provider.as_str(),
+            "cloudflare" | "manual" | "fleet_custom"
+        )
     }
 
     pub fn provider_badge(&self) -> &'static str {
         match self.provider.as_str() {
             "cloudflare" => "Cloudflare",
-            "manual" => "Custom DNS",
+            "manual" | "fleet_custom" => "Custom Domain",
+            "fleet_named" => "Custom Subdomain",
             "fleet" => "Homebody Cloud",
             _ => "Homebody Connect",
         }
@@ -1905,7 +1909,15 @@ impl Service {
             SELECT id, service_id, hostname, url, provider, zone_id, created_at
               FROM service_domains
              WHERE service_id = $1
-             ORDER BY CASE WHEN provider = 'connect' THEN 1 ELSE 0 END ASC, id ASC
+             ORDER BY CASE provider
+                          WHEN 'cloudflare' THEN 0
+                          WHEN 'fleet_custom' THEN 0
+                          WHEN 'manual' THEN 0
+                          WHEN 'fleet_named' THEN 1
+                          WHEN 'connect' THEN 2
+                          WHEN 'fleet' THEN 3
+                          ELSE 4
+                      END ASC, id ASC
             "#,
             service_id
         )
@@ -1931,7 +1943,15 @@ impl Service {
             SELECT id, service_id, hostname, url, provider, zone_id, created_at
               FROM service_domains
              WHERE service_id = ANY($1)
-             ORDER BY CASE WHEN provider = 'connect' THEN 1 ELSE 0 END ASC, id ASC
+             ORDER BY CASE provider
+                          WHEN 'cloudflare' THEN 0
+                          WHEN 'fleet_custom' THEN 0
+                          WHEN 'manual' THEN 0
+                          WHEN 'fleet_named' THEN 1
+                          WHEN 'connect' THEN 2
+                          WHEN 'fleet' THEN 3
+                          ELSE 4
+                      END ASC, id ASC
             "#,
             service_ids
         )
@@ -2153,6 +2173,45 @@ impl Service {
              WHERE LOWER(s.public_domain) LIKE $1
             "#,
             url_pattern,
+        )
+        .execute(db)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Removes `provider = 'fleet'` `service_domains` rows matching any of the
+    /// given URLs (used when deleting or draining/rescheduling off a Fleet node)
+    /// and resyncs `services.public_domain` to the next remaining domain or `""`.
+    pub async fn clear_fleet_domains_by_urls(db: &sqlx::PgPool, urls: &[String]) -> Result<u64> {
+        let normalized: Vec<String> = urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if normalized.is_empty() {
+            return Ok(0);
+        }
+        let _ = sqlx::query!(
+            "DELETE FROM service_domains WHERE provider = 'fleet' AND LOWER(RTRIM(url, '/')) = ANY($1)",
+            &normalized,
+        )
+        .execute(db)
+        .await?;
+
+        let res = sqlx::query!(
+            r#"
+            UPDATE services s
+               SET public_domain = COALESCE(
+                   (SELECT sd.url FROM service_domains sd
+                     WHERE sd.service_id = s.id
+                     ORDER BY sd.id ASC
+                     LIMIT 1),
+                   ''
+               ),
+                   updated_at = NOW()
+             WHERE LOWER(RTRIM(s.public_domain, '/')) = ANY($1)
+            "#,
+            &normalized,
         )
         .execute(db)
         .await?;

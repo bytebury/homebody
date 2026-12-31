@@ -197,17 +197,93 @@ pub async fn load_config(db: &PgPool) -> Result<Option<CloudflareConfig>> {
     };
     let api_token = encryption::decrypt(&r.api_token_encrypted)?;
     let zones: Vec<CloudflareZone> = serde_json::from_str(&r.zones_json).unwrap_or_default();
+    let mut default_zone_id = r.default_zone_id;
+    let mut default_zone_name = r.default_zone_name;
+    if let Some(preferred) = preferred_configured_zone(&zones)
+        && (default_zone_id != preferred.id
+            || !default_zone_name.eq_ignore_ascii_case(&preferred.name))
+    {
+        default_zone_id = preferred.id.clone();
+        default_zone_name = preferred.name.clone();
+        let _ = sqlx::query!(
+            "UPDATE cloudflare_config SET default_zone_id = $1, default_zone_name = $2, updated_at = NOW() WHERE id = 1",
+            &default_zone_id,
+            &default_zone_name,
+        )
+        .execute(db)
+        .await;
+        let _ = sqlx::query!(
+            r#"
+            UPDATE fleet_nodes
+               SET tunnel_zone_id = $1,
+                   tunnel_domain = $2
+             WHERE tunnel_provider = 'cloudflare'
+               AND (tunnel_zone_id <> $1 OR LOWER(tunnel_domain) <> LOWER($2))
+            "#,
+            &default_zone_id,
+            &default_zone_name,
+        )
+        .execute(db)
+        .await;
+    }
     Ok(Some(CloudflareConfig {
         account_id: r.account_id,
         account_name: r.account_name,
         tunnel_id: r.tunnel_id,
         tunnel_name: r.tunnel_name,
-        default_zone_id: r.default_zone_id,
-        default_zone_name: r.default_zone_name,
+        default_zone_id,
+        default_zone_name,
         zones,
         dashboard_url: r.dashboard_url,
         api_token,
     }))
+}
+
+/// Resolves an explicitly configured zone override (`HOMEBODY_CONNECT_CF_ZONE_ID`
+/// or `HOMEBODY_CONNECT_DOMAIN`, or `homebody.nexus` on Cloud Compute) so a
+/// multi-zone Cloudflare account never falls back to whichever domain happens
+/// to sort first alphabetically (e.g. `bibby.app`).
+fn preferred_configured_zone(zones: &[CloudflareZone]) -> Option<CloudflareZone> {
+    let env_zone_id = std::env::var("HOMEBODY_CONNECT_CF_ZONE_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let env_domain = std::env::var("HOMEBODY_CONNECT_DOMAIN")
+        .ok()
+        .map(|v| v.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+    pick_preferred_zone_from_hints(
+        zones,
+        env_zone_id.as_deref(),
+        env_domain.as_deref(),
+        crate::infra::capabilities::current().cloud_compute_enabled,
+    )
+}
+
+fn pick_preferred_zone_from_hints(
+    zones: &[CloudflareZone],
+    env_zone_id: Option<&str>,
+    env_domain: Option<&str>,
+    prefer_homebody_nexus: bool,
+) -> Option<CloudflareZone> {
+    if let Some(zid) = env_zone_id
+        && let Some(found) = zones.iter().find(|z| z.id == zid)
+    {
+        return Some(found.clone());
+    }
+    if let Some(dom) = env_domain
+        && let Some(found) = zones.iter().find(|z| z.name.eq_ignore_ascii_case(dom))
+    {
+        return Some(found.clone());
+    }
+    if prefer_homebody_nexus
+        && let Some(found) = zones
+            .iter()
+            .find(|z| z.name.eq_ignore_ascii_case("homebody.nexus"))
+    {
+        return Some(found.clone());
+    }
+    None
 }
 
 pub async fn save_dashboard_url(db: &PgPool, url: &str) -> Result<()> {
@@ -222,6 +298,45 @@ pub async fn save_dashboard_url(db: &PgPool, url: &str) -> Result<()> {
 }
 
 pub async fn disconnect_config(db: &PgPool) -> Result<()> {
+    // Evict BYO Cloudflare domain routes from the live in-process proxy and
+    // clean up stale `service_domains` rows before deleting the config so old
+    // custom domains don't remain active or re-hydrate on restart.
+    if let Ok(cf_domains) =
+        sqlx::query!("SELECT hostname, url FROM service_domains WHERE provider = 'cloudflare'")
+            .fetch_all(db)
+            .await
+    {
+        let mut urls = Vec::with_capacity(cf_domains.len());
+        for dom in cf_domains {
+            crate::infra::app_proxy::remove_route(&dom.hostname);
+            let normalized = dom.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if !normalized.is_empty() {
+                urls.push(normalized);
+            }
+        }
+        let _ = sqlx::query!("DELETE FROM service_domains WHERE provider = 'cloudflare'")
+            .execute(db)
+            .await;
+        if !urls.is_empty() {
+            let _ = sqlx::query!(
+                r#"
+                UPDATE services s
+                   SET public_domain = COALESCE(
+                       (SELECT sd.url FROM service_domains sd
+                         WHERE sd.service_id = s.id
+                         ORDER BY sd.id ASC
+                         LIMIT 1),
+                       ''
+                   ),
+                       updated_at = NOW()
+                 WHERE LOWER(RTRIM(s.public_domain, '/')) = ANY($1)
+                "#,
+                &urls,
+            )
+            .execute(db)
+            .await;
+        }
+    }
     sqlx::query!("DELETE FROM cloudflare_config WHERE id = 1")
         .execute(db)
         .await?;
@@ -393,7 +508,14 @@ pub async fn connect_with_api_token(db: &PgPool, raw_token: &str) -> Result<Clou
         let _ = node::start_custom_cloudflared(run_token).await;
     }
 
-    let default_zone = zones[0].clone();
+    let default_zone = preferred_configured_zone(&zones)
+        .or_else(|| {
+            zones
+                .iter()
+                .find(|z| z.name.eq_ignore_ascii_case("homebody.nexus"))
+                .cloned()
+        })
+        .unwrap_or_else(|| zones[0].clone());
     let zones_json = serde_json::to_string(&zones).unwrap_or_else(|_| "[]".to_string());
     let encrypted = encryption::encrypt(token)?;
 
@@ -678,6 +800,212 @@ pub async fn publish_hostname_on_tunnel(
     Ok(format!("https://{hostname}"))
 }
 
+/// Validates a user-supplied custom domain FQDN (e.g. `api.example.com` or
+/// `example.com`), stripping optional scheme/path and rejecting IP addresses,
+/// wildcards, `localhost`, `.local`, and `.internal`.
+pub fn validate_custom_domain_hostname(raw: &str) -> Result<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = trimmed
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 {
+        return Err(AppError::BadRequest(
+            "Enter a valid domain name (e.g. app.yourdomain.com).".into(),
+        ));
+    }
+    if host.parse::<std::net::IpAddr>().is_ok()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err(AppError::BadRequest(
+            "Custom domains must be a public domain name, not an IP or local address.".into(),
+        ));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return Err(AppError::BadRequest(
+            "Enter a full domain name including TLD (e.g. app.yourdomain.com).".into(),
+        ));
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(AppError::BadRequest(
+                "Domain labels may only contain letters, digits, and hyphens.".into(),
+            ));
+        }
+    }
+    let tld = labels.last().copied().unwrap_or("");
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(AppError::BadRequest(
+            "Domain must end with a valid top-level domain (e.g. .com, .dev, .io).".into(),
+        ));
+    }
+    Ok(host)
+}
+
+/// Looks up the loopback port currently routed for `hostname` on a Cloudflare
+/// Tunnel's remote ingress configuration (used as fallback after control-plane
+/// restarts before the node's next port heartbeat arrives).
+pub async fn lookup_tunnel_ingress_port(
+    config: &CloudflareConfig,
+    tunnel_id: &str,
+    hostname: &str,
+) -> Option<u16> {
+    let client = cf_client().ok()?;
+    let cfg_path = format!(
+        "/accounts/{}/cfd_tunnel/{}/configurations",
+        config.account_id, tunnel_id
+    );
+    let current = cf_get(&client, &config.api_token, &cfg_path).await.ok()?;
+    let ingress = current
+        .pointer("/result/config/ingress")
+        .and_then(|v| v.as_array())?;
+    for rule in ingress {
+        let host_matches = rule
+            .get("hostname")
+            .and_then(|h| h.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(hostname));
+        if host_matches
+            && let Some(svc) = rule.get("service").and_then(|s| s.as_str())
+            && let Some(port_str) = svc
+                .trim()
+                .trim_end_matches('/')
+                .strip_prefix("http://127.0.0.1:")
+            && let Ok(port) = port_str.parse::<u16>()
+            && port > 0
+        {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// Publishes an external user custom domain (e.g. `app.yourdomain.com`) on a
+/// Fleet Cloudflare Tunnel and best-effort registers a Cloudflare for SaaS
+/// Custom Hostname on `zone_id` for automatic edge TLS.
+pub async fn publish_custom_hostname_on_tunnel(
+    config: &CloudflareConfig,
+    tunnel_id: &str,
+    zone_id: &str,
+    hostname: &str,
+    local_target: &str,
+    fallback_origin: &str,
+) -> Result<String> {
+    if !is_valid_loopback_target(local_target) {
+        return Err(AppError::BadRequest(
+            "Service does not have a running local port yet. Deploy it first.".into(),
+        ));
+    }
+    if tunnel_id.trim().is_empty() {
+        return Err(AppError::BadRequest("Missing Cloudflare tunnel ID.".into()));
+    }
+
+    let client = cf_client()?;
+    upsert_tunnel_ingress(&client, config, tunnel_id, hostname, Some(local_target)).await?;
+
+    // Register or update a Cloudflare for SaaS Custom Hostname on the platform
+    // zone so Cloudflare automatically issues a DV TLS certificate once the
+    // user points a CNAME to `fallback_origin`.
+    if !zone_id.trim().is_empty() {
+        let mut payload = json!({
+            "hostname": hostname,
+            "ssl": {
+                "method": "http",
+                "type": "dv",
+                "settings": { "min_tls_version": "1.2" }
+            }
+        });
+        if !fallback_origin.trim().is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "custom_origin_server".to_string(),
+                json!(fallback_origin.trim()),
+            );
+        }
+        let path = format!("/zones/{zone_id}/custom_hostnames");
+        if let Err(err) = cf_post(&client, &config.api_token, &path, &payload).await {
+            // If it already exists on this zone, update its custom_origin_server;
+            // if Cloudflare for SaaS is not enabled on the zone yet, keep the
+            // tunnel ingress active and log a diagnostic warning.
+            let lookup_path = format!(
+                "/zones/{zone_id}/custom_hostnames?hostname={}",
+                url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
+            );
+            if let Ok(existing) = cf_get(&client, &config.api_token, &lookup_path).await
+                && let Some(existing_id) = existing
+                    .get("result")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("id"))
+                    .and_then(|v| v.as_str())
+                && !fallback_origin.trim().is_empty()
+            {
+                let patch_path = format!("/zones/{zone_id}/custom_hostnames/{existing_id}");
+                let _ = client
+                    .patch(format!("{CF_API_BASE}{patch_path}"))
+                    .bearer_auth(&config.api_token)
+                    .json(&json!({ "custom_origin_server": fallback_origin.trim() }))
+                    .send()
+                    .await;
+            } else {
+                warn!(
+                    zone_id,
+                    error = %err,
+                    "custom hostname registration on Cloudflare for SaaS skipped (tunnel ingress still active)"
+                );
+            }
+        }
+    }
+
+    Ok(format!("https://{hostname}"))
+}
+
+/// Removes an external custom domain from a Fleet tunnel's ingress and deletes
+/// its Cloudflare for SaaS Custom Hostname record if present.
+pub async fn remove_custom_hostname_on_tunnel(
+    config: &CloudflareConfig,
+    tunnel_id: &str,
+    zone_id: &str,
+    hostname: &str,
+) -> Result<()> {
+    let client = cf_client()?;
+    let _ = upsert_tunnel_ingress(&client, config, tunnel_id, hostname, None).await;
+    if !zone_id.trim().is_empty() {
+        let lookup_path = format!(
+            "/zones/{zone_id}/custom_hostnames?hostname={}",
+            url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
+        );
+        if let Ok(existing) = cf_get(&client, &config.api_token, &lookup_path).await
+            && let Some(arr) = existing.get("result").and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    let del_path = format!("/zones/{zone_id}/custom_hostnames/{id}");
+                    let _ = cf_delete(&client, &config.api_token, &del_path).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Removes a published hostname from the Cloudflare Tunnel ingress and deletes
 /// its Homebody-managed CNAME DNS record.
 pub async fn remove_hostname(config: &CloudflareConfig, hostname: &str) -> Result<()> {
@@ -889,5 +1217,52 @@ mod tests {
         assert!(!is_valid_loopback_target("http://127.0.0.1:8080/path"));
         assert!(!is_valid_loopback_target("http://169.254.169.254:80"));
         assert!(!is_valid_loopback_target("https://127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn picks_configured_or_homebody_nexus_zone_over_alphabetical_first() {
+        let zones = vec![
+            CloudflareZone {
+                id: "zone-bibby".into(),
+                name: "bibby.app".into(),
+            },
+            CloudflareZone {
+                id: "zone-cloud".into(),
+                name: "homebody.cloud".into(),
+            },
+            CloudflareZone {
+                id: "zone-nexus".into(),
+                name: "homebody.nexus".into(),
+            },
+        ];
+
+        assert_eq!(
+            pick_preferred_zone_from_hints(&zones, Some("zone-cloud"), None, true)
+                .unwrap()
+                .name,
+            "homebody.cloud"
+        );
+        assert_eq!(
+            pick_preferred_zone_from_hints(&zones, None, Some("homebody.nexus"), false)
+                .unwrap()
+                .id,
+            "zone-nexus"
+        );
+        assert_eq!(
+            pick_preferred_zone_from_hints(&zones, None, None, true)
+                .unwrap()
+                .name,
+            "homebody.nexus"
+        );
+        assert!(pick_preferred_zone_from_hints(&zones, None, None, false).is_none());
+
+        assert_eq!(
+            validate_custom_domain_hostname("https://App.Example.COM/").unwrap(),
+            "app.example.com"
+        );
+        assert!(validate_custom_domain_hostname("127.0.0.1").is_err());
+        assert!(validate_custom_domain_hostname("*.example.com").is_err());
+        assert!(validate_custom_domain_hostname("foo.internal").is_err());
+        assert!(validate_custom_domain_hostname("localhost").is_err());
     }
 }

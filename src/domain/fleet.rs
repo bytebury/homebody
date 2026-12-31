@@ -1065,19 +1065,43 @@ impl FleetDeployJob {
     ) -> Result<Self> {
         // Supersede any older still-queued job for the same (node, service) and
         // wipe its encrypted env/token payload so stale secrets don't sit in DB.
-        sqlx::query!(
-            r#"
-            UPDATE fleet_deploy_jobs
-               SET status = 'cancelled',
-                   spec_json_encrypted = '',
-                   updated_at = NOW()
-             WHERE fleet_node_id = $1 AND service_id = $2 AND status = 'queued'
-            "#,
-            fleet_node_id,
-            service_id,
-        )
-        .execute(db)
-        .await?;
+        // Only supersede queued deploy/stop jobs when enqueueing a newer
+        // deploy/stop; ephemeral `logs` and `db_query` jobs must never cancel a
+        // queued deployment or stop.
+        if matches!(action, "deploy" | "stop") {
+            let superseded_deps = sqlx::query_scalar!(
+                r#"
+                UPDATE fleet_deploy_jobs
+                   SET status = 'cancelled',
+                       spec_json_encrypted = '',
+                       updated_at = NOW()
+                 WHERE fleet_node_id = $1
+                   AND service_id = $2
+                   AND status = 'queued'
+                   AND action IN ('deploy', 'stop')
+                RETURNING deployment_id
+                "#,
+                fleet_node_id,
+                service_id,
+            )
+            .fetch_all(db)
+            .await?;
+            for dep_id in superseded_deps.into_iter().flatten() {
+                let _ = sqlx::query!(
+                    r#"
+                    UPDATE deployments
+                       SET status = 'failed',
+                           summary = 'Superseded by a newer deployment or stop.',
+                           finished_at = NOW()
+                     WHERE id = $1
+                       AND status IN ('queued', 'building', 'deploying')
+                    "#,
+                    dep_id,
+                )
+                .execute(db)
+                .await;
+            }
+        }
 
         let row = sqlx::query_as!(
             FleetDeployJob,

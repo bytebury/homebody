@@ -170,6 +170,50 @@ impl Deployment {
         Ok(())
     }
 
+    /// Marks an in-progress deployment finished while preserving any logs
+    /// already streamed into `deployments.logs` (such as Build Machine or
+    /// remote build output) and appending final rollout logs.
+    pub async fn finish_appending_logs<'e, E>(
+        exec: E,
+        id: PrimaryKey,
+        status: DeploymentStatus,
+        summary: &str,
+        append_logs: &str,
+        runtime_ref: &str,
+    ) -> Result<()>
+    where
+        E: Executor<'e, Database = sqlx::Postgres>,
+    {
+        let stamped_logs = if append_logs.trim().is_empty() {
+            String::new()
+        } else {
+            crate::infra::log_format::stamp_log_lines(append_logs)
+        };
+        sqlx::query!(
+            r#"
+            UPDATE deployments
+               SET status = $1,
+                   summary = $2,
+                   logs = CASE
+                       WHEN $3 = '' THEN logs
+                       WHEN logs = '' THEN $3
+                       ELSE RIGHT(RTRIM(logs, E'\n') || E'\n' || $3, 131072)
+                   END,
+                   runtime_ref = CASE WHEN $4 = '' THEN runtime_ref ELSE $4 END,
+                   finished_at = NOW()
+             WHERE id = $5
+            "#,
+            status.as_str(),
+            summary,
+            stamped_logs,
+            runtime_ref,
+            id
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
     /// Marks any unfinished deployments for a single service as failed (used
     /// when a user explicitly stops/cancels an in-progress deployment).
     pub async fn cancel_active_for_service<'e, E>(

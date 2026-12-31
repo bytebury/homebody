@@ -197,7 +197,11 @@ pub async fn maybe_autoscale_fleet(db: &sqlx::PgPool) {
     let Ok(Some(asg)) = describe_asg(&creds, &cfg.aws_asg_name).await else {
         return;
     };
-    if !should_autoscale_fleet_out(online_nodes.len(), schedulable_with_headroom, &asg) {
+    let online_aws_count = online_nodes
+        .iter()
+        .filter(|n| n.provider.eq_ignore_ascii_case("aws"))
+        .count();
+    if !should_autoscale_fleet_out(online_aws_count, schedulable_with_headroom, &asg) {
         return;
     }
     let next = (asg.desired_capacity + 1).min(asg.max_size);
@@ -1205,6 +1209,8 @@ async fn ensure_codebuild_role(
                 "Effect": "Allow",
                 "Action": [
                     "ecr:BatchCheckLayerAvailability",
+                    "ecr:BatchGetImage",
+                    "ecr:GetDownloadUrlForLayer",
                     "ecr:CompleteLayerUpload",
                     "ecr:InitiateLayerUpload",
                     "ecr:PutImage",
@@ -1630,6 +1636,7 @@ async fn ensure_auto_scaling_group(
                 "ASGAverageCPUUtilization",
             ),
             ("TargetTrackingConfiguration.TargetValue", "65.0"),
+            ("TargetTrackingConfiguration.DisableScaleIn", "true"),
         ],
     )
     .await;

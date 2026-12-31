@@ -214,7 +214,8 @@
 
       <form
         hx-post="/admin/cloud/aws/provision"
-        hx-target="body"
+        hx-select="#main"
+        hx-target="#main"
         hx-swap="outerHTML"
         hx-disabled-elt="find button[type='submit']"
         class="space-y-4"

@@ -348,7 +348,7 @@ impl OrchestratorUseCases {
         }
         if !resolved_env.unresolved.is_empty() {
             initial_logs.push_str(&format!(
-                "[homebody] warning: unresolved env reference(s): {}\n",
+                "[homebody] warning: unresolved linked variable(s): {} (open the Variables tab to relink to an active service)\n",
                 resolved_env.unresolved.join(", ")
             ));
         }
@@ -424,6 +424,7 @@ impl OrchestratorUseCases {
                 cloud_service.image = prebuilt_img.trim().to_string();
             }
 
+            let mut was_reassigned_node = false;
             if !cloud_service.build_only {
                 let (existing_targets, all_nodes) = tokio::join!(
                     async {
@@ -459,6 +460,12 @@ impl OrchestratorUseCases {
                     .await?
                     {
                         Some(node) => {
+                            was_reassigned_node = was_reassigned;
+                            let removed_targets: Vec<_> = existing_targets
+                                .iter()
+                                .filter(|t| t.fleet_node_id != node.id)
+                                .cloned()
+                                .collect();
                             let _ = crate::domain::fleet::ServiceFleetTarget::replace_for_service(
                                 self.db.as_ref(),
                                 cloud_service.id,
@@ -466,6 +473,45 @@ impl OrchestratorUseCases {
                                 cloud_service.effective_replicas(),
                             )
                             .await;
+                            if !removed_targets.is_empty() {
+                                let removed_node_ids: Vec<PrimaryKey> = removed_targets
+                                    .iter()
+                                    .filter(|t| {
+                                        all_nodes
+                                            .iter()
+                                            .any(|n| n.id == t.fleet_node_id && n.is_online())
+                                    })
+                                    .map(|t| t.fleet_node_id)
+                                    .collect();
+                                if !removed_node_ids.is_empty() {
+                                    crate::infra::fleet::enqueue_service_stop(
+                                        self.db.as_ref(),
+                                        &project,
+                                        &env,
+                                        &cloud_service,
+                                        Some(&removed_node_ids),
+                                    )
+                                    .await;
+                                }
+                                let old_urls: Vec<String> = removed_targets
+                                    .iter()
+                                    .map(|t| t.public_url.trim().to_string())
+                                    .filter(|u| !u.is_empty())
+                                    .collect();
+                                if !old_urls.is_empty() {
+                                    crate::infra::fleet::cleanup_removed_service_targets(
+                                        self.db.as_ref(),
+                                        &removed_targets,
+                                        &all_nodes,
+                                    )
+                                    .await;
+                                    let _ = Service::clear_fleet_domains_by_urls(
+                                        self.db.as_ref(),
+                                        &old_urls,
+                                    )
+                                    .await;
+                                }
+                            }
                             let line = if was_reassigned {
                                 format!("[homebody] rescheduling deployment ({})...\n", node.region)
                             } else {
@@ -569,6 +615,7 @@ impl OrchestratorUseCases {
             // already has a live running Fleet target, skip the full Git build
             // and let the Fleet node perform an instant cached-image restart.
             let can_reuse_live_fleet_image = if reuse_cached_image
+                && !was_reassigned_node
                 && cloud_service.source_kind == ServiceSourceKind::Git
                 && !cloud_service.build_only
             {
@@ -697,7 +744,7 @@ impl OrchestratorUseCases {
                             }
                             if latest.build_only {
                                 let msg = "Image built and ready";
-                                let _ = Deployment::finish(
+                                let _ = Deployment::finish_appending_logs(
                                     bg_db.as_ref(),
                                     dep_id,
                                     DeploymentStatus::Succeeded,
@@ -709,7 +756,7 @@ impl OrchestratorUseCases {
                                 let _ = Service::update_runtime_state(
                                     bg_db.as_ref(),
                                     bg_service.id,
-                                    ServiceStatus::Running,
+                                    ServiceStatus::Stopped,
                                     &outcome.image,
                                     true,
                                 )
@@ -730,12 +777,12 @@ impl OrchestratorUseCases {
                             .await;
                             if queued == 0 {
                                 let msg = "Built image cleanly, but could not start deployment. Please retry.";
-                                let _ = Deployment::finish(
+                                let _ = Deployment::finish_appending_logs(
                                     bg_db.as_ref(),
                                     dep_id,
                                     DeploymentStatus::Failed,
                                     msg,
-                                    msg,
+                                    &format!("[homebody] {msg}\n"),
                                     "",
                                 )
                                 .await;
@@ -750,12 +797,12 @@ impl OrchestratorUseCases {
                             }
                         }
                         Err(err_msg) => {
-                            let _ = Deployment::finish(
+                            let _ = Deployment::finish_appending_logs(
                                 bg_db.as_ref(),
                                 dep_id,
                                 DeploymentStatus::Failed,
                                 &err_msg,
-                                &err_msg,
+                                &format!("[homebody] {err_msg}\n"),
                                 "",
                             )
                             .await;
@@ -775,7 +822,7 @@ impl OrchestratorUseCases {
 
             if cloud_service.build_only {
                 let msg = "Image ready";
-                let _ = Deployment::finish(
+                let _ = Deployment::finish_appending_logs(
                     self.db.as_ref(),
                     deployment.id,
                     DeploymentStatus::Succeeded,
@@ -787,7 +834,7 @@ impl OrchestratorUseCases {
                 let _ = Service::update_runtime_state(
                     self.db.as_ref(),
                     cloud_service.id,
-                    ServiceStatus::Running,
+                    ServiceStatus::Stopped,
                     &cloud_service.image,
                     true,
                 )
@@ -1282,7 +1329,7 @@ impl OrchestratorUseCases {
                 .await;
                 if fleet_queued > 0 {
                     full_logs.push_str(&format!(
-                        "[fleet] queued rolling deploy to {fleet_queued} regional fleet server(s)\n"
+                        "[homebody] queued rolling deploy to {fleet_queued} regional server(s)\n"
                     ));
                 }
             }

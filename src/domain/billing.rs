@@ -631,6 +631,42 @@ impl UserBillingAccount {
         let _ = BillingLedgerEntry::record(db, user_id, kind, 0, &desc, "").await;
         Ok(())
     }
+
+    /// Automatically clears a `"Starter credits exhausted..."` suspension when a
+    /// user upgrades to a paid plan so their Cloud Compute access resumes
+    /// immediately without admin intervention.
+    pub async fn resume_if_starter_credits_exhausted(
+        db: &PgPool,
+        user_id: PrimaryKey,
+    ) -> Result<bool> {
+        let res = sqlx::query!(
+            r#"
+            UPDATE user_billing_accounts
+               SET cloud_compute_suspended = FALSE,
+                   suspended_reason = '',
+                   updated_at = NOW()
+             WHERE user_id = $1
+               AND cloud_compute_suspended = TRUE
+               AND suspended_reason LIKE 'Starter credits exhausted%'
+            "#,
+            user_id,
+        )
+        .execute(db)
+        .await?;
+        if res.rows_affected() > 0 {
+            let _ = BillingLedgerEntry::record(
+                db,
+                user_id,
+                "resume",
+                0,
+                "Cloud Compute resumed automatically after upgrading to Pro",
+                "",
+            )
+            .await;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -826,7 +862,8 @@ pub async fn load_account_billing_overview(
     pricing: &BillingPricingConfig,
     ensure_account: bool,
 ) -> Result<AccountBillingOverview> {
-    let (acct_res, usage_res, unbilled_res, ledger_res) = tokio::join!(
+    let (month_start, _, period_label) = current_month_window(Utc::now());
+    let (acct_res, usage_res, unbilled_res, settled_res, ledger_res) = tokio::join!(
         async {
             if ensure_account {
                 UserBillingAccount::ensure_for_user(db, user_id).await
@@ -838,22 +875,36 @@ pub async fn load_account_billing_overview(
         },
         current_month_owner_usage(db, user_id),
         unbilled_owner_cost_cents(db, user_id, pricing),
+        sqlx::query_scalar!(
+            r#"
+            SELECT COALESCE(SUM(ABS(amount_cents)), 0)::BIGINT AS "settled!"
+              FROM billing_ledger
+             WHERE user_id = $1
+               AND kind = 'stripe_meter_sync'
+               AND created_at >= $2
+            "#,
+            user_id,
+            month_start,
+        )
+        .fetch_one(db),
         BillingLedgerEntry::list_recent_for_user(db, user_id, 10),
     );
     let acct = acct_res?;
     let (vcpu, mem, disk, egress, builds) = usage_res?;
     let unbilled_cents = unbilled_res?;
+    let settled_this_month_cents = settled_res.unwrap_or(0).max(0);
     let cost = pricing.estimate_cost(vcpu, mem, disk, egress, builds);
     let remaining_credit_cents = acct
         .credit_balance_cents
         .saturating_sub(unbilled_cents)
         .max(0);
-    let net_due_cents = unbilled_cents
-        .saturating_sub(acct.credit_balance_cents)
-        .max(0);
+    let net_due_cents = settled_this_month_cents.saturating_add(
+        unbilled_cents
+            .saturating_sub(acct.credit_balance_cents)
+            .max(0),
+    );
     let soft_limit_cents = acct.effective_soft_limit_cents(pricing);
     let hard_limit_cents = acct.effective_hard_limit_cents(pricing);
-    let (_, _, period_label) = current_month_window(Utc::now());
 
     Ok(AccountBillingOverview {
         period_label,
@@ -1164,6 +1215,51 @@ pub(crate) async fn enforce_budgets_and_sync_billing_inner(db: &PgPool, run_sett
     let now = Utc::now();
     let (since, until, _) = current_month_window(now);
     let ym = now.format("%Y-%m").to_string();
+
+    // 0. Auto-resume accounts suspended solely for a prior calendar month's
+    //    monthly spend cap once the new billing month rolls over (provided
+    //    current-month spend is below their cap and they have a paid plan or
+    //    remaining starter credits).
+    if let Ok(rollover_candidates) = sqlx::query!(
+        r#"
+        SELECT uba.user_id,
+               u.role AS "role!: Role",
+               uba.credit_balance_cents,
+               uba.hard_spend_limit_cents
+          FROM user_billing_accounts uba
+          JOIN users u ON u.id = uba.user_id
+         WHERE uba.cloud_compute_suspended = TRUE
+           AND uba.suspended_reason LIKE 'Monthly spend limit (%'
+           AND COALESCE(uba.alert_hard_sent_month, '') <> $1
+        "#,
+        &ym,
+    )
+    .fetch_all(db)
+    .await
+    {
+        for cand in rollover_candidates {
+            let is_paid = cand.role == Role::Professional || cand.role == Role::Admin;
+            let hard_limit = cand
+                .hard_spend_limit_cents
+                .unwrap_or(pricing.default_hard_limit_cents)
+                .max(0);
+            let (m_vcpu, m_mem, m_disk, m_egress, m_builds) =
+                current_month_owner_usage(db, cand.user_id)
+                    .await
+                    .unwrap_or((0, 0, 0, 0, 0));
+            let month_cost = pricing.estimate_cost(m_vcpu, m_mem, m_disk, m_egress, m_builds);
+            let unbilled_cents = unbilled_owner_cost_cents(db, cand.user_id, &pricing)
+                .await
+                .unwrap_or(0);
+            let has_funding = is_paid
+                || !pricing.require_payment_method_for_cloud
+                || unbilled_cents < cand.credit_balance_cents;
+            let under_hard_cap = hard_limit == 0 || month_cost.total_cents < hard_limit;
+            if has_funding && under_hard_cap {
+                let _ = UserBillingAccount::set_suspended(db, cand.user_id, false, "").await;
+            }
+        }
+    }
 
     // 1. Sweep any already-suspended users who still have an active/in-flight
     //    service (e.g., a deploy that finished just after suspension).

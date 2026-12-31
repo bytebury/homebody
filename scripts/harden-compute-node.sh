@@ -54,18 +54,26 @@ fi
 
 echo "Applying Homebody multi-tenant DOCKER-USER firewall rules..."
 
-# 1. Allow return traffic for established/related connections.
-ensure_rule_v4 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+# Remove legacy wildcard rule that dropped same-bridge container traffic on br_netfilter hosts.
+iptables -D DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || true
 
-# 2. Block cloud instance metadata service (AWS/GCP/Azure/DigitalOcean IMDS).
-ensure_rule_v4 -d 169.254.169.254/32 -j DROP
-ensure_rule_v6 -d fd00:ec2::254/128 -j DROP
+# Insert bottom-to-top (`-I DOCKER-USER 1`) so top rules evaluate first:
+# 1. Isolate default docker0 from project bridges (Docker's built-in
+#    DOCKER-ISOLATION-STAGE-1/2 isolates separate br-* networks while preserving
+#    same-bridge `.homebody.internal` traffic).
+ensure_rule_v4 -i br-+ -o docker0 -j DROP
+ensure_rule_v4 -i docker0 -o br-+ -j DROP
+
+# 2. Allow return traffic for established/related connections.
+ensure_rule_v4 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 
 # 3. Block outbound SMTP port 25 from tenant containers.
 ensure_rule_v4 -p tcp --dport 25 -j DROP
 ensure_rule_v6 -p tcp --dport 25 -j DROP
 
-# 4. Block cross-tenant traffic between separate Docker project bridges.
-ensure_rule_v4 -i br-+ -o br-+ -j DROP
+# 4. Block cloud instance metadata service (AWS/GCP/Azure/DigitalOcean IMDS).
+ensure_rule_v4 -d 169.254.170.2/32 -j DROP
+ensure_rule_v4 -d 169.254.169.254/32 -j DROP
+ensure_rule_v6 -d fd00:ec2::254/128 -j DROP
 
 echo "Done. Persist rules across reboots with netfilter-persistent or systemd."
