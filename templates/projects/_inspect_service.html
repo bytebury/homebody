@@ -2130,8 +2130,41 @@
                 {% endif %}
               </div>
               {% if dom.provider == "fleet_custom" && !fleet_cname_target.is_empty() %}
-                <div class="font-mono text-[10px] text-zinc-400">
-                  DNS: create a <code class="text-zinc-200">CNAME</code> for <code class="text-zinc-200">{{ dom.hostname }}</code> pointing to <code class="text-emerald-300">{{ fleet_cname_target }}</code>
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono text-[10px] text-zinc-400">
+                  <span class="min-w-0 break-all">
+                    CNAME <code class="text-zinc-200">{{ dom.hostname }}</code> &rarr; <code class="text-emerald-300">{{ fleet_cname_target }}</code>
+                  </span>
+                  <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-copy-text="{{ fleet_cname_target }}"
+                      class="btn-ghost border border-zinc-800 px-2 py-0.5 text-[10px]"
+                    >
+                      Copy Target
+                    </button>
+                    {% if can_write && user_cf_dns_connected %}
+                      <form
+                        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/cloudflare-cname"
+                        hx-target="#modal"
+                        hx-swap="innerHTML"
+                        hx-disabled-elt="find button"
+                      >
+                        <input type="hidden" name="hostname" value="{{ dom.hostname }}" />
+                        <button type="submit" class="btn-mint px-2 py-0.5 text-[10px]">
+                          1-Click Set on Cloudflare
+                        </button>
+                      </form>
+                    {% else %}
+                      <a
+                        href="https://dash.cloudflare.com/?to=/:account/:zone/dns/records"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="btn-secondary px-2 py-0.5 text-[10px]"
+                      >
+                        Open Cloudflare DNS &nearr;
+                      </a>
+                    {% endif %}
+                  </div>
                 </div>
               {% endif %}
             </div>
@@ -2223,6 +2256,62 @@
                 </button>
               </div>
             </form>
+
+            {# 1-Click Cloudflare Auto-CNAME Connection (per-user encrypted token) #}
+            <div class="border-t border-zinc-800/80 pt-3">
+              {% if user_cf_dns_connected %}
+                <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span class="font-mono text-emerald-400">
+                    &#10003; Cloudflare 1-click CNAME connected (new custom domains auto-configure DNS)
+                  </span>
+                  <form
+                    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/cloudflare-token/disconnect"
+                    hx-target="#modal"
+                    hx-swap="innerHTML"
+                  >
+                    <button type="submit" class="btn-ghost px-2 py-0.5 font-mono text-[10px] text-zinc-400 hover:text-rose-300">
+                      Disconnect
+                    </button>
+                  </form>
+                </div>
+              {% else %}
+                <details>
+                  <summary class="cursor-pointer list-none font-mono text-[11px] cozy-accent hover:underline [&::-webkit-details-marker]:hidden">
+                    Using Cloudflare? Enable 1-click automatic CNAME setup &rarr;
+                  </summary>
+                  <form
+                    hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/cloudflare-token"
+                    hx-target="#modal"
+                    hx-swap="innerHTML"
+                    hx-disabled-elt="find button"
+                    class="mt-2.5 space-y-2.5"
+                  >
+                    <p class="text-[11px] text-zinc-400">
+                      Authorize a DNS-only Cloudflare token once (AES-256-GCM encrypted, scoped only to your account) so Homebody updates your CNAME records in 1 click.
+                    </p>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <a
+                        href="https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%5D&amp;accountId=%2A&amp;zoneId=all&amp;name=Homebody%20DNS"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="btn-primary shrink-0 px-2.5 py-1 text-[11px]"
+                      >
+                        1. Authorize Cloudflare &nearr;
+                      </a>
+                      <input
+                        name="api_token"
+                        type="password"
+                        required
+                        autocomplete="off"
+                        placeholder="2. Paste DNS token..."
+                        class="input min-w-0 flex-1 py-1 font-mono text-xs"
+                      />
+                      <button type="submit" class="btn-mint shrink-0 px-2.5 py-1 text-[11px]">Save</button>
+                    </div>
+                  </form>
+                </details>
+              {% endif %}
+            </div>
           </div>
         {% endif %}
       {% endif %}

@@ -204,6 +204,11 @@
                   {% if let Some(tname) = &node.team_name %}
                     <span class="badge-info text-[10px]">{{ tname }}</span>
                   {% endif %}
+                  {% if node.failover.state.is_cloud_active() %}
+                    <span class="{{ node.failover.state.badge_class() }} text-[10px]">{{ node.failover.state.label() }}</span>
+                  {% else if node.failover.enabled %}
+                    <span class="badge-neutral text-[10px]">Failover: Standby</span>
+                  {% endif %}
                 </div>
                 <a href="{{ node.dashboard_url }}" target="_blank" rel="noopener noreferrer" data-pwa-same-tab class="block truncate font-mono text-xs text-emerald-400 hover:underline">
                   {{ node.dashboard_url }} &nearr;

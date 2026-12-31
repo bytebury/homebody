@@ -1006,6 +1006,248 @@ pub async fn remove_custom_hostname_on_tunnel(
     Ok(())
 }
 
+/// Saves a per-user Cloudflare DNS token (AES-256-GCM encrypted) after
+/// discovering the user's active Cloudflare zones, for 1-click custom domain
+/// CNAME configuration on Homebody Cloud.
+pub async fn save_user_dns_token(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    raw_token: &str,
+) -> Result<Vec<CloudflareZone>> {
+    let token = raw_token.trim();
+    if token.len() < 20 || token.chars().any(|c| c.is_whitespace()) {
+        return Err(AppError::BadRequest(
+            "Paste a valid Cloudflare API token with Zone: DNS Edit + Zone: Read permissions."
+                .into(),
+        ));
+    }
+    let client = cf_client()?;
+    let zones_resp = cf_get(&client, token, "/zones?status=active&per_page=50").await?;
+    let mut zones = Vec::new();
+    if let Some(arr) = zones_resp.get("result").and_then(|v| v.as_array()) {
+        for z in arr {
+            let id = z
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let name = z
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if !id.is_empty() && !name.is_empty() {
+                zones.push(CloudflareZone { id, name });
+            }
+        }
+    }
+    if zones.is_empty() {
+        return Err(AppError::BadRequest(
+            "No active Cloudflare domains found on this token. Grant Zone -> DNS -> Edit and Zone -> Zone -> Read."
+                .into(),
+        ));
+    }
+    let encrypted = encryption::encrypt(token)?;
+    let zones_json = serde_json::to_string(&zones).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query!(
+        r#"
+        INSERT INTO user_cloudflare_dns (user_id, api_token_encrypted, zones_json, updated_at)
+        VALUES ($1, $2, $3, NOW())
+        ON CONFLICT (user_id) DO UPDATE SET
+            api_token_encrypted = EXCLUDED.api_token_encrypted,
+            zones_json = EXCLUDED.zones_json,
+            updated_at = NOW()
+        "#,
+        user_id,
+        encrypted,
+        zones_json,
+    )
+    .execute(db)
+    .await?;
+    Ok(zones)
+}
+
+/// Returns whether `user_id` has a personal Cloudflare DNS token saved.
+pub async fn user_has_dns_token(db: &PgPool, user_id: PrimaryKey) -> bool {
+    sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM user_cloudflare_dns WHERE user_id = $1) AS \"exists!\"",
+        user_id
+    )
+    .fetch_one(db)
+    .await
+    .unwrap_or(false)
+}
+
+/// Deletes `user_id`'s saved personal Cloudflare DNS token.
+pub async fn disconnect_user_dns_token(db: &PgPool, user_id: PrimaryKey) -> Result<()> {
+    sqlx::query!(
+        "DELETE FROM user_cloudflare_dns WHERE user_id = $1",
+        user_id
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Uses `user_id`'s personal Cloudflare DNS token to create or update a CNAME
+/// record (`hostname -> cname_target`) in 1 click on the matching zone.
+/// Leaves `proxied = false` (DNS-only) so Cloudflare for SaaS DCV / SSL
+/// verification succeeds cleanly across accounts.
+pub async fn set_user_cloudflare_cname(
+    db: &PgPool,
+    user_id: PrimaryKey,
+    hostname: &str,
+    cname_target: &str,
+) -> Result<()> {
+    let row = sqlx::query!(
+        "SELECT api_token_encrypted, zones_json FROM user_cloudflare_dns WHERE user_id = $1",
+        user_id
+    )
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| {
+        AppError::BadRequest(
+            "Connect your Cloudflare DNS token first to configure CNAME records in 1 click.".into(),
+        )
+    })?;
+    let api_token = encryption::decrypt(&row.api_token_encrypted)?;
+    let zones: Vec<CloudflareZone> = serde_json::from_str(&row.zones_json).unwrap_or_default();
+    let host = hostname.trim().trim_matches('.').to_ascii_lowercase();
+    let Some(zone) = zones
+        .iter()
+        .filter(|z| {
+            let zn = z.name.to_ascii_lowercase();
+            host == zn || host.ends_with(&format!(".{zn}"))
+        })
+        .max_by_key(|z| z.name.len())
+    else {
+        return Err(AppError::BadRequest(format!(
+            "No matching Cloudflare zone found for '{host}' on your connected Cloudflare account."
+        )));
+    };
+
+    let client = cf_client()?;
+    let lookup_path = format!(
+        "/zones/{}/dns_records?name={}",
+        zone.id,
+        url::form_urlencoded::byte_serialize(host.as_bytes()).collect::<String>()
+    );
+    let existing = cf_get(&client, &api_token, &lookup_path).await?;
+    let mut existing_cname_id: Option<String> = None;
+    if let Some(arr) = existing.get("result").and_then(|v| v.as_array()) {
+        for rec in arr {
+            let rec_type = rec
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let rec_id = rec
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if rec_id.is_empty() {
+                continue;
+            }
+            if rec_type == "CNAME" && existing_cname_id.is_none() {
+                existing_cname_id = Some(rec_id);
+            } else if matches!(rec_type.as_str(), "A" | "AAAA" | "CNAME") {
+                let del_path = format!("/zones/{}/dns_records/{rec_id}", zone.id);
+                let _ = cf_delete(&client, &api_token, &del_path).await;
+            }
+        }
+    }
+
+    let dns_payload = json!({
+        "type": "CNAME",
+        "name": host,
+        "content": cname_target.trim().trim_end_matches('.'),
+        "ttl": 1,
+        "proxied": false,
+        "comment": "Managed by Homebody Cloud"
+    });
+    if let Some(rec_id) = existing_cname_id {
+        let put_path = format!("/zones/{}/dns_records/{rec_id}", zone.id);
+        cf_put(&client, &api_token, &put_path, &dns_payload).await?;
+    } else {
+        let post_path = format!("/zones/{}/dns_records", zone.id);
+        cf_post(&client, &api_token, &post_path, &dns_payload).await?;
+    }
+    Ok(())
+}
+
+/// Checks a Cloudflare Tunnel's live status (`"healthy"`, `"degraded"`,
+/// `"down"`, `"inactive"`) via the Cloudflare API so Cloud Failover can double
+/// check connectivity before triggering an outage failover.
+pub async fn check_tunnel_status(config: &CloudflareConfig, tunnel_id: &str) -> Option<String> {
+    if tunnel_id.trim().is_empty() {
+        return None;
+    }
+    let client = cf_client().ok()?;
+    let path = format!("/accounts/{}/cfd_tunnel/{}", config.account_id, tunnel_id);
+    let resp = cf_get(&client, &config.api_token, &path).await.ok()?;
+    resp.pointer("/result/status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+}
+
+/// Repoints a proxied CNAME DNS record in `zone_id` directly to `cname_target`
+/// (e.g. `<home_tunnel_id>.cfargotunnel.com` during Cloud Failover failback).
+pub async fn repoint_dns_cname(
+    config: &CloudflareConfig,
+    zone_id: &str,
+    hostname: &str,
+    cname_target: &str,
+) -> Result<()> {
+    let client = cf_client()?;
+    let lookup_path = format!(
+        "/zones/{zone_id}/dns_records?name={}",
+        url::form_urlencoded::byte_serialize(hostname.as_bytes()).collect::<String>()
+    );
+    let existing = cf_get(&client, &config.api_token, &lookup_path).await?;
+    let mut existing_cname_id: Option<String> = None;
+    if let Some(arr) = existing.get("result").and_then(|v| v.as_array()) {
+        for rec in arr {
+            let rec_type = rec
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let rec_id = rec
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if rec_id.is_empty() {
+                continue;
+            }
+            if rec_type == "CNAME" && existing_cname_id.is_none() {
+                existing_cname_id = Some(rec_id);
+            } else if matches!(rec_type.as_str(), "A" | "AAAA" | "CNAME") {
+                let del_path = format!("/zones/{zone_id}/dns_records/{rec_id}");
+                let _ = cf_delete(&client, &config.api_token, &del_path).await;
+            }
+        }
+    }
+
+    let dns_payload = json!({
+        "type": "CNAME",
+        "name": hostname,
+        "content": cname_target,
+        "ttl": 1,
+        "proxied": true,
+        "comment": "Managed by Homebody"
+    });
+    if let Some(rec_id) = existing_cname_id {
+        let put_path = format!("/zones/{zone_id}/dns_records/{rec_id}");
+        cf_put(&client, &config.api_token, &put_path, &dns_payload).await?;
+    } else {
+        let post_path = format!("/zones/{zone_id}/dns_records");
+        cf_post(&client, &config.api_token, &post_path, &dns_payload).await?;
+    }
+    Ok(())
+}
+
 /// Removes a published hostname from the Cloudflare Tunnel ingress and deletes
 /// its Homebody-managed CNAME DNS record.
 pub async fn remove_hostname(config: &CloudflareConfig, hostname: &str) -> Result<()> {

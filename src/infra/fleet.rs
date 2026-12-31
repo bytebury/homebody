@@ -60,6 +60,21 @@ static FLEET_TUNNEL_RETRY_AFTER: LazyLock<Mutex<HashMap<PrimaryKey, Instant>>> =
 static FLEET_LAST_REPORTED_PORTS: LazyLock<Mutex<HashMap<PrimaryKey, BTreeMap<String, u16>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Looks up the most recently reported ephemeral loopback port for a running
+/// container on `node_id` from the in-memory heartbeat cache.
+pub(crate) fn lookup_reported_port(node_id: PrimaryKey, runtime_ref: &str) -> u16 {
+    let key = runtime_ref.trim();
+    if key.is_empty() {
+        return 0;
+    }
+    FLEET_LAST_REPORTED_PORTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&node_id)
+        .and_then(|ports| ports.get(key).copied())
+        .unwrap_or(0)
+}
+
 fn fleet_tunnel_lock(node_id: PrimaryKey) -> Arc<tokio::sync::Mutex<()>> {
     let mut map = FLEET_TUNNEL_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     Arc::clone(
@@ -126,6 +141,19 @@ pub struct FleetJobSpec {
     pub reuse_cached_image: bool,
     #[serde(default)]
     pub volumes: Vec<String>,
+    /// Database/volume backup engine (`postgres` | `sqlite` | `redis` | `volume`)
+    /// used for Cloud Failover `db_restore` and `db_dump` jobs.
+    #[serde(default)]
+    pub backup_engine: String,
+    /// Snapshot row ID in `connect_failover_snapshots` for `db_restore`.
+    #[serde(default)]
+    pub failover_snapshot_id: Option<PrimaryKey>,
+    /// Linked `connect_nodes.id` owning the failover snapshot (`db_dump`/`db_restore`).
+    #[serde(default)]
+    pub failover_node_id: Option<PrimaryKey>,
+    /// Source service key (`{project}/{env}/{service}`) for `db_dump`.
+    #[serde(default)]
+    pub failover_service_key: String,
 }
 
 /// Server-side minimum cadence guard (`(node_id, service_id) -> last_ingested_at`)
@@ -1935,6 +1963,199 @@ pub async fn run_remote_service_logs(
     .await
 }
 
+pub struct RemoteDbSnapshotTarget<'a> {
+    pub project: &'a Project,
+    pub env: &'a Environment,
+    pub service: &'a Service,
+    pub env_vars: &'a BTreeMap<String, String>,
+    pub engine: &'a str,
+    pub failover_node_id: PrimaryKey,
+}
+
+/// Restores a Cloud Failover standby snapshot (`connect_failover_snapshots.id`)
+/// into a running database container on a remote Fleet compute node.
+pub async fn run_remote_db_restore(
+    db: &PgPool,
+    target: &RemoteDbSnapshotTarget<'_>,
+    snapshot_id: PrimaryKey,
+) -> Result<()> {
+    let (node_id, target_ref) = find_active_fleet_target_for_service(db, target.service.id).await?;
+    let (p_slug, e_slug, s_slug) =
+        namespaced_fleet_slugs(target.project, target.env, target.service);
+    let runtime_ref = if !target_ref.trim().is_empty() {
+        target_ref
+    } else {
+        target.service.runtime_id.clone()
+    };
+    let spec = FleetJobSpec {
+        project_id: target.project.id,
+        environment_id: target.env.id,
+        service_id: target.service.id,
+        project_slug: p_slug,
+        env_slug: e_slug,
+        service_slug: s_slug,
+        service_name: target.service.name.clone(),
+        runtime_ref,
+        env_vars: target.env_vars.clone(),
+        backup_engine: target.engine.to_string(),
+        failover_node_id: Some(target.failover_node_id),
+        failover_snapshot_id: Some(snapshot_id),
+        ..Default::default()
+    };
+    let _ = dispatch_ephemeral_fleet_job(
+        db,
+        node_id,
+        target.service.id,
+        "db_restore",
+        &spec,
+        Duration::from_secs(180),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Dumps a running Cloud Failover database container on a remote Fleet compute
+/// node and stores it as a `direction = 'failback'` encrypted snapshot ready
+/// for the recovered home server to download and restore.
+pub async fn run_remote_db_dump(
+    db: &PgPool,
+    target: &RemoteDbSnapshotTarget<'_>,
+    source_service_key: &str,
+) -> Result<()> {
+    let (node_id, target_ref) = find_active_fleet_target_for_service(db, target.service.id).await?;
+    let (p_slug, e_slug, s_slug) =
+        namespaced_fleet_slugs(target.project, target.env, target.service);
+    let runtime_ref = if !target_ref.trim().is_empty() {
+        target_ref
+    } else {
+        target.service.runtime_id.clone()
+    };
+    let spec = FleetJobSpec {
+        project_id: target.project.id,
+        environment_id: target.env.id,
+        service_id: target.service.id,
+        project_slug: p_slug,
+        env_slug: e_slug,
+        service_slug: s_slug,
+        service_name: target.service.name.clone(),
+        runtime_ref,
+        env_vars: target.env_vars.clone(),
+        backup_engine: target.engine.to_string(),
+        failover_node_id: Some(target.failover_node_id),
+        failover_service_key: source_service_key.to_string(),
+        ..Default::default()
+    };
+    let _ = dispatch_ephemeral_fleet_job(
+        db,
+        node_id,
+        target.service.id,
+        "db_dump",
+        &spec,
+        Duration::from_secs(180),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Streams a standby failover DB snapshot to an authenticated Fleet node agent
+/// that is actively executing a `db_restore` job (`job_id`).
+pub async fn fetch_job_failover_blob(
+    db: &PgPool,
+    node: &FleetNode,
+    job_id: PrimaryKey,
+) -> Result<Vec<u8>> {
+    let Some(job) = FleetDeployJob::find_by_id(db, job_id).await? else {
+        return Err(AppError::NotFound("Fleet job not found.".into()));
+    };
+    if job.fleet_node_id != node.id || job.status != "running" || job.action != "db_restore" {
+        return Err(AppError::Forbidden(
+            "Fleet job is not an active db_restore for this node.".into(),
+        ));
+    }
+    let raw = encryption::decrypt(&job.spec_json_encrypted)?;
+    let spec: FleetJobSpec = serde_json::from_str(&raw)
+        .map_err(|_| AppError::Internal("Invalid Fleet job spec.".into()))?;
+    let (Some(connect_node_id), Some(snapshot_id)) =
+        (spec.failover_node_id, spec.failover_snapshot_id)
+    else {
+        return Err(AppError::BadRequest(
+            "Missing failover snapshot metadata on db_restore job.".into(),
+        ));
+    };
+    let Some(snap) = crate::domain::failover::FailoverSnapshot::find_by_id_for_node(
+        db,
+        snapshot_id,
+        connect_node_id,
+    )
+    .await?
+    else {
+        return Err(AppError::NotFound("Failover snapshot not found.".into()));
+    };
+    let backend = crate::infra::backups::BackupStorageBackend::parse(&snap.storage_backend);
+    crate::infra::backups::read_failover_blob(db, backend, &snap.storage_key).await
+}
+
+/// Stores an uploaded `db_dump` blob from an authenticated Fleet node agent
+/// actively executing a Cloud Failover failback dump (`job_id`).
+pub async fn store_job_failback_blob(
+    db: &PgPool,
+    node: &FleetNode,
+    job_id: PrimaryKey,
+    bytes: &[u8],
+) -> Result<()> {
+    let Some(job) = FleetDeployJob::find_by_id(db, job_id).await? else {
+        return Err(AppError::NotFound("Fleet job not found.".into()));
+    };
+    if job.fleet_node_id != node.id || job.status != "running" || job.action != "db_dump" {
+        return Err(AppError::Forbidden(
+            "Fleet job is not an active db_dump for this node.".into(),
+        ));
+    }
+    let raw = encryption::decrypt(&job.spec_json_encrypted)?;
+    let spec: FleetJobSpec = serde_json::from_str(&raw)
+        .map_err(|_| AppError::Internal("Invalid Fleet job spec.".into()))?;
+    let Some(connect_node_id) = spec.failover_node_id else {
+        return Err(AppError::BadRequest(
+            "Missing failover_node_id on db_dump job.".into(),
+        ));
+    };
+    let service_key = spec.failover_service_key.trim();
+    if service_key.is_empty() {
+        return Err(AppError::BadRequest(
+            "Missing failover_service_key on db_dump job.".into(),
+        ));
+    }
+    let engine = crate::infra::backups::BackupEngine::parse(&spec.backup_engine);
+    let safe_slug: String = service_key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let blob_key = format!(
+        "failover/node-{connect_node_id}/failback-{safe_slug}.{}.enc",
+        engine.file_ext()
+    );
+    let (backend, key) = crate::infra::backups::write_failover_blob(db, &blob_key, bytes).await?;
+    let sha256_hex: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let _ = crate::domain::failover::FailoverSnapshot::upsert_latest(
+        db,
+        crate::domain::failover::UpsertFailoverSnapshot {
+            connect_node_id,
+            source_service_key: service_key,
+            engine: engine.as_str(),
+            storage_backend: backend.as_str(),
+            storage_key: &key,
+            size_bytes: bytes.len() as i64,
+            sha256_hex: &sha256_hex,
+            direction: "failback",
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// Runs a database query (`PostgreSQL`, `SQLite`, or `Redis`) on the remote
 /// Fleet node hosting `service` (encrypted end-to-end, zero open DB ports,
 /// wiped from Postgres immediately after read).
@@ -2329,7 +2550,10 @@ pub async fn complete_job(
     // persisting so customer runtime logs and DB rows never sit in plaintext in
     // Postgres even briefly before the caller reads and wipes them.
     let job_action = FleetDeployJob::action_for_node(db, job_id, node.id).await?;
-    let is_ephemeral = matches!(job_action.as_deref(), Some("logs" | "db_query"));
+    let is_ephemeral = matches!(
+        job_action.as_deref(),
+        Some("logs" | "db_query" | "db_dump" | "db_restore")
+    );
     let stored_logs = if is_ephemeral && req.succeeded && !req.logs.is_empty() {
         let max_plain = 180 * 1024;
         let capped = if req.logs.len() > max_plain {
@@ -2363,7 +2587,10 @@ pub async fn complete_job(
         return Err(AppError::NotFound("Fleet deploy job not found.".into()));
     };
 
-    if matches!(job.action.as_str(), "logs" | "db_query") {
+    if matches!(
+        job.action.as_str(),
+        "logs" | "db_query" | "db_dump" | "db_restore"
+    ) {
         return Ok(());
     }
 
@@ -3155,7 +3382,15 @@ pub async fn run_node_agent_cli() -> Result<()> {
                             }
                         });
 
-                        let mut result = execute_claimed_job(&driver, &job, &public_url).await;
+                        let mut result = execute_claimed_job(
+                            &driver,
+                            &job,
+                            &public_url,
+                            &client,
+                            &server_url,
+                            &token,
+                        )
+                        .await;
                         hb_task.abort();
                         // Cap completion logs below the server's body limit (1 MiB) so
                         // verbose container logs or DB queries never fail with HTTP 413.
@@ -3600,6 +3835,9 @@ async fn execute_claimed_job(
     driver: &DockerDriver,
     job: &ClaimedFleetJobPayload,
     node_public_url: &str,
+    client: &reqwest::Client,
+    server_url: &str,
+    token: &str,
 ) -> AgentCompleteRequest {
     if job.action == "logs" {
         let Some(container) = resolve_agent_running_container(&job.spec).await else {
@@ -3709,6 +3947,188 @@ async fn execute_claimed_job(
                 access_url: String::new(),
                 local_port: 0,
                 error_message: "Failed to serialize database query result.".to_string(),
+                build_secs: 0,
+                preserve_existing_on_failure: false,
+            },
+        };
+    }
+
+    if job.action == "db_restore" {
+        let engine = crate::infra::backups::BackupEngine::parse(&job.spec.backup_engine);
+        let Some(container) = resolve_agent_running_container(&job.spec).await else {
+            return AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: String::new(),
+                access_url: String::new(),
+                local_port: 0,
+                error_message: "Database container is not currently running on this server."
+                    .to_string(),
+                build_secs: 0,
+                preserve_existing_on_failure: false,
+            };
+        };
+        let blob_url = format!("{server_url}/api/fleet/agent/jobs/{}/blob", job.id);
+        let resp = match client.get(&blob_url).bearer_auth(token).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                return AgentCompleteRequest {
+                    succeeded: false,
+                    logs: String::new(),
+                    runtime_ref: container,
+                    access_url: String::new(),
+                    local_port: 0,
+                    error_message: format!(
+                        "Failed fetching failover snapshot (HTTP {}).",
+                        r.status().as_u16()
+                    ),
+                    build_secs: 0,
+                    preserve_existing_on_failure: false,
+                };
+            }
+            Err(err) => {
+                return AgentCompleteRequest {
+                    succeeded: false,
+                    logs: String::new(),
+                    runtime_ref: container,
+                    access_url: String::new(),
+                    local_port: 0,
+                    error_message: format!(
+                        "Failed downloading failover snapshot: {}",
+                        err.without_url()
+                    ),
+                    build_secs: 0,
+                    preserve_existing_on_failure: false,
+                };
+            }
+        };
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(err) => {
+                return AgentCompleteRequest {
+                    succeeded: false,
+                    logs: String::new(),
+                    runtime_ref: container,
+                    access_url: String::new(),
+                    local_port: 0,
+                    error_message: format!("Failed reading failover snapshot body: {err}"),
+                    build_secs: 0,
+                    preserve_existing_on_failure: false,
+                };
+            }
+        };
+        return match crate::infra::backups::restore_container_bytes_for_failover(
+            engine,
+            &container,
+            &job.spec.env_vars,
+            &bytes,
+        )
+        .await
+        {
+            Ok(()) => AgentCompleteRequest {
+                succeeded: true,
+                logs: format!(
+                    "[homebody] restored failover snapshot ({} bytes)\n",
+                    bytes.len()
+                ),
+                runtime_ref: container,
+                access_url: String::new(),
+                local_port: 0,
+                error_message: String::new(),
+                build_secs: 0,
+                preserve_existing_on_failure: false,
+            },
+            Err(err) => AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: container,
+                access_url: String::new(),
+                local_port: 0,
+                error_message: err.to_string(),
+                build_secs: 0,
+                preserve_existing_on_failure: false,
+            },
+        };
+    }
+
+    if job.action == "db_dump" {
+        let engine = crate::infra::backups::BackupEngine::parse(&job.spec.backup_engine);
+        let Some(container) = resolve_agent_running_container(&job.spec).await else {
+            return AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: String::new(),
+                access_url: String::new(),
+                local_port: 0,
+                error_message: "Database container is not currently running on this server."
+                    .to_string(),
+                build_secs: 0,
+                preserve_existing_on_failure: false,
+            };
+        };
+        let bytes = match crate::infra::backups::dump_container_bytes_for_failover(
+            engine,
+            &container,
+            &job.spec.env_vars,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                return AgentCompleteRequest {
+                    succeeded: false,
+                    logs: String::new(),
+                    runtime_ref: container,
+                    access_url: String::new(),
+                    local_port: 0,
+                    error_message: err.to_string(),
+                    build_secs: 0,
+                    preserve_existing_on_failure: false,
+                };
+            }
+        };
+        let blob_url = format!("{server_url}/api/fleet/agent/jobs/{}/blob", job.id);
+        return match client
+            .post(&blob_url)
+            .bearer_auth(token)
+            .header("Content-Type", "application/octet-stream")
+            .body(bytes.clone())
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => AgentCompleteRequest {
+                succeeded: true,
+                logs: format!(
+                    "[homebody] uploaded failback dump ({} bytes)\n",
+                    bytes.len()
+                ),
+                runtime_ref: container,
+                access_url: String::new(),
+                local_port: 0,
+                error_message: String::new(),
+                build_secs: 0,
+                preserve_existing_on_failure: false,
+            },
+            Ok(r) => AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: container,
+                access_url: String::new(),
+                local_port: 0,
+                error_message: format!(
+                    "Failed uploading failback dump (HTTP {}).",
+                    r.status().as_u16()
+                ),
+                build_secs: 0,
+                preserve_existing_on_failure: false,
+            },
+            Err(err) => AgentCompleteRequest {
+                succeeded: false,
+                logs: String::new(),
+                runtime_ref: container,
+                access_url: String::new(),
+                local_port: 0,
+                error_message: format!("Failed uploading failback dump: {}", err.without_url()),
                 build_secs: 0,
                 preserve_existing_on_failure: false,
             },
