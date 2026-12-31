@@ -105,6 +105,14 @@ impl HandleStripeEventUseCase {
         // customer on the old deadline.
         User::clear_plan_expiry(&mut *tx, user.id).await?;
         tx.commit().await?;
+        if role == Role::Professional {
+            let _ =
+                crate::domain::billing::UserBillingAccount::resume_if_starter_credits_exhausted(
+                    self.db.as_ref(),
+                    user.id,
+                )
+                .await;
+        }
         Ok(())
     }
 }

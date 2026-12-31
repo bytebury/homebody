@@ -42,7 +42,7 @@ const FLEET_AGENT_IMAGE: &str = "ghcr.io/bytebury/homebody:latest";
 const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 const EDGE_GEO_WORKER_TEMPLATE: &str = include_str!("../../cloudflare/edge-geo-router-worker.js");
 const TUNNEL_PROVISION_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
-const MAX_REPORTED_RUNNING_PORTS: usize = 64;
+const MAX_REPORTED_RUNNING_PORTS: usize = 256;
 
 /// Per-node async locks so concurrent polls/deploys can never race and create
 /// duplicate Cloudflare/Connect tunnels for the same fleet node.
@@ -221,6 +221,10 @@ pub struct AgentCompleteRequest {
     /// double-billed or inflated by queue wait).
     #[serde(default)]
     pub build_secs: i64,
+    /// True when a blue/green rollout failed its readiness check and rolled
+    /// back automatically, keeping the previously healthy slot live.
+    #[serde(default)]
+    pub preserve_existing_on_failure: bool,
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -748,6 +752,17 @@ pub async fn cleanup_service_fleet_routes(db: &PgPool, service_id: PrimaryKey) {
         return;
     }
     let nodes = FleetNode::list_all(db).await.unwrap_or_default();
+    cleanup_removed_service_targets(db, &targets, &nodes).await;
+}
+
+/// Cleans up Load Balancer backends and fleet tunnel DNS/ingress routes for an
+/// explicit list of removed fleet targets (used during rescheduling off
+/// offline/drained nodes).
+pub async fn cleanup_removed_service_targets(
+    db: &PgPool,
+    targets: &[ServiceFleetTarget],
+    nodes: &[FleetNode],
+) {
     for target in targets {
         if target.public_url.is_empty() {
             continue;
@@ -801,6 +816,10 @@ pub async fn cleanup_deleted_fleet_node(
     }
     for url in &urls {
         cleanup_fleet_target_route(db, node, url).await;
+    }
+    if !urls.is_empty() {
+        let url_list: Vec<String> = urls.iter().cloned().collect();
+        let _ = Service::clear_fleet_domains_by_urls(db, &url_list).await;
     }
     match node.tunnel_provider.as_str() {
         "cloudflare" => {
@@ -948,30 +967,39 @@ if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
   # Apply idempotent DOCKER-USER hardening rules (block container IMDS, SMTP 25,
   # and cross-tenant Docker bridge routing) when running with iptables privileges.
   IPT=""
+  IPT6=""
   if [ "$(id -u)" -eq 0 ] && command -v iptables >/dev/null 2>&1; then
     IPT="iptables"
+    command -v ip6tables >/dev/null 2>&1 && IPT6="ip6tables"
   elif command -v sudo >/dev/null 2>&1 && sudo -n iptables -L DOCKER-USER >/dev/null 2>&1; then
     IPT="sudo iptables"
+    command -v ip6tables >/dev/null 2>&1 && IPT6="sudo ip6tables"
   fi
   if [ -n "${{IPT}}" ] && ${{IPT}} -L DOCKER-USER >/dev/null 2>&1; then
     echo "==> Applying multi-tenant DOCKER-USER firewall rules..."
-    ${{IPT}} -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-    ${{IPT}} -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
-    ${{IPT}} -C DOCKER-USER -d 169.254.170.2/32 -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -d 169.254.170.2/32 -j DROP
-    ${{IPT}} -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
-    ${{IPT}} -C DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -i br-+ -o br-+ -j DROP
-    ${{IPT}} -C DOCKER-USER -i docker0 -o br-+ -j DROP 2>/dev/null || \
-      ${{IPT}} -I DOCKER-USER 1 -i docker0 -o br-+ -j DROP
+    # Remove legacy wildcard rule that dropped same-bridge container traffic on br_netfilter hosts.
+    ${{IPT}} -D DOCKER-USER -i br-+ -o br-+ -j DROP 2>/dev/null || true
+    # Insert bottom-to-top with `-I DOCKER-USER 1` so top rules evaluate first:
+    # 1. IMDS & SMTP drops (always enforced)
+    # 2. ESTABLISHED,RELATED return
+    # 3. Isolate default docker0 from project bridges (Docker's built-in
+    #    DOCKER-ISOLATION-STAGE-1/2 isolates separate br-* bridges while keeping
+    #    same-bridge `.homebody.internal` traffic working).
     ${{IPT}} -C DOCKER-USER -i br-+ -o docker0 -j DROP 2>/dev/null || \
       ${{IPT}} -I DOCKER-USER 1 -i br-+ -o docker0 -j DROP
-    if command -v ip6tables >/dev/null 2>&1 && ip6tables -L DOCKER-USER >/dev/null 2>&1; then
-      ip6tables -C DOCKER-USER -d fd00:ec2::254/128 -j DROP 2>/dev/null || \
-        ip6tables -I DOCKER-USER 1 -d fd00:ec2::254/128 -j DROP
+    ${{IPT}} -C DOCKER-USER -i docker0 -o br-+ -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -i docker0 -o br-+ -j DROP
+    ${{IPT}} -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    ${{IPT}} -C DOCKER-USER --protocol tcp --dport 25 -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 --protocol tcp --dport 25 -j DROP
+    ${{IPT}} -C DOCKER-USER -d 169.254.170.2/32 -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -d 169.254.170.2/32 -j DROP
+    ${{IPT}} -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || \
+      ${{IPT}} -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP
+    if [ -n "${{IPT6}}" ] && ${{IPT6}} -L DOCKER-USER >/dev/null 2>&1; then
+      ${{IPT6}} -C DOCKER-USER -d fd00:ec2::254/128 -j DROP 2>/dev/null || \
+        ${{IPT6}} -I DOCKER-USER 1 -d fd00:ec2::254/128 -j DROP
     fi
   else
     echo "Note: run scripts/harden-compute-node.sh as root to lock down DOCKER-USER (IMDS, SMTP 25, cross-tenant bridges)."
@@ -1846,12 +1874,19 @@ pub async fn complete_job(
     }
 
     if job.action == "deploy" {
-        let prev_target_url = ServiceFleetTarget::find(db, job.service_id, node.id)
+        let prev_target = ServiceFleetTarget::find(db, job.service_id, node.id)
             .await
             .ok()
-            .flatten()
-            .map(|t| t.public_url)
+            .flatten();
+        let prev_target_url = prev_target
+            .as_ref()
+            .map(|t| t.public_url.clone())
             .unwrap_or_default();
+        let keep_existing_live = !req.succeeded
+            && req.preserve_existing_on_failure
+            && prev_target
+                .as_ref()
+                .is_some_and(|t| t.status == "running" && !t.runtime_ref.trim().is_empty());
 
         let auto_route_url = if req.succeeded && req.local_port > 0 {
             if let Ok(svc) = Service::find_by_id(db, job.service_id).await
@@ -1876,16 +1911,32 @@ pub async fn complete_job(
             None
         };
 
-        let effective_url = auto_route_url.unwrap_or(fallback_public_url);
-        let target_status = if req.succeeded { "running" } else { "failed" };
+        let effective_url = if keep_existing_live {
+            prev_target_url.clone()
+        } else {
+            auto_route_url.unwrap_or(fallback_public_url)
+        };
+        let effective_ref = if keep_existing_live {
+            prev_target
+                .as_ref()
+                .map(|t| t.runtime_ref.clone())
+                .unwrap_or_else(|| clean_ref.clone())
+        } else {
+            clean_ref.clone()
+        };
+        let target_status = if req.succeeded || keep_existing_live {
+            "running"
+        } else {
+            "failed"
+        };
         let _ = ServiceFleetTarget::mark_result(
             db,
             job.service_id,
             node.id,
             target_status,
-            &clean_ref,
+            &effective_ref,
             &effective_url,
-            &clean_err,
+            if keep_existing_live { "" } else { &clean_err },
         )
         .await;
 
@@ -1905,7 +1956,6 @@ pub async fn complete_job(
             } else {
                 format!("[homebody:{}] deploy failed: {}\n", node.region, clean_err)
             };
-            let _ = Deployment::append_log(db, dep_id, &line).await;
 
             // In Cloud Compute mode, the control plane does not run local Docker
             // containers, so completing the fleet job finishes the primary
@@ -1928,9 +1978,15 @@ pub async fn complete_job(
                 } else {
                     format!("{}\n{}", req.logs.trim_end(), line)
                 };
-                let _ =
-                    Deployment::finish(db, dep_id, deploy_status, &summary, &full_logs, &clean_ref)
-                        .await;
+                let _ = Deployment::finish_appending_logs(
+                    db,
+                    dep_id,
+                    deploy_status,
+                    &summary,
+                    &full_logs,
+                    &effective_ref,
+                )
+                .await;
 
                 if let Ok(svc) = Service::find_by_id(db, job.service_id).await {
                     let project_opt = Project::find_by_id(db, svc.project_id).await.ok();
@@ -1955,16 +2011,27 @@ pub async fn complete_job(
                     let should_abort = owner_suspended || cancelled_or_deleting;
                     let svc_status = if should_abort {
                         crate::domain::value_objects::orchestrator::ServiceStatus::Stopped
-                    } else if req.succeeded {
+                    } else if req.succeeded || keep_existing_live {
                         crate::domain::value_objects::orchestrator::ServiceStatus::Running
                     } else {
                         crate::domain::value_objects::orchestrator::ServiceStatus::Failed
                     };
-                    let _ = Service::update_runtime_state(db, svc.id, svc_status, &clean_ref, true)
-                        .await;
+                    let svc_ref = if keep_existing_live && !svc.runtime_id.trim().is_empty() {
+                        svc.runtime_id.as_str()
+                    } else {
+                        effective_ref.as_str()
+                    };
+                    let _ = Service::update_runtime_state(
+                        db,
+                        svc.id,
+                        svc_status,
+                        svc_ref,
+                        req.succeeded,
+                    )
+                    .await;
                     if should_abort {
                         if req.succeeded {
-                            let _ = Deployment::finish(
+                            let _ = Deployment::finish_appending_logs(
                                 db,
                                 dep_id,
                                 crate::domain::value_objects::orchestrator::DeploymentStatus::Failed,
@@ -1973,7 +2040,7 @@ pub async fn complete_job(
                                 } else {
                                     "Stopped while deploy was in progress"
                                 },
-                                &full_logs,
+                                "",
                                 &clean_ref,
                             )
                             .await;
@@ -2009,6 +2076,8 @@ pub async fn complete_job(
                         .await;
                     }
                 }
+            } else {
+                let _ = Deployment::append_log(db, dep_id, &line).await;
             }
         }
 
@@ -2582,8 +2651,18 @@ pub async fn run_node_agent_cli() -> Result<()> {
                             }
                         });
 
-                        let result = execute_claimed_job(&driver, &job, &public_url).await;
+                        let mut result = execute_claimed_job(&driver, &job, &public_url).await;
                         hb_task.abort();
+                        // Cap completion logs below the server's body limit (1 MiB) so
+                        // verbose container logs or DB queries never fail with HTTP 413.
+                        const MAX_AGENT_COMPLETE_LOG_BYTES: usize = 240 * 1024;
+                        if result.logs.len() > MAX_AGENT_COMPLETE_LOG_BYTES {
+                            let mut idx = result.logs.len() - MAX_AGENT_COMPLETE_LOG_BYTES;
+                            while !result.logs.is_char_boundary(idx) {
+                                idx += 1;
+                            }
+                            result.logs = result.logs[idx..].to_string();
+                        }
                         cached_running_ports = collect_agent_running_ports().await;
 
                         let complete_url =
@@ -2667,15 +2746,49 @@ async fn count_agent_active_containers() -> i32 {
 }
 
 async fn collect_agent_running_ports() -> BTreeMap<String, u16> {
-    let urls = crate::infra::docker::batch_inspect_live_loopback_urls().await;
-    urls.into_iter()
-        .filter(|(k, _)| is_valid_reported_container_key(k))
-        .filter_map(|(k, url)| {
-            let port = parse_loopback_port(Some(&url));
-            (port > 0).then_some((k, port))
-        })
-        .take(MAX_REPORTED_RUNNING_PORTS)
-        .collect()
+    let mut ports = BTreeMap::new();
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("docker")
+            .args([
+                "ps",
+                "--filter",
+                "name=^/hb-",
+                "--format",
+                "{{.ID}}\t{{.Ports}}",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    else {
+        return ports;
+    };
+    if !out.status.success() {
+        return ports;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.splitn(2, '\t');
+        let Some(raw_id) = parts.next() else {
+            continue;
+        };
+        let Some(raw_ports) = parts.next() else {
+            continue;
+        };
+        let short_id: String = raw_id.trim().chars().take(12).collect();
+        if !is_valid_reported_container_key(&short_id) {
+            continue;
+        }
+        if let Some(port) = crate::infra::docker::extract_loopback_port_from_ps_ports(raw_ports)
+            && port > 0
+        {
+            ports.insert(short_id, port);
+        }
+    }
+    if ports.len() > MAX_REPORTED_RUNNING_PORTS {
+        ports = ports.into_iter().take(MAX_REPORTED_RUNNING_PORTS).collect();
+    }
+    ports
 }
 
 fn read_host_free_ram_mib() -> i64 {
@@ -2994,6 +3107,7 @@ async fn execute_claimed_job(
                 local_port: 0,
                 error_message: "Container is not currently running on this Fleet node.".to_string(),
                 build_secs: 0,
+                preserve_existing_on_failure: false,
             };
         };
         let tail = job.spec.log_tail.clamp(10, 400).to_string();
@@ -3023,6 +3137,7 @@ async fn execute_claimed_job(
                     local_port: 0,
                     error_message: String::new(),
                     build_secs: 0,
+                    preserve_existing_on_failure: false,
                 }
             }
             _ => AgentCompleteRequest {
@@ -3033,6 +3148,7 @@ async fn execute_claimed_job(
                 local_port: 0,
                 error_message: "Failed to read container logs from Fleet node.".to_string(),
                 build_secs: 0,
+                preserve_existing_on_failure: false,
             },
         };
     }
@@ -3047,6 +3163,7 @@ async fn execute_claimed_job(
                 local_port: 0,
                 error_message: "Unsupported database kind.".to_string(),
                 build_secs: 0,
+                preserve_existing_on_failure: false,
             };
         };
         let Some(container) = resolve_agent_running_container(&job.spec).await else {
@@ -3059,6 +3176,7 @@ async fn execute_claimed_job(
                 error_message: "Database container is not currently running on this Fleet node."
                     .to_string(),
                 build_secs: 0,
+                preserve_existing_on_failure: false,
             };
         };
         let qr = crate::infra::db_viewer::execute_query_on_local_container(
@@ -3078,6 +3196,7 @@ async fn execute_claimed_job(
                 local_port: 0,
                 error_message: String::new(),
                 build_secs: 0,
+                preserve_existing_on_failure: false,
             },
             Err(_) => AgentCompleteRequest {
                 succeeded: false,
@@ -3087,6 +3206,7 @@ async fn execute_claimed_job(
                 local_port: 0,
                 error_message: "Failed to serialize database query result.".to_string(),
                 build_secs: 0,
+                preserve_existing_on_failure: false,
             },
         };
     }
@@ -3108,6 +3228,7 @@ async fn execute_claimed_job(
             local_port: 0,
             error_message: String::new(),
             build_secs: 0,
+            preserve_existing_on_failure: false,
         };
     }
 
@@ -3172,6 +3293,7 @@ async fn execute_claimed_job(
                     outcome.summary
                 },
                 build_secs,
+                preserve_existing_on_failure: outcome.preserve_existing_on_failure,
             }
         }
         Err(err) => AgentCompleteRequest {
@@ -3182,6 +3304,7 @@ async fn execute_claimed_job(
             local_port: 0,
             error_message: err.to_string(),
             build_secs: 0,
+            preserve_existing_on_failure: false,
         },
     }
 }
@@ -3567,6 +3690,7 @@ mod tests {
                 local_port: 32849,
                 error_message: String::new(),
                 build_secs: 0,
+                preserve_existing_on_failure: false,
             },
         )
         .await
@@ -4285,6 +4409,7 @@ mod tests {
                         local_port: 0,
                         error_message: String::new(),
                         build_secs: 0,
+                        preserve_existing_on_failure: false,
                     },
                 )
                 .await

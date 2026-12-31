@@ -2159,6 +2159,45 @@ impl Service {
         Ok(res.rows_affected())
     }
 
+    /// Removes `provider = 'fleet'` `service_domains` rows matching any of the
+    /// given URLs (used when deleting or draining/rescheduling off a Fleet node)
+    /// and resyncs `services.public_domain` to the next remaining domain or `""`.
+    pub async fn clear_fleet_domains_by_urls(db: &sqlx::PgPool, urls: &[String]) -> Result<u64> {
+        let normalized: Vec<String> = urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if normalized.is_empty() {
+            return Ok(0);
+        }
+        let _ = sqlx::query!(
+            "DELETE FROM service_domains WHERE provider = 'fleet' AND LOWER(RTRIM(url, '/')) = ANY($1)",
+            &normalized,
+        )
+        .execute(db)
+        .await?;
+
+        let res = sqlx::query!(
+            r#"
+            UPDATE services s
+               SET public_domain = COALESCE(
+                   (SELECT sd.url FROM service_domains sd
+                     WHERE sd.service_id = s.id
+                     ORDER BY sd.id ASC
+                     LIMIT 1),
+                   ''
+               ),
+                   updated_at = NOW()
+             WHERE LOWER(RTRIM(s.public_domain, '/')) = ANY($1)
+            "#,
+            &normalized,
+        )
+        .execute(db)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     /// Resets any services left stuck in `building`/`deploying` after a server restart.
     pub async fn recover_interrupted_deploys(db: &sqlx::PgPool) -> Result<u64> {
         let stuck = sqlx::query!(

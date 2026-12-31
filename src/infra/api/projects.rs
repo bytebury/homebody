@@ -2659,6 +2659,7 @@ struct InspectServiceModal {
     fleet_error: Option<String>,
     is_admin: bool,
     can_write: bool,
+    oob_header: bool,
     local_docker_enabled: bool,
     can_use_local_folder: bool,
     can_manage_fleet: bool,
@@ -2692,6 +2693,8 @@ struct CronRunsPartial {
 struct ServiceDeploymentsPartial {
     project: Project,
     service: Service,
+    can_write: bool,
+    oob_header: bool,
     deployments: Vec<FormattedDeployment>,
     has_active_deployments: bool,
     active_build_count: usize,
@@ -3526,6 +3529,7 @@ async fn load_inspect_modal_ext(
         fleet_error: None,
         is_admin: user.is_admin(),
         can_write,
+        oob_header: false,
         local_docker_enabled,
         can_use_local_folder: user.is_admin() && local_docker_enabled,
         can_manage_fleet: !hide_host_infra,
@@ -3588,6 +3592,9 @@ async fn service_deployments_partial(
     } else {
         std::slice::from_ref(&service)
     };
+    let can_write = Project::ensure_user_can_write(state.db.as_ref(), &user, &project)
+        .await
+        .is_ok();
     let (deploys_res, runtime_logs) = tokio::join!(
         load_deployments_for_inspector(state.db.as_ref(), &service, siblings),
         async {
@@ -3608,16 +3615,14 @@ async fn service_deployments_partial(
     let panel = ServiceDeploymentsPartial {
         project,
         service,
+        can_write,
+        oob_header: true,
         deployments,
         has_active_deployments,
         active_build_count,
         runtime_log_lines,
     };
-    if has_active_deployments {
-        Ok(([("HX-Trigger", "canvasUpdated")], panel).into_response())
-    } else {
-        Ok(panel.into_response())
-    }
+    Ok(([("HX-Trigger", "canvasUpdated")], panel).into_response())
 }
 
 #[derive(Deserialize, Default)]

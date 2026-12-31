@@ -1,0 +1,74 @@
+  {# Compact Header + Primary Actions #}
+  <div class="flex items-start justify-between gap-3">
+    <div class="flex min-w-0 items-center gap-3">
+      {% let logo = service.logo_slug() %}
+      {% if !logo.is_empty() %}
+        <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
+          {% call logos::plugin_logo(logo, "runtime", "h-5 w-5") %}{% endcall %}
+        </div>
+      {% endif %}
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="led {{ service.display_led_class() }}" data-service-led aria-hidden="true"></span>
+          <h2 class="truncate text-base font-semibold text-zinc-100">{{ service.name }}</h2>
+          <span class="{{ service.display_status_badge_class() }}" data-service-badge>{{ service.display_status_label() }}</span>
+          {% if service.build_only %}
+            <span class="badge-info text-[10px]">build-only</span>
+          {% endif %}
+        </div>
+        <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+          {% if service.build_only %}one-shot job{% else %}{{ service.internal_hostname() }}:{{ service.internal_port }}{% endif %} &middot; {{ service.source_summary() }}
+        </div>
+      </div>
+    </div>
+    <button type="button" data-close-modal aria-label="Close" class="btn-ghost shrink-0 px-2 py-1 text-base">&times;</button>
+  </div>
+
+  {# Compact Action Row #}
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="flex flex-wrap items-center gap-2">
+      {% if can_write %}
+        {% if service.status.is_in_progress() %}
+          <button type="button" class="btn-mint py-1 px-3 text-xs opacity-60" disabled>{% if service.build_only %}Building...{% else %}Deploying...{% endif %}</button>
+        {% else if !(service.is_native_builtin_plugin() && service.status.as_str() == "running") %}
+          {% let deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
+          {% if service.is_native_builtin_plugin() %}
+            {% call ui::spinner_button("post", deploy_url.as_str(), "Enable", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+          {% else if service.build_only %}
+            {% call ui::spinner_button("post", deploy_url.as_str(), "Build Image", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+          {% else %}
+            {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy Now", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+          {% endif %}
+        {% endif %}
+
+        {% if service.is_sleeping() %}
+          <button
+            type="button"
+            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/wake"
+            hx-target="#modal"
+            hx-swap="innerHTML"
+            hx-disabled-elt="this"
+            class="btn-primary py-1 px-3 text-xs"
+          >
+            Wake Now
+          </button>
+        {% endif %}
+      {% endif %}
+
+      {% let open_url = service.primary_url() %}
+      {% if !open_url.is_empty() && (service.status.as_str() == "running" || service.is_sleeping()) %}
+        <a href="{{ open_url }}" target="_blank" rel="noopener noreferrer" class="{% if service.is_sleeping() %}btn-secondary{% else %}btn-primary{% endif %} py-1 px-3 text-xs">
+          {% if service.is_sleeping() %}Open &amp; Wake &nearr;{% else %}Open App &nearr;{% endif %}
+        </a>
+      {% endif %}
+
+      {% if can_write && (service.status.as_str() == "running" || service.status.is_in_progress()) %}
+        {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, self.service.id) %}
+        {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-3 text-xs") %}{% endcall %}
+      {% endif %}
+    </div>
+
+    {% if service.is_custom_domain() %}
+      <span class="badge-success text-[10px]">{{ service.public_domain }}</span>
+    {% endif %}
+  </div>

@@ -222,6 +222,45 @@ pub async fn save_dashboard_url(db: &PgPool, url: &str) -> Result<()> {
 }
 
 pub async fn disconnect_config(db: &PgPool) -> Result<()> {
+    // Evict BYO Cloudflare domain routes from the live in-process proxy and
+    // clean up stale `service_domains` rows before deleting the config so old
+    // custom domains don't remain active or re-hydrate on restart.
+    if let Ok(cf_domains) =
+        sqlx::query!("SELECT hostname, url FROM service_domains WHERE provider = 'cloudflare'")
+            .fetch_all(db)
+            .await
+    {
+        let mut urls = Vec::with_capacity(cf_domains.len());
+        for dom in cf_domains {
+            crate::infra::app_proxy::remove_route(&dom.hostname);
+            let normalized = dom.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if !normalized.is_empty() {
+                urls.push(normalized);
+            }
+        }
+        let _ = sqlx::query!("DELETE FROM service_domains WHERE provider = 'cloudflare'")
+            .execute(db)
+            .await;
+        if !urls.is_empty() {
+            let _ = sqlx::query!(
+                r#"
+                UPDATE services s
+                   SET public_domain = COALESCE(
+                       (SELECT sd.url FROM service_domains sd
+                         WHERE sd.service_id = s.id
+                         ORDER BY sd.id ASC
+                         LIMIT 1),
+                       ''
+                   ),
+                       updated_at = NOW()
+                 WHERE LOWER(RTRIM(s.public_domain, '/')) = ANY($1)
+                "#,
+                &urls,
+            )
+            .execute(db)
+            .await;
+        }
+    }
     sqlx::query!("DELETE FROM cloudflare_config WHERE id = 1")
         .execute(db)
         .await?;

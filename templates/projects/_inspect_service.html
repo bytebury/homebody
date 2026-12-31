@@ -1,79 +1,8 @@
 {% import "_macros/buttons.html" as ui %}
 {% import "_macros/logos.html" as logos %}
 <div class="space-y-4" data-service-id="{{ service.id }}" data-inspect-tabs-root data-default-tab="{{ active_tab }}"{% if service.is_database_service() || service.is_worm_audit_plugin() %} data-wide-modal{% endif %}>
-  {# Compact Header + Primary Actions #}
-  <div class="flex items-start justify-between gap-3">
-    <div class="flex min-w-0 items-center gap-3">
-      {% let logo = service.logo_slug() %}
-      {% if !logo.is_empty() %}
-        <div class="flex h-9 w-9 shrink-0 items-center justify-center border border-zinc-800 bg-[#0a0a0d] shadow-[2px_2px_0_#050507]">
-          {% call logos::plugin_logo(logo, "runtime", "h-5 w-5") %}{% endcall %}
-        </div>
-      {% endif %}
-      <div class="min-w-0">
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="led {{ service.display_led_class() }}" data-service-led aria-hidden="true"></span>
-          <h2 class="truncate text-base font-semibold text-zinc-100">{{ service.name }}</h2>
-          <span class="{{ service.display_status_badge_class() }}" data-service-badge>{{ service.display_status_label() }}</span>
-          {% if service.build_only %}
-            <span class="badge-info text-[10px]">build-only</span>
-          {% endif %}
-        </div>
-        <div class="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
-          {% if service.build_only %}one-shot job{% else %}{{ service.internal_hostname() }}:{{ service.internal_port }}{% endif %} &middot; {{ service.source_summary() }}
-        </div>
-      </div>
-    </div>
-    <button type="button" data-close-modal aria-label="Close" class="btn-ghost shrink-0 px-2 py-1 text-base">&times;</button>
-  </div>
-
-  {# Compact Action Row #}
-  <div class="flex flex-wrap items-center justify-between gap-2">
-    <div class="flex flex-wrap items-center gap-2">
-      {% if can_write %}
-        {% if service.status.is_in_progress() %}
-          <button type="button" class="btn-mint py-1 px-3 text-xs opacity-60" disabled>{% if service.build_only %}Building...{% else %}Deploying...{% endif %}</button>
-        {% else if !(service.is_native_builtin_plugin() && service.status.as_str() == "running") %}
-          {% let deploy_url = format!("/projects/{}/services/{}/deploy?modal=1", self.project.id, self.service.id) %}
-          {% if service.is_native_builtin_plugin() %}
-            {% call ui::spinner_button("post", deploy_url.as_str(), "Enable", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
-          {% else if service.build_only %}
-            {% call ui::spinner_button("post", deploy_url.as_str(), "Build Image", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
-          {% else %}
-            {% call ui::spinner_button("post", deploy_url.as_str(), "Deploy Now", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
-          {% endif %}
-        {% endif %}
-
-        {% if service.is_sleeping() %}
-          <button
-            type="button"
-            hx-post="/projects/{{ project.id }}/services/{{ service.id }}/wake"
-            hx-target="#modal"
-            hx-swap="innerHTML"
-            hx-disabled-elt="this"
-            class="btn-primary py-1 px-3 text-xs"
-          >
-            Wake Now
-          </button>
-        {% endif %}
-      {% endif %}
-
-      {% let open_url = service.primary_url() %}
-      {% if !open_url.is_empty() && (service.status.as_str() == "running" || service.is_sleeping()) %}
-        <a href="{{ open_url }}" target="_blank" rel="noopener noreferrer" class="{% if service.is_sleeping() %}btn-secondary{% else %}btn-primary{% endif %} py-1 px-3 text-xs">
-          {% if service.is_sleeping() %}Open &amp; Wake &nearr;{% else %}Open App &nearr;{% endif %}
-        </a>
-      {% endif %}
-
-      {% if can_write && (service.status.as_str() == "running" || service.status.is_in_progress()) %}
-        {% let stop_url = format!("/projects/{}/services/{}/stop", self.project.id, self.service.id) %}
-        {% call ui::spinner_button("post", stop_url.as_str(), "Stop", "btn-secondary py-1 px-3 text-xs") %}{% endcall %}
-      {% endif %}
-    </div>
-
-    {% if service.is_custom_domain() %}
-      <span class="badge-success text-[10px]">{{ service.public_domain }}</span>
-    {% endif %}
+  <div id="inspect-service-header" class="space-y-4">
+    {% include "projects/_inspect_service_header.html" %}
   </div>
 
   {% if service.is_scheduled_for_deletion() %}
@@ -2045,22 +1974,24 @@
               <span class="font-semibold text-zinc-100">{{ link.target_key }}</span>
               <span class="text-zinc-500">&larr;</span>
               <span class="text-emerald-400">{{ link.source_slug }}.{{ link.source_key }}</span>
-              <form
-                hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/unlink"
-                hx-target="#modal"
-                hx-swap="innerHTML"
-                class="inline"
-              >
-                <input type="hidden" name="target_key" value="{{ link.target_key }}" />
-                <button type="submit" class="ml-1 text-zinc-500 hover:text-rose-300" aria-label="Unlink {{ link.target_key }}">&times;</button>
-              </form>
+              {% if can_write %}
+                <form
+                  hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env/unlink"
+                  hx-target="#modal"
+                  hx-swap="innerHTML"
+                  class="inline"
+                >
+                  <input type="hidden" name="target_key" value="{{ link.target_key }}" />
+                  <button type="submit" class="ml-1 text-zinc-500 hover:text-rose-300" aria-label="Unlink {{ link.target_key }}">&times;</button>
+                </form>
+              {% endif %}
             </div>
           {% endfor %}
         </div>
       </div>
     {% endif %}
 
-    {% if !sibling_groups.is_empty() %}
+    {% if can_write && !sibling_groups.is_empty() %}
       <div class="space-y-2 border border-zinc-800 bg-[#0d0d11] p-3">
         <div class="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">
           One-Click Link from Sibling Services
@@ -2097,23 +2028,36 @@
       </div>
     {% endif %}
 
-    <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env" hx-target="#modal" hx-swap="innerHTML" class="space-y-2">
-      <div class="flex items-center justify-between">
-        <label for="service-env-vars" class="label">Environment Variables (AES-256-GCM encrypted)</label>
-        <button type="submit" class="btn-primary py-1 px-3 text-xs">
-          {% if service.last_deployed_at.is_some() && !service.build_only %}Save &amp; Redeploy{% else %}Save Env{% endif %}
-        </button>
+    {% if can_write %}
+      <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/env" hx-target="#modal" hx-swap="innerHTML" class="space-y-2">
+        <div class="flex items-center justify-between">
+          <label for="service-env-vars" class="label">Environment Variables (AES-256-GCM encrypted)</label>
+          <button type="submit" class="btn-primary py-1 px-3 text-xs">
+            {% if service.last_deployed_at.is_some() && !service.build_only %}Save &amp; Redeploy{% else %}Save Env{% endif %}
+          </button>
+        </div>
+        <textarea
+          id="service-env-vars"
+          name="env_vars"
+          rows="5"
+          data-autogrow
+          spellcheck="false"
+          class="input textarea-autogrow font-mono-dev text-xs"
+          placeholder="KEY=value"
+        >{{ env_text }}</textarea>
+      </form>
+    {% else %}
+      <div class="space-y-2">
+        <label for="service-env-vars" class="label">Environment Variables (Read-only)</label>
+        <textarea
+          id="service-env-vars"
+          rows="5"
+          readonly
+          spellcheck="false"
+          class="input font-mono-dev text-xs opacity-75"
+        >{{ env_text }}</textarea>
       </div>
-      <textarea
-        id="service-env-vars"
-        name="env_vars"
-        rows="5"
-        data-autogrow
-        spellcheck="false"
-        class="input textarea-autogrow font-mono-dev text-xs"
-        placeholder="KEY=value"
-      >{{ env_text }}</textarea>
-    </form>
+    {% endif %}
   </div>
 
   {# TAB 3: Networking & One-Click Cloudflare Domain #}
@@ -2166,18 +2110,20 @@
                   {{ dom.provider_badge() }}
                 </span>
               </div>
-              <form
-                hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove"
-                hx-target="#modal"
-                hx-swap="innerHTML"
-                hx-confirm="Remove {{ dom.url }} from tunnel &amp; DNS?"
-                hx-disabled-elt="find button"
-              >
-                <input type="hidden" name="hostname" value="{{ dom.hostname }}" />
-                <button type="submit" class="btn-danger py-1 px-2.5 text-[11px]">
-                  Remove
-                </button>
-              </form>
+              {% if can_write && is_admin && dom.provider != "fleet" %}
+                <form
+                  hx-post="/projects/{{ project.id }}/services/{{ service.id }}/domain/remove"
+                  hx-target="#modal"
+                  hx-swap="innerHTML"
+                  hx-confirm="Remove {{ dom.url }} from tunnel &amp; DNS?"
+                  hx-disabled-elt="find button"
+                >
+                  <input type="hidden" name="hostname" value="{{ dom.hostname }}" />
+                  <button type="submit" class="btn-danger py-1 px-2.5 text-[11px]">
+                    Remove
+                  </button>
+                </form>
+              {% endif %}
             </div>
           {% endfor %}
         </div>
@@ -2350,26 +2296,32 @@
 
   {# TAB 4: Settings (Rename, Source Picker, Delete) #}
   <div data-inspect-panel="settings" class="space-y-3" {% if active_tab != "settings" %}hidden{% endif %}>
-    <form
-      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/rename"
-      hx-target="#modal"
-      hx-swap="innerHTML"
-      class="flex flex-wrap items-center gap-2 border border-zinc-800 bg-[#0d0d11] px-3.5 py-2.5"
-    >
-      <label for="service-rename-input" class="label shrink-0">Name</label>
-      <input
-        id="service-rename-input"
-        type="text"
-        name="name"
-        maxlength="80"
-        value="{{ service.name }}"
-        class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
-        required
-      />
-      <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Rename</button>
-    </form>
+    {% if can_write %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/rename"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        class="flex flex-wrap items-center gap-2 border border-zinc-800 bg-[#0d0d11] px-3.5 py-2.5"
+      >
+        <label for="service-rename-input" class="label shrink-0">Name</label>
+        <input
+          id="service-rename-input"
+          type="text"
+          name="name"
+          maxlength="80"
+          value="{{ service.name }}"
+          class="input min-w-0 flex-1 py-1.5 font-mono text-xs"
+          required
+        />
+        <button type="submit" class="btn-secondary shrink-0 px-3 py-1.5 text-xs">Rename</button>
+      </form>
+    {% else %}
+      <div class="border border-zinc-800 bg-[#0d0d11] px-3.5 py-2.5 font-mono text-xs text-zinc-400">
+        Read-only access: settings can only be changed by project owners or team editors.
+      </div>
+    {% endif %}
 
-    {% if !service.is_native_builtin_plugin() %}
+    {% if can_write && !service.is_native_builtin_plugin() %}
       <form
         hx-post="/projects/{{ project.id }}/services/{{ service.id }}/start-command"
         hx-target="#modal"
@@ -2862,85 +2814,89 @@
       </div>
     {% endif %}
 
-    <form
-      hx-post="/projects/{{ project.id }}/services/{{ service.id }}/source"
-      hx-target="#modal"
-      hx-swap="innerHTML"
-      data-source-editor
-      class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5"
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="label">Source ({% if can_use_local_folder %}Local Folder, {% endif %}Git URL, or Docker Image)</span>
-        <div class="flex flex-wrap items-center gap-1.5">
-          {% if can_use_local_folder %}
-            <button type="button" data-open-native-folder class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]">
-              Choose Folder...
-            </button>
-            <button
-              type="button"
-              data-open-server-browser
-              hx-get="/projects/browse-dir"
-              hx-target="#inspect-folder-browser-slot"
-              hx-swap="innerHTML"
-              class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]"
-            >
-              Browse
-            </button>
-          {% endif %}
-          <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Update Source</button>
+    {% if can_write && !service.is_native_builtin_plugin() %}
+      <form
+        hx-post="/projects/{{ project.id }}/services/{{ service.id }}/source"
+        hx-target="#modal"
+        hx-swap="innerHTML"
+        data-source-editor
+        class="space-y-2.5 border border-zinc-800 bg-[#0d0d11] p-3.5"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="label">Source ({% if can_use_local_folder %}Local Folder, {% endif %}Git URL, or Docker Image)</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            {% if can_use_local_folder %}
+              <button type="button" data-open-native-folder class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]">
+                Choose Folder...
+              </button>
+              <button
+                type="button"
+                data-open-server-browser
+                hx-get="/projects/browse-dir"
+                hx-target="#inspect-folder-browser-slot"
+                hx-swap="innerHTML"
+                class="btn-ghost border border-zinc-800 px-2 py-1 text-[11px]"
+              >
+                Browse
+              </button>
+            {% endif %}
+            <button type="submit" class="btn-secondary px-2.5 py-1 text-xs">Update Source</button>
+          </div>
         </div>
-      </div>
-      <div id="inspect-folder-browser-slot" data-folder-browser-slot></div>
-      <div class="grid gap-2 sm:grid-cols-12">
-        <input
-          type="text"
-          name="git_repo"
-          value="{{ service.git_repo }}"
-          placeholder="https://github.com/org/repo or /home/user/repo"
-          aria-label="Git repository URL or local path"
-          class="input font-mono text-xs sm:col-span-6"
-        />
-        <input
-          type="text"
-          name="git_branch"
-          value="{{ service.git_branch }}"
-          placeholder="main"
-          aria-label="Git branch"
-          class="input font-mono text-xs sm:col-span-2"
-        />
-        <input
-          type="text"
-          name="image"
-          value="{{ service.image }}"
-          placeholder="or image (e.g. nginx:alpine)"
-          aria-label="Container image override"
-          class="input font-mono text-xs sm:col-span-4"
-        />
-      </div>
-      <input type="hidden" name="internal_port" value="{{ service.internal_port }}" />
-    </form>
+        <div id="inspect-folder-browser-slot" data-folder-browser-slot></div>
+        <div class="grid gap-2 sm:grid-cols-12">
+          <input
+            type="text"
+            name="git_repo"
+            value="{{ service.git_repo }}"
+            placeholder="https://github.com/org/repo or /home/user/repo"
+            aria-label="Git repository URL or local path"
+            class="input font-mono text-xs sm:col-span-6"
+          />
+          <input
+            type="text"
+            name="git_branch"
+            value="{{ service.git_branch }}"
+            placeholder="main"
+            aria-label="Git branch"
+            class="input font-mono text-xs sm:col-span-2"
+          />
+          <input
+            type="text"
+            name="image"
+            value="{{ service.image }}"
+            placeholder="or image (e.g. nginx:alpine)"
+            aria-label="Container image override"
+            class="input font-mono text-xs sm:col-span-4"
+          />
+        </div>
+        <input type="hidden" name="internal_port" value="{{ service.internal_port }}" />
+      </form>
+    {% endif %}
 
-    <div class="flex flex-wrap items-center justify-between gap-3 border border-rose-500/20 bg-rose-500/5 px-3.5 py-3">
-      {% if service.is_scheduled_for_deletion() %}
-        <div class="min-w-0">
-          <div class="font-mono text-xs font-medium text-rose-300">Scheduled for Deletion &middot; {{ service.deletion_countdown_label() }}</div>
-          <p class="text-[11px] text-zinc-400">Still running until <time data-utc="{{ service.scheduled_delete_iso() }}"></time>. Restore to keep it or delete immediately to tear everything down now.</p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          {% let restore_url = format!("/projects/{}/services/{}/restore", self.project.id, self.service.id) %}
-          {% call ui::spinner_button("post", restore_url.as_str(), "Restore", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
-          {% let purge_url = format!("/projects/{}/services/{}/purge", self.project.id, self.service.id) %}
-          {% let purge_confirm = format!("Permanently delete {} right now? This immediately stops the container, removes its domains, and cannot be undone.", self.service.name) %}
-          {% call ui::spinner_button("delete", purge_url.as_str(), "Delete Immediately", "btn-danger py-1 px-3 text-xs", purge_confirm.as_str()) %}{% endcall %}
-        </div>
-      {% else %}
-        <div class="min-w-0">
-          <div class="font-mono text-xs font-medium text-rose-300">Danger Zone</div>
-          <p class="text-[11px] text-zinc-400">Moves this service to Scheduled for Deletion while keeping it running for 7 days. You can restore it or delete it immediately anytime.</p>
-        </div>
-        {% let delete_url = format!("/projects/{}/services/{}", self.project.id, self.service.id) %}
-        {% call ui::spinner_button("delete", delete_url.as_str(), "Schedule Deletion", "btn-danger py-1 px-3 text-xs", "Move this service to Scheduled for Deletion? It will stay running for 7 days before permanent teardown.") %}{% endcall %}
-      {% endif %}
-    </div>
+    {% if can_write %}
+      <div class="flex flex-wrap items-center justify-between gap-3 border border-rose-500/20 bg-rose-500/5 px-3.5 py-3">
+        {% if service.is_scheduled_for_deletion() %}
+          <div class="min-w-0">
+            <div class="font-mono text-xs font-medium text-rose-300">Scheduled for Deletion &middot; {{ service.deletion_countdown_label() }}</div>
+            <p class="text-[11px] text-zinc-400">Still running until <time data-utc="{{ service.scheduled_delete_iso() }}"></time>. Restore to keep it or delete immediately to tear everything down now.</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            {% let restore_url = format!("/projects/{}/services/{}/restore", self.project.id, self.service.id) %}
+            {% call ui::spinner_button("post", restore_url.as_str(), "Restore", "btn-mint py-1 px-3 text-xs") %}{% endcall %}
+            {% let purge_url = format!("/projects/{}/services/{}/purge", self.project.id, self.service.id) %}
+            {% let purge_confirm = format!("Permanently delete {} right now? This immediately stops the container, removes its domains, and cannot be undone.", self.service.name) %}
+            {% call ui::spinner_button("delete", purge_url.as_str(), "Delete Immediately", "btn-danger py-1 px-3 text-xs", purge_confirm.as_str()) %}{% endcall %}
+          </div>
+        {% else %}
+          <div class="min-w-0">
+            <div class="font-mono text-xs font-medium text-rose-300">Danger Zone</div>
+            <p class="text-[11px] text-zinc-400">Moves this service to Scheduled for Deletion while keeping it running for 7 days. You can restore it or delete it immediately anytime.</p>
+          </div>
+          {% let delete_url = format!("/projects/{}/services/{}", self.project.id, self.service.id) %}
+          {% call ui::spinner_button("delete", delete_url.as_str(), "Schedule Deletion", "btn-danger py-1 px-3 text-xs", "Move this service to Scheduled for Deletion? It will stay running for 7 days before permanent teardown.") %}{% endcall %}
+        {% endif %}
+      </div>
+    {% endif %}
   </div>
 </div>

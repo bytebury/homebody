@@ -1604,7 +1604,6 @@ pub async fn complete_job(
     }
 
     // Reassemble chunks in deterministic numeric part order inside the private 0700 dir.
-    let artifact_path = job_dir.join("image.tar.gz");
     let mut part_files: Vec<(u32, PathBuf)> = Vec::new();
     if let Ok(mut entries) = tokio::fs::read_dir(&job_dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
@@ -1624,100 +1623,159 @@ pub async fn complete_job(
         mark_job_failed(db, worker_id, job_id, &job_dir, err).await;
         return Err(AppError::BadRequest(err.into()));
     }
-    let reassemble_res: Result<()> = async {
-        let mut out_opts = tokio::fs::OpenOptions::new();
-        out_opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        out_opts.mode(0o600);
-        let mut combined = out_opts
-            .open(&artifact_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed assembling build artifact: {e}")))?;
-        for (_, part_path) in &part_files {
-            let mut src = tokio::fs::File::open(part_path)
-                .await
-                .map_err(|e| AppError::Internal(format!("Failed reading artifact chunk: {e}")))?;
-            tokio::io::copy(&mut src, &mut combined)
-                .await
-                .map_err(|e| AppError::Internal(format!("Failed copying artifact chunk: {e}")))?;
-        }
-        combined
-            .flush()
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed flushing assembled artifact: {e}")))?;
-        Ok(())
-    }
-    .await;
-    if let Err(err) = reassemble_res {
-        mark_job_failed(db, worker_id, job_id, &job_dir, &err.to_string()).await;
-        return Err(err);
-    }
 
-    // Verify archive manifest tags BEFORE invoking `docker load` so a compromised
-    // worker can never overwrite or delete legitimate host image tags.
-    if let Err(err) = verify_archive_manifest_tags(&artifact_path, &job.image_tag).await {
-        mark_job_failed(db, worker_id, job_id, &job_dir, &err).await;
-        return Err(AppError::Forbidden(err));
-    }
-
-    // Stream the compressed tarball into local Docker Engine with kill_on_drop.
-    let load_child = Command::new("docker")
-        .args(["load", "-i"])
-        .arg(&artifact_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn();
-    let load_out = match load_child {
-        Ok(child) => tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()).await,
-        Err(e) => Ok(Err(e)),
-    };
-    let _ = tokio::fs::remove_dir_all(&job_dir).await;
-
-    match load_out {
-        Ok(Ok(out)) if out.status.success() => {
-            // Defense-in-depth post-load check: confirm Docker only loaded job.image_tag.
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let mut loaded_tags = Vec::new();
-            for line in stdout.lines() {
-                if let Some(tag) = line.trim().strip_prefix("Loaded image:") {
-                    let t = tag.trim();
-                    if !t.is_empty() {
-                        loaded_tags.push(t.to_string());
-                    }
-                }
+    // Perform chunk reassembly, archive verification, and `docker load` in a
+    // detached background task so reverse proxies / Cloudflare Tunnels (100s
+    // origin timeout) never abort large image loads with HTTP 524 or leave
+    // `/tmp` artifact directories behind. Callers poll `homebody_build_jobs`
+    // until status leaves `'loading'`.
+    let bg_db = db.clone();
+    let expected_tag = job.image_tag.clone();
+    tokio::spawn(async move {
+        let artifact_path = job_dir.join("image.tar.gz");
+        let reassemble_res: Result<()> = async {
+            let mut out_opts = tokio::fs::OpenOptions::new();
+            out_opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            out_opts.mode(0o600);
+            let mut combined = out_opts.open(&artifact_path).await.map_err(|e| {
+                AppError::Internal(format!("Failed assembling build artifact: {e}"))
+            })?;
+            for (_, part_path) in &part_files {
+                let mut src = tokio::fs::File::open(part_path).await.map_err(|e| {
+                    AppError::Internal(format!("Failed reading artifact chunk: {e}"))
+                })?;
+                tokio::io::copy(&mut src, &mut combined)
+                    .await
+                    .map_err(|e| {
+                        AppError::Internal(format!("Failed copying artifact chunk: {e}"))
+                    })?;
             }
-            let canonical_tag = canonical_docker_image_ref(&job.image_tag);
-            let unexpected: Vec<String> = loaded_tags
-                .iter()
-                .filter(|t| {
-                    t.as_str() != job.image_tag.as_str() && t.as_str() != canonical_tag.as_str()
-                })
-                .cloned()
-                .collect();
-            if !unexpected.is_empty()
-                || !loaded_tags
-                    .iter()
-                    .any(|t| t == &job.image_tag || t == &canonical_tag)
-            {
-                if !unexpected.is_empty() {
-                    warn!(
-                        job_id,
-                        expected_tag = %job.image_tag,
-                        unexpected_tags = ?unexpected,
-                        "docker load reported unexpected tags after pre-load verification"
-                    );
-                }
-                let err = format!(
-                    "Uploaded image archive did not match expected tag '{}' (loaded: {}).",
-                    job.image_tag,
-                    if loaded_tags.is_empty() {
-                        "none".to_string()
-                    } else {
-                        loaded_tags.join(", ")
+            combined.flush().await.map_err(|e| {
+                AppError::Internal(format!("Failed flushing assembled artifact: {e}"))
+            })?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = reassemble_res {
+            mark_job_failed(&bg_db, worker_id, job_id, &job_dir, &err.to_string()).await;
+            return;
+        }
+
+        // Verify archive manifest tags BEFORE invoking `docker load` so a compromised
+        // worker can never overwrite or delete legitimate host image tags.
+        if let Err(err) = verify_archive_manifest_tags(&artifact_path, &expected_tag).await {
+            mark_job_failed(&bg_db, worker_id, job_id, &job_dir, &err).await;
+            return;
+        }
+
+        // Stream the compressed tarball into local Docker Engine with kill_on_drop.
+        let load_child = Command::new("docker")
+            .args(["load", "-i"])
+            .arg(&artifact_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+        let load_out = match load_child {
+            Ok(child) => {
+                tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()).await
+            }
+            Err(e) => Ok(Err(e)),
+        };
+        let _ = tokio::fs::remove_dir_all(&job_dir).await;
+
+        match load_out {
+            Ok(Ok(out)) if out.status.success() => {
+                // Defense-in-depth post-load check: confirm Docker only loaded expected_tag.
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut loaded_tags = Vec::new();
+                for line in stdout.lines() {
+                    if let Some(tag) = line.trim().strip_prefix("Loaded image:") {
+                        let t = tag.trim();
+                        if !t.is_empty() {
+                            loaded_tags.push(t.to_string());
+                        }
                     }
+                }
+                let canonical_tag = canonical_docker_image_ref(&expected_tag);
+                let unexpected: Vec<String> = loaded_tags
+                    .iter()
+                    .filter(|t| {
+                        t.as_str() != expected_tag.as_str() && t.as_str() != canonical_tag.as_str()
+                    })
+                    .cloned()
+                    .collect();
+                if !unexpected.is_empty()
+                    || !loaded_tags
+                        .iter()
+                        .any(|t| t == &expected_tag || t == &canonical_tag)
+                {
+                    if !unexpected.is_empty() {
+                        warn!(
+                            job_id,
+                            expected_tag = %expected_tag,
+                            unexpected_tags = ?unexpected,
+                            "docker load reported unexpected tags after pre-load verification"
+                        );
+                    }
+                    let err = format!(
+                        "Uploaded image archive did not match expected tag '{}' (loaded: {}).",
+                        expected_tag,
+                        if loaded_tags.is_empty() {
+                            "none".to_string()
+                        } else {
+                            loaded_tags.join(", ")
+                        }
+                    );
+                    let _ = sqlx::query!(
+                        r#"
+                        UPDATE homebody_build_jobs
+                           SET status = 'failed',
+                               error_message = $3,
+                               github_token_encrypted = '',
+                               registry_password_encrypted = '',
+                               updated_at = NOW()
+                         WHERE id = $1 AND worker_id = $2
+                        "#,
+                        job_id,
+                        worker_id,
+                        err,
+                    )
+                    .execute(&bg_db)
+                    .await;
+                    return;
+                }
+                let note = format!(
+                    "[homebody:builds] ✓ loaded image '{}' into local Docker Engine\n",
+                    expected_tag
                 );
-                sqlx::query!(
+                let _ = sqlx::query!(
+                    r#"
+                    UPDATE homebody_build_jobs
+                       SET status = 'succeeded',
+                           logs = RIGHT(logs || $3, $4),
+                           github_token_encrypted = '',
+                           registry_password_encrypted = '',
+                           updated_at = NOW()
+                     WHERE id = $1 AND worker_id = $2
+                    "#,
+                    job_id,
+                    worker_id,
+                    note,
+                    MAX_JOB_LOGS_BYTES as i32,
+                )
+                .execute(&bg_db)
+                .await;
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let err = if stderr.is_empty() {
+                    "docker load failed on Homebody server".to_string()
+                } else {
+                    format!("docker load failed: {stderr}")
+                };
+                let _ = sqlx::query!(
                     r#"
                     UPDATE homebody_build_jobs
                        SET status = 'failed',
@@ -1731,79 +1789,32 @@ pub async fn complete_job(
                     worker_id,
                     err,
                 )
-                .execute(db)
-                .await?;
-                return Err(AppError::Forbidden(err));
+                .execute(&bg_db)
+                .await;
             }
-            let note = format!(
-                "[homebody:builds] ✓ loaded image '{}' into local Docker Engine\n",
-                job.image_tag
-            );
-            sqlx::query!(
-                r#"
-                UPDATE homebody_build_jobs
-                   SET status = 'succeeded',
-                       logs = RIGHT(logs || $3, $4),
-                       github_token_encrypted = '',
-                       registry_password_encrypted = '',
-                       updated_at = NOW()
-                 WHERE id = $1 AND worker_id = $2
-                "#,
-                job_id,
-                worker_id,
-                note,
-                MAX_JOB_LOGS_BYTES as i32,
-            )
-            .execute(db)
-            .await?;
-            Ok(())
+            _ => {
+                let err = "Timed out loading built image into local Docker Engine.".to_string();
+                let _ = sqlx::query!(
+                    r#"
+                    UPDATE homebody_build_jobs
+                       SET status = 'failed',
+                           error_message = $3,
+                           github_token_encrypted = '',
+                           registry_password_encrypted = '',
+                           updated_at = NOW()
+                     WHERE id = $1 AND worker_id = $2
+                    "#,
+                    job_id,
+                    worker_id,
+                    err,
+                )
+                .execute(&bg_db)
+                .await;
+            }
         }
-        Ok(Ok(out)) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let err = if stderr.is_empty() {
-                "docker load failed on Homebody server".to_string()
-            } else {
-                format!("docker load failed: {stderr}")
-            };
-            sqlx::query!(
-                r#"
-                UPDATE homebody_build_jobs
-                   SET status = 'failed',
-                       error_message = $3,
-                       github_token_encrypted = '',
-                       registry_password_encrypted = '',
-                       updated_at = NOW()
-                 WHERE id = $1 AND worker_id = $2
-                "#,
-                job_id,
-                worker_id,
-                err,
-            )
-            .execute(db)
-            .await?;
-            Err(AppError::Internal(err))
-        }
-        _ => {
-            let err = "Timed out loading built image into local Docker Engine.".to_string();
-            sqlx::query!(
-                r#"
-                UPDATE homebody_build_jobs
-                   SET status = 'failed',
-                       error_message = $3,
-                       github_token_encrypted = '',
-                       registry_password_encrypted = '',
-                       updated_at = NOW()
-                 WHERE id = $1 AND worker_id = $2
-                "#,
-                job_id,
-                worker_id,
-                err,
-            )
-            .execute(db)
-            .await?;
-            Err(AppError::Internal(err))
-        }
-    }
+    });
+
+    Ok(())
 }
 
 pub struct EnqueueBuildJobParams<'a> {

@@ -476,7 +476,8 @@ fn tool_definitions() -> Value {
                     "environment_id": { "type": "integer" },
                     "plugin_slug": { "type": "string" },
                     "name": { "type": "string" },
-                    "config": { "type": "object", "additionalProperties": { "type": "string" } }
+                    "config": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "auto_deploy": { "type": "boolean" }
                 },
                 "required": ["project_id", "plugin_slug"],
                 "additionalProperties": false
@@ -593,7 +594,10 @@ fn tool_definitions() -> Value {
             "description": "Capture an immediate encrypted backup snapshot.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "service_id": { "type": "integer" } },
+                "properties": {
+                    "service_id": { "type": "integer" },
+                    "target_service_id": { "type": "integer" }
+                },
                 "required": ["service_id"],
                 "additionalProperties": false
             },
@@ -624,6 +628,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
+                    "category": { "type": "string" },
                     "limit": { "type": "integer" }
                 },
                 "additionalProperties": false

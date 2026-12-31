@@ -1,4 +1,10 @@
 {% import "_macros/buttons.html" as ui %}
+{% import "_macros/logos.html" as logos %}
+{% if oob_header %}
+<div id="inspect-service-header" hx-swap-oob="outerHTML" class="space-y-4">
+  {% include "projects/_inspect_service_header.html" %}
+</div>
+{% endif %}
 <div
   id="service-deployments-panel"
   class="space-y-4"

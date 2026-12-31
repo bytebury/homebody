@@ -220,16 +220,12 @@ fn is_host_sensitive_env_key(key: &str) -> bool {
         || u.starts_with("BUILDX_")
         || u.starts_with("LD_")
         || u.starts_with("XDG_")
-        || u.starts_with("SSL_")
-        || u.starts_with("OPENSSL_")
-        || u.starts_with("SSH_")
         || u.starts_with("CURL_")
         || u.starts_with("GIT_")
         || u.starts_with("MALLOC_")
         || u.starts_with("PYTHON")
         || u.starts_with("PERL")
         || u.starts_with("RUBY")
-        || u.starts_with("GO")
         || matches!(
             u.as_str(),
             "PATH"
@@ -253,6 +249,20 @@ fn is_host_sensitive_env_key(key: &str) -> bool {
                 | "HTTPS_PROXY"
                 | "NO_PROXY"
                 | "ALL_PROXY"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "OPENSSL_CONF"
+                | "OPENSSL_MODULES"
+                | "OPENSSL_ENGINES"
+                | "SSH_AUTH_SOCK"
+                | "SSH_AGENT_PID"
+                | "SSH_ASKPASS"
+                | "GODEBUG"
+                | "GOMAXPROCS"
+                | "GOMEMLIMIT"
+                | "GOTRACEBACK"
+                | "GOPATH"
+                | "GOROOT"
         )
 }
 
@@ -1415,6 +1425,19 @@ impl DockerDriver {
                     ),
                 );
                 cached
+            } else if spec.reuse_cached_image
+                && crate::infra::capabilities::current().strict_isolation
+            {
+                emit(
+                    &mut logs,
+                    &log_tx,
+                    "[homebody] cached image not found on compute server; please run a full Deploy.",
+                );
+                return Ok(DeployOutcome::failed(
+                    "Cached image unavailable; please trigger a full Deploy",
+                    logs,
+                    has_existing,
+                ));
             } else {
                 match Self::build_from_git(spec, &mut logs, &log_tx).await {
                     Ok(built_tag) => built_tag,
@@ -1671,6 +1694,18 @@ impl DockerDriver {
         let mut access_urls: Vec<String> = Vec::new();
 
         for (replica_idx, container) in &target_containers {
+            if !blue_green {
+                // Gracefully stop stateful databases/plugins first so WAL and
+                // dirty pages flush cleanly before removing the container.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    Self::command()
+                        .args(["stop", "-t", "10", container])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+            }
             let _ = Self::command().args(["rm", "-f", container]).output().await;
 
             let mut run = Self::command();
@@ -1881,6 +1916,48 @@ impl DockerDriver {
                         } else {
                             format!("Container failed readiness check: {reason}")
                         },
+                        logs,
+                        preserve_existing,
+                    ));
+                }
+            } else {
+                // For non-blue/green stateful containers (databases/plugins),
+                // briefly verify the container stayed alive instead of crashing
+                // immediately on startup (e.g. invalid config or OOM).
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let still_running = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    Self::command()
+                        .args(["inspect", "-f", "{{.State.Running}}", container])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+                .unwrap_or(false);
+                if !still_running {
+                    emit(
+                        &mut logs,
+                        &log_tx,
+                        &format!(
+                            "[homebody] container '{container}' exited immediately after start"
+                        ),
+                    );
+                    if let Some(crash_logs) = self.container_logs(container).await {
+                        emit(
+                            &mut logs,
+                            &log_tx,
+                            &format!("[docker] startup logs:\n{crash_logs}"),
+                        );
+                    }
+                    for created in &launched_containers {
+                        let _ = Self::command().args(["rm", "-f", created]).output().await;
+                    }
+                    drop(env_file_guard);
+                    return Ok(DeployOutcome::failed(
+                        "Container exited immediately after start",
                         logs,
                         preserve_existing,
                     ));
@@ -2791,7 +2868,7 @@ pub async fn batch_inspect_live_loopback_urls() -> std::collections::HashMap<Str
     map
 }
 
-fn extract_loopback_port_from_ps_ports(ports: &str) -> Option<u16> {
+pub(crate) fn extract_loopback_port_from_ps_ports(ports: &str) -> Option<u16> {
     // Matches Docker `ps` port strings such as `127.0.0.1:32769->8080/tcp`.
     for entry in ports.split(',') {
         let trimmed = entry.trim();

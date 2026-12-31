@@ -989,6 +989,9 @@ pub async fn should_offload_build(
     if plugin_attached {
         return true;
     }
+    if !service.git_repo.starts_with('/') && build_worker::has_online_worker(db).await {
+        return true;
+    }
     if config.backend == BuildsBackend::AwsCodeBuild
         && config.is_aws_configured()
         && (crate::infra::capabilities::current().cloud_compute_enabled
@@ -998,9 +1001,6 @@ pub async fn should_offload_build(
     }
     if !config.auto_offload_small_host || !is_small_host() {
         return false;
-    }
-    if !service.git_repo.starts_with('/') && build_worker::has_online_worker(db).await {
-        return true;
     }
     match config.backend {
         BuildsBackend::GithubActions => {
@@ -1146,6 +1146,27 @@ async fn is_configured_backend_ready(
 /// Executes a serverless / remote Docker build and returns the built container
 /// image reference (`hb-remote/...:<tag>`, `ghcr.io/...:<tag>`, or
 /// `<registry>/<slug>:<tag>`) ready for `DockerDriver` or Fleet to run.
+async fn resolve_fleet_target_platform(db: &PgPool, service_id: PrimaryKey) -> String {
+    let targets = crate::domain::fleet::ServiceFleetTarget::list_for_service(db, service_id)
+        .await
+        .unwrap_or_default();
+    let nodes = crate::domain::fleet::FleetNode::list_all(db)
+        .await
+        .unwrap_or_default();
+    for target in &targets {
+        if let Some(node) = nodes
+            .iter()
+            .find(|n| n.id == target.fleet_node_id && n.is_online())
+        {
+            return match node.arch.trim().to_ascii_lowercase().as_str() {
+                "aarch64" | "arm64" | "linux/arm64" => "linux/arm64".to_string(),
+                _ => "linux/amd64".to_string(),
+            };
+        }
+    }
+    "linux/amd64".to_string()
+}
+
 pub async fn run_offloaded_build(
     db: &PgPool,
     config: &HomebodyBuildsConfig,
@@ -1161,9 +1182,13 @@ pub async fn run_offloaded_build(
         send_log(log_tx, line);
     };
 
-    let platform = detect_target_platform().await;
     let local_docker_delivery =
         crate::infra::capabilities::current().local_docker_workloads_enabled();
+    let platform = if local_docker_delivery {
+        detect_target_platform().await
+    } else {
+        resolve_fleet_target_platform(db, service.id).await
+    };
     let is_local_path_repo = spec.git_repo.starts_with('/');
     let (user_workers, workers, fallback_ready) = tokio::join!(
         build_worker::list_workers_for_user(db, owner_user_id),
@@ -1835,6 +1860,7 @@ async fn run_aws_codebuild_build(
 
     let deadline = std::time::Instant::now() + BUILD_MAX_WAIT;
     let mut last_phase = String::new();
+    let mut consecutive_poll_errors: u32 = 0;
     loop {
         if std::time::Instant::now() > deadline {
             let msg = "Remote build timed out waiting for completion.".to_string();
@@ -1843,13 +1869,26 @@ async fn run_aws_codebuild_build(
         }
         tokio::time::sleep(BUILD_POLL_INTERVAL).await;
 
-        let poll = aws_codebuild_rpc(
+        let poll = match aws_codebuild_rpc(
             client,
             config,
             "BatchGetBuilds",
             &json!({ "ids": [&build_id] }),
         )
-        .await?;
+        .await
+        {
+            Ok(val) => {
+                consecutive_poll_errors = 0;
+                val
+            }
+            Err(err) => {
+                consecutive_poll_errors += 1;
+                if consecutive_poll_errors >= 5 {
+                    return Err(err);
+                }
+                continue;
+            }
+        };
         let Some(build) = poll
             .get("builds")
             .and_then(|b| b.as_array())

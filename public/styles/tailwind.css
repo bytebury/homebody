@@ -788,7 +788,7 @@
         background-color: var(--hb-footer-bg);
     }
     .footer-inner {
-        @apply mx-auto grid w-full max-w-5xl gap-8 px-6 py-10 sm:grid-cols-4;
+        @apply mx-auto grid w-full max-w-5xl grid-cols-2 gap-8 px-6 py-10 sm:grid-cols-4;
     }
     .footer-brand-name {
         @apply flex items-center gap-2.5 text-base font-semibold tracking-tight;

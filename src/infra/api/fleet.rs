@@ -42,7 +42,7 @@ pub fn routes() -> Router<SharedState> {
         )
         .route(
             "/api/fleet/agent/jobs/{job_id}/complete",
-            post(agent_complete_job).layer(DefaultBodyLimit::max(512 * 1024)),
+            post(agent_complete_job).layer(DefaultBodyLimit::max(1024 * 1024)),
         )
 }
 
