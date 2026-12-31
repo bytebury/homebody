@@ -27,28 +27,6 @@ target = "builtin://homebody/backups"
 timeout_secs = 5
 "#,
     r#"[plugin]
-slug = "homebody-builds"
-name = "Homebody Builds"
-version = "1.0.0"
-author = "homebody"
-description = "Offload Docker image builds to serverless GitHub Actions runners (or a remote BuildKit host) and auto-pull + zero-downtime deploy onto small boxes like Raspberry Pis and $4 VPSes."
-category = "runtime"
-icon = "hammer"
-repository = "https://github.com/bytebury/homebody"
-
-[[hooks]]
-event = "on_provision"
-runtime = "wasm"
-target = "builtin://homebody/builds"
-timeout_secs = 5
-
-[[hooks]]
-event = "on_teardown"
-runtime = "wasm"
-target = "builtin://homebody/builds"
-timeout_secs = 5
-"#,
-    r#"[plugin]
 slug = "telemetry"
 name = "Traffic & Latency Telemetry"
 version = "1.0.0"
@@ -620,9 +598,9 @@ mod tests {
     #[test]
     fn all_builtin_plugins_parse_cleanly() {
         let items = catalog();
-        assert_eq!(items.len(), 17);
+        assert_eq!(items.len(), 16);
         assert!(items.iter().any(|p| p.slug.as_str() == "homebody-backups"));
-        assert!(items.iter().any(|p| p.slug.as_str() == "homebody-builds"));
+        assert!(!items.iter().any(|p| p.slug.as_str() == "homebody-builds"));
         assert!(items.iter().any(|p| p.slug.as_str() == "telemetry"));
         assert!(items.iter().any(|p| p.slug.as_str() == "status-page"));
         assert!(items.iter().any(|p| p.slug.as_str() == "load-balancer"));

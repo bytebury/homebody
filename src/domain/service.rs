@@ -1477,17 +1477,46 @@ impl Service {
         row.map(ServiceRow::decrypt).transpose()
     }
 
-    /// True if `service_id` is explicitly attached to an active (`running`)
-    /// Homebody Builds plugin in `environment_id`.
-    pub async fn is_service_builds_attached<'e, E>(
+    /// Sets whether a service explicitly offloads Docker builds off-box via
+    /// Homebody Builds (stored directly on the service without requiring a
+    /// separate canvas plugin).
+    pub async fn set_offload_builds<'e, E>(
         exec: E,
-        environment_id: PrimaryKey,
         service_id: PrimaryKey,
-    ) -> Result<bool>
+        enabled: bool,
+    ) -> Result<()>
     where
         E: Executor<'e, Database = sqlx::Postgres>,
     {
-        let Some(builds) = Self::find_active_builds_for_environment(exec, environment_id).await?
+        sqlx::query!(
+            "UPDATE services SET offload_builds = $2, updated_at = NOW() WHERE id = $1",
+            service_id,
+            enabled
+        )
+        .execute(exec)
+        .await?;
+        Ok(())
+    }
+
+    /// True if `service_id` has off-box Homebody Builds enabled (either directly
+    /// via `services.offload_builds` or via a legacy `builtin:builds` plugin in
+    /// `environment_id`).
+    pub async fn is_service_builds_attached(
+        db: &sqlx::PgPool,
+        environment_id: PrimaryKey,
+        service_id: PrimaryKey,
+    ) -> Result<bool> {
+        let direct = sqlx::query_scalar!(
+            "SELECT offload_builds FROM services WHERE id = $1",
+            service_id
+        )
+        .fetch_optional(db)
+        .await?
+        .unwrap_or(false);
+        if direct {
+            return Ok(true);
+        }
+        let Some(builds) = Self::find_active_builds_for_environment(db, environment_id).await?
         else {
             return Ok(false);
         };

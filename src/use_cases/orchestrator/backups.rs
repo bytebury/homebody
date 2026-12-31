@@ -109,8 +109,8 @@ impl OrchestratorUseCases {
         .await
     }
 
-    /// Attaches or detaches a specific service to/from the environment's
-    /// Homebody Builds plugin so its Docker images build serverlessly off-box.
+    /// Enables or disables off-box Homebody Builds for a specific service
+    /// directly in its settings (without installing a separate canvas plugin).
     pub async fn set_builds_attachment(
         &self,
         user: &User,
@@ -119,15 +119,34 @@ impl OrchestratorUseCases {
         target_service_id: PrimaryKey,
         attach: bool,
     ) -> Result<()> {
-        self.set_native_plugin_attachment(
-            user,
-            project_id,
-            environment_id,
-            target_service_id,
-            attach,
-            "homebody-builds",
-        )
-        .await
+        let project = Project::find_by_id(self.db.as_ref(), project_id).await?;
+        Project::ensure_user_can_write(self.db.as_ref(), user, &project).await?;
+        let target = Service::find_by_id(self.db.as_ref(), target_service_id).await?;
+        if target.project_id != project.id || target.environment_id != environment_id {
+            return Err(AppError::NotFound("Target service not found.".into()));
+        }
+        if target.is_native_builtin_plugin() {
+            return Err(AppError::BadRequest(
+                "Homebody Builds cannot attach to a built-in host plugin.".into(),
+            ));
+        }
+        Service::set_offload_builds(self.db.as_ref(), target.id, attach).await?;
+        // Keep any legacy `builtin:builds` plugin service in sync if present.
+        if let Some(legacy) =
+            Service::find_builds_for_environment(self.db.as_ref(), environment_id).await?
+        {
+            let mut ids = legacy.attached_service_ids();
+            if attach {
+                if !ids.contains(&target.id) {
+                    ids.push(target.id);
+                }
+            } else {
+                ids.retain(|&id| id != target.id);
+            }
+            let json = Service::encode_attached_service_ids(&ids);
+            let _ = Service::update_plugin_config_json(self.db.as_ref(), legacy.id, &json).await;
+        }
+        Ok(())
     }
 
     /// Attaches or detaches a specific service to/from the environment's

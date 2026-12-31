@@ -1,20 +1,20 @@
 # Homebody Builds
 
-Homebody's **Homebody Builds** plugin (`homebody-builds`) offloads heavy Docker image builds away from small home servers (like Raspberry Pis or $4 VPSes) onto a remote BuildKit/builder worker or serverless GitHub Actions runner, then pulls the finished image for a zero-downtime blue/green deploy.
+**Homebody Builds** is built directly into every Git-backed service so heavy Docker image builds offload cleanly away from small home servers (like Raspberry Pis or $4 VPSes) onto a paired Build Machine, remote BuildKit host, or serverless runner, then pull the finished image for a zero-downtime blue/green deploy.
 
 ## Why Use It
 
-Compiling Rust, Next.js, or large Dockerfiles directly on a low-RAM board can saturate CPU and swap. With Homebody Builds attached:
+Compiling Rust, Next.js, or large Dockerfiles directly on a low-RAM board can saturate CPU and swap. With Homebody Builds enabled:
 
-1. Homebody packages your source context and dispatches the build to your configured builder backend under **Node & Security**.
+1. Homebody packages your source context and dispatches the build to your configured builder backend under **Settings -> Builders** or **Node & Security**.
 2. Build logs stream back into the service inspector in real time.
-3. Once the image finishes building, Homebody pulls the compiled image and performs a zero-downtime swap on your home server.
+3. Once the image finishes building, Homebody pulls the compiled image and performs a zero-downtime swap.
 
 ## Quickstart
 
-1. Configure your remote builder backend (GitHub Actions runner or a paired `homebody builder-worker` machine) under **Node & Security**.
-2. On your project canvas, click **+ Add Service** -> **Plugin Hub** -> **Homebody Builds**.
-3. Attach any Git-backed services you want to build remotely. Future deploys automatically use the offloaded builder.
+1. Pair your own Build Machine under **Settings -> Builders** (or configure a remote builder backend under **Node & Security** on self-hosted servers).
+2. On **Homebody Cloud** or whenever a Build Machine is online, Git deploys offload automatically with zero extra setup.
+3. To control per-service build offloading or runner sizes, open any Git service -> **Settings** -> **Homebody Builds**.
 
 ## Concurrent Builds & Multi-Machine Round-Robin
 

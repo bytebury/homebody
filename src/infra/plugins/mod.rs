@@ -13,5 +13,12 @@ pub async fn seed_builtin_plugins(db: &DbPool) -> Result<()> {
     for def in builtin::catalog() {
         Plugin::seed_official(db, &def).await?;
     }
+    // Homebody Builds is now built directly into every Git service's Settings
+    // (and automatic on Homebody Cloud / paired Build Machines), so remove the
+    // retired catalog entry to avoid confusion in the Plugin Hub.
+    let _ =
+        sqlx::query!("DELETE FROM plugins WHERE slug = 'homebody-builds' AND is_official = TRUE")
+            .execute(db)
+            .await;
     Ok(())
 }

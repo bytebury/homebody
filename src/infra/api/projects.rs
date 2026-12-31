@@ -2869,11 +2869,13 @@ async fn load_inspect_modal_ext(
         Vec::new()
     };
     let builds_attached = !service.is_native_builtin_plugin()
-        && siblings.iter().any(|s| {
-            s.is_builds_plugin()
-                && s.status == crate::domain::value_objects::orchestrator::ServiceStatus::Running
-                && s.builds_attached_ids().contains(&service.id)
-        });
+        && Service::is_service_builds_attached(
+            state.db.as_ref(),
+            service.environment_id,
+            service.id,
+        )
+        .await
+        .unwrap_or(false);
     let builds_managed_automatically =
         !crate::infra::capabilities::current().local_docker_workloads_enabled();
     let builds_has_personal_builder = !service.is_native_builtin_plugin()
