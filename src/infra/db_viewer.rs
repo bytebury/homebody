@@ -661,12 +661,8 @@ pub fn is_safe_read_only_query(kind: DatabaseKind, query: &str) -> bool {
                 }
             }
             // Block row-locking clauses without false-positives on columns named `share`.
-            if tokens.windows(2).any(|w| w == ["FOR", "SHARE"])
-                || tokens.windows(3).any(|w| w == ["FOR", "KEY", "SHARE"])
-            {
-                return false;
-            }
-            true
+            !(tokens.windows(2).any(|w| w == ["FOR", "SHARE"])
+                || tokens.windows(3).any(|w| w == ["FOR", "KEY", "SHARE"]))
         }
         DatabaseKind::Sqlite => {
             // Reject any SQLite CLI dot-command on any line (.shell, .system, .output, etc.).
