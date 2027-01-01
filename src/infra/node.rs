@@ -62,12 +62,34 @@ pub fn is_container_mode() -> bool {
     env::var_os("HOMEBODY_CONTAINER").is_some() || Path::new("/.dockerenv").exists()
 }
 
-/// Returns this container's validated hostname/ID when running inside Docker,
-/// cached once per process.
+fn parse_container_id_from_mountinfo(mountinfo: &str) -> Option<String> {
+    const MARKER: &str = "/docker/containers/";
+    for line in mountinfo.lines() {
+        let Some(pos) = line.find(MARKER) else {
+            continue;
+        };
+        let rest = &line[pos + MARKER.len()..];
+        let id = rest.split('/').next().unwrap_or("");
+        if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(id.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Returns this container's validated ID/hostname when running inside Docker,
+/// cached once per process. Prefers `/proc/self/mountinfo` over `/etc/hostname`
+/// so `--network host` containers still resolve their real container ID rather
+/// than the host's hostname.
 pub fn self_container_id() -> Option<&'static str> {
     static SELF_CONTAINER_ID: LazyLock<Option<String>> = LazyLock::new(|| {
         if !is_container_mode() {
             return None;
+        }
+        if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo")
+            && let Some(id) = parse_container_id_from_mountinfo(&mountinfo)
+        {
+            return Some(id);
         }
         let raw = std::fs::read_to_string("/etc/hostname").ok()?;
         let trimmed = raw.trim();
@@ -3459,5 +3481,20 @@ mod tests {
             Some((10_737_418_240, 5_368_709_120, 4_504_682_496, 50))
         );
         assert_eq!(parse_df_root_output("invalid"), None);
+    }
+
+    #[test]
+    fn parses_container_id_from_proc_mountinfo() {
+        let sample = "42 29 8:1 /var/lib/docker/containers/eede9a0c6008b64354e4240c5485a8f1586d1504bd899f20fa6c8cba075436eb/resolv.conf /etc/resolv.conf rw - ext4 /dev/vda1 rw\n";
+        assert_eq!(
+            parse_container_id_from_mountinfo(sample).as_deref(),
+            Some("eede9a0c6008b64354e4240c5485a8f1586d1504bd899f20fa6c8cba075436eb")
+        );
+        assert_eq!(
+            parse_container_id_from_mountinfo(
+                "42 29 8:1 /var/lib/docker/containers/nothex/hosts /etc/hosts\n"
+            ),
+            None
+        );
     }
 }

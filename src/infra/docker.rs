@@ -789,14 +789,7 @@ impl DockerDriver {
         container_port: i32,
         loopback_url: Option<&str>,
     ) -> std::result::Result<(), String> {
-        let attached_for_fleet_probe = crate::infra::node::is_container_mode()
-            && std::env::var("HOMEBODY_NODE_TOKEN")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
-        let probe_addr = if crate::infra::node::is_container_mode() {
-            attach_self_to_network(network).await;
-            Some((container.to_string(), container_port as u16))
-        } else {
+        let parse_loopback = || {
             loopback_url
                 .and_then(|u| {
                     u.trim()
@@ -805,6 +798,17 @@ impl DockerDriver {
                 })
                 .and_then(|p| p.parse::<u16>().ok())
                 .map(|port| ("127.0.0.1".to_string(), port))
+        };
+        let use_bridge_dns =
+            crate::infra::node::is_container_mode() && !is_host_network_container().await;
+        let mut attached_for_fleet_probe = false;
+        let probe_addr = if use_bridge_dns && attach_self_to_network(network).await {
+            attached_for_fleet_probe = std::env::var("HOMEBODY_NODE_TOKEN")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+            Some((container.to_string(), container_port as u16))
+        } else {
+            parse_loopback()
         };
 
         let res = Self::poll_container_ready_loop(container, container_port, probe_addr).await;
@@ -2466,12 +2470,51 @@ impl DockerDriver {
     }
 }
 
-/// When Homebody itself runs inside Docker, attaches the Homebody container to
-/// an environment's bridge network so `app_proxy` can forward directly to
-/// `http://hb-<project>-<env>-<service>:<port>` across Docker DNS.
-pub async fn attach_self_to_network(network: &str) {
+/// True when this process runs inside a Docker container configured with
+/// `--network host`, where Docker bridge DNS names cannot resolve and
+/// `127.0.0.1:<published_port>` reaches host-published container ports directly.
+pub async fn is_host_network_container() -> bool {
+    if !crate::infra::node::is_container_mode() {
+        return false;
+    }
+    static HOST_NET: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *HOST_NET
+        .get_or_init(|| async {
+            let Some(self_id) = crate::infra::node::self_container_id() else {
+                return false;
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(4),
+                Command::new("docker")
+                    .args([
+                        "inspect",
+                        "--format",
+                        "{{.HostConfig.NetworkMode}}",
+                        self_id,
+                    ])
+                    .output(),
+            )
+            .await
+            {
+                Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("host"),
+                _ => false,
+            }
+        })
+        .await
+}
+
+/// When Homebody itself runs inside Docker (bridge networking), attaches the
+/// Homebody container to an environment's bridge network so `app_proxy` or
+/// readiness probes can connect across Docker DNS. Returns `false` when running
+/// on `--network host` or if the attach fails.
+pub async fn attach_self_to_network(network: &str) -> bool {
+    if is_host_network_container().await {
+        return false;
+    }
     let Some(self_id) = crate::infra::node::self_container_id() else {
-        return;
+        return false;
     };
     match tokio::time::timeout(
         Duration::from_secs(4),
@@ -2481,23 +2524,27 @@ pub async fn attach_self_to_network(network: &str) {
     )
     .await
     {
-        Ok(Ok(out)) if out.status.success() => {}
+        Ok(Ok(out)) if out.status.success() => true,
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.to_ascii_lowercase().contains("already exists") {
-                warn!(
-                    network = %network,
-                    container = %self_id,
-                    stderr = %stderr.trim(),
-                    "failed to attach homebody container to environment network"
-                );
+            if stderr.to_ascii_lowercase().contains("already exists") {
+                return true;
             }
+            warn!(
+                network = %network,
+                container = %self_id,
+                stderr = %stderr.trim(),
+                "failed to attach homebody container to environment network"
+            );
+            false
         }
         Ok(Err(err)) => {
             warn!(network = %network, error = %err, "docker network connect failed");
+            false
         }
         Err(_) => {
             warn!(network = %network, "docker network connect timed out");
+            false
         }
     }
 }
@@ -2515,6 +2562,7 @@ fn readiness_probe_bytes(container_port: i32) -> &'static [u8] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SelfUpdateContainerSpec {
     name: String,
+    network_mode: Option<String>,
     env: Vec<String>,
     cmd: Vec<String>,
     binds: Vec<String>,
@@ -2557,6 +2605,19 @@ fn parse_self_update_inspect_json(raw: &str) -> Result<SelfUpdateContainerSpec> 
             })
             .unwrap_or_default()
     };
+    let network_mode = entry
+        .pointer("/HostConfig/NetworkMode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|m| {
+            !m.is_empty()
+                && !m.eq_ignore_ascii_case("default")
+                && !m.eq_ignore_ascii_case("bridge")
+                && m.len() <= 128
+                && m.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        })
+        .map(String::from);
     let oom_score_adj = entry
         .pointer("/HostConfig/OomScoreAdj")
         .and_then(|v| v.as_i64())
@@ -2564,6 +2625,7 @@ fn parse_self_update_inspect_json(raw: &str) -> Result<SelfUpdateContainerSpec> 
 
     Ok(SelfUpdateContainerSpec {
         name,
+        network_mode,
         env: string_vec("/Config/Env"),
         cmd: string_vec("/Config/Cmd"),
         binds: string_vec("/HostConfig/Binds"),
@@ -2813,6 +2875,9 @@ pub async fn run_self_update_container(old_container_id: &str, image: &str) -> R
         "--restart",
         "unless-stopped",
     ]);
+    if let Some(ref net) = spec.network_mode {
+        run.arg("--network").arg(net);
+    }
     if let Some(oom) = spec.oom_score_adj {
         run.arg("--oom-score-adj").arg(oom.to_string());
     }
@@ -2931,11 +2996,13 @@ pub async fn resolve_container_proxy_target(
     fallback_port: i32,
     runtime_ref: Option<&str>,
 ) -> Option<String> {
-    if !crate::infra::node::is_container_mode() {
+    if !crate::infra::node::is_container_mode() || is_host_network_container().await {
         return None;
     }
     let network = format!("homebody-{project_slug}-{env_slug}");
-    attach_self_to_network(&network).await;
+    if !attach_self_to_network(&network).await {
+        return None;
+    }
 
     let (container, detected_port) =
         match inspect_active_slot_for_service(project_slug, env_slug, service_slug, runtime_ref)
@@ -3028,11 +3095,13 @@ pub async fn resolve_container_replica_proxy_targets(
     fallback_port: i32,
     runtime_ref: Option<&str>,
 ) -> Vec<String> {
-    if !crate::infra::node::is_container_mode() {
+    if !crate::infra::node::is_container_mode() || is_host_network_container().await {
         return Vec::new();
     }
     let network = format!("homebody-{project_slug}-{env_slug}");
-    attach_self_to_network(&network).await;
+    if !attach_self_to_network(&network).await {
+        return Vec::new();
+    }
 
     let active_info =
         inspect_active_slot_for_service(project_slug, env_slug, service_slug, runtime_ref).await;
@@ -4790,6 +4859,7 @@ mod tests {
                 "Cmd": ["./app", "node-agent"]
             },
             "HostConfig": {
+                "NetworkMode": "host",
                 "Binds": ["/var/run/docker.sock:/var/run/docker.sock"],
                 "GroupAdd": ["999"],
                 "SecurityOpt": ["no-new-privileges:true"],
@@ -4798,6 +4868,7 @@ mod tests {
         }]"#;
         let spec = parse_self_update_inspect_json(raw).expect("valid inspect json");
         assert_eq!(spec.name, "homebody-node-agent");
+        assert_eq!(spec.network_mode.as_deref(), Some("host"));
         assert_eq!(spec.cmd, vec!["./app", "node-agent"]);
         assert_eq!(spec.group_add, vec!["999"]);
         assert_eq!(spec.oom_score_adj, Some(-500));
