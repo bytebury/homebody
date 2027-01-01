@@ -2125,7 +2125,7 @@
                 <div class="flex min-w-0 flex-wrap items-center gap-2">
                   {% if dom.is_wildcard() || !dom.is_verified() %}
                     <span class="truncate font-mono text-xs font-medium text-zinc-100">
-                      {{ dom.url }}
+                      {% if dom.is_catch_all() %}* (all unmatched hosts){% else %}{{ dom.url }}{% endif %}
                     </span>
                   {% else %}
                     <a href="{{ dom.url }}" target="_blank" rel="noopener noreferrer" class="truncate font-mono text-xs font-medium text-zinc-100 hover:text-emerald-300 hover:underline">
@@ -2271,7 +2271,11 @@
               {% endif %}
 
               {# Standalone self-hosted BYO reverse proxy setup instructions #}
-              {% if dom.provider == "manual" %}
+              {% if dom.provider == "manual" && dom.is_catch_all() %}
+                <div class="border border-zinc-800/80 bg-[#08080b] p-2.5 font-mono text-[11px] leading-relaxed text-zinc-400">
+                  Forwards every unmatched <code class="text-zinc-200">Host</code> header arriving on port <code class="text-zinc-200">{{ homebody_proxy_port }}</code> to this service (skipping loopback, raw IPs, exact routes, and this server&rsquo;s own dashboard hostname). Point your Cloudflare Tunnel catch-all or reverse proxy to <code class="text-emerald-300">http://127.0.0.1:{{ homebody_proxy_port }}</code>.
+                </div>
+              {% else if dom.provider == "manual" %}
                 {% let caddy_snippet = format!("{} {{\n    reverse_proxy 127.0.0.1:{}\n}}", dom.hostname, self.homebody_proxy_port) %}
                 {% let nginx_snippet = format!("server {{\n    listen 80;\n    server_name {};\n    location / {{\n        proxy_pass http://127.0.0.1:{};\n        proxy_set_header Host $host;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n    }}\n}}", dom.hostname, self.homebody_proxy_port) %}
                 <details class="border border-zinc-800/80 bg-[#08080b] p-2.5" {% if !dom.is_verified() %}open{% endif %}>
@@ -2600,7 +2604,7 @@
       </div>
       <form hx-post="/projects/{{ project.id }}/services/{{ service.id }}/direct-domain" hx-target="#modal" hx-swap="innerHTML" hx-disabled-elt="find button" class="space-y-3">
         <p class="text-xs leading-relaxed text-zinc-400">
-          Attach any domain or wildcard (e.g. <code class="text-zinc-200">yourdomain.com</code>, <code class="text-zinc-200">api.yourdomain.com</code>, or <code class="text-zinc-200">*.yourdomain.com</code>) directly to Homebody&rsquo;s built-in HTTP proxy on port <code class="text-zinc-200">{{ homebody_proxy_port }}</code>. Requires your own DNS <code class="text-zinc-200">A</code> record and TLS reverse proxy on ports 80 and 443.
+          Attach any domain, wildcard, or catch-all (e.g. <code class="text-zinc-200">yourdomain.com</code>, <code class="text-zinc-200">*.yourdomain.com</code>, or <code class="text-zinc-200">*</code>) directly to Homebody&rsquo;s built-in HTTP proxy on port <code class="text-zinc-200">{{ homebody_proxy_port }}</code>. Requires your own reverse proxy or Cloudflare Tunnel pointing at port {{ homebody_proxy_port }}.
         </p>
         <div class="flex flex-wrap items-center gap-2">
           <input
@@ -2608,7 +2612,7 @@
             type="text"
             required
             autocomplete="off"
-            placeholder="yourdomain.com or *.yourdomain.com"
+            placeholder="yourdomain.com, *.yourdomain.com, or *"
             class="input min-w-0 flex-1 font-mono text-xs"
           />
           <button type="submit" class="{% if connect_client.is_some() %}btn-secondary{% else %}btn-primary{% endif %} shrink-0 px-3 py-1.5 text-xs" {% if service.local_url.is_empty() && !service.is_load_balancer_plugin() %}disabled{% endif %}>

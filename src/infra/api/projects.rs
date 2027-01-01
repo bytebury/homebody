@@ -6549,7 +6549,7 @@ async fn publish_direct_domain(
         }
     } else {
         Some(
-            "Enter a valid domain name (e.g. app.example.com, example.com, or *.example.com)."
+            "Enter a valid domain name (e.g. app.example.com, *.example.com, or * for catch-all)."
                 .to_string(),
         )
     };

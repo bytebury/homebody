@@ -351,8 +351,12 @@ impl ServiceDomain {
         self.verification_status == "verifying_ssl"
     }
 
+    pub fn is_catch_all(&self) -> bool {
+        self.hostname == "*"
+    }
+
     pub fn is_wildcard(&self) -> bool {
-        self.hostname.starts_with("*.")
+        self.hostname == "*" || self.hostname.starts_with("*.")
     }
 
     pub fn needs_setup_instructions(&self) -> bool {
@@ -384,6 +388,9 @@ impl ServiceDomain {
     }
 
     pub fn status_label(&self) -> &'static str {
+        if self.provider == "manual" && self.is_catch_all() {
+            return "Catch-All Active";
+        }
         match (self.provider.as_str(), self.verification_status.as_str()) {
             ("manual", "pending") => "Setup Required",
             ("manual", "active") => "Verified HTTPS",
@@ -394,6 +401,9 @@ impl ServiceDomain {
     }
 
     pub fn status_badge_class(&self) -> &'static str {
+        if self.provider == "manual" && self.is_catch_all() {
+            return "badge-success";
+        }
         match self.verification_status.as_str() {
             "active" => "badge-success",
             "verifying_ssl" => "badge-info",

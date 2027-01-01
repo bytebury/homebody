@@ -184,6 +184,41 @@ impl Drop for ActiveConnectionGuard {
 static ROUTES: LazyLock<RwLock<HashMap<String, Arc<ProxyTarget>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+/// Self-hosted Connect dashboard identity `(dashboard_hostname, connect_zone)`
+/// so a misrouted `*.homebody.nexus` hostname hitting a self-hosted box gets a
+/// clear 404 instead of silently serving this server's homepage/dashboard.
+static SELF_HOST_CONNECT_IDENTITY: LazyLock<RwLock<Option<(String, String)>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// Optional persisted Cloudflare `dashboard_url` host so custom-hosted
+/// control planes always allow their configured dashboard hostname through.
+static CONFIGURED_DASHBOARD_HOST: LazyLock<RwLock<Option<String>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+pub fn set_self_host_connect_identity(dashboard_url: &str, domain: &str) {
+    let dash = cloudflare::hostname_from_url(dashboard_url);
+    let zone = domain.trim().trim_matches('.').to_ascii_lowercase();
+    let mut guard = SELF_HOST_CONNECT_IDENTITY
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = match dash {
+        Some(h) if !zone.is_empty() => Some((h, zone)),
+        _ => None,
+    };
+}
+
+pub fn clear_self_host_connect_identity() {
+    *SELF_HOST_CONNECT_IDENTITY
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn set_configured_dashboard_url(url: &str) {
+    *CONFIGURED_DASHBOARD_HOST
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = cloudflare::hostname_from_url(url);
+}
+
 static UPSTREAM_HEALTH: LazyLock<RwLock<HashMap<String, Arc<UpstreamRuntimeState>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -877,9 +912,10 @@ pub fn register_route(
     );
 }
 
-/// Normalizes a proxy hostname or single-level wildcard (`*.example.com`) from
-/// either a bare hostname or an `http(s)://...` URL. Rejects bare TLDs
-/// (`*.com`), nested wildcards (`*.*.example.com`), and loopback hosts.
+/// Normalizes a proxy hostname, single-level wildcard (`*.example.com`), or
+/// catch-all (`*`) from either a bare hostname or an `http(s)://...` URL.
+/// Rejects bare TLDs (`*.com`), nested wildcards (`*.*.example.com`), and
+/// loopback hosts.
 pub fn normalize_proxy_hostname(raw: &str) -> Option<String> {
     let stripped = raw
         .trim()
@@ -896,6 +932,9 @@ pub fn normalize_proxy_hostname(raw: &str) -> Option<String> {
         .to_ascii_lowercase();
     if host.is_empty() || matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
         return None;
+    }
+    if host == "*" {
+        return Some("*".to_string());
     }
     if let Some(rest) = host.strip_prefix("*.") {
         if rest.starts_with('*') || !rest.contains('.') {
@@ -1164,6 +1203,23 @@ pub async fn init_from_db(db: &PgPool) {
     // Hydrate active WORM audit HTTP mutation capture configs.
     sync_worm_http_configs(db).await;
 
+    // Hydrate control-plane / self-host Connect identity so unrouted domains
+    // return a clear 404 instead of silently rendering Homebody's homepage.
+    let (connect_row, cf_dash_row) = tokio::join!(
+        sqlx::query!("SELECT dashboard_url, domain FROM homebody_connect_client WHERE id = 1")
+            .fetch_optional(db),
+        sqlx::query_scalar!("SELECT dashboard_url FROM cloudflare_config WHERE id = 1")
+            .fetch_optional(db),
+    );
+    match connect_row {
+        Ok(Some(row)) => set_self_host_connect_identity(&row.dashboard_url, &row.domain),
+        Ok(None) => clear_self_host_connect_identity(),
+        Err(_) => {}
+    }
+    if let Ok(dash_opt) = cf_dash_row {
+        set_configured_dashboard_url(dash_opt.as_deref().unwrap_or(""));
+    }
+
     if !tunnel_sync_domains.is_empty() && !crate::infra::connect::is_relay_enabled() {
         let db = db.clone();
         let target = proxy_target_url();
@@ -1262,8 +1318,21 @@ fn lookup_wildcard_target(host: &str) -> Option<Arc<ProxyTarget>> {
     None
 }
 
+fn lookup_catch_all_target() -> Option<Arc<ProxyTarget>> {
+    ROUTES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get("*")
+        .cloned()
+}
+
 fn lookup_target(host: &str) -> Option<Arc<ProxyTarget>> {
-    lookup_exact_target(host).or_else(|| lookup_wildcard_target(host))
+    lookup_exact_target(host).or_else(|| {
+        if is_protected_dashboard_host(host) {
+            return None;
+        }
+        lookup_wildcard_target(host).or_else(lookup_catch_all_target)
+    })
 }
 
 fn normalize_host_candidate(raw: &str) -> Option<String> {
@@ -1390,6 +1459,163 @@ fn is_nominated_hop_by_hop(name: &HeaderName, nominated: &[String]) -> bool {
             .any(|n| name.as_str().eq_ignore_ascii_case(n))
 }
 
+fn is_ip_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn is_control_plane_host(
+    host: &str,
+    configured_origin_host: Option<&str>,
+    connect_url_host: Option<&str>,
+    db_public_host: Option<&str>,
+    cf_dashboard_host: Option<&str>,
+) -> bool {
+    if host == "homebody.cloud" || host == "www.homebody.cloud" {
+        return true;
+    }
+    [
+        configured_origin_host,
+        connect_url_host,
+        db_public_host,
+        cf_dashboard_host,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
+fn should_reject_unrouted_host_inner(
+    host: &str,
+    is_relay: bool,
+    configured_origin_host: Option<&str>,
+    connect_url_host: Option<&str>,
+    db_public_host: Option<&str>,
+    cf_dashboard_host: Option<&str>,
+    self_host_connect: Option<&(String, String)>,
+) -> bool {
+    if is_ip_host(host) {
+        return false;
+    }
+    if is_relay {
+        return !is_control_plane_host(
+            host,
+            configured_origin_host,
+            connect_url_host,
+            db_public_host,
+            cf_dashboard_host,
+        );
+    }
+    if let Some((dash_host, zone)) = self_host_connect {
+        let suffix = format!(".{zone}");
+        if host.ends_with(&suffix) && !host.eq_ignore_ascii_case(dash_host) {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_reject_unrouted_host(host: &str) -> bool {
+    let is_relay = crate::infra::connect::is_relay_enabled();
+    let configured_origin_host = crate::infra::origin::configured()
+        .as_deref()
+        .and_then(cloudflare::hostname_from_url);
+    let connect_url_host = std::env::var("HOMEBODY_CONNECT_URL")
+        .ok()
+        .as_deref()
+        .and_then(cloudflare::hostname_from_url);
+    let db_public_host = crate::infra::capabilities::db_public_server_url()
+        .as_deref()
+        .and_then(cloudflare::hostname_from_url);
+    let cf_dashboard_host = CONFIGURED_DASHBOARD_HOST
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let self_host_connect = SELF_HOST_CONNECT_IDENTITY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    should_reject_unrouted_host_inner(
+        host,
+        is_relay,
+        configured_origin_host.as_deref(),
+        connect_url_host.as_deref(),
+        db_public_host.as_deref(),
+        cf_dashboard_host.as_deref(),
+        self_host_connect.as_ref(),
+    )
+}
+
+fn is_protected_dashboard_host_inner(
+    host: &str,
+    is_relay: bool,
+    configured_origin_host: Option<&str>,
+    connect_url_host: Option<&str>,
+    db_public_host: Option<&str>,
+    cf_dashboard_host: Option<&str>,
+    self_host_connect: Option<&(String, String)>,
+) -> bool {
+    if is_ip_host(host) {
+        return true;
+    }
+    if is_relay
+        && is_control_plane_host(
+            host,
+            configured_origin_host,
+            connect_url_host,
+            db_public_host,
+            cf_dashboard_host,
+        )
+    {
+        return true;
+    }
+    if [
+        configured_origin_host,
+        cf_dashboard_host,
+        self_host_connect.map(|(dash, _)| dash.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_protected_dashboard_host(host: &str) -> bool {
+    let is_relay = crate::infra::connect::is_relay_enabled();
+    let configured_origin_host = crate::infra::origin::configured()
+        .as_deref()
+        .and_then(cloudflare::hostname_from_url);
+    let connect_url_host = std::env::var("HOMEBODY_CONNECT_URL")
+        .ok()
+        .as_deref()
+        .and_then(cloudflare::hostname_from_url);
+    let db_public_host = crate::infra::capabilities::db_public_server_url()
+        .as_deref()
+        .and_then(cloudflare::hostname_from_url);
+    let cf_dashboard_host = CONFIGURED_DASHBOARD_HOST
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let self_host_connect = SELF_HOST_CONNECT_IDENTITY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    is_protected_dashboard_host_inner(
+        host,
+        is_relay,
+        configured_origin_host.as_deref(),
+        connect_url_host.as_deref(),
+        db_public_host.as_deref(),
+        cf_dashboard_host.as_deref(),
+        self_host_connect.as_ref(),
+    )
+}
+
 /// Outermost Axum middleware: transparently proxies requests whose `Host` or
 /// HTTP/2 `:authority` matches a published Homebody service and records real
 /// user latency & traffic.
@@ -1401,9 +1627,8 @@ pub async fn middleware(request: Request, next: Next) -> Response {
             return (StatusCode::BAD_REQUEST, "Mismatched Host and :authority.").into_response();
         }
     };
-    // Precedence: exact local route -> exact Edge Tunnel route -> wildcard local route.
-    // This ensures a local wildcard route (e.g. `*.example.com`) never shadows an
-    // exact Edge Tunnel route or dashboard hostname.
+    // Precedence: exact local route -> exact Edge Tunnel route -> wildcard local route -> catch-all `*`.
+    // Wildcard and catch-all routes never shadow raw IPs or this server's own dashboard hostname.
     let target = if let Some(exact) = lookup_exact_target(&host) {
         exact
     } else if let Some(edge_targets) = crate::infra::edge_tunnel::lookup_route(&host) {
@@ -1422,9 +1647,18 @@ pub async fn middleware(request: Request, next: Next) -> Response {
             &LOOP_GUARD_TOKEN,
         ))
         .await;
-    } else if let Some(wildcard) = lookup_wildcard_target(&host) {
-        wildcard
+    } else if !is_protected_dashboard_host(&host)
+        && let Some(fallback) = lookup_wildcard_target(&host).or_else(lookup_catch_all_target)
+    {
+        fallback
     } else {
+        if should_reject_unrouted_host(&host) {
+            let accept = request
+                .headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok());
+            return branded_404_unrouted_response(&host, accept);
+        }
         return next.run(request).await;
     };
 
@@ -2348,6 +2582,79 @@ fn branded_502_html(host: &str) -> String {
     )
 }
 
+fn branded_404_unrouted_html(host: &str) -> String {
+    let safe_host = crate::infra::markdown::escape_html(host);
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#12100e">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f3eb">
+<title>404 | Domain Not Configured | Homebody</title>
+<style>{COZY_STANDALONE_CSS}</style>
+</head>
+<body>
+<main class="wrap">
+  <div class="top">
+    <a class="brand" href="https://homebody.cloud" rel="noopener noreferrer">
+      {COZY_COFFEE_SVG}
+      <span>homebody</span>
+    </a>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>404 &middot; not routed</span>
+  </div>
+  <h1>No app is routed to this domain</h1>
+  <p>This domain reached Homebody, but no active service or server is currently mapped to it. If you just added a custom domain, verify its DNS records in Homebody or check where your wildcard DNS points.</p>
+  <div class="host">{safe_host}</div>
+  <div class="actions">
+    <a class="btn btn-primary" href="">Try Again</a>
+    <a class="btn btn-secondary" href="https://homebody.cloud" rel="noopener noreferrer">Open Homebody</a>
+  </div>
+  <div class="foot">
+    <span>Served by Homebody</span>
+    <a href="https://homebody.cloud" rel="noopener noreferrer">homebody.cloud</a>
+  </div>
+</main>
+</body>
+</html>"##
+    )
+}
+
+pub(crate) fn branded_404_unrouted_response(host: &str, accept: Option<&str>) -> Response {
+    if prefers_html(accept) {
+        (
+            StatusCode::NOT_FOUND,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (HeaderName::from_static("x-homebody-branded"), "1"),
+            ],
+            branded_404_unrouted_html(host),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (HeaderName::from_static("x-homebody-branded"), "1"),
+            ],
+            serde_json::json!({
+                "error": "No app is routed to this domain. Check your domain and DNS settings in Homebody.",
+                "status": 404,
+                "host": host,
+                "powered_by": "homebody"
+            })
+            .to_string(),
+        )
+            .into_response()
+    }
+}
+
 pub(crate) fn branded_502_response(host: &str, accept: Option<&str>) -> Response {
     if prefers_html(accept) {
         (
@@ -3152,6 +3459,107 @@ mod tests {
         assert!(html.contains("Served by Homebody"));
         assert!(html.contains("app&lt;script&gt;.homebody.nexus"));
         assert!(!html.contains("<script>"));
+
+        let html404 = branded_404_unrouted_html("bibby<script>.app");
+        assert!(html404.contains("No app is routed to this domain"));
+        assert!(html404.contains("bibby&lt;script&gt;.app"));
+        assert!(!html404.contains("<script>"));
+    }
+
+    #[test]
+    fn rejects_unrouted_hosts_on_cloud_hub_and_misrouted_connect_subdomains() {
+        // Cloud Hub: control plane hosts and raw IPs fall through; everything else 404s.
+        assert!(!should_reject_unrouted_host_inner(
+            "homebody.cloud",
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(!should_reject_unrouted_host_inner(
+            "www.homebody.cloud",
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(!should_reject_unrouted_host_inner(
+            "cloud.example.com",
+            true,
+            Some("cloud.example.com"),
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(!should_reject_unrouted_host_inner(
+            "10.0.0.5", true, None, None, None, None, None,
+        ));
+        assert!(should_reject_unrouted_host_inner(
+            "bibby.app",
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(should_reject_unrouted_host_inner(
+            "bibby.homebody.nexus",
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+
+        // Self-hosted node paired on homebody.nexus: own dashboard and arbitrary
+        // custom dashboard domains pass through; other *.homebody.nexus hosts 404.
+        let connect_id = (
+            "digital-ocean.homebody.nexus".to_string(),
+            "homebody.nexus".to_string(),
+        );
+        assert!(!should_reject_unrouted_host_inner(
+            "digital-ocean.homebody.nexus",
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&connect_id),
+        ));
+        assert!(!should_reject_unrouted_host_inner(
+            "panel.myhome.org",
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&connect_id),
+        ));
+        assert!(should_reject_unrouted_host_inner(
+            "bibby-s18-us-east-n8.homebody.nexus",
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&connect_id),
+        ));
+        assert!(should_reject_unrouted_host_inner(
+            "bibby.homebody.nexus",
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&connect_id),
+        ));
     }
 
     #[test]
@@ -3408,6 +3816,8 @@ mod tests {
             normalize_proxy_hostname("https://*.Homebody.Nexus/").as_deref(),
             Some("*.homebody.nexus")
         );
+        assert_eq!(normalize_proxy_hostname("*").as_deref(), Some("*"));
+        assert_eq!(normalize_proxy_hostname("https://*").as_deref(), Some("*"));
         assert_eq!(
             normalize_proxy_hostname("homebody.cloud").as_deref(),
             Some("homebody.cloud")
@@ -3416,6 +3826,7 @@ mod tests {
         assert_eq!(normalize_proxy_hostname("*.*.homebody.nexus"), None);
         assert_eq!(normalize_proxy_hostname("localhost"), None);
 
+        register_route("https://*", 700, 1, 1, "http://127.0.0.1:49100", false);
         register_route(
             "https://*.wildcard-test.homebody.test",
             701,
@@ -3441,12 +3852,53 @@ mod tests {
         assert_eq!(matched_exact.service_id, 702);
         assert_eq!(matched_exact.upstream_url, "http://127.0.0.1:49102");
 
-        // Apex does not match `*.wildcard-test.homebody.test`.
+        // Unmatched external hosts fall back to catch-all `*`.
+        let matched_catch_all = lookup_target("bibby.app").unwrap();
+        assert_eq!(matched_catch_all.service_id, 700);
+        assert_eq!(matched_catch_all.upstream_url, "http://127.0.0.1:49100");
+
+        // Raw IPs and the host's own dashboard hostname are never shadowed by `*` or `*.zone`.
+        assert!(lookup_target("10.0.0.5").is_none());
+        let connect_id = (
+            "digital-ocean.homebody.nexus".to_string(),
+            "homebody.nexus".to_string(),
+        );
+        assert!(is_protected_dashboard_host_inner(
+            "digital-ocean.homebody.nexus",
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&connect_id),
+        ));
+        assert!(!is_protected_dashboard_host_inner(
+            "bibby.app",
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&connect_id),
+        ));
+        assert!(!is_protected_dashboard_host_inner(
+            "bibby.homebody.nexus",
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&connect_id),
+        ));
+
+        remove_route("https://*");
+        // Without catch-all `*`, apex does not match `*.wildcard-test.homebody.test`.
         assert!(lookup_target("wildcard-test.homebody.test").is_none());
 
         remove_route("https://*.wildcard-test.homebody.test");
         remove_route("https://exact.wildcard-test.homebody.test");
         assert!(lookup_target("any-app.wildcard-test.homebody.test").is_none());
+        assert!(lookup_target("bibby.app").is_none());
     }
 
     #[tokio::test]

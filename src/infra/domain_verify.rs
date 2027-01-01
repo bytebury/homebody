@@ -404,6 +404,16 @@ pub async fn verify_manual_domain(
     expected_public_ip: Option<&str>,
 ) -> ManualVerifyResult {
     let clean = hostname.trim().trim_matches('.').to_ascii_lowercase();
+    if clean == "*" {
+        return ManualVerifyResult {
+            verified: true,
+            diagnostic:
+                "Catch-all route (*) is active in Homebody's proxy for all unmatched hosts (excluding loopback, IPs, and this server's dashboard hostname)."
+                    .to_string(),
+            resolved_ips: Vec::new(),
+            resolved_cnames: Vec::new(),
+        };
+    }
     if clean.starts_with("*.") {
         return ManualVerifyResult {
             verified: false,

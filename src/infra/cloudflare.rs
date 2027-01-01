@@ -349,6 +349,7 @@ pub async fn save_dashboard_url(db: &PgPool, url: &str) -> Result<()> {
     )
     .execute(db)
     .await?;
+    crate::infra::app_proxy::set_configured_dashboard_url(url);
     crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
     Ok(())
 }
@@ -397,6 +398,7 @@ pub async fn disconnect_config(db: &PgPool) -> Result<()> {
         .execute(db)
         .await?;
     node::stop_custom_cloudflared().await;
+    crate::infra::app_proxy::set_configured_dashboard_url("");
     crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
     Ok(())
 }

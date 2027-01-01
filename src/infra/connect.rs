@@ -3253,6 +3253,7 @@ pub async fn instant_client_connect(
     .execute(db)
     .await?;
 
+    crate::infra::app_proxy::set_self_host_connect_identity(&reg.dashboard_url, &reg.domain);
     crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
 
     let tunnel_warning = if crate::infra::edge_tunnel::is_edge_tunnel_token(&reg.tunnel_token) {
@@ -3461,6 +3462,7 @@ pub async fn rename_client_subdomain(
 
     config.node_slug = renamed.node_slug;
     config.dashboard_url = renamed.dashboard_url;
+    crate::infra::app_proxy::set_self_host_connect_identity(&config.dashboard_url, &config.domain);
     Ok(config)
 }
 
@@ -3528,6 +3530,7 @@ pub async fn sync_client_link_status(db: &PgPool) -> Result<Option<String>> {
             .await;
         let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
         crate::infra::app_proxy::clear_zone(&config.domain);
+        crate::infra::app_proxy::clear_self_host_connect_identity();
         return Ok(None);
     }
     if !resp.status().is_success() {
@@ -3572,6 +3575,10 @@ pub async fn sync_client_link_status(db: &PgPool) -> Result<Option<String>> {
             )
             .execute(db)
             .await;
+            crate::infra::app_proxy::set_self_host_connect_identity(
+                &new_dashboard_url,
+                &config.domain,
+            );
         }
         return Ok(if email.is_empty() { None } else { Some(email) });
     }
@@ -3887,6 +3894,7 @@ pub async fn disconnect_client(db: &PgPool) -> Result<()> {
         let _ = crate::domain::service::Service::clear_domains_for_zone(db, &config.domain).await;
         crate::infra::app_proxy::clear_zone(&config.domain);
     }
+    crate::infra::app_proxy::clear_self_host_connect_identity();
     crate::infra::api::extract::real_ip::refresh_cloudflare_tunnel_trust(db).await;
     Ok(())
 }
