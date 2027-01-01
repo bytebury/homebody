@@ -2380,13 +2380,100 @@ if [ -z "${{HOMEBODY_NODE_TOKEN:-}}" ] && [ -n "${{HOMEBODY_ENROLL_TOKEN:-}}" ];
   echo "==> Enrolled cleanly! Starting Homebody Fleet Node Agent..."
 fi
 
-# Auto-detect gVisor (runsc) in Docker when strict isolation is requested.
-if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
+# Optional automatic gVisor (runsc) installation & registration with Docker.
+# Defaults to enabled when STRICT=true on Linux x86_64/aarch64; set
+# HOMEBODY_INSTALL_GVISOR=false to opt out.
+INSTALL_GVISOR="${{HOMEBODY_INSTALL_GVISOR:-}}"
+if [ -z "${{INSTALL_GVISOR}}" ]; then
+  if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
+    INSTALL_GVISOR="true"
+  else
+    INSTALL_GVISOR="false"
+  fi
+fi
+if [ "${{INSTALL_GVISOR}}" = "true" ] || [ "${{INSTALL_GVISOR}}" = "1" ]; then
+  if ! docker info --format '{{{{json .Runtimes}}}}' 2>/dev/null | grep -q '"runsc"'; then
+    ARCH="$(uname -m 2>/dev/null || echo '')"
+    if [ "${{ARCH}}" = "x86_64" ] || [ "${{ARCH}}" = "aarch64" ]; then
+      if command -v curl >/dev/null 2>&1 && command -v sha512sum >/dev/null 2>&1; then
+        GVISOR_SUDO=""
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+          GVISOR_SUDO="sudo"
+        fi
+        if [ "$(id -u)" -eq 0 ] || [ -n "${{GVISOR_SUDO}}" ]; then
+          echo "==> Installing gVisor (runsc) sandboxed runtime for ${{ARCH}}..."
+          GVISOR_TMP="$(mktemp -d)"
+          GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/latest/${{ARCH}}"
+          if (
+            cd "${{GVISOR_TMP}}"
+            curl -fsSL --retry 3 "${{GVISOR_URL}}/runsc" -o runsc
+            curl -fsSL --retry 3 "${{GVISOR_URL}}/runsc.sha512" -o runsc.sha512
+            curl -fsSL --retry 3 "${{GVISOR_URL}}/containerd-shim-runsc-v1" -o containerd-shim-runsc-v1
+            curl -fsSL --retry 3 "${{GVISOR_URL}}/containerd-shim-runsc-v1.sha512" -o containerd-shim-runsc-v1.sha512
+            sha512sum -c runsc.sha512 >/dev/null
+            sha512sum -c containerd-shim-runsc-v1.sha512 >/dev/null
+          ); then
+            ${{GVISOR_SUDO}} install -m 0755 "${{GVISOR_TMP}}/runsc" /usr/local/bin/runsc
+            ${{GVISOR_SUDO}} install -m 0755 "${{GVISOR_TMP}}/containerd-shim-runsc-v1" /usr/local/bin/containerd-shim-runsc-v1
+            ${{GVISOR_SUDO}} /usr/local/bin/runsc install >/dev/null
+            if command -v systemctl >/dev/null 2>&1; then
+              ${{GVISOR_SUDO}} systemctl reload docker >/dev/null 2>&1 || ${{GVISOR_SUDO}} systemctl restart docker >/dev/null 2>&1 || true
+            fi
+            echo "==> gVisor (runsc) installed (SHA-512 verified) and registered with Docker."
+          else
+            echo "Warning: gVisor download or SHA-512 verification failed; continuing with default runtime." >&2
+          fi
+          rm -rf "${{GVISOR_TMP}}"
+        fi
+      fi
+    fi
+  fi
+fi
+
+# Auto-detect gVisor (runsc) in Docker when strict isolation or gVisor install is enabled.
+if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ] || [ "${{INSTALL_GVISOR}}" = "true" ] || [ "${{INSTALL_GVISOR}}" = "1" ]; then
   if [ -z "${{RUNTIME}}" ] && docker info --format '{{{{json .Runtimes}}}}' 2>/dev/null | grep -q '"runsc"'; then
     RUNTIME="runsc"
     echo "==> Detected gVisor (runsc) runtime in Docker; enabling sandboxed containers."
   fi
+fi
 
+# Optional host UFW lockdown: Fleet workers need zero open web ports (all traffic
+# uses the outbound Edge Tunnel), so only SSH is permitted inbound. Defaults to
+# enabled when STRICT=true; set HOMEBODY_LOCKDOWN_UFW=false to opt out.
+LOCKDOWN_UFW="${{HOMEBODY_LOCKDOWN_UFW:-}}"
+if [ -z "${{LOCKDOWN_UFW}}" ]; then
+  if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
+    LOCKDOWN_UFW="true"
+  else
+    LOCKDOWN_UFW="false"
+  fi
+fi
+if [ "${{LOCKDOWN_UFW}}" = "true" ] || [ "${{LOCKDOWN_UFW}}" = "1" ]; then
+  UFW_SUDO=""
+  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    UFW_SUDO="sudo"
+  fi
+  if [ "$(id -u)" -eq 0 ] || [ -n "${{UFW_SUDO}}" ]; then
+    if ! command -v ufw >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+      echo "==> Installing UFW host firewall..."
+      ${{UFW_SUDO}} env DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+      ${{UFW_SUDO}} env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ufw >/dev/null 2>&1 || true
+    fi
+    if command -v ufw >/dev/null 2>&1; then
+      SSH_PORT="$(printf '%s' "${{HOMEBODY_SSH_PORT:-22}}" | tr -cd '0-9')"
+      [ -z "${{SSH_PORT}}" ] && SSH_PORT="22"
+      echo "==> Locking down UFW firewall (SSH :${{SSH_PORT}}/tcp only; zero public web ports)..."
+      ${{UFW_SUDO}} ufw default deny incoming >/dev/null
+      ${{UFW_SUDO}} ufw default allow outgoing >/dev/null
+      ${{UFW_SUDO}} ufw allow "${{SSH_PORT}}/tcp" comment "SSH" >/dev/null
+      ${{UFW_SUDO}} ufw --force enable >/dev/null
+    fi
+  fi
+fi
+
+# Apply idempotent DOCKER-USER hardening rules in strict multi-tenant mode.
+if [ "${{STRICT}}" = "true" ] || [ "${{STRICT}}" = "1" ]; then
   # Apply idempotent DOCKER-USER hardening rules (block container IMDS, SMTP 25,
   # and cross-tenant Docker bridge routing) and persist them across reboots.
   # Fail-closed in strict mode so an unhardened multi-tenant node can never join.
@@ -6316,6 +6403,11 @@ mod tests {
         assert!(script.contains("169.254.169.254/latest/meta-data/instance-id"));
         assert!(script.contains("DOCKER-USER"));
         assert!(script.contains("get.docker.com"));
+        assert!(script.contains("HOMEBODY_INSTALL_GVISOR"));
+        assert!(script.contains("sha512sum -c runsc.sha512"));
+        assert!(script.contains("HOMEBODY_LOCKDOWN_UFW"));
+        assert!(script.contains("ufw default deny incoming"));
+        assert!(script.contains("--network host"));
         let mut child = std::process::Command::new("sh")
             .arg("-n")
             .stdin(std::process::Stdio::piped())
@@ -6335,6 +6427,40 @@ mod tests {
         assert!(
             out.status.success(),
             "agent.sh failed sh -n syntax check: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn control_plane_bootstrap_scripts_are_valid_and_hardened() {
+        let setup_sh = std::fs::read_to_string("scripts/control-plane/setup.sh")
+            .expect("read scripts/control-plane/setup.sh");
+        let caddyfile = std::fs::read_to_string("scripts/control-plane/Caddyfile")
+            .expect("read scripts/control-plane/Caddyfile");
+        let compose = std::fs::read_to_string("scripts/control-plane/docker-compose.yml")
+            .expect("read scripts/control-plane/docker-compose.yml");
+
+        assert!(caddyfile.contains("admin off"));
+        assert!(caddyfile.contains("ask http://homebody:8080/api/edge/tls-ask"));
+        assert!(caddyfile.contains("header_up X-Real-IP {remote_host}"));
+        assert!(caddyfile.contains("header_up -CF-Connecting-IP"));
+        assert!(caddyfile.contains("respond \"Misdirected Request\" 421"));
+
+        assert!(compose.contains("no-new-privileges:true"));
+        assert!(compose.contains("127.0.0.1:20242"));
+        assert!(compose.contains("read_only: true"));
+        assert!(!compose.contains("/var/run/docker.sock"));
+
+        assert!(setup_sh.contains("ufw default deny incoming"));
+        assert!(setup_sh.contains("caddy validate"));
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg("scripts/control-plane/setup.sh")
+            .output()
+            .expect("run bash -n on scripts/control-plane/setup.sh");
+        assert!(
+            out.status.success(),
+            "scripts/control-plane/setup.sh failed bash -n: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
