@@ -5140,9 +5140,16 @@ async fn collect_agent_usage_reports(
     (out, Some(next_net))
 }
 
+fn agent_cloudflared_tunnel_hash(tunnel_token: &str) -> String {
+    sha256_hex(&format!("v2:127.0.0.1:20243:{tunnel_token}"))
+        .chars()
+        .take(16)
+        .collect()
+}
+
 async fn ensure_agent_cloudflared(tunnel_token: &str, active_token_hash: &mut String) {
     const CONTAINER: &str = "homebody-fleet-cloudflared";
-    let desired_hash: String = sha256_hex(tunnel_token).chars().take(16).collect();
+    let desired_hash = agent_cloudflared_tunnel_hash(tunnel_token);
     let label_arg = format!("homebody.tunnel_hash={desired_hash}");
 
     // Inspect existing container first so agent restarts / host reboots never
@@ -5207,6 +5214,10 @@ async fn ensure_agent_cloudflared(tunnel_token: &str, active_token_hash: &mut St
                 "--no-autoupdate",
                 "--protocol",
                 "http2",
+                "--metrics",
+                "127.0.0.1:20243",
+                "--grace-period",
+                "30s",
                 "run",
             ])
             .kill_on_drop(true)
@@ -7838,5 +7849,14 @@ mod tests {
             .await
             .expect("publishing .homebody.nexus subdomain should succeed after Edge recovery");
         assert_eq!(published_url, "https://bibby-recovered.homebody.nexus");
+    }
+
+    #[test]
+    fn agent_cloudflared_tunnel_hash_rotates_legacy_unscoped_metrics_containers() {
+        let legacy: String = sha256_hex("tok-abc").chars().take(16).collect();
+        let current = agent_cloudflared_tunnel_hash("tok-abc");
+        assert_eq!(current.len(), 16);
+        assert_ne!(current, legacy);
+        assert_eq!(current, agent_cloudflared_tunnel_hash("tok-abc"));
     }
 }
