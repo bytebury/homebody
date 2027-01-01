@@ -701,6 +701,38 @@
         100% { transform: translateY(3px); opacity: 0.2; }
     }
 
+    /* Animated Homebody Insurance pixel umbrella shielding a cozy home from rain */
+    .insurance-rain-1 {
+        animation: insurance-rain-a 0.9s steps(1, end) infinite;
+    }
+    .insurance-rain-2 {
+        animation: insurance-rain-b 0.9s steps(1, end) infinite;
+    }
+    .insurance-splash {
+        opacity: 0;
+        animation: insurance-splash 0.9s steps(1, end) infinite;
+    }
+    .insurance-window {
+        animation: insurance-window-glow 2s steps(1, end) infinite;
+    }
+    @keyframes insurance-rain-a {
+        0%, 49%   { opacity: 1; transform: translateY(0); }
+        50%, 100% { opacity: 0.25; transform: translateY(2px); }
+    }
+    @keyframes insurance-rain-b {
+        0%, 49%   { opacity: 0.25; transform: translateY(-1px); }
+        50%, 100% { opacity: 1; transform: translateY(1px); }
+    }
+    @keyframes insurance-splash {
+        0%, 35%   { opacity: 0; }
+        36%, 68%  { opacity: 1; }
+        69%, 100% { opacity: 0; }
+    }
+    @keyframes insurance-window-glow {
+        0%, 59%   { opacity: 1; }
+        60%, 100% { opacity: 0.72; }
+    }
+
     @keyframes buddy-shadow-scale {
         0%, 70%, 92%, 100% { transform: scaleX(1); opacity: 0.9; }
         76%, 84%           { transform: scaleX(0.65); opacity: 0.45; }
