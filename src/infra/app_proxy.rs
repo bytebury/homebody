@@ -1407,14 +1407,26 @@ fn extract_request_host(request: &Request) -> ExtractedHost {
         }
         (Some(h), None) => Some(h),
         (None, Some(a)) => Some(a),
-        (None, None) => headers
-            .get_all("x-forwarded-host")
-            .iter()
-            .next_back()
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next_back())
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+        (None, None) => {
+            let peer_allows_xfh = request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .is_none_or(|ci| {
+                    crate::infra::api::extract::real_ip::is_trusted_proxy_peer(ci.0.ip())
+                });
+            if peer_allows_xfh {
+                headers
+                    .get_all("x-forwarded-host")
+                    .iter()
+                    .next_back()
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(',').next_back())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        }
     };
 
     match primary.and_then(normalize_host_candidate) {
@@ -1863,6 +1875,7 @@ async fn forward_websocket_upgrade(ctx: WebSocketForwardCtx<'_>) -> Response {
                     || lower == "x-forwarded-proto"
                     || lower == "x-forwarded-for"
                     || lower == "x-real-ip"
+                    || lower == "x-homebody-tls-ask-secret"
                 {
                     continue;
                 }
@@ -2194,6 +2207,7 @@ async fn forward_request(
                 || lower == "x-forwarded-proto"
                 || lower == "x-forwarded-for"
                 || lower == "x-real-ip"
+                || lower == "x-homebody-tls-ask-secret"
                 || (can_buffer_for_retry && name == header::CONTENT_LENGTH)
             {
                 continue;
@@ -3637,6 +3651,33 @@ mod tests {
             .unwrap();
         assert_eq!(
             extract_request_host(&req_xfh),
+            ExtractedHost::Matched("real.homebody.nexus".to_string())
+        );
+
+        let mut req_xfh_public = axum::http::Request::builder()
+            .uri("/path")
+            .header("x-forwarded-host", "real.homebody.nexus")
+            .body(Body::empty())
+            .unwrap();
+        req_xfh_public
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(
+                "203.0.113.9:44321".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        assert_eq!(extract_request_host(&req_xfh_public), ExtractedHost::None);
+
+        let mut req_xfh_trusted = axum::http::Request::builder()
+            .uri("/path")
+            .header("x-forwarded-host", "real.homebody.nexus")
+            .body(Body::empty())
+            .unwrap();
+        req_xfh_trusted
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(
+                "127.0.0.1:44321".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        assert_eq!(
+            extract_request_host(&req_xfh_trusted),
             ExtractedHost::Matched("real.homebody.nexus".to_string())
         );
 

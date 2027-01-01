@@ -27,6 +27,9 @@ static FLEET_AUTH_FAIL_LIMITER: LazyLock<RateLimiter> =
 static FLEET_POLL_LIMITER: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(120, Duration::from_secs(60)));
 
+static TLS_ASK_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(120, Duration::from_secs(60)));
+
 pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/fleet/agent.sh", get(agent_install_script))
@@ -230,25 +233,6 @@ struct TlsAskQuery {
     domain: String,
 }
 
-fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
-                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
-        }
-    }
-}
-
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -258,6 +242,18 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn has_proxy_forwarding_headers(headers: &HeaderMap) -> bool {
+    [
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+        "cf-connecting-ip",
+        "cf-ray",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
 }
 
 fn is_tls_ask_authorized(peer_ip: IpAddr, headers: &HeaderMap, secret: Option<&str>) -> bool {
@@ -275,27 +271,11 @@ fn is_tls_ask_authorized(peer_ip: IpAddr, headers: &HeaderMap, secret: Option<&s
             .unwrap_or("");
         return constant_time_eq(provided.as_bytes(), expected.as_bytes());
     }
-    if !is_private_or_loopback_ip(peer_ip) || headers.contains_key("cf-connecting-ip") {
-        return false;
-    }
-    for val in headers.get_all("x-forwarded-for") {
-        let Ok(raw) = val.to_str() else {
-            return false;
-        };
-        for hop in raw.split(',') {
-            let trimmed = hop.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(ip) = trimmed.parse::<IpAddr>() else {
-                return false;
-            };
-            if !is_private_or_loopback_ip(ip) {
-                return false;
-            }
-        }
-    }
-    true
+    // Without a shared secret, only direct loopback/private-bridge callers
+    // (such as Caddy's internal `on_demand_tls.ask` subrequest, which never
+    // sends proxy forwarding headers) are allowed.
+    crate::infra::api::extract::real_ip::is_trusted_proxy_peer(peer_ip)
+        && !has_proxy_forwarding_headers(headers)
 }
 
 /// Internal Caddy On-Demand TLS `ask` endpoint: authorizes free Let's Encrypt
@@ -311,6 +291,9 @@ async fn edge_tls_ask(
     if !is_tls_ask_authorized(peer.ip(), &headers, secret.as_deref()) {
         return (StatusCode::FORBIDDEN, "forbidden");
     }
+    if !TLS_ASK_LIMITER.allow(&peer.ip().to_string(), Instant::now()) {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    }
     if crate::infra::edge_tunnel::is_tls_allowed_domain(state.db.as_ref(), &query.domain).await {
         (StatusCode::OK, "ok")
     } else {
@@ -323,7 +306,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tls_ask_auth_allows_private_bridge_and_blocks_public_or_cf_requests() {
+    fn tls_ask_auth_allows_direct_private_bridge_and_blocks_proxied_or_public_requests() {
         let empty = HeaderMap::new();
         assert!(is_tls_ask_authorized(
             "127.0.0.1".parse().unwrap(),
@@ -335,30 +318,35 @@ mod tests {
             &empty,
             None
         ));
+        assert!(is_tls_ask_authorized(
+            "::ffff:100.64.0.12".parse().unwrap(),
+            &empty,
+            None
+        ));
         assert!(!is_tls_ask_authorized(
             "203.0.113.10".parse().unwrap(),
             &empty,
             None
         ));
 
-        let mut cf_headers = HeaderMap::new();
-        cf_headers.insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
-        assert!(!is_tls_ask_authorized(
-            "172.21.0.5".parse().unwrap(),
-            &cf_headers,
-            None
-        ));
-
-        let mut xff_public = HeaderMap::new();
-        xff_public.insert(
-            "x-forwarded-for",
-            "203.0.113.10, 127.0.0.1".parse().unwrap(),
-        );
-        assert!(!is_tls_ask_authorized(
-            "172.21.0.5".parse().unwrap(),
-            &xff_public,
-            None
-        ));
+        for (hdr, val) in [
+            ("cf-connecting-ip", "203.0.113.10"),
+            ("cf-ray", "abc123-EWR"),
+            ("x-forwarded-for", "203.0.113.10, 127.0.0.1"),
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-real-ip", "127.0.0.1"),
+            ("forwarded", "for=127.0.0.1"),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::HeaderName::from_static(hdr),
+                val.parse().unwrap(),
+            );
+            assert!(
+                !is_tls_ask_authorized("172.21.0.5".parse().unwrap(), &h, None),
+                "header {hdr} should be rejected without shared secret"
+            );
+        }
 
         let mut secret_headers = HeaderMap::new();
         secret_headers.insert(
@@ -370,6 +358,18 @@ mod tests {
             &secret_headers,
             Some("top-secret-123")
         ));
+
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            header::AUTHORIZATION,
+            "Bearer top-secret-123".parse().unwrap(),
+        );
+        assert!(is_tls_ask_authorized(
+            "203.0.113.10".parse().unwrap(),
+            &bearer_headers,
+            Some("top-secret-123")
+        ));
+
         assert!(!is_tls_ask_authorized(
             "127.0.0.1".parse().unwrap(),
             &empty,

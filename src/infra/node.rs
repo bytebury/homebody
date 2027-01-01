@@ -1586,6 +1586,12 @@ pub async fn custom_cloudflared_needs_config_upgrade() -> bool {
     cloudflared_container_needs_upgrade("homebody-cloudflared-custom", "127.0.0.1:20242").await
 }
 
+fn cloudflared_args_need_upgrade(args_json: &str, metrics_addr: &str) -> bool {
+    !args_json.contains("\"--protocol\"")
+        || !args_json.contains(&format!("\"{metrics_addr}\""))
+        || args_json.contains("\"--token\"")
+}
+
 async fn cloudflared_container_needs_upgrade(container: &str, metrics_addr: &str) -> bool {
     let Some((true, args)) = run_cmd(
         "docker",
@@ -1595,7 +1601,7 @@ async fn cloudflared_container_needs_upgrade(container: &str, metrics_addr: &str
     else {
         return false;
     };
-    !args.contains("\"--protocol\"") || !args.contains(&format!("\"{metrics_addr}\""))
+    cloudflared_args_need_upgrade(&args, metrics_addr)
 }
 
 static LOCAL_METRICS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -3496,5 +3502,21 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn cloudflared_upgrade_detects_missing_loopback_metrics_or_cli_token() {
+        assert!(!cloudflared_args_need_upgrade(
+            r#"["tunnel","--no-autoupdate","--protocol","http2","--metrics","127.0.0.1:20242","--grace-period","30s","run"]"#,
+            "127.0.0.1:20242"
+        ));
+        assert!(cloudflared_args_need_upgrade(
+            r#"["tunnel","--no-autoupdate","--protocol","http2","run"]"#,
+            "127.0.0.1:20242"
+        ));
+        assert!(cloudflared_args_need_upgrade(
+            r#"["tunnel","--no-autoupdate","--protocol","http2","--metrics","127.0.0.1:20242","run","--token","secret"]"#,
+            "127.0.0.1:20242"
+        ));
     }
 }

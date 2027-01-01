@@ -132,20 +132,43 @@ pub fn custom_domain_edge_cname() -> Option<String> {
     Some(cleaned)
 }
 
+fn is_tls_domain_candidate(
+    host: &str,
+    edge_cname: Option<&str>,
+    configured_origin_host: Option<&str>,
+) -> bool {
+    if host.is_empty()
+        || host.starts_with("*.")
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || !crate::infra::cloudflare::is_valid_dns_name(host)
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "homebody.cloud"
+        || host == "www.homebody.cloud"
+    {
+        return false;
+    }
+    if edge_cname.is_some_and(|c| host.eq_ignore_ascii_case(c)) {
+        return false;
+    }
+    if configured_origin_host.is_some_and(|o| host.eq_ignore_ascii_case(o)) {
+        return false;
+    }
+    true
+}
+
 /// Returns `true` when `raw_domain` is an actively routed or verified custom
 /// domain that the edge TLS terminator (e.g. Caddy On-Demand TLS) is permitted
 /// to issue a Let's Encrypt certificate for.
 pub async fn is_tls_allowed_domain(db: &PgPool, raw_domain: &str) -> bool {
     let host = normalize_hostname(raw_domain);
-    if host.is_empty()
-        || host.starts_with("*.")
-        || host.parse::<std::net::IpAddr>().is_ok()
-        || !crate::infra::cloudflare::is_valid_dns_name(&host)
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-    {
+    let edge_cname = custom_domain_edge_cname();
+    let configured_origin = crate::infra::origin::configured()
+        .as_deref()
+        .and_then(crate::infra::cloudflare::hostname_from_url);
+    if !is_tls_domain_candidate(&host, edge_cname.as_deref(), configured_origin.as_deref()) {
         return false;
     }
     if lookup_route(&host).is_some() {
@@ -1098,6 +1121,7 @@ pub async fn proxy_edge_request(
                 || n == "x-real-ip"
                 || n == "x-forwarded-host"
                 || n == "x-forwarded-proto"
+                || n == "x-homebody-tls-ask-secret"
                 || n == loop_guard_header
             {
                 continue;
@@ -1623,5 +1647,42 @@ mod tests {
             .expect("teardown edge node");
         assert!(lookup_route(&pub_route.hostname).is_none());
         assert!(lookup_route(&new_dash).is_none());
+    }
+
+    #[test]
+    fn tls_domain_candidate_blocks_control_plane_internal_and_edge_cname_hosts() {
+        assert!(is_tls_domain_candidate(
+            "bibby.app",
+            Some("edge.homebody.nexus"),
+            Some("cloud.example.com"),
+        ));
+        assert!(is_tls_domain_candidate(
+            "app.customer.io",
+            Some("edge.homebody.nexus"),
+            None,
+        ));
+        for blocked in [
+            "",
+            "localhost",
+            "app.localhost",
+            "svc.local",
+            "homebody.homebody.internal",
+            "127.0.0.1",
+            "107.170.63.113",
+            "*.bibby.app",
+            "homebody.cloud",
+            "www.homebody.cloud",
+            "edge.homebody.nexus",
+            "cloud.example.com",
+        ] {
+            assert!(
+                !is_tls_domain_candidate(
+                    blocked,
+                    Some("edge.homebody.nexus"),
+                    Some("cloud.example.com"),
+                ),
+                "{blocked} should be rejected as a TLS candidate"
+            );
+        }
     }
 }
