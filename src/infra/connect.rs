@@ -2791,7 +2791,10 @@ pub async fn relay_verify_node_custom_domain(
         .trim()
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let effective_cname = if !req_cname.is_empty()
+    let shared_edge_cname = crate::infra::edge_tunnel::custom_domain_edge_cname();
+    let effective_cname = if let Some(ref edge_cname) = shared_edge_cname {
+        edge_cname.clone()
+    } else if !req_cname.is_empty()
         && (req_cname.eq_ignore_ascii_case(&fresh.dashboard_hostname)
             || existing_routes
                 .iter()
@@ -2807,11 +2810,12 @@ pub async fn relay_verify_node_custom_domain(
         .any(|r| r.hostname.eq_ignore_ascii_case(&hostname));
 
     if !already_routed_here {
-        let check = crate::infra::domain_verify::verify_cloud_domain_ownership(
+        let check = crate::infra::domain_verify::verify_cloud_domain_ownership_with_policy(
             &hostname,
             txt_name,
             txt_value,
             &effective_cname,
+            shared_edge_cname.is_some(),
         )
         .await;
         if !check.verified {
@@ -2910,8 +2914,9 @@ pub async fn relay_verify_node_custom_domain(
     }
 
     // Provision or poll Cloudflare for SaaS Custom Hostname on the relay zone
-    // (no custom_origin_server needed for Edge Tunnel -> works on free SaaS tier).
-    if let Some(ref cf_cfg) = cf
+    // only when not using free On-Demand Let's Encrypt edge TLS.
+    if shared_edge_cname.is_none()
+        && let Some(ref cf_cfg) = cf
         && !cf_cfg.default_zone_id.is_empty()
     {
         let zone_id = cf_cfg.default_zone_id.clone();

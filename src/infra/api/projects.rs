@@ -3797,11 +3797,14 @@ async fn load_inspect_modal_ext(
         }
     );
     let homebody_proxy_port = crate::infra::node::host_port();
-    let mut fleet_cname_target = service_domains
-        .iter()
-        .find(|d| d.provider == "fleet")
-        .or_else(|| service_domains.iter().find(|d| d.provider == "fleet_named"))
-        .map(|d| d.hostname.clone())
+    let mut fleet_cname_target = crate::infra::edge_tunnel::custom_domain_edge_cname()
+        .or_else(|| {
+            service_domains
+                .iter()
+                .find(|d| d.provider == "fleet")
+                .or_else(|| service_domains.iter().find(|d| d.provider == "fleet_named"))
+                .map(|d| d.hostname.clone())
+        })
         .unwrap_or_default();
     if fleet_cname_target.is_empty()
         && !local_docker_enabled
@@ -6897,12 +6900,14 @@ async fn publish_cloud_custom_domain(
                 && let Some(host) = cloudflare::hostname_from_url(&url)
                 && let Ok(domains) = Service::list_domains(state.db.as_ref(), service.id).await
             {
-                let cname_target = match domains
-                    .iter()
-                    .find(|d| d.provider == "fleet")
-                    .or_else(|| domains.iter().find(|d| d.provider == "fleet_named"))
-                    .map(|d| d.hostname.clone())
-                {
+                let cname_target = match crate::infra::edge_tunnel::custom_domain_edge_cname()
+                    .or_else(|| {
+                        domains
+                            .iter()
+                            .find(|d| d.provider == "fleet")
+                            .or_else(|| domains.iter().find(|d| d.provider == "fleet_named"))
+                            .map(|d| d.hostname.clone())
+                    }) {
                     Some(c) => c,
                     None => {
                         crate::infra::fleet::resolve_or_ensure_fleet_cname_target(
@@ -7027,21 +7032,23 @@ async fn apply_user_cloudflare_cname(
     let err = match owned {
         None => Some("Custom domain not found on this service.".to_string()),
         Some(dom) if dom.provider == "fleet_custom" => {
-            let cname_target = match domains
-                .iter()
-                .find(|d| d.provider == "fleet")
-                .or_else(|| domains.iter().find(|d| d.provider == "fleet_named"))
-                .map(|d| d.hostname.clone())
-            {
-                Some(c) => c,
-                None => {
-                    crate::infra::fleet::resolve_or_ensure_fleet_cname_target(
-                        state.db.as_ref(),
-                        &service,
-                    )
-                    .await
-                }
-            };
+            let cname_target =
+                match crate::infra::edge_tunnel::custom_domain_edge_cname().or_else(|| {
+                    domains
+                        .iter()
+                        .find(|d| d.provider == "fleet")
+                        .or_else(|| domains.iter().find(|d| d.provider == "fleet_named"))
+                        .map(|d| d.hostname.clone())
+                }) {
+                    Some(c) => c,
+                    None => {
+                        crate::infra::fleet::resolve_or_ensure_fleet_cname_target(
+                            state.db.as_ref(),
+                            &service,
+                        )
+                        .await
+                    }
+                };
             if cname_target.is_empty() {
                 Some("Deploy this service first so its CNAME target is ready.".to_string())
             } else {

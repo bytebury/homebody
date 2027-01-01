@@ -1599,7 +1599,12 @@ pub async fn verify_fleet_custom_domain(
 
     let (target, mut node, local_port) =
         resolve_service_fleet_route_context(db, service.id).await?;
-    let cname_target = ensure_fleet_cname_target(db, service, &target, &node, local_port).await;
+    let service_cname_target =
+        ensure_fleet_cname_target(db, service, &target, &node, local_port).await;
+    let shared_edge_cname = crate::infra::edge_tunnel::custom_domain_edge_cname();
+    let cname_target = shared_edge_cname
+        .clone()
+        .unwrap_or_else(|| service_cname_target.clone());
     if let Ok(Some(refreshed)) = FleetNode::find_by_id(db, node.id).await {
         node = refreshed;
     }
@@ -1607,12 +1612,15 @@ pub async fn verify_fleet_custom_domain(
     let txt_value = dom.verification_txt_value();
 
     // Step 1: Verify DNS ownership before activating any route or TLS cert.
+    // Shared edge CNAMEs (`edge.homebody.nexus`) strictly require TXT proof so
+    // dangling CNAMEs can never be hijacked across tenants.
     if !dom.is_routing_active() {
-        let check = crate::infra::domain_verify::verify_cloud_domain_ownership(
+        let check = crate::infra::domain_verify::verify_cloud_domain_ownership_with_policy(
             &dom.hostname,
             &txt_name,
             &txt_value,
             &cname_target,
+            shared_edge_cname.is_some(),
         )
         .await;
         if !check.verified {
@@ -1778,7 +1786,29 @@ pub async fn verify_fleet_custom_domain(
             },
         );
 
-        if let Some(ref cf_cfg) = cf
+        // When `HOMEBODY_EDGE_CUSTOM_DOMAIN_CNAME` is configured (free unlimited
+        // On-Demand Let's Encrypt via Caddy/ACME), mark the domain as routing-active
+        // so `/api/edge/tls-ask` authorizes cert issuance during the HTTPS probe
+        // below, and skip Cloudflare for SaaS completely.
+        if shared_edge_cname.is_some() {
+            if !dom.is_routing_active() {
+                let _ = Service::update_domain_verification(
+                    db,
+                    service.id,
+                    &dom.hostname,
+                    crate::domain::service::DomainVerificationUpdate {
+                        verification_status: "verifying_ssl",
+                        zone_id: Some("edge"),
+                        cf_custom_hostname_id: None,
+                        ownership_txt_name: None,
+                        ownership_txt_value: None,
+                        ssl_status: "pending_validation",
+                        last_error: "",
+                    },
+                )
+                .await;
+            }
+        } else if let Some(ref cf_cfg) = cf
             && !resolved_zone_id.is_empty()
             && resolved_zone_id != "edge"
         {

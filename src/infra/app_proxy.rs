@@ -1349,6 +1349,7 @@ fn normalize_host_candidate(raw: &str) -> Option<String> {
         || lower == "localhost"
         || lower == "127.0.0.1"
         || lower == "[::1]"
+        || lower.ends_with(".homebody.internal")
         || (lower == "homebody.cloud" && crate::infra::connect::is_relay_enabled())
     {
         return None;

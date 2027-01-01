@@ -9,7 +9,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 const DOH_TIMEOUT: Duration = Duration::from_secs(4);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const PUBLIC_IP_TIMEOUT: Duration = Duration::from_millis(2500);
 const PUBLIC_IP_CACHE_TTL: Duration = Duration::from_secs(600);
 
@@ -269,6 +269,21 @@ pub async fn verify_cloud_domain_ownership(
     txt_value: &str,
     expected_cname: &str,
 ) -> OwnershipCheck {
+    verify_cloud_domain_ownership_with_policy(hostname, txt_name, txt_value, expected_cname, false)
+        .await
+}
+
+/// Verifies DNS ownership for a cloud custom domain. When `require_txt` is
+/// `true` (e.g. a shared edge CNAME target like `edge.homebody.nexus`), only
+/// the per-service `_homebody-verify` TXT record satisfies ownership so a
+/// dangling CNAME can never be hijacked by another tenant.
+pub async fn verify_cloud_domain_ownership_with_policy(
+    hostname: &str,
+    txt_name: &str,
+    txt_value: &str,
+    expected_cname: &str,
+    require_txt: bool,
+) -> OwnershipCheck {
     let clean_host = hostname.trim().trim_matches('.').to_ascii_lowercase();
     let clean_cname = expected_cname.trim().trim_matches('.').to_ascii_lowercase();
     let clean_txt_name = txt_name.trim().trim_matches('.').to_ascii_lowercase();
@@ -303,7 +318,11 @@ pub async fn verify_cloud_domain_ownership(
         && !target_ips.is_empty()
         && host_ips.iter().any(|ip| target_ips.contains(ip));
     let routing_matched = cname_matched || ip_overlap;
-    let verified = txt_matched || cname_matched;
+    let verified = if require_txt {
+        txt_matched
+    } else {
+        txt_matched || cname_matched
+    };
 
     let current_note = if !cname_records.is_empty() {
         format!(" (currently CNAME -> {})", cname_records.join(", "))

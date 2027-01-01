@@ -11,12 +11,13 @@ use crate::infra::fleet::{self, AgentCompleteRequest, AgentEnrollRequest, AgentP
 use crate::infra::rate_limit::RateLimiter;
 use crate::prelude::*;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,7 @@ pub fn routes() -> Router<SharedState> {
             post(agent_heartbeat).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/fleet/agent/tunnel", get(agent_tunnel_ws))
+        .route("/api/edge/tls-ask", get(edge_tls_ask))
         .route(
             "/api/fleet/agent/jobs/{job_id}/complete",
             post(agent_complete_job).layer(DefaultBodyLimit::max(1024 * 1024)),
@@ -220,4 +222,158 @@ async fn agent_tunnel_ws(
         .max_frame_size(1024 * 1024)
         .max_message_size(1024 * 1024)
         .on_upgrade(move |socket| crate::infra::edge_tunnel::handle_hub_tunnel_ws(key, socket)))
+}
+
+#[derive(Deserialize, Default)]
+struct TlsAskQuery {
+    #[serde(default)]
+    domain: String,
+}
+
+fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_tls_ask_authorized(peer_ip: IpAddr, headers: &HeaderMap, secret: Option<&str>) -> bool {
+    if let Some(expected) = secret.map(str::trim).filter(|s| !s.is_empty()) {
+        let provided = headers
+            .get("x-homebody-tls-ask-secret")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| {
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+            })
+            .map(str::trim)
+            .unwrap_or("");
+        return constant_time_eq(provided.as_bytes(), expected.as_bytes());
+    }
+    if !is_private_or_loopback_ip(peer_ip) || headers.contains_key("cf-connecting-ip") {
+        return false;
+    }
+    for val in headers.get_all("x-forwarded-for") {
+        let Ok(raw) = val.to_str() else {
+            return false;
+        };
+        for hop in raw.split(',') {
+            let trimmed = hop.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(ip) = trimmed.parse::<IpAddr>() else {
+                return false;
+            };
+            if !is_private_or_loopback_ip(ip) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Internal Caddy On-Demand TLS `ask` endpoint: authorizes free Let's Encrypt
+/// certificate issuance strictly for verified/active Homebody Edge domains.
+/// Never exposed to public internet callers.
+async fn edge_tls_ask(
+    State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<TlsAskQuery>,
+) -> impl IntoResponse {
+    let secret = std::env::var("HOMEBODY_TLS_ASK_SECRET").ok();
+    if !is_tls_ask_authorized(peer.ip(), &headers, secret.as_deref()) {
+        return (StatusCode::FORBIDDEN, "forbidden");
+    }
+    if crate::infra::edge_tunnel::is_tls_allowed_domain(state.db.as_ref(), &query.domain).await {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::FORBIDDEN, "denied")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_ask_auth_allows_private_bridge_and_blocks_public_or_cf_requests() {
+        let empty = HeaderMap::new();
+        assert!(is_tls_ask_authorized(
+            "127.0.0.1".parse().unwrap(),
+            &empty,
+            None
+        ));
+        assert!(is_tls_ask_authorized(
+            "172.21.0.5".parse().unwrap(),
+            &empty,
+            None
+        ));
+        assert!(!is_tls_ask_authorized(
+            "203.0.113.10".parse().unwrap(),
+            &empty,
+            None
+        ));
+
+        let mut cf_headers = HeaderMap::new();
+        cf_headers.insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+        assert!(!is_tls_ask_authorized(
+            "172.21.0.5".parse().unwrap(),
+            &cf_headers,
+            None
+        ));
+
+        let mut xff_public = HeaderMap::new();
+        xff_public.insert(
+            "x-forwarded-for",
+            "203.0.113.10, 127.0.0.1".parse().unwrap(),
+        );
+        assert!(!is_tls_ask_authorized(
+            "172.21.0.5".parse().unwrap(),
+            &xff_public,
+            None
+        ));
+
+        let mut secret_headers = HeaderMap::new();
+        secret_headers.insert(
+            "x-homebody-tls-ask-secret",
+            "top-secret-123".parse().unwrap(),
+        );
+        assert!(is_tls_ask_authorized(
+            "203.0.113.10".parse().unwrap(),
+            &secret_headers,
+            Some("top-secret-123")
+        ));
+        assert!(!is_tls_ask_authorized(
+            "127.0.0.1".parse().unwrap(),
+            &empty,
+            Some("top-secret-123")
+        ));
+    }
 }

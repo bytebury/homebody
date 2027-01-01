@@ -117,6 +117,57 @@ pub fn is_edge_hub_enabled() -> bool {
     }
 }
 
+/// Optional shared DNS-only edge CNAME target for free unlimited On-Demand
+/// Let's Encrypt custom domains (e.g. `HOMEBODY_EDGE_CUSTOM_DOMAIN_CNAME=edge.homebody.nexus`).
+/// When set, Homebody Cloud skips Cloudflare for SaaS (avoiding the 100-domain
+/// paid cap), requires per-service `_homebody-verify` TXT ownership proofs, and
+/// delegates automatic TLS issuance to the edge Caddy/ACME reverse proxy via
+/// `/api/edge/tls-ask`.
+pub fn custom_domain_edge_cname() -> Option<String> {
+    let raw = std::env::var("HOMEBODY_EDGE_CUSTOM_DOMAIN_CNAME").ok()?;
+    let cleaned = normalize_domain(&raw);
+    if cleaned.is_empty() || !crate::infra::cloudflare::is_valid_dns_name(&cleaned) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Returns `true` when `raw_domain` is an actively routed or verified custom
+/// domain that the edge TLS terminator (e.g. Caddy On-Demand TLS) is permitted
+/// to issue a Let's Encrypt certificate for.
+pub async fn is_tls_allowed_domain(db: &PgPool, raw_domain: &str) -> bool {
+    let host = normalize_hostname(raw_domain);
+    if host.is_empty()
+        || host.starts_with("*.")
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || !crate::infra::cloudflare::is_valid_dns_name(&host)
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return false;
+    }
+    if lookup_route(&host).is_some() {
+        return true;
+    }
+    sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS(
+            SELECT 1
+              FROM service_domains
+             WHERE LOWER(hostname) = $1
+               AND provider IN ('fleet_custom', 'connect_custom', 'edge', 'fleet_named', 'fleet')
+               AND verification_status IN ('verifying_ssl', 'active')
+        ) AS "exists!"
+        "#,
+        host,
+    )
+    .fetch_one(db)
+    .await
+    .unwrap_or(false)
+}
+
 /// Resolves the wildcard domain used for Edge Tunnel subdomains
 /// (`HOMEBODY_EDGE_DOMAIN` -> `HOMEBODY_CONNECT_DOMAIN` -> BYO Cloudflare
 /// default zone -> `homebody.nexus`).
