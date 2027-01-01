@@ -1,0 +1,96 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: homebody
+      POSTGRES_USER: homebody
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U homebody -d homebody"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  homebody:
+    image: ${HOMEBODY_IMAGE:-ghcr.io/bytebury/homebody:latest}
+    restart: unless-stopped
+    oom_score_adj: -500
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${HOMEBODY_PORT:-4480}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOMEBODY_BIND: "0.0.0.0"
+      PORT: "8080"
+      DATABASE_URL: "postgres://homebody:${POSTGRES_PASSWORD}@postgres:5432/homebody"
+      HOMEBODY_CLOUD_HUB: "true"
+      HOMEBODY_CLOUD_COMPUTE: "${HOMEBODY_CLOUD_COMPUTE:-true}"
+      PUBLIC_SITE_URL: "${PUBLIC_SITE_URL:-https://homebody.cloud}"
+      HOMEBODY_EDGE_DOMAIN: "${HOMEBODY_EDGE_DOMAIN:-homebody.nexus}"
+      HOMEBODY_EDGE_CUSTOM_DOMAIN_CNAME: "${HOMEBODY_EDGE_CUSTOM_DOMAIN_CNAME:-edge.homebody.nexus}"
+      TRUST_CLOUDFLARE_HEADERS: "${TRUST_CLOUDFLARE_HEADERS:-true}"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - homebody
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid
+    environment:
+      HOMEBODY_ACME_EMAIL: "${HOMEBODY_ACME_EMAIL:-admin@homebody.cloud}"
+      HOMEBODY_CONTROL_PLANE_HOST: "${HOMEBODY_CONTROL_PLANE_HOST:-homebody.cloud}"
+      HOMEBODY_EDGE_CNAME: "${HOMEBODY_EDGE_CUSTOM_DOMAIN_CNAME:-edge.homebody.nexus}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/data:/data
+      - ./caddy/config:/config
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles:
+      - cloudflare
+    restart: unless-stopped
+    oom_score_adj: -500
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in .env}"
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --protocol
+      - http2
+      - --metrics
+      - 127.0.0.1:20242
+      - --grace-period
+      - 30s
+      - run
+
+volumes:
+  pgdata:
