@@ -43,7 +43,14 @@ fn build_from_env() -> Option<Bibby> {
 }
 
 /// Returns the shared [`Bibby`] SDK client configured from `BYTEBURY_API_TOKEN`.
+///
+/// Always `None` in unit/integration test builds (`cfg!(test)`) so `cargo test`
+/// never sends real emails, webhooks, or Geo requests when a developer has
+/// `BYTEBURY_API_TOKEN` exported in their shell.
 pub fn from_env() -> Option<&'static Bibby> {
+    if cfg!(test) {
+        return None;
+    }
     static CLIENT: OnceLock<Option<Bibby>> = OnceLock::new();
     CLIENT.get_or_init(build_from_env).as_ref()
 }
@@ -311,5 +318,10 @@ mod tests {
             vault_environment(Some("staging"), Some("http://localhost:8080"), None, true),
             "staging"
         );
+    }
+
+    #[test]
+    fn from_env_is_disabled_in_tests() {
+        assert!(from_env().is_none());
     }
 }

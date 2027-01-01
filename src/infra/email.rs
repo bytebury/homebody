@@ -183,7 +183,39 @@ fn email(subject: String, html: String, recipient: &str) -> SendEmailRequest {
     }
 }
 
+fn is_reserved_test_recipient(recipient: &str) -> bool {
+    let Some(domain) = recipient
+        .trim()
+        .rsplit_once('@')
+        .map(|(_, d)| d.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    matches!(
+        domain.as_str(),
+        "example.com" | "example.org" | "example.net" | "localhost"
+    ) || domain.ends_with(".example.com")
+        || domain.ends_with(".example.org")
+        || domain.ends_with(".example.net")
+        || domain.ends_with(".example")
+        || domain.ends_with(".test")
+        || domain.ends_with(".invalid")
+        || domain.ends_with(".localhost")
+}
+
 async fn send(request: &SendEmailRequest) -> Result<()> {
+    if cfg!(test) || crate::infra::api::auth_test::is_enabled() {
+        return Ok(());
+    }
+    if !request.to.is_empty()
+        && request
+            .to
+            .iter()
+            .all(|addr| is_reserved_test_recipient(addr))
+    {
+        info!("skipping outbound email to reserved test domain");
+        return Ok(());
+    }
     let client = bytebury::from_env()
         .ok_or_else(|| AppError::Internal("BYTEBURY_API_TOKEN must be set to send email".into()))?;
     client
@@ -279,5 +311,33 @@ mod tests {
         let html = request.html.as_deref().unwrap_or_default();
         assert!(html.contains("verify your email"));
         assert!(html.contains("042137"));
+    }
+
+    #[test]
+    fn skips_reserved_test_domains_but_allows_real_addresses() {
+        for addr in [
+            "lapsed@example.com",
+            "TODAY@EXAMPLE.ORG",
+            "user@sub.example.net",
+            "e2e@foo.example",
+            "bot@local.test",
+            "nope@box.invalid",
+            "dev@localhost",
+        ] {
+            assert!(is_reserved_test_recipient(addr), "should skip {addr}");
+        }
+        for addr in ["user@homebody.cloud", "alice@myexample.com", "bob@test.io"] {
+            assert!(!is_reserved_test_recipient(addr), "should allow {addr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_is_a_noop_during_tests() {
+        let req = email(
+            "Test".to_string(),
+            "<p>Test</p>".to_string(),
+            "user@homebody.cloud",
+        );
+        send(&req).await.expect("test email send should no-op");
     }
 }

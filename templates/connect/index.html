@@ -1,4 +1,5 @@
 {% extends "_layouts/base.html" %}
+{% import "_macros/logos.html" as logos %}
 {% import "_macros/mascot.html" as mascot %}
 
 {% block content %}
@@ -200,9 +201,7 @@
                 <div class="space-y-3 border-t border-zinc-800/80 pt-3">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex flex-wrap items-center gap-2">
-                      <svg width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges" class="pixel-art cozy-accent shrink-0" aria-hidden="true">
-                        <path fill="currentColor" d="M6 1l4 2v4c0 2-2 3-4 4-2-1-4-2-4-4V3l4-2zm0 2L4 4v3l2 1 2-1V4L6 3z" />
-                      </svg>
+                      {% call logos::insurance_logo("h-5 w-5") %}{% endcall %}
                       <span class="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-200">Homebody Insurance</span>
                       <span class="badge-info text-[10px]">Pro</span>
                       {% if node.failover.enabled || node.failover.state.is_cloud_active() %}

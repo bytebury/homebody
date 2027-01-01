@@ -60,8 +60,9 @@ npx playwright install chromium >/dev/null
 
 # Boot the app
 echo "🚀 starting app on http://127.0.0.1:${PORT}"
+# Never inherit a real BYTEBURY_API_TOKEN from the developer's shell during e2e.
 PORT="${PORT}" \
-BYTEBURY_API_TOKEN="${BYTEBURY_API_TOKEN:-bb_e2e_test_token}" \
+BYTEBURY_API_TOKEN="bb_e2e_test_token" \
 BYTEBURY_VAULT_ENABLED=false \
 ENCRYPTION_KEY="${ENCRYPTION_KEY:-e2e-encryption-key-at-least-32-characters}" \
 ADMIN_EMAILS="playwright+listed-admin@example.com" \
