@@ -136,7 +136,7 @@ async fn checkout_success(
     CurrentUser(mut user): CurrentUser,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse> {
-    if user.is_free() {
+    if user.is_free() || (user.is_pro() && user.plan_expiry_date.is_some()) {
         // Reconcile directly with Stripe in case the browser redirect beat the
         // `checkout.session.completed` webhook by a second or two.
         if let (Some(payments), Some(customer_id)) = (
@@ -163,6 +163,7 @@ async fn checkout_success(
                 )
                 .await;
             user.role = crate::domain::user::Role::Professional;
+            user.plan_expiry_date = None;
         }
     }
     if user.is_free() {
