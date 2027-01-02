@@ -322,6 +322,22 @@ impl ConnectNodeFailoverState {
         Self::find_by_node_id(db, node_id).await
     }
 
+    pub async fn clear_encrypted_manifest(db: &PgPool, node_id: PrimaryKey) -> Result<()> {
+        sqlx::query!(
+            r#"
+            UPDATE connect_nodes
+               SET failover_manifest_encrypted = '',
+                   failover_manifest_synced_at = NULL,
+                   updated_at = NOW()
+             WHERE id = $1
+            "#,
+            node_id,
+        )
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
     pub async fn save_encrypted_manifest(
         db: &PgPool,
         node_id: PrimaryKey,
@@ -539,6 +555,51 @@ impl FailoverSnapshot {
             "#,
             connect_node_id,
             direction,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn delete_all_for_node(
+        db: &PgPool,
+        connect_node_id: PrimaryKey,
+    ) -> Result<Vec<Self>> {
+        let rows = sqlx::query_as!(
+            Self,
+            r#"
+            DELETE FROM connect_failover_snapshots
+             WHERE connect_node_id = $1
+            RETURNING id, connect_node_id, source_service_key, engine, storage_backend,
+                      storage_key, size_bytes, sha256_hex, direction, created_at, updated_at
+            "#,
+            connect_node_id,
+        )
+        .fetch_all(db)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Removes `standby` snapshot rows whose `source_service_key` is no longer
+    /// present in `active_db_keys` (e.g. after a database is deleted on the
+    /// home server) and returns them so their storage blobs can be deleted.
+    pub async fn delete_stale_standby_for_node(
+        db: &PgPool,
+        connect_node_id: PrimaryKey,
+        active_db_keys: &[String],
+    ) -> Result<Vec<Self>> {
+        let rows = sqlx::query_as!(
+            Self,
+            r#"
+            DELETE FROM connect_failover_snapshots
+             WHERE connect_node_id = $1
+               AND direction = 'standby'
+               AND NOT (source_service_key = ANY($2))
+            RETURNING id, connect_node_id, source_service_key, engine, storage_backend,
+                      storage_key, size_bytes, sha256_hex, direction, created_at, updated_at
+            "#,
+            connect_node_id,
+            active_db_keys,
         )
         .fetch_all(db)
         .await?;

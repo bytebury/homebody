@@ -282,7 +282,7 @@
                         <label class="block">
                           <span class="label">DB Snapshot Sync</span>
                           <select name="snapshot_interval_mins" class="input mt-1 w-full font-mono text-xs">
-                            <option value="1" {% if node.failover.snapshot_interval_mins == 1 %}selected{% endif %}>Every 1 min</option>
+                            <option value="1" {% if node.failover.snapshot_interval_mins == 1 %}selected{% endif %}>Near real-time (15s on write)</option>
                             <option value="5" {% if node.failover.snapshot_interval_mins == 5 %}selected{% endif %}>Every 5 mins</option>
                             <option value="15" {% if node.failover.snapshot_interval_mins == 15 %}selected{% endif %}>Every 15 mins</option>
                             <option value="60" {% if node.failover.snapshot_interval_mins == 60 %}selected{% endif %}>Every 60 mins</option>
@@ -321,7 +321,7 @@
                             {% if let Some(synced) = node.failover.manifest_synced_at %}
                               Standby synced <time data-utc="{{ synced }}" data-format="relative"></time>
                             {% else %}
-                              Waiting for home server's next 30s heartbeat to sync standby manifest...
+                              Waiting for home server's next 15s heartbeat to sync standby manifest...
                             {% endif %}
                           </span>
                         </span>

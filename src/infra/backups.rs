@@ -1831,7 +1831,7 @@ async fn dump_postgres_env(
 }
 
 async fn restore_postgres(container: &str, service: &Service, dump_bytes: &[u8]) -> Result<()> {
-    restore_postgres_env(container, &service.env_vars, dump_bytes).await
+    restore_postgres_env(container, &service.env_vars, dump_bytes, false).await
 }
 
 async fn wait_for_postgres_ready(
@@ -1897,10 +1897,63 @@ async fn terminate_postgres_sessions(container: &str, pg_user: &str, pg_db: &str
     .await;
 }
 
+async fn restart_container_cleanly(container: &str, stop_grace_secs: u64) -> Result<()> {
+    let grace = stop_grace_secs.to_string();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(stop_grace_secs + 30),
+        Command::new("docker")
+            .args(["restart", "-t", &grace, container])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::Internal(format!("Restarting container '{container}' timed out.")))?
+    .map_err(|e| AppError::Internal(format!("Failed restarting container '{container}': {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Internal(format!(
+            "Failed restarting container '{container}': {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+async fn verify_postgres_query_ready(container: &str, pg_user: &str, pg_db: &str) -> Result<()> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Command::new("docker")
+            .args([
+                "exec",
+                container,
+                "sh",
+                "-c",
+                r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec psql -h 127.0.0.1 -U "$1" -d "$2" -tAc "SELECT 1""#,
+                "--",
+                pg_user,
+                pg_db,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("PostgreSQL post-restore readiness check timed out.".into()))?
+    .map_err(|e| AppError::Internal(format!("PostgreSQL readiness check failed: {e}")))?;
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "1" {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Internal(format!(
+            "PostgreSQL did not pass post-restore query check: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
 async fn restore_postgres_env(
     container: &str,
     env_vars: &std::collections::BTreeMap<String, String>,
     dump_bytes: &[u8],
+    reboot_after_restore: bool,
 ) -> Result<()> {
     let pg_user = env_vars
         .get("POSTGRES_USER")
@@ -1920,7 +1973,7 @@ async fn restore_postgres_env(
         container,
         pg_user,
         pg_db,
-        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(45),
     )
     .await?;
     terminate_postgres_sessions(container, pg_user, pg_db).await;
@@ -1944,7 +1997,39 @@ async fn restore_postgres_env(
     .await?;
 
     classify_pg_restore_result(&out)
-        .map_err(|detail| AppError::Internal(format!("pg_restore failed: {detail}")))
+        .map_err(|detail| AppError::Internal(format!("pg_restore failed: {detail}")))?;
+
+    // Flush restored pages to disk before rebooting or accepting traffic.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        Command::new("docker")
+            .args([
+                "exec",
+                container,
+                "sh",
+                "-c",
+                r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec psql -h 127.0.0.1 -U "$1" -d "$2" -c "CHECKPOINT;""#,
+                "--",
+                pg_user,
+                pg_db,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
+
+    if reboot_after_restore {
+        restart_container_cleanly(container, 15).await?;
+        wait_for_postgres_ready(
+            container,
+            pg_user,
+            pg_db,
+            std::time::Duration::from_secs(45),
+        )
+        .await?;
+    }
+    verify_postgres_query_ready(container, pg_user, pg_db).await
 }
 
 async fn dump_sqlite(
@@ -1995,13 +2080,14 @@ fi
 }
 
 async fn restore_sqlite(container: &str, service: &Service, db_bytes: &[u8]) -> Result<()> {
-    restore_sqlite_env(container, &service.env_vars, db_bytes).await
+    restore_sqlite_env(container, &service.env_vars, db_bytes, false).await
 }
 
 async fn restore_sqlite_env(
     container: &str,
     env_vars: &std::collections::BTreeMap<String, String>,
     db_bytes: &[u8],
+    reboot_after_restore: bool,
 ) -> Result<()> {
     let db_path = env_vars
         .get("SQLITE_DB_PATH")
@@ -2033,6 +2119,36 @@ mv -f "$TMP" "$DB"
             "SQLite restore failed: {}",
             stderr.trim()
         )));
+    }
+    if reboot_after_restore {
+        // Restart so any open file descriptor inside the container closes the
+        // unlinked inode and reopens the restored database cleanly.
+        restart_container_cleanly(container, 10).await?;
+        let verify_script = r#"
+set -e
+DB="$1"
+[ -f "$DB" ]
+if command -v sqlite3 >/dev/null 2>&1; then
+  sqlite3 -cmd ".timeout 5000" "$DB" "PRAGMA quick_check;" | grep -qi "^ok$"
+fi
+"#;
+        let check = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            Command::new("docker")
+                .args(["exec", container, "sh", "-c", verify_script, "--", db_path])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| AppError::Internal("SQLite post-restore integrity check timed out.".into()))?
+        .map_err(|e| AppError::Internal(format!("SQLite post-restore check failed: {e}")))?;
+        if !check.status.success() {
+            let stderr = String::from_utf8_lossy(&check.stderr);
+            return Err(AppError::Internal(format!(
+                "SQLite integrity check failed after reboot: {}",
+                stderr.trim()
+            )));
+        }
     }
     Ok(())
 }
@@ -2238,6 +2354,9 @@ fi
                 stderr.trim()
             )));
         }
+        // Wait until Redis finishes loading the restored RDB/AOF into memory
+        // (avoiding `LOADING Redis is loading the dataset in memory` errors).
+        wait_for_redis_ready(container, std::time::Duration::from_secs(30)).await?;
         Ok(())
     }
     .await;
@@ -2248,6 +2367,40 @@ fi
         .output()
         .await;
     swap_and_restart
+}
+
+async fn wait_for_redis_ready(container: &str, timeout: std::time::Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let pong = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Command::new("docker")
+                .args([
+                    "exec",
+                    container,
+                    "sh",
+                    "-c",
+                    r#"REDISCLI_AUTH="${REDIS_PASSWORD:-}" exec redis-cli --no-auth-warning PING"#,
+                ])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "PONG"
+        });
+        if pong {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AppError::Internal(format!(
+                "Timed out waiting for Redis container '{container}' to finish loading dataset."
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
 }
 
 async fn dump_volume(container: &str, logs: &mut Vec<String>) -> Result<Vec<u8>> {
@@ -2601,6 +2754,107 @@ async fn delete_stored_backup(
     }
 }
 
+/// Lightweight (<5ms) probe returning a monotonic change token for a running
+/// database container so Homebody Insurance can skip idle dumps and push fresh
+/// snapshots immediately after real writes. Returns `None` when unsupported or
+/// unavailable (caller falls back to periodic dumping).
+pub(crate) async fn probe_container_change_fingerprint(
+    engine: BackupEngine,
+    container: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let out = match engine {
+        BackupEngine::Postgres => {
+            let pg_user = env_vars
+                .get("POSTGRES_USER")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("postgres");
+            let pg_db = env_vars
+                .get("POSTGRES_DB")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(pg_user);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                Command::new("docker")
+                    .args([
+                        "exec",
+                        container,
+                        "sh",
+                        "-c",
+                        r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec psql -h 127.0.0.1 -U "$1" -d "$2" -tAc "SELECT pg_current_wal_lsn()::text || ':' || COALESCE(xact_commit + xact_rollback, 0)::text FROM pg_stat_database WHERE datname = current_database()""#,
+                        "--",
+                        pg_user,
+                        pg_db,
+                    ])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .ok()?
+            .ok()?
+        }
+        BackupEngine::Sqlite => {
+            let db_path = env_vars
+                .get("SQLITE_DB_PATH")
+                .or_else(|| env_vars.get("SQLITE_PATH"))
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty() && s.starts_with('/'))
+                .unwrap_or("/data/app.db");
+            let script = r#"
+DB="$1"
+[ -f "$DB" ] || exit 1
+stat -c '%Y:%s' "$DB" 2>/dev/null || exit 1
+if [ -f "${DB}-wal" ]; then
+  stat -c '%Y:%s' "${DB}-wal" 2>/dev/null || true
+fi
+"#;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                Command::new("docker")
+                    .args(["exec", container, "sh", "-c", script, "--", db_path])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .ok()?
+            .ok()?
+        }
+        BackupEngine::Redis => {
+            let script = r#"
+REDISCLI_AUTH="${REDIS_PASSWORD:-}"
+export REDISCLI_AUTH
+sz=$(redis-cli --no-auth-warning DBSIZE 2>/dev/null || true)
+info=$(redis-cli --no-auth-warning INFO persistence 2>/dev/null | grep -E '^(rdb_changes_since_last_save|rdb_last_save_time):' | tr '\r\n' ';' || true)
+printf '%s|%s' "$sz" "$info"
+"#;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                Command::new("docker")
+                    .args(["exec", container, "sh", "-c", script])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .ok()?
+            .ok()?
+        }
+        BackupEngine::Volume => return None,
+    };
+
+    if !out.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("|");
+    if token.is_empty() { None } else { Some(token) }
+}
+
 /// Dumps a running database/stateful container's raw bytes for Cloud Failover
 /// standby sync or failback resync, reusing the native backup engine.
 pub(crate) async fn dump_container_bytes_for_failover(
@@ -2618,7 +2872,8 @@ pub(crate) async fn dump_container_bytes_for_failover(
 }
 
 /// Restores raw backup bytes into a running database/stateful container during
-/// Cloud Failover activation or failback resync.
+/// Cloud Failover activation or failback resync, cleanly rebooting the database
+/// container and verifying readiness before returning.
 pub(crate) async fn restore_container_bytes_for_failover(
     engine: BackupEngine,
     container: &str,
@@ -2626,10 +2881,13 @@ pub(crate) async fn restore_container_bytes_for_failover(
     raw_bytes: &[u8],
 ) -> Result<()> {
     match engine {
-        BackupEngine::Postgres => restore_postgres_env(container, env_vars, raw_bytes).await,
-        BackupEngine::Sqlite => restore_sqlite_env(container, env_vars, raw_bytes).await,
+        BackupEngine::Postgres => restore_postgres_env(container, env_vars, raw_bytes, true).await,
+        BackupEngine::Sqlite => restore_sqlite_env(container, env_vars, raw_bytes, true).await,
         BackupEngine::Redis => restore_redis(container, raw_bytes).await,
-        BackupEngine::Volume => restore_volume(container, raw_bytes).await,
+        BackupEngine::Volume => {
+            restore_volume(container, raw_bytes).await?;
+            restart_container_cleanly(container, 10).await
+        }
     }
 }
 

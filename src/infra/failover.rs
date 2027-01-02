@@ -182,7 +182,27 @@ pub async fn handle_manifest_upload(
             .retain(|h| owned_hosts.contains(&h.trim().to_ascii_lowercase()));
     }
     let encrypted = manifest.encrypt()?;
-    ConnectNodeFailoverState::save_encrypted_manifest(db, node_id, &encrypted).await
+    ConnectNodeFailoverState::save_encrypted_manifest(db, node_id, &encrypted).await?;
+
+    // Prune standby snapshots for databases that were removed on the home box
+    // (only while in Standby so we never drop snapshots mid-failover).
+    if state.failover_state == FailoverState::Standby {
+        let active_db_keys: Vec<String> = manifest
+            .services
+            .iter()
+            .filter(|s| s.is_database)
+            .map(|s| s.source_service_key.clone())
+            .collect();
+        if let Ok(stale) =
+            FailoverSnapshot::delete_stale_standby_for_node(db, node_id, &active_db_keys).await
+        {
+            for snap in stale {
+                let backend = BackupStorageBackend::parse(&snap.storage_backend);
+                let _ = backups::delete_failover_blob(db, backend, &snap.storage_key).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn handle_standby_snapshot_upload(
@@ -261,6 +281,29 @@ pub async fn handle_failback_ack(db: &PgPool, node_id: PrimaryKey) -> Result<()>
 // User Controls (Pro-only, strictly authorized to node owner)
 // ============================================================================
 
+/// Deletes all stored Homebody Insurance snapshot blobs (standby + failback)
+/// and their DB rows for `node_id`. Called automatically when Insurance is
+/// disabled or a linked server is unlinked/disconnected so no orphan blobs
+/// linger in S3/R2 or on disk.
+pub async fn purge_node_failover_snapshots(db: &PgPool, node_id: PrimaryKey) -> usize {
+    let Ok(deleted) = FailoverSnapshot::delete_all_for_node(db, node_id).await else {
+        return 0;
+    };
+    let count = deleted.len();
+    for snap in deleted {
+        let backend = BackupStorageBackend::parse(&snap.storage_backend);
+        if let Err(err) = backups::delete_failover_blob(db, backend, &snap.storage_key).await {
+            tracing::warn!(
+                node_id,
+                snapshot_id = snap.id,
+                error = %err,
+                "failed deleting failover snapshot blob during cleanup"
+            );
+        }
+    }
+    count
+}
+
 pub async fn update_node_failover_settings(
     db: &PgPool,
     user: &User,
@@ -297,7 +340,12 @@ pub async fn update_node_failover_settings(
         snapshot_interval_mins,
         auto_failback,
     )
-    .await
+    .await?;
+    if !enabled {
+        let _ = ConnectNodeFailoverState::clear_encrypted_manifest(db, node_id).await;
+        let _ = purge_node_failover_snapshots(db, node_id).await;
+    }
+    Ok(())
 }
 
 pub async fn trigger_manual_failover(
@@ -325,7 +373,7 @@ pub async fn trigger_manual_failover(
     }
     if state.failover_manifest_encrypted.trim().is_empty() {
         return Err(AppError::Conflict(
-            "Waiting for your home server's first standby sync (runs automatically every 30s)."
+            "Waiting for your home server's first standby sync (runs automatically every 15s)."
                 .into(),
         ));
     }
@@ -375,19 +423,65 @@ pub async fn trigger_manual_failback(
 // Self-Hosted Home Server Background Sync Loop
 // ============================================================================
 
+#[derive(Debug, Clone)]
+struct SnapshotSyncState {
+    last_synced_at: Instant,
+    last_fingerprint: Option<String>,
+    last_sha256: String,
+}
+
 static HOME_LAST_MANIFEST_HASH: LazyLock<Mutex<(String, Option<Instant>)>> =
     LazyLock::new(|| Mutex::new((String::new(), None)));
 
-static HOME_LAST_SNAPSHOT_AT: LazyLock<Mutex<HashMap<String, Instant>>> =
+static HOME_LAST_SNAPSHOT_STATE: LazyLock<Mutex<HashMap<String, SnapshotSyncState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Starts the lightweight 30-second heartbeat, standby manifest sync, DB
-/// snapshot uploader, and failback DB restore worker on self-hosted servers.
+/// Decides whether a standby DB snapshot should be captured on the current
+/// 15-second home sync tick.
+///
+/// - `interval_mins <= 1` ("Near real-time"): triggers on every 15s tick when
+///   the DB write fingerprint changed (or when probing is unavailable), and
+///   stays completely idle when the fingerprint is unchanged (with a 10-minute
+///   safety refresh).
+/// - `interval_mins > 1`: enforces the configured minute cadence and still
+///   skips redundant dumps when the DB fingerprint is unchanged.
+fn should_capture_standby_snapshot(
+    interval_mins: i32,
+    prev: Option<&SnapshotSyncState>,
+    now: Instant,
+    current_fingerprint: Option<&str>,
+) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    let elapsed = now.saturating_duration_since(prev.last_synced_at);
+    let fingerprint_unchanged = match (current_fingerprint, prev.last_fingerprint.as_deref()) {
+        (Some(cur), Some(old)) if !cur.is_empty() => cur == old,
+        _ => false,
+    };
+
+    if interval_mins <= 1 {
+        if fingerprint_unchanged {
+            return elapsed >= Duration::from_secs(600);
+        }
+        return true;
+    }
+
+    let cadence = Duration::from_secs((interval_mins as u64) * 60);
+    if elapsed < cadence {
+        return false;
+    }
+    !fingerprint_unchanged || elapsed >= cadence.saturating_mul(4).max(Duration::from_secs(1800))
+}
+
+/// Starts the lightweight 15-second heartbeat, standby manifest sync,
+/// change-driven DB snapshot uploader, and failback DB restore worker on
+/// self-hosted servers.
 pub fn start_home_sync_loop(db: Arc<PgPool>) {
     tokio::spawn(async move {
         // Brief startup delay so local containers and tunnels come up first.
-        tokio::time::sleep(Duration::from_secs(12)).await;
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
         loop {
             interval.tick().await;
             if connect::is_relay_enabled() {
@@ -403,21 +497,22 @@ pub fn start_home_sync_loop(db: Arc<PgPool>) {
 
 /// Best-effort pre-shutdown snapshot flush called during graceful `SIGTERM` /
 /// `Ctrl+C` shutdown on self-hosted servers so planned reboots or UPS shutdowns
-/// push the freshest possible DB snapshot right before going offline.
+/// push the freshest possible DB snapshots concurrently right before going offline.
 pub async fn flush_failover_snapshots_on_shutdown(db: &PgPool) {
     if connect::is_relay_enabled() {
         return;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
         let Ok(Some(hc)) = connect::load_client(db).await else {
             return;
         };
         let Ok(client) = failover_http_client() else {
             return;
         };
-        let base = hc.relay_url.trim_end_matches('/');
+        let base = hc.relay_url.trim_end_matches('/').to_string();
+        let token = hc.node_token.clone();
         let hb_url = format!("{base}/api/connect/node/heartbeat");
-        let Ok(resp) = client.post(&hb_url).bearer_auth(&hc.node_token).send().await else {
+        let Ok(resp) = client.post(&hb_url).bearer_auth(&token).send().await else {
             return;
         };
         if !resp.status().is_success() {
@@ -435,31 +530,39 @@ pub async fn flush_failover_snapshots_on_shutdown(db: &PgPool) {
         let manifest_url = format!("{base}/api/connect/node/failover/manifest");
         let _ = client
             .put(&manifest_url)
-            .bearer_auth(&hc.node_token)
+            .bearer_auth(&token)
             .json(&manifest)
             .send()
             .await;
+
+        let mut tasks = tokio::task::JoinSet::new();
         for (service_key, engine, container, env_vars) in db_targets {
-            if let Ok(bytes) =
-                backups::dump_container_bytes_for_failover(engine, &container, &env_vars).await
-                && !bytes.is_empty()
-                && bytes.len() <= MAX_FAILOVER_SNAPSHOT_BYTES
-            {
-                let encoded_key: String =
-                    url::form_urlencoded::byte_serialize(service_key.as_bytes()).collect();
-                let snap_url = format!(
-                    "{base}/api/connect/node/failover/snapshots?service_key={encoded_key}&engine={}",
-                    engine.as_str()
-                );
-                let _ = client
-                    .put(&snap_url)
-                    .bearer_auth(&hc.node_token)
-                    .header("Content-Type", "application/octet-stream")
-                    .body(bytes)
-                    .send()
-                    .await;
-            }
+            let client = client.clone();
+            let base = base.clone();
+            let token = token.clone();
+            tasks.spawn(async move {
+                if let Ok(bytes) =
+                    backups::dump_container_bytes_for_failover(engine, &container, &env_vars).await
+                    && !bytes.is_empty()
+                    && bytes.len() <= MAX_FAILOVER_SNAPSHOT_BYTES
+                {
+                    let encoded_key: String =
+                        url::form_urlencoded::byte_serialize(service_key.as_bytes()).collect();
+                    let snap_url = format!(
+                        "{base}/api/connect/node/failover/snapshots?service_key={encoded_key}&engine={}",
+                        engine.as_str()
+                    );
+                    let _ = client
+                        .put(&snap_url)
+                        .bearer_auth(&token)
+                        .header("Content-Type", "application/octet-stream")
+                        .body(bytes)
+                        .send()
+                        .await;
+                }
+            });
         }
+        while tasks.join_next().await.is_some() {}
     })
     .await;
 }
@@ -542,22 +645,44 @@ async fn home_sync_tick(db: &PgPool) -> Result<()> {
         }
     }
 
-    // 4. Periodically dump & upload encrypted standby snapshots for stateful DBs.
-    let snap_cadence = Duration::from_secs((hb.snapshot_interval_mins.max(1) as u64) * 60);
+    // 4. Dump & upload encrypted standby snapshots for stateful DBs whenever
+    //    their write fingerprint changes (near real-time on 1-min setting) or
+    //    the configured cadence elapses, skipping byte-identical uploads.
+    let now = Instant::now();
     for (service_key, engine, container, env_vars) in db_targets {
-        let is_due = {
-            let guard = HOME_LAST_SNAPSHOT_AT
+        let fingerprint =
+            backups::probe_container_change_fingerprint(engine, &container, &env_vars).await;
+        let prev = {
+            let guard = HOME_LAST_SNAPSHOT_STATE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard
-                .get(&service_key)
-                .is_none_or(|ts| ts.elapsed() >= snap_cadence)
+            guard.get(&service_key).cloned()
         };
-        if !is_due {
+        if !should_capture_standby_snapshot(
+            hb.snapshot_interval_mins,
+            prev.as_ref(),
+            now,
+            fingerprint.as_deref(),
+        ) {
             continue;
         }
         match backups::dump_container_bytes_for_failover(engine, &container, &env_vars).await {
             Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_FAILOVER_SNAPSHOT_BYTES => {
+                let sha = sha256_bytes_hex(&bytes);
+                if prev.as_ref().is_some_and(|p| p.last_sha256 == sha) {
+                    HOME_LAST_SNAPSHOT_STATE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            service_key,
+                            SnapshotSyncState {
+                                last_synced_at: Instant::now(),
+                                last_fingerprint: fingerprint,
+                                last_sha256: sha,
+                            },
+                        );
+                    continue;
+                }
                 let encoded_key: String =
                     url::form_urlencoded::byte_serialize(service_key.as_bytes()).collect();
                 let snap_url = format!(
@@ -573,10 +698,17 @@ async fn home_sync_tick(db: &PgPool) -> Result<()> {
                     .await
                     && r.status().is_success()
                 {
-                    HOME_LAST_SNAPSHOT_AT
+                    HOME_LAST_SNAPSHOT_STATE
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(service_key, Instant::now());
+                        .insert(
+                            service_key,
+                            SnapshotSyncState {
+                                last_synced_at: Instant::now(),
+                                last_fingerprint: fingerprint,
+                                last_sha256: sha,
+                            },
+                        );
                 }
             }
             Ok(_) => {}
@@ -761,6 +893,57 @@ async fn docker_start_container(container: &str) {
     .await;
 }
 
+/// Lists ALL local non-deleted DB and app containers (including containers
+/// that are currently stopped after a power-outage reboot) so failback can
+/// start stopped DB containers, restore them, reboot them cleanly, and then
+/// start the dependent apps.
+async fn list_local_failback_targets(
+    db: &PgPool,
+) -> Result<(Vec<LocalDbTarget>, Vec<LocalAppContainer>)> {
+    let projects = Project::list_all(db).await?;
+    let mut db_targets = Vec::new();
+    let mut app_containers = Vec::new();
+
+    for project in projects {
+        let envs = Environment::list_for_project(db, project.id).await?;
+        for env in envs {
+            let services = Service::list_for_environment(db, env.id).await?;
+            for svc in &services {
+                if svc.is_native_builtin_plugin()
+                    || svc.is_scheduled_for_deletion()
+                    || svc.build_only
+                    || svc.runtime_id.trim().is_empty()
+                {
+                    continue;
+                }
+                if svc.is_database_service() {
+                    let resolved = svc.resolve_env_vars(&services);
+                    let source_service_key = format!(
+                        "{}/{}/{}",
+                        project.slug.as_str(),
+                        env.slug.as_str(),
+                        svc.slug.as_str()
+                    );
+                    db_targets.push((
+                        source_service_key,
+                        BackupEngine::detect(svc),
+                        svc.runtime_id.clone(),
+                        resolved.resolved,
+                    ));
+                } else {
+                    app_containers.push((
+                        project.slug.to_string(),
+                        env.slug.to_string(),
+                        svc.runtime_id.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok((db_targets, app_containers))
+}
+
 async fn apply_pending_failback_snapshots(
     db: &PgPool,
     client: &reqwest::Client,
@@ -768,7 +951,7 @@ async fn apply_pending_failback_snapshots(
     node_token: &str,
     pending: &[PendingFailbackSnapshot],
 ) {
-    let (_, db_targets, app_containers) = match build_local_failover_manifest(db).await {
+    let (db_targets, app_containers) = match list_local_failback_targets(db).await {
         Ok(res) => res,
         Err(_) => return,
     };
@@ -777,9 +960,54 @@ async fn apply_pending_failback_snapshots(
         .map(|(k, eng, container, env)| (k, (eng, container, env)))
         .collect();
 
-    // Pause local app containers sharing a project/env with any pending failback
-    // database so no open connections hold table locks or serve stale pools during
-    // the DB import, then restart them cleanly once the import finishes.
+    struct VerifiedFailbackRestore {
+        service_key: String,
+        engine: BackupEngine,
+        container: String,
+        env_vars: BTreeMap<String, String>,
+        bytes: Vec<u8>,
+    }
+
+    // 1. Pre-verify every target exists and download + SHA-256 validate EVERY
+    //    failback dump BEFORE pausing apps or mutating any local database, so
+    //    a network glitch never leaves a multi-DB app partially restored.
+    let mut verified_restores: Vec<VerifiedFailbackRestore> = Vec::with_capacity(pending.len());
+    for snap in pending {
+        let Some((engine, container, env_vars)) = target_map.get(&snap.source_service_key) else {
+            tracing::warn!(
+                service_key = %snap.source_service_key,
+                "local DB container not found for failback restore"
+            );
+            return;
+        };
+        let dl_url = format!("{base}/api/connect/node/failover/failback/{}", snap.id);
+        let resp = match client.get(&dl_url).bearer_auth(node_token).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => return,
+        };
+        let Ok(bytes) = resp.bytes().await else {
+            return;
+        };
+        let actual_sha = sha256_bytes_hex(&bytes);
+        if !snap.sha256_hex.is_empty() && actual_sha != snap.sha256_hex {
+            tracing::warn!(
+                snapshot_id = snap.id,
+                "failback snapshot SHA-256 mismatch; aborting restore"
+            );
+            return;
+        }
+        verified_restores.push(VerifiedFailbackRestore {
+            service_key: snap.source_service_key.clone(),
+            engine: *engine,
+            container: container.clone(),
+            env_vars: env_vars.clone(),
+            bytes: bytes.to_vec(),
+        });
+    }
+
+    // 2. Pause local app containers sharing a project/env with any pending
+    //    failback database so no open connections hold locks or serve stale
+    //    pools during the DB import and reboot.
     let affected_scopes: std::collections::HashSet<(String, String)> = pending
         .iter()
         .filter_map(|s| {
@@ -799,43 +1027,22 @@ async fn apply_pending_failback_snapshots(
         docker_stop_container(container).await;
     }
 
+    // 3. Ensure each local DB container is started (handles power-loss reboots
+    //    where a DB container came back stopped), restore the verified dump,
+    //    cleanly reboot the DB container, and verify readiness before moving on.
     let mut all_ok = true;
-    for snap in pending {
-        let Some((engine, container, env_vars)) = target_map.get(&snap.source_service_key) else {
-            tracing::warn!(
-                service_key = %snap.source_service_key,
-                "local DB container not found for failback restore"
-            );
-            all_ok = false;
-            continue;
-        };
-        let dl_url = format!("{base}/api/connect/node/failover/failback/{}", snap.id);
-        let resp = match client.get(&dl_url).bearer_auth(node_token).send().await {
-            Ok(r) if r.status().is_success() => r,
-            _ => {
-                all_ok = false;
-                continue;
-            }
-        };
-        let Ok(bytes) = resp.bytes().await else {
-            all_ok = false;
-            continue;
-        };
-        let actual_sha = sha256_bytes_hex(&bytes);
-        if !snap.sha256_hex.is_empty() && actual_sha != snap.sha256_hex {
-            tracing::warn!(
-                snapshot_id = snap.id,
-                "failback snapshot SHA-256 mismatch; aborting restore"
-            );
-            all_ok = false;
-            continue;
-        }
-        if let Err(err) =
-            backups::restore_container_bytes_for_failover(*engine, container, env_vars, &bytes)
-                .await
+    for item in &verified_restores {
+        docker_start_container(&item.container).await;
+        if let Err(err) = backups::restore_container_bytes_for_failover(
+            item.engine,
+            &item.container,
+            &item.env_vars,
+            &item.bytes,
+        )
+        .await
         {
             tracing::warn!(
-                service_key = %snap.source_service_key,
+                service_key = %item.service_key,
                 error = %err,
                 "failed restoring failback DB snapshot locally"
             );
@@ -843,13 +1050,22 @@ async fn apply_pending_failback_snapshots(
         }
     }
 
+    // 4. Restart dependent local app containers now that DBs are rebooted and ready.
     for container in &paused_apps {
         docker_start_container(container).await;
     }
 
     if all_ok {
         let ack_url = format!("{base}/api/connect/node/failover/failback/ack");
-        let _ = client.post(&ack_url).bearer_auth(node_token).send().await;
+        if let Ok(r) = client.post(&ack_url).bearer_auth(node_token).send().await
+            && r.status().is_success()
+        {
+            // Force a fresh standby baseline once the home server resumes Standby.
+            HOME_LAST_SNAPSHOT_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
     }
 }
 
@@ -1093,7 +1309,8 @@ async fn activate_failover_inner(
         .collect();
 
     // 2. Provision & boot all backing databases first on `fleet_node`, then
-    //    restore each DB's latest encrypted standby snapshot!
+    //    restore each DB's latest encrypted standby snapshot (which reboots
+    //    the DB container cleanly and verifies readiness before returning).
     let mut deployed_services: Vec<(Service, &FailoverServiceSpec)> = Vec::new();
     for spec in dbs {
         let svc = upsert_failover_service(db, &project, &env, spec, &spec.env_vars).await?;
@@ -1118,6 +1335,10 @@ async fn activate_failover_inner(
                 snap.id,
             )
             .await?;
+            // Confirm the Fleet node still reports the rebooted DB container healthy
+            // before starting any app containers that depend on it.
+            wait_for_fleet_target_running(db, svc.id, fleet_node.id, Duration::from_secs(45))
+                .await?;
         }
         deployed_services.push((refreshed, spec));
     }
@@ -1149,75 +1370,14 @@ async fn activate_failover_inner(
         // 4. Cut over each `*.homebody.nexus` hostname owned by this home node
         //    to the live Cloud Fleet tunnel (instant in-memory Edge route flip
         //    when on Edge Tunnel, or Cloudflare CNAME cutover for legacy nodes).
-        if fleet_node.has_tunnel() && !spec.hostnames.is_empty() {
-            let target = ServiceFleetTarget::find(db, refreshed.id, fleet_node.id)
-                .await
-                .ok()
-                .flatten();
-            if fleet_node.tunnel_provider == "edge" {
-                let port = target
-                    .as_ref()
-                    .and_then(|t| u16::try_from(t.local_port).ok())
-                    .unwrap_or(0);
-                if port > 0 {
-                    for hostname in &spec.hostnames {
-                        crate::infra::edge_tunnel::set_route(
-                            hostname,
-                            vec![crate::infra::edge_tunnel::EdgeRouteTarget {
-                                tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(fleet_node.id),
-                                local_port: port,
-                                service_id: Some(refreshed.id),
-                            }],
-                        );
-                        let url = format!("https://{hostname}");
-                        let _ = Service::upsert_domain(
-                            db,
-                            refreshed.id,
-                            hostname,
-                            &url,
-                            "fleet_named",
-                            "edge",
-                        )
-                        .await;
-                        cutover_hosts += 1;
-                    }
-                }
-            } else if let Some(ref cf_cfg) = cf
-                && fleet_node.tunnel_provider == "cloudflare"
-            {
-                let port = resolve_fleet_target_port(cf_cfg, &fleet_node, target.as_ref()).await;
-                if port > 0 {
-                    let local_target = format!("http://127.0.0.1:{port}");
-                    let zone_id = if !cf_cfg.default_zone_id.is_empty() {
-                        cf_cfg.default_zone_id.as_str()
-                    } else {
-                        fleet_node.tunnel_zone_id.as_str()
-                    };
-                    for hostname in &spec.hostnames {
-                        if let Ok(url) = cloudflare::publish_hostname_on_tunnel(
-                            cf_cfg,
-                            &fleet_node.tunnel_id,
-                            zone_id,
-                            hostname,
-                            &local_target,
-                        )
-                        .await
-                        {
-                            let _ = Service::upsert_domain(
-                                db,
-                                refreshed.id,
-                                hostname,
-                                &url,
-                                "fleet_named",
-                                zone_id,
-                            )
-                            .await;
-                            cutover_hosts += 1;
-                        }
-                    }
-                }
-            }
-        }
+        cutover_hosts += attach_failover_routes_for_service(
+            db,
+            cf.as_ref(),
+            &fleet_node,
+            &refreshed,
+            &spec.hostnames,
+        )
+        .await;
         deployed_services.push((refreshed, spec));
     }
 
@@ -1299,7 +1459,9 @@ pub async fn initiate_failback(db: &PgPool, node_id: PrimaryKey) -> Result<()> {
 
     // 1. Remove Fleet ingress routes and stop ALL non-DB Cloud app containers,
     //    waiting until Fleet confirms they are stopped so zero writes land in
-    //    the Cloud DB during the final dump.
+    //    the Cloud DB during the final dump. Track stopped apps so we can roll
+    //    back cleanly and keep Cloud serving if a DB dump fails.
+    let mut stopped_apps: Vec<&Service> = Vec::new();
     let mut stopped_app_ids = Vec::new();
     for svc in &cloud_services {
         if !svc.is_database_service() {
@@ -1314,6 +1476,7 @@ pub async fn initiate_failback(db: &PgPool, node_id: PrimaryKey) -> Result<()> {
             )
             .await;
             stopped_app_ids.push(svc.id);
+            stopped_apps.push(svc);
         }
     }
     wait_for_fleet_targets_stopped(db, &stopped_app_ids, Duration::from_secs(45)).await;
@@ -1326,15 +1489,16 @@ pub async fn initiate_failback(db: &PgPool, node_id: PrimaryKey) -> Result<()> {
     for spec in &db_specs {
         let Some(svc) = find_cloud_service_for_spec(&cloud_services, spec) else {
             let msg = format!(
-                "Cloud failover database container for '{}' was not found; aborting failback to prevent data loss.",
+                "Cloud failover database container for '{}' was not found; rolled back Cloud apps so traffic stays online.",
                 spec.service_name
             );
+            rollback_stopped_cloud_apps(db, &state, &project, &env, &manifest, &stopped_apps).await;
             let _ = ConnectNodeFailoverState::transition_state(
                 db,
                 node_id,
                 &[FailoverState::FailingBack],
-                FailoverState::Error,
-                "Failback DB dump failed",
+                FailoverState::Active,
+                "Failback aborted; Cloud apps restored",
                 &msg,
             )
             .await;
@@ -1357,13 +1521,17 @@ pub async fn initiate_failback(db: &PgPool, node_id: PrimaryKey) -> Result<()> {
         )
         .await
         {
-            let msg = format!("Failback DB dump failed for {}: {err}", spec.service_name);
+            let msg = format!(
+                "Failback DB dump failed for {} ({err}); rolled back Cloud apps so traffic stays online.",
+                spec.service_name
+            );
+            rollback_stopped_cloud_apps(db, &state, &project, &env, &manifest, &stopped_apps).await;
             let _ = ConnectNodeFailoverState::transition_state(
                 db,
                 node_id,
                 &[FailoverState::FailingBack],
-                FailoverState::Error,
-                "Failback DB dump failed",
+                FailoverState::Active,
+                "Failback aborted; Cloud apps restored",
                 &msg,
             )
             .await;
@@ -1727,6 +1895,146 @@ async fn wait_for_fleet_target_running(
     ))
 }
 
+async fn attach_failover_routes_for_service(
+    db: &PgPool,
+    cf: Option<&cloudflare::CloudflareConfig>,
+    fleet_node: &FleetNode,
+    service: &Service,
+    hostnames: &[String],
+) -> usize {
+    if !fleet_node.has_tunnel() || hostnames.is_empty() {
+        return 0;
+    }
+    let target = ServiceFleetTarget::find(db, service.id, fleet_node.id)
+        .await
+        .ok()
+        .flatten();
+    let mut attached = 0usize;
+    if fleet_node.tunnel_provider == "edge" {
+        let port = target
+            .as_ref()
+            .and_then(|t| u16::try_from(t.local_port).ok())
+            .unwrap_or(0);
+        if port > 0 {
+            for hostname in hostnames {
+                crate::infra::edge_tunnel::set_route(
+                    hostname,
+                    vec![crate::infra::edge_tunnel::EdgeRouteTarget {
+                        tunnel: crate::infra::edge_tunnel::TunnelKey::Fleet(fleet_node.id),
+                        local_port: port,
+                        service_id: Some(service.id),
+                    }],
+                );
+                let url = format!("https://{hostname}");
+                let _ =
+                    Service::upsert_domain(db, service.id, hostname, &url, "fleet_named", "edge")
+                        .await;
+                attached += 1;
+            }
+        }
+    } else if let Some(cf_cfg) = cf
+        && fleet_node.tunnel_provider == "cloudflare"
+    {
+        let port = resolve_fleet_target_port(cf_cfg, fleet_node, target.as_ref()).await;
+        if port > 0 {
+            let local_target = format!("http://127.0.0.1:{port}");
+            let zone_id = if !cf_cfg.default_zone_id.is_empty() {
+                cf_cfg.default_zone_id.as_str()
+            } else {
+                fleet_node.tunnel_zone_id.as_str()
+            };
+            for hostname in hostnames {
+                if let Ok(url) = cloudflare::publish_hostname_on_tunnel(
+                    cf_cfg,
+                    &fleet_node.tunnel_id,
+                    zone_id,
+                    hostname,
+                    &local_target,
+                )
+                .await
+                {
+                    let _ = Service::upsert_domain(
+                        db,
+                        service.id,
+                        hostname,
+                        &url,
+                        "fleet_named",
+                        zone_id,
+                    )
+                    .await;
+                    attached += 1;
+                }
+            }
+        }
+    }
+    attached
+}
+
+/// Restarts Cloud failover app containers and re-attaches their ingress routes
+/// if a failback DB dump fails, so Cloud keeps serving traffic instead of
+/// dropping offline during an aborted hand-off.
+async fn rollback_stopped_cloud_apps(
+    db: &PgPool,
+    state: &ConnectNodeFailoverState,
+    project: &Project,
+    env: &Environment,
+    manifest: &FailoverManifest,
+    stopped_apps: &[&Service],
+) {
+    if stopped_apps.is_empty() {
+        return;
+    }
+    let owner_gh_token = if let Some(owner_id) = state.user_id {
+        crate::infra::source_picker::resolve_github_token_for_project(
+            db,
+            Some(owner_id),
+            owner_id,
+            false,
+        )
+        .await
+    } else {
+        None
+    };
+    let cf = cloudflare::load_config(db).await.ok().flatten();
+    for svc in stopped_apps {
+        let targets = ServiceFleetTarget::list_for_service(db, svc.id)
+            .await
+            .unwrap_or_default();
+        let Some(fleet_node_id) = targets.first().map(|t| t.fleet_node_id) else {
+            continue;
+        };
+        let _ = fleet::enqueue_service_deploy(
+            db,
+            project,
+            env,
+            svc,
+            None,
+            &svc.env_vars,
+            owner_gh_token.clone(),
+        )
+        .await;
+        if wait_for_fleet_target_running(db, svc.id, fleet_node_id, Duration::from_secs(90))
+            .await
+            .is_ok()
+            && let Ok(Some(fleet_node)) = FleetNode::find_by_id(db, fleet_node_id).await
+            && let Ok(refreshed) = Service::find_by_id(db, svc.id).await
+            && let Some(spec) = manifest.services.iter().find(|s| {
+                namespaced_failover_slug(s) == svc.slug.as_str()
+                    || s.service_slug == svc.slug.as_str()
+            })
+        {
+            let _ = attach_failover_routes_for_service(
+                db,
+                cf.as_ref(),
+                &fleet_node,
+                &refreshed,
+                &spec.hostnames,
+            )
+            .await;
+        }
+    }
+}
+
 async fn resolve_fleet_target_port(
     cf: &cloudflare::CloudflareConfig,
     node: &FleetNode,
@@ -1952,13 +2260,83 @@ mod tests {
         .unwrap();
         assert_eq!(stored, b"PGDMP-v2-newer-payload");
 
-        // Cleanup test blob file.
-        let _ = backups::delete_failover_blob(
+        // 6. Removing a DB from the manifest prunes its stale standby snapshot + blob.
+        let snap_keep = handle_standby_snapshot_upload(
             &pool,
-            BackupStorageBackend::parse(&snap2.storage_backend),
-            &snap2.storage_key,
+            pro_node_id,
+            "app/production/redis",
+            "redis",
+            b"REDIS0011-test",
         )
-        .await;
+        .await
+        .unwrap();
+        let manifest_only_redis = FailoverManifest {
+            version: 1,
+            services: vec![FailoverServiceSpec {
+                source_service_key: "app/production/redis".into(),
+                project_slug: "app".into(),
+                env_slug: "production".into(),
+                service_slug: "redis".into(),
+                service_name: "Redis".into(),
+                source_kind: "plugin".into(),
+                plugin_slug: None,
+                image: "redis:7-alpine".into(),
+                standby_image: "redis:7-alpine".into(),
+                git_repo: String::new(),
+                git_branch: String::new(),
+                start_command: String::new(),
+                internal_port: 6379,
+                env_vars: BTreeMap::new(),
+                volumes: Vec::new(),
+                hostnames: Vec::new(),
+                is_database: true,
+                backup_engine: Some("redis".into()),
+            }],
+        };
+        handle_manifest_upload(&pool, pro_node_id, manifest_only_redis)
+            .await
+            .unwrap();
+        let remaining = FailoverSnapshot::list_for_node(&pool, pro_node_id, "standby")
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, snap_keep.id);
+        assert!(
+            backups::read_failover_blob(
+                &pool,
+                BackupStorageBackend::parse(&snap2.storage_backend),
+                &snap2.storage_key,
+            )
+            .await
+            .is_err(),
+            "stale postgres standby blob should be deleted when removed from manifest"
+        );
+
+        // 7. Disabling Insurance automatically purges all remaining standby blobs & manifest.
+        update_node_failover_settings(&pool, &pro_owner, pro_node_id, false, 90, 10, true)
+            .await
+            .unwrap();
+        assert!(
+            FailoverSnapshot::list_for_node(&pool, pro_node_id, "standby")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            backups::read_failover_blob(
+                &pool,
+                BackupStorageBackend::parse(&snap_keep.storage_backend),
+                &snap_keep.storage_key,
+            )
+            .await
+            .is_err(),
+            "disabling Insurance must delete stored standby blobs"
+        );
+        let disabled_state = ConnectNodeFailoverState::find_by_node_id(&pool, pro_node_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(disabled_state.failover_manifest_encrypted.is_empty());
     }
 
     #[test]
@@ -2059,5 +2437,147 @@ mod tests {
         let matched = find_cloud_service_for_spec(&cloud_services, &db_spec)
             .expect("failback must locate the namespaced Cloud DB service");
         assert_eq!(matched.id, created.id);
+    }
+
+    #[test]
+    fn change_driven_standby_sync_skips_idle_dbs_and_flushes_immediately_on_writes() {
+        let t0 = Instant::now();
+        // First run always captures.
+        assert!(should_capture_standby_snapshot(
+            1,
+            None,
+            t0,
+            Some("0/100:5")
+        ));
+
+        let prev = SnapshotSyncState {
+            last_synced_at: t0,
+            last_fingerprint: Some("0/100:5".into()),
+            last_sha256: "abc".into(),
+        };
+
+        // Near real-time (1 min setting): skips on 15s tick when unchanged.
+        assert!(!should_capture_standby_snapshot(
+            1,
+            Some(&prev),
+            t0 + Duration::from_secs(15),
+            Some("0/100:5"),
+        ));
+        // Near real-time: captures immediately on 15s tick when a write changes the fingerprint.
+        assert!(should_capture_standby_snapshot(
+            1,
+            Some(&prev),
+            t0 + Duration::from_secs(15),
+            Some("0/108:6"),
+        ));
+        // Near real-time: safety refresh after 10 minutes even when idle.
+        assert!(should_capture_standby_snapshot(
+            1,
+            Some(&prev),
+            t0 + Duration::from_secs(600),
+            Some("0/100:5"),
+        ));
+        // Probe failure falls back to capturing so snapshots never silently stall.
+        assert!(should_capture_standby_snapshot(
+            1,
+            Some(&prev),
+            t0 + Duration::from_secs(15),
+            None,
+        ));
+
+        // 15-minute cadence waits until interval elapses, even if changed.
+        assert!(!should_capture_standby_snapshot(
+            15,
+            Some(&prev),
+            t0 + Duration::from_secs(60),
+            Some("0/108:6"),
+        ));
+        // At 15 minutes, skips when unchanged, captures when changed.
+        assert!(!should_capture_standby_snapshot(
+            15,
+            Some(&prev),
+            t0 + Duration::from_secs(900),
+            Some("0/100:5"),
+        ));
+        assert!(should_capture_standby_snapshot(
+            15,
+            Some(&prev),
+            t0 + Duration::from_secs(900),
+            Some("0/108:6"),
+        ));
+    }
+
+    #[sqlx::test]
+    async fn failback_target_discovery_includes_stopped_local_db_containers(pool: PgPool) {
+        use crate::domain::user::Role;
+        use crate::test_support::insert_user;
+
+        let owner = insert_user(
+            &pool,
+            "failback-stopped-db@example.com",
+            Role::Professional,
+            "127.0.0.1",
+        )
+        .await;
+        let project = Project::create(
+            &pool,
+            &CreateProject {
+                user_id: owner.id,
+                team_id: None,
+                slug: Slug::from_name("home-shop").unwrap(),
+                name: "Home Shop".into(),
+                description: String::new(),
+                logo: "server".into(),
+                auto_deploy: false,
+                pr_environments: false,
+                cdn_caching: false,
+            },
+        )
+        .await
+        .unwrap();
+        let env = ensure_production_environment(&pool, project.id)
+            .await
+            .unwrap();
+        let db_svc = Service::create(
+            &pool,
+            &CreateService {
+                project_id: project.id,
+                environment_id: env.id,
+                plugin_id: None,
+                plugin_version: String::new(),
+                auto_upgrade: AutoUpgradePolicy::Manual,
+                slug: Slug::from_name("postgres").unwrap(),
+                name: "Postgres".into(),
+                source_kind: ServiceSourceKind::Plugin,
+                image: "postgres:18-alpine".into(),
+                git_repo: String::new(),
+                git_branch: String::new(),
+                start_command: String::new(),
+                internal_port: 5432,
+                public_domain: String::new(),
+                env_vars: BTreeMap::from([("POSTGRES_DB".into(), "shop".into())]),
+                plugin_config_json: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        Service::update_runtime_state(
+            &pool,
+            db_svc.id,
+            ServiceStatus::Stopped,
+            "hb-home-shop-postgres",
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Standard manifest skips stopped containers, but failback discovery MUST find them.
+        let (_, manifest_dbs, _) = build_local_failover_manifest(&pool).await.unwrap();
+        assert!(manifest_dbs.is_empty());
+
+        let (failback_dbs, _) = list_local_failback_targets(&pool).await.unwrap();
+        assert_eq!(failback_dbs.len(), 1);
+        assert_eq!(failback_dbs[0].0, "home-shop/production/postgres");
+        assert_eq!(failback_dbs[0].2, "hb-home-shop-postgres");
     }
 }
