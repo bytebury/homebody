@@ -172,7 +172,6 @@ pub struct ConnectNodeFailoverState {
     pub failover_enabled: bool,
     pub failover_grace_secs: i32,
     pub failover_snapshot_interval_mins: i32,
-    pub failover_auto_failback: bool,
     pub failover_state: FailoverState,
     pub failover_manifest_encrypted: String,
     pub failover_project_id: Option<PrimaryKey>,
@@ -198,7 +197,7 @@ impl ConnectNodeFailoverState {
             r#"
             SELECT id, user_id, slug, name, tunnel_id, routes_json,
                    last_seen_at, failover_enabled, failover_grace_secs,
-                   failover_snapshot_interval_mins, failover_auto_failback,
+                   failover_snapshot_interval_mins,
                    failover_state, failover_manifest_encrypted,
                    failover_project_id, failover_recovered_since
               FROM connect_nodes
@@ -219,7 +218,6 @@ impl ConnectNodeFailoverState {
             failover_enabled: r.failover_enabled,
             failover_grace_secs: r.failover_grace_secs,
             failover_snapshot_interval_mins: r.failover_snapshot_interval_mins,
-            failover_auto_failback: r.failover_auto_failback,
             failover_state: FailoverState::parse(&r.failover_state),
             failover_manifest_encrypted: r.failover_manifest_encrypted,
             failover_project_id: r.failover_project_id,
@@ -234,7 +232,7 @@ impl ConnectNodeFailoverState {
             r#"
             SELECT id, user_id, slug, name, tunnel_id, routes_json,
                    last_seen_at, failover_enabled, failover_grace_secs,
-                   failover_snapshot_interval_mins, failover_auto_failback,
+                   failover_snapshot_interval_mins,
                    failover_state, failover_manifest_encrypted,
                    failover_project_id, failover_recovered_since
               FROM connect_nodes
@@ -258,7 +256,6 @@ impl ConnectNodeFailoverState {
                 failover_enabled: r.failover_enabled,
                 failover_grace_secs: r.failover_grace_secs,
                 failover_snapshot_interval_mins: r.failover_snapshot_interval_mins,
-                failover_auto_failback: r.failover_auto_failback,
                 failover_state: FailoverState::parse(&r.failover_state),
                 failover_manifest_encrypted: r.failover_manifest_encrypted,
                 failover_project_id: r.failover_project_id,
@@ -273,7 +270,6 @@ impl ConnectNodeFailoverState {
         enabled: bool,
         grace_secs: i32,
         snapshot_interval_mins: i32,
-        auto_failback: bool,
     ) -> Result<()> {
         let grace = grace_secs.clamp(MIN_FAILOVER_GRACE_SECS, MAX_FAILOVER_GRACE_SECS);
         let interval =
@@ -284,7 +280,7 @@ impl ConnectNodeFailoverState {
                SET failover_enabled = $2,
                    failover_grace_secs = $3,
                    failover_snapshot_interval_mins = $4,
-                   failover_auto_failback = $5,
+                   failover_auto_failback = TRUE,
                    updated_at = NOW()
              WHERE id = $1
             "#,
@@ -292,7 +288,6 @@ impl ConnectNodeFailoverState {
             enabled,
             grace,
             interval,
-            auto_failback,
         )
         .execute(db)
         .await?;
@@ -433,7 +428,6 @@ pub struct NodeFailoverSummary {
     pub enabled: bool,
     pub grace_secs: i32,
     pub snapshot_interval_mins: i32,
-    pub auto_failback: bool,
     pub state: FailoverState,
     pub status_message: String,
     pub last_error: String,

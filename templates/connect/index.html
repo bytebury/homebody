@@ -290,25 +290,8 @@
                         </label>
                       </div>
 
-                      <label
-                        class="flex cursor-pointer items-center justify-between gap-3 border border-zinc-800 bg-[#0a0a0d] px-3 py-2.5 hover:bg-zinc-900/40"
-                        data-tooltip="Automatically freeze Cloud writes, dump Cloud DBs, and import them back into your home server once steady for 90s"
-                      >
-                        <div class="min-w-0 space-y-0.5">
-                          <div class="text-xs font-medium text-zinc-200">Auto hand-off DBs</div>
-                          <p class="text-[11px] text-zinc-400">Import cloud database writes back home once steady for 90s.</p>
-                        </div>
-                        <input
-                          type="checkbox"
-                          name="auto_failback"
-                          value="1"
-                          {% if node.failover.auto_failback %}checked{% endif %}
-                          class="toggle shrink-0"
-                        />
-                      </label>
-
                       <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                        <span class="font-mono text-[10px] text-zinc-500">AES-256-GCM snapshots &middot; $0 standby</span>
+                        <span class="font-mono text-[10px] text-zinc-500">AES-256-GCM snapshots &middot; auto hand-off on recovery</span>
                         <button type="submit" class="btn-secondary px-3.5 py-1.5 text-xs">Save Settings</button>
                       </div>
                     </form>
