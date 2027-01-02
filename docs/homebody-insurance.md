@@ -7,42 +7,42 @@ Self-hosting gives you $0 compute and full ownership of your hardware, until a p
 ## How It Works
 
 ### 1. Quiet Standby ($0 Cloud Compute)
-- Your self-hosted server sends a lightweight heartbeat every **30 seconds** over Homebody Connect.
+- Your self-hosted server sends a lightweight heartbeat every **15 seconds** over Homebody Connect.
 - Whenever your running services or environment variables change, it uploads an **AES-256-GCM encrypted standby manifest** to Homebody Cloud.
-- For stateful databases (**PostgreSQL**, **SQLite**, **Redis**, and mounted volumes), your home server periodically dumps and uploads a single rolling encrypted snapshot (configurable from **every 1 minute** to **every 60 minutes**).
-- On a graceful shutdown (`SIGTERM` or UPS shutdown script), your home server flushes one final snapshot immediately before powering down.
+- For stateful databases (**PostgreSQL**, **SQLite**, **Redis**, and mounted volumes), your home server overwrites a single rolling encrypted snapshot per database (configurable from **Near real-time (15s on write)** to **Every 60 mins**, skipping idle databases automatically via lightweight write-fingerprint checks).
+- On a graceful shutdown (`SIGTERM` or UPS shutdown script), your home server flushes final snapshots for all databases concurrently before powering down.
 
 ### 2. Automatic Failover After the Grace Window
 - If Homebody Cloud stops receiving heartbeats past your configured **Grace Window** (1 to 10 minutes), it double-checks your live tunnel status so brief network blips never cause false failovers.
 - Once confirmed offline, Homebody Cloud:
-  1. Boots your backing databases first on a Cloud Fleet server and restores each database from its latest encrypted standby snapshot (waiting for `pg_isready` before importing).
+  1. Boots your backing databases first on a Cloud Fleet server, restores each database from its latest encrypted standby snapshot, reboots each database cleanly, and verifies readiness (`pg_isready` + `SELECT 1`, `redis-cli PING`, SQLite `PRAGMA quick_check`).
   2. Boots your web and app services on the same Cloud node, automatically rewriting internal database hostnames so apps connect straight to their restored Cloud databases.
   3. Flips your `*.homebody.nexus` routes to the live Cloud tunnel and sends you a push, Discord, Slack, or webhook alert.
 
-### 3. Smooth Hand-Off Back Home (Zero Data Loss)
+### 3. Automatic Smooth Hand-Off Back Home (Zero Data Loss)
 - When power or internet returns, your home server reconnects automatically. While Cloud is active, your home server never overwrites newer Cloud state with stale local snapshots.
-- After **90 seconds** of steady heartbeats, Homebody marks your home server **Home Back Online** (and automatically begins failback if **Auto-failback DBs** is enabled, or waits for your click on **Hand Off & Sync DB Home**).
+- After **90 seconds** of steady heartbeats, Homebody marks your home server **Home Back Online** and automatically starts the hand-off (you can also click **Hand Off & Sync DB Home** at any time).
 - During the hand-off:
-  1. Homebody Cloud removes temporary Cloud ingress routes and confirms all Cloud app containers are stopped so zero new writes land mid-dump.
+  1. Homebody Cloud removes temporary Cloud ingress routes and confirms all Cloud app containers are stopped so zero new writes land mid-dump (automatically rolling Cloud apps back online if a dump fails).
   2. Homebody Cloud dumps every Cloud database to an encrypted failback snapshot with a **SHA-256 integrity hash**.
-  3. Your home server pauses the affected local app containers, verifies the SHA-256 hash, waits for your local database to be ready, imports the Cloud dump cleanly, and restarts your local apps.
-  4. Only after every database imports cleanly does your home server acknowledge the hand-off, flipping traffic back home and stopping all temporary Cloud containers ($0 standby again).
+  3. Your home server pre-downloads and verifies every SHA-256 hash, pauses the affected local app containers, starts any stopped local database containers, imports each Cloud dump, reboots each database cleanly, verifies readiness, and restarts your local apps.
+  4. Only after every database imports cleanly does your home server acknowledge the hand-off, flipping traffic back home, deleting the temporary failback dump, and stopping all Cloud containers ($0 standby again).
 
 ## Enabling Homebody Insurance
 
 1. Link your self-hosted server via **Homebody Connect** (`homebody connect` and claim on `/connect`).
 2. Open **Self-Host** (`/connect`) on Homebody Cloud.
 3. Under **Homebody Insurance** on your server card:
-   - Check **Enable Homebody Insurance**.
-   - Choose your **Grace Window** (default `2 mins`) and **DB Snapshot Sync** interval (e.g., `Every 5 mins` or `Every 1 min` for busy databases).
-   - Optionally enable **Auto-failback DBs** for hands-free recovery when power returns.
-4. Click **Save**, wait ~30 seconds for the first standby sync, and optionally click **Test Failover** to verify end-to-end.
+   - Flip **Enable Homebody Insurance** on.
+   - Choose your **Grace Window** (default `2 mins`) and **DB Snapshot Sync** cadence (e.g., `Near real-time (15s on write)` or `Every 5 mins`).
+4. Click **Save Settings**, wait ~15 seconds for the first standby sync, and optionally click **Test Failover** to verify end-to-end.
 
 ## Security & Privacy
 
 - **Encrypted at rest:** Synced manifests (including environment variables) and database snapshots are encrypted with AES-256-GCM.
+- **Automatic cleanup:** Disabling Homebody Insurance, removing a database service, or unlinking/disconnecting a server automatically deletes stored failover snapshot blobs.
 - **Strict route isolation:** Cloud failover only ever re-routes hostnames verified as owned by your linked Connect node.
-- **No accidental overwrites:** SHA-256 checksums are verified before importing failback dumps, and if a Cloud DB dump cannot be captured, Homebody aborts the hand-off rather than discarding Cloud writes.
+- **No accidental overwrites:** SHA-256 checksums are verified before importing failback dumps, and if a Cloud DB dump cannot be captured, Homebody rolls Cloud apps back online rather than discarding Cloud writes.
 
 ## Billing
 

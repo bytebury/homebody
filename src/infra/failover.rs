@@ -311,7 +311,6 @@ pub async fn update_node_failover_settings(
     enabled: bool,
     grace_secs: i32,
     snapshot_interval_mins: i32,
-    auto_failback: bool,
 ) -> Result<()> {
     let Some(state) = ConnectNodeFailoverState::find_by_node_id(db, node_id).await? else {
         return Err(AppError::NotFound("Connected server not found.".into()));
@@ -338,7 +337,6 @@ pub async fn update_node_failover_settings(
         enabled,
         grace_secs,
         snapshot_interval_mins,
-        auto_failback,
     )
     .await?;
     if !enabled {
@@ -1208,18 +1206,12 @@ async fn cloud_watchdog_tick(db: &Arc<PgPool>) -> Result<()> {
                     (now - since).num_seconds() >= FAILBACK_RECOVERY_STEADY_SECS
                 });
                 if recent_hb && steady_recovered {
-                    let manifest = node.manifest();
-                    let has_dbs = manifest.has_databases();
                     let moved = ConnectNodeFailoverState::transition_state(
                         db.as_ref(),
                         node.node_id,
                         &[FailoverState::Active],
                         FailoverState::NodeRecovered,
-                        if has_dbs && !node.failover_auto_failback {
-                            "Home server is back online. Click Fail Back & Sync DB to return traffic home."
-                        } else {
-                            "Home server is back online. Initiating automatic failback..."
-                        },
+                        "Home server is back online. Initiating automatic hand-off...",
                         "",
                     )
                     .await
@@ -1231,22 +1223,24 @@ async fn cloud_watchdog_tick(db: &Arc<PgPool>) -> Result<()> {
                             AlertEvent::ServiceRecovered,
                             "Home server is back online",
                             &format!(
-                                "'{}' reconnected cleanly. Open Self-Host to fail back from Homebody Cloud.",
+                                "'{}' reconnected cleanly. Automatically handing databases and traffic back home.",
                                 node.name
                             ),
                             "/connect",
-                            &format!("failover-recovered-{}-{}", node.node_id, now.timestamp() / 300),
+                            &format!(
+                                "failover-recovered-{}-{}",
+                                node.node_id,
+                                now.timestamp() / 300
+                            ),
                         )
                         .await;
-                        if !has_dbs || node.failover_auto_failback {
-                            let bg_db = Arc::clone(db);
-                            let nid = node.node_id;
-                            tokio::spawn(async move {
-                                if let Err(err) = initiate_failback(bg_db.as_ref(), nid).await {
-                                    tracing::warn!(node_id = nid, error = %err, "auto failback failed");
-                                }
-                            });
-                        }
+                        let bg_db = Arc::clone(db);
+                        let nid = node.node_id;
+                        tokio::spawn(async move {
+                            if let Err(err) = initiate_failback(bg_db.as_ref(), nid).await {
+                                tracing::warn!(node_id = nid, error = %err, "auto failback failed");
+                            }
+                        });
                     }
                 }
             }
@@ -2222,20 +2216,19 @@ mod tests {
 
         // 1. Free users cannot enable Pro Cloud Failover.
         let free_err =
-            update_node_failover_settings(&pool, &free_owner, free_node_id, true, 120, 15, false)
+            update_node_failover_settings(&pool, &free_owner, free_node_id, true, 120, 15)
                 .await
                 .unwrap_err();
         assert!(matches!(free_err, AppError::Forbidden(_)));
 
         // 2. Outsider Pro user cannot configure another user's server (IDOR protection).
-        let idor_err =
-            update_node_failover_settings(&pool, &outsider, pro_node_id, true, 120, 15, false)
-                .await
-                .unwrap_err();
+        let idor_err = update_node_failover_settings(&pool, &outsider, pro_node_id, true, 120, 15)
+            .await
+            .unwrap_err();
         assert!(matches!(idor_err, AppError::Forbidden(_)));
 
         // 3. Pro owner can enable failover cleanly.
-        update_node_failover_settings(&pool, &pro_owner, pro_node_id, true, 90, 10, true)
+        update_node_failover_settings(&pool, &pro_owner, pro_node_id, true, 90, 10)
             .await
             .unwrap();
         let hb = handle_node_heartbeat(&pool, pro_node_id).await.unwrap();
@@ -2367,7 +2360,7 @@ mod tests {
         );
 
         // 7. Disabling Insurance automatically purges all remaining standby blobs & manifest.
-        update_node_failover_settings(&pool, &pro_owner, pro_node_id, false, 90, 10, true)
+        update_node_failover_settings(&pool, &pro_owner, pro_node_id, false, 90, 10)
             .await
             .unwrap();
         assert!(

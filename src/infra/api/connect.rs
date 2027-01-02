@@ -1339,8 +1339,6 @@ struct UpdateFailoverForm {
     grace_secs: i32,
     #[serde(default = "default_snapshot_interval_mins")]
     snapshot_interval_mins: i32,
-    #[serde(default)]
-    auto_failback: Option<String>,
 }
 
 fn default_grace_secs() -> i32 {
@@ -1362,10 +1360,6 @@ async fn update_node_failover_from_web(
         .enabled
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on"));
-    let auto_failback = form
-        .auto_failback
-        .as_deref()
-        .is_some_and(|v| matches!(v, "1" | "true" | "on"));
     crate::infra::failover::update_node_failover_settings(
         state.db.as_ref(),
         &user,
@@ -1373,7 +1367,6 @@ async fn update_node_failover_from_web(
         enabled,
         form.grace_secs,
         form.snapshot_interval_mins,
-        auto_failback,
     )
     .await?;
     Ok(refresh!(&headers))
