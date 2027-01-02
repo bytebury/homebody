@@ -2279,8 +2279,18 @@ pub async fn relay_complete_node_claim(
 }
 
 pub async fn relay_unlink_node(db: &PgPool, node: &ConnectNodeRow) -> Result<()> {
+    let _ = crate::infra::failover::purge_node_failover_snapshots(db, node.id).await;
     sqlx::query!(
-        "UPDATE connect_nodes SET user_id = NULL, team_id = NULL, updated_at = NOW() WHERE id = $1",
+        r#"
+        UPDATE connect_nodes
+           SET user_id = NULL,
+               team_id = NULL,
+               failover_enabled = FALSE,
+               failover_manifest_encrypted = '',
+               failover_manifest_synced_at = NULL,
+               updated_at = NOW()
+         WHERE id = $1
+        "#,
         node.id
     )
     .execute(db)
@@ -3048,6 +3058,7 @@ pub async fn relay_teardown_node(db: &PgPool, node: &ConnectNodeRow) -> Result<(
         .await;
     }
 
+    let _ = crate::infra::failover::purge_node_failover_snapshots(db, node.id).await;
     sqlx::query!("DELETE FROM connect_nodes WHERE id = $1", node.id)
         .execute(db)
         .await?;
