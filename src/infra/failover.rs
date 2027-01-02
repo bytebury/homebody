@@ -482,6 +482,7 @@ pub fn start_home_sync_loop(db: Arc<PgPool>) {
         // Brief startup delay so local containers and tunnels come up first.
         tokio::time::sleep(Duration::from_secs(10)).await;
         let mut interval = tokio::time::interval(Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             if connect::is_relay_enabled() {
@@ -668,6 +669,13 @@ async fn home_sync_tick(db: &PgPool) -> Result<()> {
         }
         match backups::dump_container_bytes_for_failover(engine, &container, &env_vars).await {
             Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_FAILOVER_SNAPSHOT_BYTES => {
+                // Re-probe after dumping so Redis `SAVE` (which resets
+                // `rdb_changes_since_last_save` and bumps `rdb_last_save_time`)
+                // does not trigger a second redundant dump on the next tick.
+                let post_fingerprint =
+                    backups::probe_container_change_fingerprint(engine, &container, &env_vars)
+                        .await
+                        .or(fingerprint);
                 let sha = sha256_bytes_hex(&bytes);
                 if prev.as_ref().is_some_and(|p| p.last_sha256 == sha) {
                     HOME_LAST_SNAPSHOT_STATE
@@ -677,7 +685,7 @@ async fn home_sync_tick(db: &PgPool) -> Result<()> {
                             service_key,
                             SnapshotSyncState {
                                 last_synced_at: Instant::now(),
-                                last_fingerprint: fingerprint,
+                                last_fingerprint: post_fingerprint,
                                 last_sha256: sha,
                             },
                         );
@@ -705,7 +713,7 @@ async fn home_sync_tick(db: &PgPool) -> Result<()> {
                             service_key,
                             SnapshotSyncState {
                                 last_synced_at: Instant::now(),
-                                last_fingerprint: fingerprint,
+                                last_fingerprint: post_fingerprint,
                                 last_sha256: sha,
                             },
                         );
@@ -893,13 +901,28 @@ async fn docker_start_container(container: &str) {
     .await;
 }
 
+struct LocalFailbackDbTarget {
+    service_id: PrimaryKey,
+    source_service_key: String,
+    engine: BackupEngine,
+    container: String,
+    env_vars: BTreeMap<String, String>,
+}
+
+struct LocalFailbackAppTarget {
+    service_id: PrimaryKey,
+    project_slug: String,
+    env_slug: String,
+    container: String,
+}
+
 /// Lists ALL local non-deleted DB and app containers (including containers
 /// that are currently stopped after a power-outage reboot) so failback can
 /// start stopped DB containers, restore them, reboot them cleanly, and then
 /// start the dependent apps.
 async fn list_local_failback_targets(
     db: &PgPool,
-) -> Result<(Vec<LocalDbTarget>, Vec<LocalAppContainer>)> {
+) -> Result<(Vec<LocalFailbackDbTarget>, Vec<LocalFailbackAppTarget>)> {
     let projects = Project::list_all(db).await?;
     let mut db_targets = Vec::new();
     let mut app_containers = Vec::new();
@@ -924,18 +947,20 @@ async fn list_local_failback_targets(
                         env.slug.as_str(),
                         svc.slug.as_str()
                     );
-                    db_targets.push((
+                    db_targets.push(LocalFailbackDbTarget {
+                        service_id: svc.id,
                         source_service_key,
-                        BackupEngine::detect(svc),
-                        svc.runtime_id.clone(),
-                        resolved.resolved,
-                    ));
+                        engine: BackupEngine::detect(svc),
+                        container: svc.runtime_id.clone(),
+                        env_vars: resolved.resolved,
+                    });
                 } else {
-                    app_containers.push((
-                        project.slug.to_string(),
-                        env.slug.to_string(),
-                        svc.runtime_id.clone(),
-                    ));
+                    app_containers.push(LocalFailbackAppTarget {
+                        service_id: svc.id,
+                        project_slug: project.slug.to_string(),
+                        env_slug: env.slug.to_string(),
+                        container: svc.runtime_id.clone(),
+                    });
                 }
             }
         }
@@ -955,12 +980,13 @@ async fn apply_pending_failback_snapshots(
         Ok(res) => res,
         Err(_) => return,
     };
-    let target_map: HashMap<String, (BackupEngine, String, BTreeMap<String, String>)> = db_targets
+    let target_map: HashMap<String, LocalFailbackDbTarget> = db_targets
         .into_iter()
-        .map(|(k, eng, container, env)| (k, (eng, container, env)))
+        .map(|t| (t.source_service_key.clone(), t))
         .collect();
 
     struct VerifiedFailbackRestore {
+        service_id: PrimaryKey,
         service_key: String,
         engine: BackupEngine,
         container: String,
@@ -973,7 +999,7 @@ async fn apply_pending_failback_snapshots(
     //    a network glitch never leaves a multi-DB app partially restored.
     let mut verified_restores: Vec<VerifiedFailbackRestore> = Vec::with_capacity(pending.len());
     for snap in pending {
-        let Some((engine, container, env_vars)) = target_map.get(&snap.source_service_key) else {
+        let Some(target) = target_map.get(&snap.source_service_key) else {
             tracing::warn!(
                 service_key = %snap.source_service_key,
                 "local DB container not found for failback restore"
@@ -997,10 +1023,11 @@ async fn apply_pending_failback_snapshots(
             return;
         }
         verified_restores.push(VerifiedFailbackRestore {
+            service_id: target.service_id,
             service_key: snap.source_service_key.clone(),
-            engine: *engine,
-            container: container.clone(),
-            env_vars: env_vars.clone(),
+            engine: target.engine,
+            container: target.container.clone(),
+            env_vars: target.env_vars.clone(),
             bytes: bytes.to_vec(),
         });
     }
@@ -1017,14 +1044,13 @@ async fn apply_pending_failback_snapshots(
             Some((p, e))
         })
         .collect();
-    let paused_apps: Vec<String> = app_containers
+    let paused_apps: Vec<LocalFailbackAppTarget> = app_containers
         .into_iter()
-        .filter(|(p, e, _)| affected_scopes.contains(&(p.clone(), e.clone())))
-        .map(|(_, _, container)| container)
+        .filter(|app| affected_scopes.contains(&(app.project_slug.clone(), app.env_slug.clone())))
         .collect();
 
-    for container in &paused_apps {
-        docker_stop_container(container).await;
+    for app in &paused_apps {
+        docker_stop_container(&app.container).await;
     }
 
     // 3. Ensure each local DB container is started (handles power-loss reboots
@@ -1033,7 +1059,7 @@ async fn apply_pending_failback_snapshots(
     let mut all_ok = true;
     for item in &verified_restores {
         docker_start_container(&item.container).await;
-        if let Err(err) = backups::restore_container_bytes_for_failover(
+        match backups::restore_container_bytes_for_failover(
             item.engine,
             &item.container,
             &item.env_vars,
@@ -1041,18 +1067,38 @@ async fn apply_pending_failback_snapshots(
         )
         .await
         {
-            tracing::warn!(
-                service_key = %item.service_key,
-                error = %err,
-                "failed restoring failback DB snapshot locally"
-            );
-            all_ok = false;
+            Ok(()) => {
+                let _ = Service::update_runtime_state(
+                    db,
+                    item.service_id,
+                    ServiceStatus::Running,
+                    &item.container,
+                    false,
+                )
+                .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    service_key = %item.service_key,
+                    error = %err,
+                    "failed restoring failback DB snapshot locally"
+                );
+                all_ok = false;
+            }
         }
     }
 
     // 4. Restart dependent local app containers now that DBs are rebooted and ready.
-    for container in &paused_apps {
-        docker_start_container(container).await;
+    for app in &paused_apps {
+        docker_start_container(&app.container).await;
+        let _ = Service::update_runtime_state(
+            db,
+            app.service_id,
+            ServiceStatus::Running,
+            &app.container,
+            false,
+        )
+        .await;
     }
 
     if all_ok {
@@ -2023,6 +2069,14 @@ async fn rollback_stopped_cloud_apps(
                     || s.service_slug == svc.slug.as_str()
             })
         {
+            let _ = Service::update_runtime_state(
+                db,
+                refreshed.id,
+                ServiceStatus::Running,
+                &refreshed.runtime_id,
+                false,
+            )
+            .await;
             let _ = attach_failover_routes_for_service(
                 db,
                 cf.as_ref(),
@@ -2577,7 +2631,11 @@ mod tests {
 
         let (failback_dbs, _) = list_local_failback_targets(&pool).await.unwrap();
         assert_eq!(failback_dbs.len(), 1);
-        assert_eq!(failback_dbs[0].0, "home-shop/production/postgres");
-        assert_eq!(failback_dbs[0].2, "hb-home-shop-postgres");
+        assert_eq!(failback_dbs[0].service_id, db_svc.id);
+        assert_eq!(
+            failback_dbs[0].source_service_key,
+            "home-shop/production/postgres"
+        );
+        assert_eq!(failback_dbs[0].container, "hb-home-shop-postgres");
     }
 }

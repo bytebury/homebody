@@ -2783,7 +2783,7 @@ pub(crate) async fn probe_container_change_fingerprint(
                         container,
                         "sh",
                         "-c",
-                        r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec psql -h 127.0.0.1 -U "$1" -d "$2" -tAc "SELECT pg_current_wal_lsn()::text || ':' || COALESCE(xact_commit + xact_rollback, 0)::text FROM pg_stat_database WHERE datname = current_database()""#,
+                        r#"PGPASSWORD="${POSTGRES_PASSWORD:-${PGPASSWORD:-}}" exec psql -h 127.0.0.1 -U "$1" -d "$2" -tAc "SELECT pg_current_wal_lsn()::text || ':' || (SELECT COUNT(*)::text FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')) || ':' || COALESCE((SELECT SUM(n_tup_ins + n_tup_upd + n_tup_del)::text FROM pg_stat_user_tables), '0')""#,
                         "--",
                         pg_user,
                         pg_db,
