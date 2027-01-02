@@ -198,41 +198,52 @@
               {% endif %}
 
               {% if node.is_owner && cloud_compute_enabled %}
-                <div class="space-y-3 border-t border-zinc-800/80 pt-3">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex flex-wrap items-center gap-2">
-                      {% call logos::insurance_logo("h-5 w-5") %}{% endcall %}
-                      <span class="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-200">Homebody Insurance</span>
-                      <span class="badge-info text-[10px]">Pro</span>
-                      {% if node.failover.enabled || node.failover.state.is_cloud_active() %}
-                        <span class="{{ node.failover.state.badge_class() }} text-[10px]">{{ node.failover.state.label() }}</span>
-                      {% endif %}
+                <div class="space-y-4 border {% if node.failover.state.is_cloud_active() %}border-amber-500/40{% else if node.failover.enabled %}border-emerald-500/30{% else %}border-zinc-800/80{% endif %} bg-[#0d0d11] p-4">
+                  <div class="flex items-start gap-3.5">
+                    <div class="flex h-11 w-11 shrink-0 items-center justify-center border {% if node.failover.enabled && !node.failover.state.is_cloud_active() %}border-emerald-500/40 shadow-[2px_2px_0_#34d399]{% else %}border-amber-500/40 shadow-[2px_2px_0_#f59e0b]{% endif %} bg-[#0a0a0d]">
+                      {% call logos::insurance_logo("h-7 w-7") %}{% endcall %}
                     </div>
-                    <div class="flex flex-wrap items-center gap-2.5 font-mono text-[10px] text-zinc-500">
-                      {% if node.failover.enabled && node.failover.synced_service_count > 0 %}
-                        <span>
-                          {{ node.failover.synced_service_count }} svc synced{% if node.failover.snapshot_count > 0 %} &middot; {{ node.failover.snapshot_count }} DB snapshot ({{ node.failover.snapshot_size_label() }}){% endif %}
-                        </span>
-                      {% endif %}
-                      <a href="/docs/homebody-insurance" class="cozy-accent hover:underline">How it works &rarr;</a>
+                    <div class="min-w-0 flex-1 space-y-1">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="led {% if node.failover.state.is_cloud_active() %}led-deploying{% else if node.failover.enabled %}led-running{% else %}led-stopped{% endif %}" aria-hidden="true"></span>
+                        <h4 class="text-sm font-semibold text-zinc-100">Homebody Insurance</h4>
+                        <span class="badge-info text-[10px]">Pro</span>
+                        {% if node.failover.enabled || node.failover.state.is_cloud_active() %}
+                          <span class="{{ node.failover.state.badge_class() }} text-[10px]">{{ node.failover.state.label() }}</span>
+                        {% endif %}
+                      </div>
+                      <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-zinc-400">
+                        {% if node.failover.enabled && node.failover.synced_service_count > 0 %}
+                          <span class="flex flex-wrap items-center gap-x-1.5">
+                            <span class="text-emerald-400">{{ node.failover.synced_service_count }} svc synced</span>
+                            {% if node.failover.snapshot_count > 0 %}
+                              <span>&middot;</span>
+                              <span>{{ node.failover.snapshot_count }} DB snapshot ({{ node.failover.snapshot_size_label() }})</span>
+                            {% endif %}
+                          </span>
+                        {% else %}
+                          <span>Automatic cloud failover with encrypted DB hand-off</span>
+                        {% endif %}
+                        <a href="/docs/homebody-insurance" class="cozy-accent hover:underline">How it works &rarr;</a>
+                      </div>
                     </div>
                   </div>
 
                   {% if !can_use_failover %}
-                    <div class="flex flex-wrap items-center justify-between gap-2 border border-zinc-800/80 bg-[#0d0d11] px-3 py-2.5 text-xs">
-                      <p class="text-zinc-400">
-                        Automatic cloud backup for your home server: if power or internet drops, Homebody Cloud spins up your apps with your latest encrypted DB snapshot, then imports new data back home seamlessly when you recover.
+                    <div class="flex flex-col gap-3 border-t border-zinc-800/80 pt-3.5 sm:flex-row sm:items-center sm:justify-between">
+                      <p class="text-xs leading-relaxed text-zinc-400">
+                        If power or internet drops, Homebody Cloud spins up your apps with your latest encrypted DB snapshot, then imports new data back home seamlessly when you recover.
                       </p>
-                      <a href="/upgrade" class="btn-primary shrink-0 px-3 py-1 text-[11px]">Get Homebody Insurance &rarr;</a>
+                      <a href="/upgrade" class="btn-primary shrink-0 px-3.5 py-2 text-xs">Get Homebody Insurance &rarr;</a>
                     </div>
                   {% else %}
                     {% if !node.failover.status_message.is_empty() %}
-                      <div class="border border-amber-500/30 bg-amber-500/10 px-3 py-2 font-mono text-[11px] text-amber-200">
+                      <div role="status" class="border border-amber-500/30 bg-amber-500/10 px-3 py-2 font-mono text-[11px] text-amber-200">
                         {{ node.failover.status_message }}
                       </div>
                     {% endif %}
                     {% if !node.failover.last_error.is_empty() %}
-                      <div class="border border-rose-500/40 bg-rose-950/40 px-3 py-2 font-mono text-[11px] text-rose-200">
+                      <div role="alert" class="border border-rose-500/40 bg-rose-950/40 px-3 py-2 font-mono text-[11px] text-rose-200">
                         {{ node.failover.last_error }}
                       </div>
                     {% endif %}
@@ -241,61 +252,78 @@
                       hx-post="/connect/nodes/{{ node.id }}/failover"
                       hx-swap="none"
                       hx-disabled-elt="find button"
-                      class="flex flex-wrap items-end gap-3 border border-zinc-800/80 bg-[#0d0d11] p-3"
+                      class="space-y-3 border-t border-zinc-800/80 pt-3.5"
                     >
-                      <label class="flex cursor-pointer items-center gap-2 text-xs text-zinc-200">
+                      <label class="flex cursor-pointer items-center justify-between gap-3 border border-zinc-800 bg-[#0a0a0d] px-3 py-2.5 hover:bg-zinc-900/40">
+                        <div class="min-w-0 space-y-0.5">
+                          <div class="text-xs font-medium text-zinc-100">Enable Homebody Insurance</div>
+                          <p class="text-[11px] text-zinc-400">Keep an encrypted $0 standby on Homebody Cloud ready to take over.</p>
+                        </div>
                         <input
                           type="checkbox"
                           name="enabled"
                           value="1"
                           {% if node.failover.enabled %}checked{% endif %}
-                          class="h-3.5 w-3.5 accent-emerald-500"
+                          class="toggle shrink-0"
                         />
-                        <span>Enable Homebody Insurance</span>
                       </label>
 
-                      <label class="block">
-                        <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Grace Window</span>
-                        <select name="grace_secs" class="input mt-1 py-1 font-mono text-xs">
-                          <option value="60" {% if node.failover.grace_secs == 60 %}selected{% endif %}>1 min</option>
-                          <option value="120" {% if node.failover.grace_secs == 120 %}selected{% endif %}>2 mins</option>
-                          <option value="300" {% if node.failover.grace_secs == 300 %}selected{% endif %}>5 mins</option>
-                          <option value="600" {% if node.failover.grace_secs == 600 %}selected{% endif %}>10 mins</option>
-                        </select>
-                      </label>
+                      <div class="grid gap-3 sm:grid-cols-2">
+                        <label class="block">
+                          <span class="label">Grace Window</span>
+                          <select name="grace_secs" class="input mt-1 w-full font-mono text-xs">
+                            <option value="60" {% if node.failover.grace_secs == 60 %}selected{% endif %}>1 min</option>
+                            <option value="120" {% if node.failover.grace_secs == 120 %}selected{% endif %}>2 mins</option>
+                            <option value="300" {% if node.failover.grace_secs == 300 %}selected{% endif %}>5 mins</option>
+                            <option value="600" {% if node.failover.grace_secs == 600 %}selected{% endif %}>10 mins</option>
+                          </select>
+                        </label>
 
-                      <label class="block">
-                        <span class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">DB Snapshot Sync</span>
-                        <select name="snapshot_interval_mins" class="input mt-1 py-1 font-mono text-xs">
-                          <option value="1" {% if node.failover.snapshot_interval_mins == 1 %}selected{% endif %}>Every 1 min</option>
-                          <option value="5" {% if node.failover.snapshot_interval_mins == 5 %}selected{% endif %}>Every 5 mins</option>
-                          <option value="15" {% if node.failover.snapshot_interval_mins == 15 %}selected{% endif %}>Every 15 mins</option>
-                          <option value="60" {% if node.failover.snapshot_interval_mins == 60 %}selected{% endif %}>Every 60 mins</option>
-                        </select>
-                      </label>
+                        <label class="block">
+                          <span class="label">DB Snapshot Sync</span>
+                          <select name="snapshot_interval_mins" class="input mt-1 w-full font-mono text-xs">
+                            <option value="1" {% if node.failover.snapshot_interval_mins == 1 %}selected{% endif %}>Every 1 min</option>
+                            <option value="5" {% if node.failover.snapshot_interval_mins == 5 %}selected{% endif %}>Every 5 mins</option>
+                            <option value="15" {% if node.failover.snapshot_interval_mins == 15 %}selected{% endif %}>Every 15 mins</option>
+                            <option value="60" {% if node.failover.snapshot_interval_mins == 60 %}selected{% endif %}>Every 60 mins</option>
+                          </select>
+                        </label>
+                      </div>
 
-                      <label class="flex cursor-pointer items-center gap-2 text-xs text-zinc-300" data-tooltip="Automatically freeze Cloud writes, dump Cloud DBs, and import them back into your home server once steady for 90s">
+                      <label
+                        class="flex cursor-pointer items-center justify-between gap-3 border border-zinc-800 bg-[#0a0a0d] px-3 py-2.5 hover:bg-zinc-900/40"
+                        data-tooltip="Automatically freeze Cloud writes, dump Cloud DBs, and import them back into your home server once steady for 90s"
+                      >
+                        <div class="min-w-0 space-y-0.5">
+                          <div class="text-xs font-medium text-zinc-200">Auto hand-off DBs</div>
+                          <p class="text-[11px] text-zinc-400">Import cloud database writes back home once steady for 90s.</p>
+                        </div>
                         <input
                           type="checkbox"
                           name="auto_failback"
                           value="1"
                           {% if node.failover.auto_failback %}checked{% endif %}
-                          class="h-3.5 w-3.5 accent-emerald-500"
+                          class="toggle shrink-0"
                         />
-                        <span>Auto hand-off DBs</span>
                       </label>
 
-                      <button type="submit" class="btn-secondary ml-auto px-3 py-1.5 text-xs">Save</button>
+                      <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <span class="font-mono text-[10px] text-zinc-500">AES-256-GCM snapshots &middot; $0 standby</span>
+                        <button type="submit" class="btn-secondary px-3.5 py-1.5 text-xs">Save Settings</button>
+                      </div>
                     </form>
 
                     {% if node.failover.enabled %}
-                      <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-zinc-500">
-                        <span>
-                          {% if let Some(synced) = node.failover.manifest_synced_at %}
-                            Standby synced <time data-utc="{{ synced }}" data-format="relative"></time>
-                          {% else %}
-                            Waiting for home server's next 30s heartbeat to sync standby manifest...
-                          {% endif %}
+                      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3 font-mono text-[11px] text-zinc-400">
+                        <span class="flex items-center gap-2">
+                          <span class="led {% if node.failover.manifest_synced_at.is_some() %}led-running{% else %}led-building{% endif %}" aria-hidden="true"></span>
+                          <span>
+                            {% if let Some(synced) = node.failover.manifest_synced_at %}
+                              Standby synced <time data-utc="{{ synced }}" data-format="relative"></time>
+                            {% else %}
+                              Waiting for home server's next 30s heartbeat to sync standby manifest...
+                            {% endif %}
+                          </span>
                         </span>
                         <div class="flex flex-wrap items-center gap-2">
                           {% if node.failover.state.is_cloud_active() %}
@@ -305,7 +333,7 @@
                               hx-swap="none"
                               hx-disabled-elt="this"
                               hx-confirm="Hand '{{ node.name }}' back to your home server? Homebody will freeze Cloud writes, import the latest Cloud database back into your home server, and flip traffic home."
-                              class="btn-mint px-2.5 py-1 text-[11px]"
+                              class="btn-mint px-3 py-1.5 text-[11px]"
                             >
                               {% if node.failover.synced_db_count > 0 %}Hand Off &amp; Sync DB Home{% else %}Hand Off to Home Server{% endif %}
                             </button>
@@ -316,7 +344,7 @@
                               hx-swap="none"
                               hx-disabled-elt="this"
                               hx-confirm="Test Homebody Insurance for '{{ node.name }}' now? Homebody will spin up standby services with your latest DB snapshot on Homebody Cloud and switch traffic until you hand back."
-                              class="btn-ghost border border-zinc-800 px-2.5 py-1 text-[11px]"
+                              class="btn-secondary px-3 py-1.5 text-[11px]"
                             >
                               Test Failover
                             </button>
